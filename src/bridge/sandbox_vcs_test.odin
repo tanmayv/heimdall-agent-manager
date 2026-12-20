@@ -8,6 +8,7 @@ import "core:strings"
 import "core:sync"
 import "core:testing"
 import httpc "odin_test:lib/httpc"
+import jsonx "odin_test:lib/jsonx"
 
 // M1.4 §5.4.1 with a fake box: "inside the box" git runs on a local /work stand-in
 // whose /out and /host-objects paths are mapped to local directories. All tests
@@ -219,16 +220,20 @@ test_sandbox_vcs_launch_next_submit_merge :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(sent, `"dirty":true`), "dirty: the box has WIP")
 	testing.expect(t, strings.contains(sent, fmt.tprintf(`"vcs_base":"%s"`, vfx.base)) && !strings.contains(sent, "1111111111"), "vcs_base is the destination base")
 	testing.expect(t, !strings.contains(sent, "0000000000000000"), "the box's head is not relayed")
-	// Without WIP the relayed dirty is false.
+	found_cp := false
+	for e in vfx_events do if strings.has_prefix(e, `checkpoint|ok|{"ref":"refs/sandbox/inst_v/checkpoints/task_v/inst_v"`) do found_cp = true
+	testing.expect(t, found_cp, "checkpoint event at the sink")
+	cp := git_out(vfx.host, "git rev-parse refs/sandbox/inst_v/checkpoints/task_v/inst_v")
+	_, cp_on_branch := vsh(vfx.host, fmt.tprintf("git merge-base --is-ancestor %s heimdall/task_v", cp))
+	testing.expect(t, !cp_on_branch, "checkpoint not on the task branch")
+	// Without WIP the relayed dirty is false, and the task's checkpoints are
+	// dropped in the box and (once accepted) on the host: nothing stale is
+	// exported or restored later (REQ-SBX-RES-4).
 	_, _ = vsh(vfx.work, "rm -f wip.txt")
 	_ = rpc("agent.lease.submit", `{}`)
 	testing.expectf(t, strings.contains(fake_hub_sent, `"dirty":false`), "clean box: %s", fake_hub_sent)
-	found_cp := false
-	for e in vfx_events do if strings.has_prefix(e, `checkpoint|ok|{"ref":"refs/sandbox/inst_v/checkpoints/inst_v"`) do found_cp = true
-	testing.expect(t, found_cp, "checkpoint event at the sink")
-	cp := git_out(vfx.host, "git rev-parse refs/sandbox/inst_v/checkpoints/inst_v")
-	_, cp_on_branch := vsh(vfx.host, fmt.tprintf("git merge-base --is-ancestor %s heimdall/task_v", cp))
-	testing.expect(t, !cp_on_branch, "checkpoint not on the task branch")
+	testing.expect_value(t, git_out(vfx.work, "git for-each-ref refs/checkpoints/"), "")
+	testing.expect_value(t, git_out(vfx.host, "git for-each-ref refs/sandbox/inst_v/checkpoints/"), "")
 
 	// The host merge with the placement workdir the vcs reported: the box's work lands.
 	r := bridge_taskv2_merge_task_worktree(vfx.host, vfx.host_wt, "heimdall/task_v", "task_v")
@@ -320,11 +325,11 @@ test_sandbox_vcs_review_box_repo_placement_and_checkpoint_bound :: proc(t: ^test
 	_ = rpc("agent.lease.next", `{}`, hub_body = fmt.tprintf(`{{"data":{{"pack":%s}}}}`, vfx_pack()))
 	_, _ = vsh(vfx.work, "echo a > wip1.txt")
 	_ = rpc("agent.lease.heartbeat", `{}`)
-	first := git_out(vfx.host, "git rev-parse -q --verify refs/sandbox/inst_v/checkpoints/inst_v")
+	first := git_out(vfx.host, "git rev-parse -q --verify refs/sandbox/inst_v/checkpoints/task_v/inst_v")
 	testing.expect(t, len(first) == 40, "first heartbeat checkpoints")
 	_, _ = vsh(vfx.work, "echo b > wip2.txt")
 	_ = rpc("agent.lease.heartbeat", `{}`)
-	testing.expect_value(t, git_out(vfx.host, "git rev-parse -q --verify refs/sandbox/inst_v/checkpoints/inst_v"), first)
+	testing.expect_value(t, git_out(vfx.host, "git rev-parse -q --verify refs/sandbox/inst_v/checkpoints/task_v/inst_v"), first)
 }
 
 // Round 2: an existing box branch is re-pointed for a review (the second review
@@ -372,4 +377,169 @@ test_sandbox_vcs_reseed_switch_unseeded_and_handoff :: proc(t: ^testing.T) {
 	hr := rpc("agent.lease.handoff", `{}`)
 	testing.expectf(t, !strings.contains(hr, `"ok":false`), "handoff: %s", hr)
 	testing.expect_value(t, git_out(vfx.host, "git rev-parse heimdall/task_a"), handed)
+}
+
+// ---- REQ-SBX-RES-4: a relaunched box gets its checkpoint back, and TASK.md says so ----
+
+// vfx_resumed_pack: a work pack with the hub's pack.resumed (or none).
+@(private = "file")
+vfx_resumed_pack :: proc(resumed: string, task := "task_v") -> string {
+	p := vfx_pack(task = task)
+	if resumed == "" do return p
+	return strings.concatenate({p[:len(p) - 1], `,"resumed":`, resumed, "}"}, context.temp_allocator)
+}
+
+// vfx_relaunch: the box is gone (its /work is a tmpfs) and so is the bridge's
+// record of it (a bridge restart, or a new launch of the instance).
+@(private = "file")
+vfx_relaunch :: proc() {
+	_ = os.remove_all(vfx.work)
+	_ = os.make_directory_all(vfx.work)
+	bridge_sandbox_vcs_forget("inst_v")
+}
+
+// The TASK.md a lease next reply materialises (the pack as the box sees it).
+@(private = "file")
+reply_task_md :: proc(reply: string) -> string {
+	pack, ok := jsonx.extract_raw_object(reply, "pack", false, context.temp_allocator)
+	if !ok do return ""
+	md := bridge_taskv2_render_task_md(pack, allocator = context.temp_allocator)
+	return md
+}
+
+@(private = "file")
+RES_OOM :: `{"cause":"oom","restart":1,"restarts_max":3,"interrupted_at":"2026-12-20T02:00:00Z","restarted_at":"2026-12-20T02:00:30Z"}`
+
+@(test)
+test_sandbox_vcs_relaunch_restores_the_checkpoint :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	sync.lock(&registry_test_mu)
+	defer sync.unlock(&registry_test_mu)
+	saved, ok := vfx_setup(t, "resume")
+	defer vfx_teardown(saved)
+	if !ok do return
+
+	// First run: a commit, then uncommitted work (an edit, a deletion, a new
+	// file), checkpointed on a heartbeat. Then the box is killed.
+	_ = next_with(vfx_pack())
+	_, _ = vsh(vfx.work, "echo one > c1.txt && echo gone > gone.txt && git add . && git commit -q -m c1")
+	c1 := git_out(vfx.work, "git rev-parse HEAD")
+	_, _ = vsh(vfx.work, "echo edited >> base.txt && git rm -q gone.txt && echo new > new.txt")
+	_ = rpc("agent.lease.heartbeat", `{}`)
+	cp := git_out(vfx.host, "git rev-parse -q --verify refs/sandbox/inst_v/checkpoints/task_v/inst_v")
+	if !testing.expectf(t, len(cp) == 40, "checkpoint ingested per task: %q", cp) do return
+	vfx_relaunch()
+
+	// Launch-time TASK.md (before lease next): the cause, and what lease next does.
+	boxed, _ := bridge_sandbox_box_pack(vfx_resumed_pack(RES_OOM))
+	early := bridge_taskv2_render_task_md(boxed, allocator = context.temp_allocator)
+	testing.expectf(t, strings.contains(early, "## Resumed") && strings.contains(early, "killed for running out of memory") &&
+		strings.contains(early, "Run `ham-ctl lease next` first"), "launch TASK.md: %s", early)
+
+	// lease next in the fresh box: the branch is back at c1, the WIP is back
+	// uncommitted (edit, deletion, untracked file), the index is HEAD's.
+	reply := next_with(vfx_resumed_pack(RES_OOM))
+	testing.expectf(t, !strings.contains(reply, `"ok":false`), "relaunch next: %s", reply)
+	testing.expect_value(t, git_out(vfx.work, "git symbolic-ref HEAD"), "refs/heads/heimdall/task_v")
+	testing.expect_value(t, git_out(vfx.work, "git rev-parse HEAD"), c1)
+	testing.expect_value(t, git_out(vfx.work, "git status --porcelain"), "M base.txt\n D gone.txt\n?? new.txt")
+	testing.expect_value(t, git_out(vfx.work, "git diff --cached --name-only"), "")
+	testing.expect_value(t, git_out(vfx.work, "git rev-parse refs/heimdall/task-tip"), vfx.base)
+	md := reply_task_md(reply)
+	for want in ([]string{
+		"## Resumed", "the box was killed for running out of memory", "(at 2026-12-20T02:00:00Z)", "(restart 1 of 3)",
+		"**Checkpoint restored**: `refs/sandbox/inst_v/checkpoints/task_v/inst_v`", fmt.tprintf("at `%s`", cp[:12]),
+		"`base.txt`", "`c1.txt`", "`new.txt`", "may be lost; check `git log`",
+	}) {
+		testing.expectf(t, strings.contains(md, want), "TASK.md lacks %q:\n%s", want, md)
+	}
+	testing.expectf(t, !strings.contains(md, vfx.host), "no host path in TASK.md:\n%s", md)
+
+	// A repeated lease next in the same box keeps the work and the section.
+	_, _ = vsh(vfx.work, "echo more >> new.txt")
+	again := reply_task_md(next_with(vfx_resumed_pack(RES_OOM)))
+	testing.expect(t, strings.contains(again, "**Checkpoint restored**"), "repeated next keeps the section")
+	testing.expect_value(t, git_out(vfx.work, "cat new.txt"), "new\nmore")
+	// Once the hub no longer reports the restart, the section is gone.
+	later := reply_task_md(next_with(vfx_pack()))
+	testing.expectf(t, !strings.contains(later, "## Resumed"), "no restart, no section:\n%s", later)
+
+	// The restored work submits as usual: from the seed, with c1 in it.
+	_, _ = vsh(vfx.work, "git add -A && git commit -q -m wip")
+	sub := rpc("agent.lease.submit", `{}`)
+	testing.expectf(t, !strings.contains(sub, `"ok":false`), "submit after restore: %s", sub)
+	_, has_c1 := vsh(vfx.host, fmt.tprintf("git merge-base --is-ancestor %s heimdall/task_v", c1))
+	testing.expect(t, has_c1, "the box's pre-kill commit reached the host task branch")
+
+	// Stale: the task branch moved past the checkpoint (a submit after it).
+	// Plant an old checkpoint below the new tip: not restored, said so.
+	_, _ = vsh(vfx.host, fmt.tprintf("git update-ref refs/sandbox/inst_v/checkpoints/task_v/inst_v %s", cp))
+	vfx_relaunch()
+	stale := next_with(vfx_resumed_pack(`{"cause":"crash","restart":2,"restarts_max":3}`))
+	smd := reply_task_md(stale)
+	testing.expectf(t, strings.contains(smd, "**Checkpoint not restored**") && strings.contains(smd, "older than the task branch") &&
+		strings.contains(smd, "the box exited with an error") && strings.contains(smd, "restart 2 of 3"), "stale:\n%s", smd)
+	testing.expect_value(t, git_out(vfx.work, "git status --porcelain"), "")
+	testing.expect_value(t, git_out(vfx.work, "git rev-parse HEAD"), git_out(vfx.host, "git rev-parse heimdall/task_v"))
+}
+
+// No checkpoint (another task's checkpoint never counts), every cause's
+// sentence, the uncounted capability wait, and no section without a restart.
+@(test)
+test_sandbox_vcs_relaunch_without_checkpoint_and_each_cause :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	sync.lock(&registry_test_mu)
+	defer sync.unlock(&registry_test_mu)
+	saved, ok := vfx_setup(t, "resume-none")
+	defer vfx_teardown(saved)
+	if !ok do return
+	// task_v has a checkpoint; task_n has none.
+	_ = next_with(vfx_pack())
+	_, _ = vsh(vfx.work, "echo wip > w.txt")
+	_ = rpc("agent.lease.heartbeat", `{}`)
+	testing.expect(t, len(git_out(vfx.host, "git rev-parse -q --verify refs/sandbox/inst_v/checkpoints/task_v/inst_v")) == 40, "task_v checkpoint")
+	// Switching tasks in a live box drops the box-side ref (kept on the host
+	// under task_v), so task_n never exports task_v's checkpoint.
+	_ = next_with(vfx_pack(task = "task_n"))
+	testing.expect_value(t, git_out(vfx.work, "git for-each-ref refs/checkpoints/"), "")
+	_ = rpc("agent.lease.heartbeat", `{}`)
+	testing.expect_value(t, git_out(vfx.host, "git for-each-ref refs/sandbox/inst_v/checkpoints/task_n/"), "")
+
+	causes := [][2]string{
+		{"crash", "the box exited with an error"},
+		{"oom", "the box was killed for running out of memory"},
+		{"wall_clock", "the box reached its wall-clock limit"},
+		{"sandbox_unavailable", "the sandbox runtime was unavailable"},
+		{"unknown", "the box stopped without an exit cause (for example a bridge or Podman VM restart)"},
+	}
+	for c in causes {
+		vfx_relaunch()
+		restart := `,"restart":1,"restarts_max":3` if c[0] != "sandbox_unavailable" else ""
+		md := reply_task_md(next_with(vfx_resumed_pack(fmt.tprintf(`{{"cause":"%s"%s}}`, c[0], restart), task = "task_n")))
+		testing.expectf(t, strings.contains(md, "## Resumed") && strings.contains(md, c[1]), "%s:\n%s", c[0], md)
+		testing.expectf(t, strings.contains(md, "**No checkpoint restored**") && strings.contains(md, fmt.tprintf("`%s`", vfx.base[:12])) &&
+			strings.contains(md, "may be lost; check `git log`"), "%s: no checkpoint:\n%s", c[0], md)
+		testing.expectf(t, strings.contains(md, "(restart 1 of 3)") == (c[0] != "sandbox_unavailable"), "%s: restart number:\n%s", c[0], md)
+		testing.expect_value(t, git_out(vfx.work, "git status --porcelain"), "")
+	}
+
+	// A fresh box without a restart and without a checkpoint: no section.
+	vfx_relaunch()
+	plain := reply_task_md(next_with(vfx_pack(task = "task_n")))
+	testing.expectf(t, !strings.contains(plain, "## Resumed"), "no section:\n%s", plain)
+	// Without a restart but WITH a checkpoint (a relaunch after an answered
+	// block): restored, and the section says so without a cause.
+	vfx_relaunch()
+	relaunched := reply_task_md(next_with(vfx_pack()))
+	testing.expectf(t, strings.contains(relaunched, "This box was relaunched") && strings.contains(relaunched, "**Checkpoint restored**") &&
+		strings.contains(relaunched, "`w.txt`"), "restored without a restart:\n%s", relaunched)
+	testing.expect_value(t, git_out(vfx.work, "git status --porcelain"), "?? w.txt")
+	// A review lease never restores.
+	vfx_relaunch()
+	h := git_out(vfx.host, "git -c user.name=t -c user.email=t@t commit -q --allow-empty -m r && git rev-parse HEAD")
+	rv := reply_task_md(next_with(vfx_pack(kind = "review", submitted = h)))
+	testing.expect(t, !strings.contains(rv, "## Resumed"), "review: no section")
+	testing.expect_value(t, git_out(vfx.work, "git status --porcelain"), "")
 }

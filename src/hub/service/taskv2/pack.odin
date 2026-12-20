@@ -151,6 +151,10 @@ build_pack_json :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.Ta
 	json_raw(&o, "previous_attempt", prev_json)
 	json_raw(&o, "findings", open_findings_json(svc, task, lease, evs))
 	json_str(&o, "why", pack_why(pre, lease, prev_outcome))
+	// This work attempt follows an automatic restart of a sandboxed agent
+	// (REQ-SBX-RES-4): why its previous run ended. The bridge adds what it
+	// restored into the box (the checkpoint) and renders the Resumed section.
+	if resumed, has_resumed := resumed_pack_json(evs, lease); has_resumed do json_raw(&o, "resumed", resumed)
 	// The task was done but its branch did not merge into the directory: this
 	// attempt reconciles the branch (merge the directory's branch in, resolve,
 	// check, resubmit). Only while no later approval has cleared it.
@@ -472,6 +476,50 @@ open_findings_json :: proc(svc: ^Service, task: domain.Task, lease: domain.Task_
 	}
 	strings.write_byte(&b, ']')
 	return strings.to_string(b)
+}
+
+// resumed_pack_json (REQ-SBX-RES-4): the latest automatic restart of a
+// SANDBOXED agent (recovery_restarted with a sandbox_cause, recovery_sandbox.odin)
+// that this work lease resumes from: `{cause, restart?, restarts_max?,
+// interrupted_at?, restarted_at}`. It applies while nothing newer replaced the
+// interrupted run: no submit or handoff after it, and no work grant of ANOTHER
+// lease after it (a later attempt is not resumed from this restart). The
+// current lease may be granted after the restart (a new attempt) or before it
+// (a retained claim that is active again). interrupted_at is the agent's
+// agent_not_running block the restart answered.
+resumed_pack_json :: proc(evs: []domain.Task_Event, lease: domain.Task_Lease) -> (string, bool) {
+	if lease.kind != domain.LEASE_KIND_WORK do return "", false
+	at := -1
+	#reverse for ev, i in evs {
+		if ev.kind == EV_SUBMITTED || ev.kind == EV_HANDOFF do return "", false
+		if ev.kind == EV_LEASE_GRANTED &&
+		   jsonx.extract_string(ev.payload_json, "kind", domain.LEASE_KIND_WORK, true, context.temp_allocator) == domain.LEASE_KIND_WORK &&
+		   jsonx.extract_string(ev.payload_json, "lease_id", "", true, context.temp_allocator) != lease.lease_id {
+			return "", false
+		}
+		if ev.kind == EV_RECOVERY_RESTARTED && jsonx.extract_string(ev.payload_json, "sandbox_cause", "", true, context.temp_allocator) != "" {
+			at = i
+			break
+		}
+	}
+	if at < 0 do return "", false
+	restart := evs[at]
+	o := json_begin()
+	json_str(&o, "cause", jsonx.extract_string(restart.payload_json, "sandbox_cause", "", true, context.temp_allocator))
+	if n := jsonx.extract_int(restart.payload_json, "sandbox_restart", 0, true); n > 0 {
+		json_int(&o, "restart", i64(n))
+		json_int(&o, "restarts_max", i64(jsonx.extract_int(restart.payload_json, "sandbox_restarts_max", SANDBOX_RESTARTS_MAX, true)))
+	}
+	#reverse for ev in evs[:at] {
+		if ev.kind == EV_LEASE_GRANTED do break
+		if ev.kind != EV_BLOCKED do continue
+		waiting, _ := jsonx.extract_raw_object(ev.payload_json, "waiting_on", true, context.temp_allocator)
+		if jsonx.extract_string(waiting, "kind", "", true, context.temp_allocator) != "agent_not_running" do continue
+		json_str(&o, "interrupted_at", ms_to_rfc3339(i64(jsonx.extract_int(waiting, "since_ms", int(ev.ts_ms), true))))
+		break
+	}
+	json_str(&o, "restarted_at", ms_to_rfc3339(restart.ts_ms))
+	return json_end(&o), true
 }
 
 @(private = "file")

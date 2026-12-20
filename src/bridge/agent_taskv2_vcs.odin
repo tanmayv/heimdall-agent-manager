@@ -383,7 +383,7 @@ bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []str
 			return bridge_local_response_error(request_id, code, message)
 		}
 	}
-	if (method == "agent.lease.submit" || method == "agent.lease.handoff") && box_advance.head != "" {
+	if (method == "agent.lease.submit" || method == "agent.lease.handoff") && (box_advance.head != "" || box_advance.drop_checkpoints) {
 		// The hub accepted the box's submit: only now does the host task branch
 		// move to the ingested head (fast-forward, checked before the relay).
 		if ok, why := bridge_sandbox_after_submit(box_advance); !ok {
@@ -587,6 +587,92 @@ Bridge_Task_Md_Doc :: struct {
 	drop_handoff_summary:                                                         bool,
 	handoff_decisions, handoff_dead_ends, handoff_next_steps:                     []string,
 	findings_lines:                                                               []string,
+}
+
+// bridge_taskv2_md_code makes s safe inside a Markdown code span on one line:
+// no backticks, no control characters, bounded length.
+@(private = "file")
+bridge_taskv2_md_code :: proc(s: string, max_len := 200) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	for r in s {
+		if strings.builder_len(b) >= max_len { strings.write_string(&b, "…"); break }
+		switch {
+		case r == '`':       strings.write_byte(&b, '\'')
+		case r < 0x20 || r == 0x7f: strings.write_byte(&b, '?')
+		case:                strings.write_rune(&b, r)
+		}
+	}
+	return strings.to_string(b)
+}
+
+// The sentence for each sandbox exit cause the hub records on an automatic
+// restart (recovery_sandbox.odin SANDBOX_EXIT_CAUSE_NAMES).
+@(private = "file")
+bridge_taskv2_resume_cause_text :: proc(cause: string) -> string {
+	switch cause {
+	case "crash":               return "the box exited with an error"
+	case "oom":                 return "the box was killed for running out of memory"
+	case "wall_clock":          return "the box reached its wall-clock limit"
+	case "sandbox_unavailable": return "the sandbox runtime was unavailable (the Podman VM was down or its helper was missing)"
+	case "unknown":             return "the box stopped without an exit cause (for example a bridge or Podman VM restart)"
+	}
+	return fmt.tprintf("the box stopped (`%s`)", bridge_taskv2_md_code(cause, 40))
+}
+
+// bridge_taskv2_resumed_section renders pack.resumed (REQ-SBX-RES-4): why the
+// interrupted run ended (the hub, from the box's own exit events) and what the
+// bridge restored into the fresh box (resumed.checkpoint).
+bridge_taskv2_resumed_section :: proc(resumed: string) -> string {
+	ta := context.temp_allocator
+	b := strings.builder_make(ta)
+	strings.write_string(&b, "\n## Resumed\n")
+	cause := jsonx.extract_string(resumed, "cause", "", true, ta)
+	if cause != "" {
+		fmt.sbprintf(&b, "Your previous run of this task was interrupted: %s", bridge_taskv2_resume_cause_text(cause))
+		if at := jsonx.extract_string(resumed, "interrupted_at", "", true, ta); at != "" do fmt.sbprintf(&b, " (at %s)", bridge_taskv2_md_code(at, 40))
+		strings.write_string(&b, ". Heimdall restarted you automatically")
+		if n := jsonx.extract_int(resumed, "restart", 0, true); n > 0 {
+			fmt.sbprintf(&b, " (restart %d of %d)", n, jsonx.extract_int(resumed, "restarts_max", n, true))
+		}
+		strings.write_string(&b, ".\n")
+	} else {
+		strings.write_string(&b, "This box was relaunched for a task it had worked on before.\n")
+	}
+	cp, has_cp := jsonx.extract_raw_object(resumed, "checkpoint", true, ta)
+	if !has_cp {
+		strings.write_string(&b, "- Run `ham-ctl lease next` first: it restores this task's latest checkpoint into `/work`, if one was saved, and this section then names it.\n")
+		return strings.to_string(b)
+	}
+	tip := bridge_taskv2_md_code(jsonx.extract_string(cp, "tip", "", true, ta), 40)
+	ref := bridge_taskv2_md_code(jsonx.extract_string(cp, "ref", "", true, ta))
+	head := bridge_taskv2_md_code(jsonx.extract_string(cp, "head", "", true, ta), 40)
+	cp_time := bridge_taskv2_md_code(jsonx.extract_string(cp, "time", "", true, ta), 40)
+	restored, _ := jsonx.extract_bool_literal(cp, "restored", true)
+	if restored {
+		fmt.sbprintf(&b, "- **Checkpoint restored**: `%s` at `%s` (%s), into `/work`. Your commits up to it are on the task branch; its uncommitted changes are back as uncommitted changes.\n", ref, head, cp_time)
+		files := jsonx.extract_string_array(cp, "files", true, ta)
+		if len(files) > 0 {
+			strings.write_string(&b, "- **Changed files** (since the task branch): ")
+			for f, i in files {
+				if i > 0 do strings.write_string(&b, ", ")
+				fmt.sbprintf(&b, "`%s`", bridge_taskv2_md_code(f))
+			}
+			if more := jsonx.extract_int(cp, "files_more", 0, true); more > 0 do fmt.sbprintf(&b, " (+%d more)", more)
+			strings.write_byte(&b, '\n')
+		}
+		fmt.sbprintf(&b, "- Work after %s may be lost; check `git log` and `git status` before you continue.\n", cp_time)
+		return strings.to_string(b)
+	}
+	switch jsonx.extract_string(cp, "reason", "", true, ta) {
+	case "stale":
+		fmt.sbprintf(&b, "- **Checkpoint not restored**: `%s` at `%s` (%s) is older than the task branch (`%s`): work was submitted or handed off after it.\n", ref, head, cp_time, tip)
+	case "failed":
+		fmt.sbprintf(&b, "- **Checkpoint could not be restored**; `/work` starts at the task branch (`%s`).\n", tip)
+	case:
+		fmt.sbprintf(&b, "- **No checkpoint restored**: none was saved for this task. `/work` starts at the task branch (`%s`).\n", tip)
+	}
+	fmt.sbprintf(&b, "- Work after the task branch tip `%s` (the last work that left the box: a submit, handoff or the seed) may be lost; check `git log` before you continue.\n", tip)
+	return strings.to_string(b)
 }
 
 bridge_taskv2_description_trailer :: proc(task_id: string) -> string {
@@ -847,6 +933,11 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 		strings.write_string(&cb, "This task was put on hold. Reach a safe stopping point, commit your work, then run `ham-ctl lease handoff --summary … --next-steps …`. The task stays parked until it is released; your lease is not revoked meanwhile. Holding a review lease? Do not post a verdict: run `ham-ctl lease handoff --summary <review progress>`; your review is re-dispatched after the release.\n")
 		if strings.trim_space(reason) != "" do fmt.sbprintf(&cb, "**Reason**: %s\n", reason)
 		answer_section = strings.concatenate({strings.to_string(cb), answer_section}, context.temp_allocator)
+	}
+
+	// A sandboxed run of this task was interrupted and relaunched (REQ-SBX-RES-4).
+	if resumed, has_resumed := jsonx.extract_raw_object(pack_json, "resumed", true, context.temp_allocator); has_resumed {
+		answer_section = strings.concatenate({bridge_taskv2_resumed_section(resumed), answer_section}, context.temp_allocator)
 	}
 
 	// Ready-made notice sections for the document (build_doc cannot see locals).

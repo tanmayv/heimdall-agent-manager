@@ -27,7 +27,7 @@ import "core:time"
 //   3. only then writes refs, taking each tip from the verified bundle's OWN ref
 //      list and confirming the tip commit is now in the host repo:
 //        refs/heads/heimdall/<task> -> refs/sandbox/<instance>/heads/heimdall/<task>
-//        refs/checkpoints/<name>    -> refs/sandbox/<instance>/checkpoints/<name>
+//        refs/checkpoints/<name>    -> refs/sandbox/<instance>/checkpoints/<task>/<name>
 //      Any other ref in the bundle refuses the whole bundle.
 // The host repo's own config is the host's and stays trusted; system and global
 // config, hooks, fsmonitor and ext transports are off (jailed git).
@@ -144,9 +144,18 @@ bridge_sandbox_bundle_target :: proc(instance_id, task_id, name: string, allocat
 	if strings.has_prefix(name, "refs/checkpoints/") {
 		rest := name[len("refs/checkpoints/"):]
 		if rest == "" || !sandbox_ref_component_ok(rest) do return ""
-		return strings.concatenate({"refs/sandbox/", instance_id, "/checkpoints/", rest}, allocator)
+		// Kept per task (REQ-SBX-RES-4): a relaunched box restores only its own
+		// task's checkpoint, never another task's WIP from the same instance.
+		if task_id == "" || !sandbox_ref_component_ok(task_id) || strings.contains(task_id, "/") do return ""
+		return strings.concatenate({bridge_sandbox_checkpoint_prefix(instance_id, task_id, context.temp_allocator), rest}, allocator)
 	}
 	return ""
+}
+
+// bridge_sandbox_checkpoint_prefix: where the host keeps one task's ingested
+// checkpoints of one instance (trailing slash).
+bridge_sandbox_checkpoint_prefix :: proc(instance_id, task_id: string, allocator := context.temp_allocator) -> string {
+	return strings.concatenate({"refs/sandbox/", instance_id, "/checkpoints/", task_id, "/"}, allocator)
 }
 
 @(private = "file")

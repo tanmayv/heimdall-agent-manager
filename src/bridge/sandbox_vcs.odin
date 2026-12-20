@@ -49,6 +49,10 @@ Sandbox_Vcs_State :: struct {
 	// the hub matches the placement. Never created for a box.
 	placement_workdir: string, // heap
 	review:            bool,   // a review lease: never exports
+	// What lease next restored into a fresh box for this task (REQ-SBX-RES-4):
+	// the pack's resumed.checkpoint object, repeated on later packs while the
+	// hub still reports the restart.
+	resume_json:       string, // heap
 	seq:               int,
 	last_checkpoint_ms: i64,
 }
@@ -94,13 +98,14 @@ sandbox_vcs_state_get :: proc(instance_id: string) -> (Sandbox_Vcs_State, bool) 
 	out := st
 	out.task_id, out.repo, out.start, out.base = strings.clone(st.task_id, ta), strings.clone(st.repo, ta), strings.clone(st.start, ta), strings.clone(st.base, ta)
 	out.placement_workdir = strings.clone(st.placement_workdir, ta)
+	out.resume_json = strings.clone(st.resume_json, ta)
 	return out, true
 }
 
 @(private = "file")
 sandbox_vcs_state_free :: proc(v: Sandbox_Vcs_State) {
 	heap := runtime.heap_allocator()
-	delete(v.task_id, heap); delete(v.repo, heap); delete(v.start, heap); delete(v.base, heap); delete(v.placement_workdir, heap)
+	delete(v.task_id, heap); delete(v.repo, heap); delete(v.start, heap); delete(v.base, heap); delete(v.placement_workdir, heap); delete(v.resume_json, heap)
 }
 
 @(private = "file")
@@ -112,6 +117,7 @@ sandbox_vcs_state_set :: proc(instance_id: string, st: Sandbox_Vcs_State) {
 	n := st
 	n.task_id, n.repo, n.start, n.base = strings.clone(st.task_id, heap), strings.clone(st.repo, heap), strings.clone(st.start, heap), strings.clone(st.base, heap)
 	n.placement_workdir = strings.clone(st.placement_workdir, heap)
+	n.resume_json = strings.clone(st.resume_json, heap)
 	for k, v in sandbox_vcs_states {
 		if k != instance_id do continue
 		n.seq = v.seq
@@ -248,20 +254,23 @@ sandbox_box_placement_object :: proc(place: ^json.Object) {
 // box's work); a different task first checkpoints and cleans /work. The host's
 // current tip is always visible as refs/heimdall/task-tip and the destination
 // base as refs/heimdall/base (rework merges or rebases onto them in the box).
-bridge_sandbox_seed_box :: proc(instance_id, task_id, sha, base: string, previous: Sandbox_Vcs_State, had_previous: bool, review := false) -> (ok: bool, reason: string) {
+bridge_sandbox_seed_box :: proc(instance_id, task_id, sha, base: string, previous: Sandbox_Vcs_State, had_previous: bool, review := false) -> (ok: bool, reason: string, fresh: bool) {
 	branch := strings.concatenate({"refs/heads/heimdall/", task_id}, context.temp_allocator)
 	if _, has := sandbox_box_git(instance_id, {"rev-parse", "--git-dir"}); !has {
-		if out, iok := sandbox_box_git(instance_id, {"init", "-q", "."}); !iok do return false, fmt.tprintf("box git init failed: %s", strings.trim_space(out))
+		if out, iok := sandbox_box_git(instance_id, {"init", "-q", "."}); !iok do return false, fmt.tprintf("box git init failed: %s", strings.trim_space(out)), false
 	} else if had_previous && previous.task_id != task_id {
 		// Another task's leftovers: keep its WIP as a checkpoint, then clean.
 		if !previous.review && bridge_sandbox_box_checkpoint(instance_id) {
 			chain, project := bridge_sandbox_launch_scope(instance_id)
 			_, _ = bridge_sandbox_export_and_ingest(instance_id, previous, false, chain, project)
 		}
+		// That checkpoint is the other task's (the host keeps it under that
+		// task): it must never be exported again as this task's.
+		sandbox_box_drop_checkpoints(instance_id)
 		_, _ = sandbox_box_git(instance_id, {"checkout", "-q", "-f", "--detach"})
 		_, _ = sandbox_box_git(instance_id, {"clean", "-q", "-f", "-d", "-x"})
 	}
-	if _, wok := sandbox_box_sh(instance_id, "printf '%s\\n' /host-objects > /work/.git/objects/info/alternates"); !wok do return false, "cannot point the box clone at the host objects"
+	if _, wok := sandbox_box_sh(instance_id, "printf '%s\\n' /host-objects > /work/.git/objects/info/alternates"); !wok do return false, "cannot point the box clone at the host objects", false
 	_, _ = sandbox_box_git(instance_id, {"config", "user.name", "Heimdall agent"})
 	_, _ = sandbox_box_git(instance_id, {"config", "user.email", "agent@heimdall.local"})
 	short := strings.concatenate({"heimdall/", task_id}, context.temp_allocator)
@@ -270,20 +279,129 @@ bridge_sandbox_seed_box :: proc(instance_id, task_id, sha, base: string, previou
 		// A review box always shows exactly the submitted head (its writes are
 		// discardable); a work box gets its branch only when it has none, so a
 		// repeated lease next never loses the box's commits.
-		if out, uok := sandbox_box_git(instance_id, {"update-ref", branch, sha}); !uok do return false, fmt.tprintf("cannot seed the task branch in the box: %s", strings.trim_space(out))
-		if out, cok := sandbox_box_git(instance_id, {"checkout", "-q", "-f", short}); !cok do return false, fmt.tprintf("cannot check out the task branch in the box: %s", strings.trim_space(out))
+		if out, uok := sandbox_box_git(instance_id, {"update-ref", branch, sha}); !uok do return false, fmt.tprintf("cannot seed the task branch in the box: %s", strings.trim_space(out)), false
+		if out, cok := sandbox_box_git(instance_id, {"checkout", "-q", "-f", short}); !cok do return false, fmt.tprintf("cannot check out the task branch in the box: %s", strings.trim_space(out)), false
 		if review do _, _ = sandbox_box_git(instance_id, {"clean", "-q", "-f", "-d", "-x"})
+		fresh = !review
 	} else {
 		// The branch exists: make sure HEAD is on it (a switch away and back
 		// left HEAD detached on the other task's tree).
 		cur, _ := sandbox_box_git(instance_id, {"symbolic-ref", "-q", "HEAD"})
 		if strings.trim_space(cur) != branch {
-			if out, cok := sandbox_box_git(instance_id, {"checkout", "-q", "-f", short}); !cok do return false, fmt.tprintf("cannot check out the task branch in the box: %s", strings.trim_space(out))
+			if out, cok := sandbox_box_git(instance_id, {"checkout", "-q", "-f", short}); !cok do return false, fmt.tprintf("cannot check out the task branch in the box: %s", strings.trim_space(out)), false
 		}
 	}
 	_, _ = sandbox_box_git(instance_id, {"update-ref", "refs/heimdall/task-tip", sha})
 	if base != "" do _, _ = sandbox_box_git(instance_id, {"update-ref", "refs/heimdall/base", base})
-	return true, ""
+	return true, "", fresh
+}
+
+// sandbox_box_drop_checkpoints deletes every refs/checkpoints/* in the box (a
+// fixed line), so a stale checkpoint is never exported again.
+@(private = "file")
+sandbox_box_drop_checkpoints :: proc(instance_id: string) {
+	_, _ = sandbox_box_sh(instance_id, "cd /work && git for-each-ref --format='delete %(refname)' refs/checkpoints/ | git update-ref --stdin")
+}
+
+// ---- restoring a checkpoint into a fresh box (REQ-SBX-RES-4) -------------------------
+
+SANDBOX_RESUME_FILES_MAX :: 50
+
+// sandbox_restore_checkpoint runs right after a FRESH work box was seeded at tip
+// (a relaunch: /work is a tmpfs, so the earlier box's clone is gone). The newest
+// checkpoint the host ingested for this instance and task, if it is not older
+// than the host's task tip, is put back: the box branch moves to the
+// checkpoint's parent (the box's own commits at that time, which the bundle
+// carried) and the checkpoint's tree becomes the uncommitted work, as it was.
+// Returns the pack's resumed.checkpoint object:
+//   {restored:true, ref, head, time, files[], files_more}
+//   {restored:false, reason:"none"|"stale"|"failed", tip[, ref, head, time]}
+// The host side only reads refs with jailed git; every write is inside the box.
+@(private = "file")
+sandbox_restore_checkpoint :: proc(instance_id, repo, task_id, tip: string) -> string {
+	o: json.Object
+	o = make(json.Object, context.temp_allocator)
+	o["restored"] = json.Boolean(false)
+	o["tip"] = json.String(tip[:min(12, len(tip))])
+	marshal :: proc(o: json.Object) -> string {
+		out, _ := json.marshal(json.Value(o), allocator = context.temp_allocator)
+		return string(out)
+	}
+	prefix := bridge_sandbox_checkpoint_prefix(instance_id, task_id)
+	listed, lok := sandbox_jailed_git(repo, {"for-each-ref", "--sort=-committerdate", "--count=1", "--format=%(objectname) %(committerdate:iso-strict) %(refname)", prefix})
+	line := strings.trim_space(listed)
+	if !lok || line == "" {
+		o["reason"] = json.String("none")
+		return marshal(o)
+	}
+	parts := strings.split_n(line, " ", 3, context.temp_allocator)
+	if len(parts) != 3 || !sandbox_is_full_sha(parts[0]) {
+		o["reason"] = json.String("failed")
+		return marshal(o)
+	}
+	cp, cp_time, ref := parts[0], parts[1], parts[2]
+	o["ref"] = json.String(ref)
+	o["head"] = json.String(cp[:12])
+	o["time"] = json.String(cp_time)
+	parent_out, pok := sandbox_jailed_git(repo, {"rev-parse", "-q", "--verify", strings.concatenate({cp, "^1^{commit}"}, context.temp_allocator)})
+	parent := strings.trim_space(parent_out)
+	if !pok || !sandbox_is_full_sha(parent) {
+		o["reason"] = json.String("failed")
+		return marshal(o)
+	}
+	// Older than the host's task tip (work was submitted or handed off after
+	// it, or the task branch moved on): restoring it would undo that.
+	if _, anc := sandbox_jailed_git(repo, {"merge-base", "--is-ancestor", tip, parent}); !anc {
+		o["reason"] = json.String("stale")
+		return marshal(o)
+	}
+	branch := strings.concatenate({"refs/heads/heimdall/", task_id}, context.temp_allocator)
+	short := strings.concatenate({"heimdall/", task_id}, context.temp_allocator)
+	restored := false
+	if _, uok := sandbox_box_git(instance_id, {"update-ref", branch, parent}); uok {
+		if _, cok := sandbox_box_git(instance_id, {"checkout", "-q", "-f", short}); cok {
+			// Index and worktree to the checkpoint tree (tracked files it lacks
+			// are removed), then the index back to HEAD: the WIP is uncommitted.
+			if _, rok := sandbox_box_git(instance_id, {"read-tree", "-u", "--reset", cp}); rok {
+				_, restored = sandbox_box_git(instance_id, {"reset", "-q"})
+			}
+		}
+	}
+	if !restored {
+		// Back to the plain seed: a half restore is worse than none.
+		_, _ = sandbox_box_git(instance_id, {"update-ref", branch, tip})
+		_, _ = sandbox_box_git(instance_id, {"checkout", "-q", "-f", short})
+		_, _ = sandbox_box_git(instance_id, {"clean", "-q", "-f", "-d", "-x"})
+		o["reason"] = json.String("failed")
+		return marshal(o)
+	}
+	o["restored"] = json.Boolean(true)
+	delete_key(&o, "reason")
+	names, _ := sandbox_jailed_git(repo, {"diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", tip, cp})
+	files := make(json.Array, context.temp_allocator)
+	more := 0
+	for l in strings.split_lines(names, context.temp_allocator) {
+		if strings.trim_space(l) == "" do continue
+		if len(files) >= SANDBOX_RESUME_FILES_MAX { more += 1; continue }
+		append(&files, json.String(l))
+	}
+	o["files"] = files
+	if more > 0 do o["files_more"] = json.Integer(i64(more))
+	return marshal(o)
+}
+
+// sandbox_drop_host_checkpoints deletes the host's ingested checkpoints of one
+// task of one instance (jailed git; only refs under that prefix).
+@(private = "file")
+sandbox_drop_host_checkpoints :: proc(repo, instance_id, task_id: string) {
+	prefix := bridge_sandbox_checkpoint_prefix(instance_id, task_id)
+	listed, ok := sandbox_jailed_git(repo, {"for-each-ref", "--format=%(refname)", prefix})
+	if !ok do return
+	for l in strings.split_lines(listed, context.temp_allocator) {
+		ref := strings.trim_space(l)
+		if ref == "" || !strings.has_prefix(ref, prefix) do continue
+		_, _ = sandbox_jailed_git(repo, {"update-ref", "-d", ref})
+	}
 }
 
 // bridge_sandbox_lease_pack_for_box handles a lease reply for a sandboxed
@@ -349,11 +467,38 @@ bridge_sandbox_lease_pack_for_box :: proc(instance_id, body: string) -> (out: st
 	}
 	if tip == "" do return "", "no base commit for the task in the host repo"
 	previous, had_previous := sandbox_vcs_state_get(instance_id)
-	if ok, why := bridge_sandbox_seed_box(instance_id, string(task_id), tip, base, previous, had_previous, review); !ok do return "", why
+	seeded, why, fresh := bridge_sandbox_seed_box(instance_id, string(task_id), tip, base, previous, had_previous, review)
+	if !seeded do return "", why
+	// REQ-SBX-RES-4: a fresh work box gets its task's latest checkpoint back.
+	// The hub's pack.resumed (why the previous run ended) gets the checkpoint
+	// object; without one, a restored checkpoint still gets its own section.
+	// A box that is not fresh repeats what it restored while the hub still
+	// reports the restart (a repeated lease next), and nothing after that.
+	hub_resumed, has_resumed := pack["resumed"].(json.Object)
+	resume := ""
+	if fresh {
+		resume = sandbox_restore_checkpoint(instance_id, string(repo), string(task_id), tip)
+	} else if has_resumed && had_previous && previous.task_id == string(task_id) && !review {
+		resume = previous.resume_json
+	}
+	if resume != "" {
+		if cp_val, cerr := json.parse_string(resume, json.DEFAULT_SPECIFICATION, true, context.temp_allocator); cerr == nil {
+			cp, _ := cp_val.(json.Object)
+			restored, _ := cp["restored"].(json.Boolean)
+			if has_resumed {
+				hub_resumed["checkpoint"] = cp_val
+				pack["resumed"] = hub_resumed
+			} else if bool(restored) {
+				r := make(json.Object, context.temp_allocator)
+				r["checkpoint"] = cp_val
+				pack["resumed"] = r
+			}
+		}
+	}
 	host_workdir, _ := place["workdir"].(json.String)
 	sandbox_vcs_state_set(instance_id, Sandbox_Vcs_State{
 		task_id = string(task_id), repo = string(repo), start = tip, base = base if base != "" else tip,
-		placement_workdir = string(host_workdir), review = review,
+		placement_workdir = string(host_workdir), review = review, resume_json = resume,
 	})
 	sandbox_box_pack_object(&pack)
 	holder["pack"] = pack
@@ -467,7 +612,9 @@ bridge_sandbox_files_json :: proc(repo, base, head: string) -> string {
 
 // Sandbox_Pending_Advance: a submit's host branch move, applied only after the
 // hub accepted the submit (bridge_sandbox_after_submit).
-Sandbox_Pending_Advance :: struct { repo, task_id, start, head: string }
+// drop_checkpoints: the box was clean at submit/handoff, so the task's
+// checkpoints are history; the host drops them once the hub accepted it.
+Sandbox_Pending_Advance :: struct { repo, task_id, instance_id, start, head: string, drop_checkpoints: bool }
 
 // bridge_sandbox_enrich_lease_params replaces the host enrichment for a
 // sandboxed caller. Review leases never export. Submit/handoff carry vcs from
@@ -494,7 +641,15 @@ bridge_sandbox_enrich_lease_params :: proc(method, params, instance_id: string) 
 		return strings.clone(params), "", {}
 	case "agent.lease.submit", "agent.lease.handoff":
 		chain, project := bridge_sandbox_launch_scope(instance_id)
-		_ = bridge_sandbox_box_checkpoint(instance_id)
+		// A clean box has no WIP to keep: an older checkpoint must not be
+		// exported, nor restored into a later box (REQ-SBX-RES-4).
+		drop := false
+		if !bridge_sandbox_box_checkpoint(instance_id) {
+			if status, sok := sandbox_box_git(instance_id, {"status", "--porcelain"}); sok && strings.trim_space(status) == "" {
+				drop = true
+				sandbox_box_drop_checkpoints(instance_id)
+			}
+		}
 		head, reason := bridge_sandbox_export_and_ingest(instance_id, st, true, chain, project)
 		if reason != "" do return "", fmt.tprintf("the box's work could not be brought out: %s", reason), {}
 		if !sandbox_is_full_sha(head) do return "", "the box's task head is not a commit", {}
@@ -508,6 +663,9 @@ bridge_sandbox_enrich_lease_params :: proc(method, params, instance_id: string) 
 				return "", "the submitted head does not descend from where the box started", {}
 			}
 			advance = {repo = st.repo, task_id = st.task_id, start = st.start, head = head}
+		}
+		if drop {
+			advance.repo, advance.task_id, advance.instance_id, advance.drop_checkpoints = st.repo, st.task_id, instance_id, true
 		}
 		dirty_out, _ := sandbox_box_git(instance_id, {"status", "--porcelain"})
 		dirty := strings.trim_space(dirty_out) != ""
@@ -527,6 +685,7 @@ bridge_sandbox_enrich_lease_params :: proc(method, params, instance_id: string) 
 // bridge_sandbox_after_submit moves the host task branch once the hub accepted
 // the submit (fast-forward only, from the box's seed point).
 bridge_sandbox_after_submit :: proc(a: Sandbox_Pending_Advance) -> (ok: bool, reason: string) {
+	if a.drop_checkpoints do sandbox_drop_host_checkpoints(a.repo, a.instance_id, a.task_id)
 	if a.head == "" do return true, ""
 	return bridge_sandbox_advance_task_branch(a.repo, a.task_id, a.start, a.head)
 }

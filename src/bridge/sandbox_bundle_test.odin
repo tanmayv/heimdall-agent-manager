@@ -80,8 +80,8 @@ test_sandbox_bundle_ingest_benign_checkpoint_and_ff :: proc(t: ^testing.T) {
 	testing.expectf(t, ireason == "" && len(refs) == 2, "benign ingest: %s", ireason)
 	got, _ := sh(f.host, "git rev-parse refs/sandbox/inst_a/heads/heimdall/task_x")
 	testing.expect_value(t, strings.trim_space(got), head)
-	testing.expect(t, ref_exists(f.host, "refs/sandbox/inst_a/checkpoints/inst_a"), "checkpoint ref ingested")
-	want := fmt.tprintf(`checkpoint|ok|{{"ref":"refs/sandbox/inst_a/checkpoints/inst_a","head":"%s"}}`, wip[:12])
+	testing.expect(t, ref_exists(f.host, "refs/sandbox/inst_a/checkpoints/task_x/inst_a"), "checkpoint ref ingested")
+	want := fmt.tprintf(`checkpoint|ok|{{"ref":"refs/sandbox/inst_a/checkpoints/task_x/inst_a","head":"%s"}}`, wip[:12])
 	testing.expectf(t, len(cp_events) == 1 && cp_events[0] == want, "one typed checkpoint event at the sink: %v", cp_events[:])
 	// The checkpoint never reaches the task branch: only the head advances it.
 	aok, areason := bridge_sandbox_advance_task_branch(f.host, "task_x", f.base, head)
@@ -203,8 +203,8 @@ test_sandbox_bundle_ingest_refs_all_or_nothing :: proc(t: ^testing.T) {
 	_, _ = sh(f.box, "git checkout -q -b heimdall/task_t")
 	head := box_commit(f, "echo t > t.txt && git add t.txt")
 	// Box-side refs cannot conflict, so plant the conflict on the host: an
-	// existing refs/sandbox/inst_t/checkpoints/a blocks .../checkpoints/a/b.
-	_, _ = sh(f.host, fmt.tprintf("git update-ref refs/sandbox/inst_t/checkpoints/a %s", f.base))
+	// existing refs/sandbox/inst_t/checkpoints/task_t/a blocks .../task_t/a/b.
+	_, _ = sh(f.host, fmt.tprintf("git update-ref refs/sandbox/inst_t/checkpoints/task_t/a %s", f.base))
 	_, _ = sh(f.box, fmt.tprintf("git update-ref refs/checkpoints/a/b %s && git bundle create -q '%s/t.bundle' refs/heads/heimdall/task_t refs/checkpoints/a/b ^%s", head, f.out, f.base))
 	staged, _ := bridge_sandbox_bundle_take(f.out, "t.bundle", f.staging)
 	_, reason := bridge_sandbox_bundle_ingest(f.host, staged, "inst_t", "task_t")
