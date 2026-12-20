@@ -343,13 +343,10 @@ test_mcp_control_instructions_lead_with_purpose_and_keep_rules :: proc(t:^testin
 	text,_:=result["instructions"].(json.String)
 	instructions:=string(text)
 	testing.expectf(t,strings.has_prefix(instructions,"Ninjy is the user's system of record"),"%s",instructions)
-	for phrase in ([]string{"what am I working on","this week","status of X","what did we decide","remember","chains.list","memories.list","memories.create","no free-text search or recall tool"}) do testing.expectf(t,strings.contains(instructions,phrase),"missing %q",phrase)
-	rules:=strings.index(instructions,"Rules: ")
-	testing.expect(t,rules>strings.index(instructions,"chains.list"))
-	for rule in ([]string{"Act as the connected user","Reuse a stable request_id","configuration_revision","Runtime acceptance is not readiness","Hold and checkpoint active task leases","stopping condition and budget","catalog_cursor","Never automatically retry an ambiguous chains.create result","hosted decryption requires explicit connection consent"}) {
-		at:=strings.index(instructions,rule)
-		testing.expectf(t,at>rules,"rule %q missing or before purpose",rule)
-	}
+	for phrase in ([]string{"what am I working on","this week","status of X","what did we decide","remember","chains.list","memories.list","memories.create","stays pending","no free-text search or recall tool","Use only the tools in tools/list"}) do testing.expectf(t,strings.contains(instructions,phrase),"missing %q",phrase)
+	testing.expect(t,strings.has_suffix(instructions,strings.concatenate({"Rules: ",MCP_CONTROL_RULES})))
+	testing.expect(t,strings.index(instructions,"Rules: ")>strings.index(instructions,"chains.list"))
+	for rule in ([]string{"Act as the connected user","Task and runtime writes can dispatch work","Reuse a stable request_id","configuration_revision","Runtime acceptance is not readiness","Hold and checkpoint active task leases","Chain creation launches a fresh coordinator","Coordinator messages appear as the connected user","stopping condition and budget","catalog_cursor","Never automatically retry an ambiguous chains.create result","Default decryption requires an approved unlocked device","hosted decryption requires explicit connection consent"}) do testing.expectf(t,strings.contains(MCP_CONTROL_RULES,rule),"rule %q missing",rule)
 }
 
 mcp_large_body :: proc(prefix,suffix:string)->string {
