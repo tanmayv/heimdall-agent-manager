@@ -27,7 +27,7 @@ import MultiQuestionForm, { newQuestionFormMemory, type QuestionFormMemory } fro
 import { messageOptionsEligible, visibleMessageOptions } from '../chat/types';
 import { DecryptedMarkdown, useDecryptedText } from '../vault';
 import { BLOCKER_RESOLVE_CONFIRM_MS, BoundaryAccessSummary } from './AgentBlockerCard';
-import { boundaryAccessChoices, boundaryAccessInput, type BlockerScope } from '../extension/blockersModel';
+import { boundaryAccessChoices, boundaryAccessOf, type BlockerScope } from '../extension/blockersModel';
 import { AttentionComposer, type AttentionComposerDraft, type ComposerSubmit } from './AttentionComposer';
 import { hideKey, isAssigned, requestHideKey } from './attentionModel';
 import { CardBody, followCardLink } from './CardBody';
@@ -568,7 +568,7 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
     const { agent_instance_id: instanceId, blocker_id: blockerId } = item.action_refs;
     void send(label ?? (decision === 'allow' ? 'Allow' : 'Deny'), decision === 'allow' ? 'Allowed' : 'Denied',
       () => {
-        const boundary = boundaryAccessInput((item as any).details?.input);
+        const boundary = boundaryAccessOf(item);
         return resolve({ instanceId, blockerId, decision, keepalive: true, ...(scope ? { scope } : {}),
           ...(boundary.resource ? { boundary: { resource: boundary.resource, targetSealed: boundary.targetSealed } } : {}) }).unwrap();
       },
@@ -639,7 +639,7 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
   } else if (boundary) {
     const keys: Record<string, string> = { allow_once: 'a', allow_chain: 'c', allow_project: 'p', deny: 'x' };
     actions = [
-      ...boundaryAccessChoices(boundaryAccessInput(boundary.details?.input).resource).map((choice): CardAction => ({ id: choice.id, key: keys[choice.id], label: choice.label,
+      ...boundaryAccessChoices(boundaryAccessOf(boundary).resource).map((choice): CardAction => ({ id: choice.id, key: keys[choice.id], label: choice.label,
         icon: choice.decision === 'allow' ? 'check' : 'close', tone: choice.decision === 'allow' ? 'success' : 'danger', primary: true,
         run: () => decide(choice.decision, choice.scope, choice.label) })),
       open(),

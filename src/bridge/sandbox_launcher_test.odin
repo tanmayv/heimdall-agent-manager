@@ -138,6 +138,8 @@ test_sandbox_spawn_argv_outcomes :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(joined, "-e ANTHROPIC_BASE_URL=http://127.0.0.1:8080"), joined)
 	testing.expect(t, strings.contains(joined, "-e ANTHROPIC_AUTH_TOKEN=" + contracts.SANDBOX_MODEL_PLACEHOLDER), joined)
 	testing.expect(t, strings.contains(joined, "-e HTTPS_PROXY=http://127.0.0.1:3128"), joined)
+	// The CLI's own background calls would each raise a boundary_access card (M1.8b).
+	testing.expect(t, strings.contains(joined, "-e CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"), joined)
 	testing.expect(t, strings.contains(joined, "sh claude --model opus"), joined)
 	testing.expect(t, !strings.contains(joined, "/Users/me/.local/bin/claude"), "no host path inside the box")
 	_, host_path := bridge_sandbox_spawn_argv("inst_reg", []string{"claude", "--settings", "/etc/claude.json"}, env, allocator = context.temp_allocator)

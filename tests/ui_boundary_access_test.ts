@@ -11,10 +11,10 @@ import { Provider } from 'react-redux';
 import { JSDOM } from 'jsdom';
 import { makeVaultStore, unlockVault } from './helpers/vaultEndpointHarness.ts';
 import { decryptVaultCommand, encryptVaultText, getActiveVaultKey } from '../src/ui/utils/vaultCrypto.ts';
-import { boundaryAccessChoices, boundaryAccessInput, normalizeBlocker, BOUNDARY_ACCESS_CHOICES, BOUNDARY_BROWSER_RISK } from '../src/ui/components/extension/blockersModel.ts';
+import { boundaryAccessChoices, boundaryAccessInput, boundaryAccessOf, normalizeBlocker, BOUNDARY_ACCESS_CHOICES, BOUNDARY_BROWSER_RISK } from '../src/ui/components/extension/blockersModel.ts';
 import { sandboxEventLabel, normalizeSandboxEvents } from '../src/ui/api/sandboxEvents.ts';
 import { normalizeSandboxAccessDecisions } from '../src/ui/api/endpoints/sandboxAccess.ts';
-import { AgentBlockerActions, AgentBlockerBody } from '../src/ui/components/attention/AgentBlockerCard.tsx';
+import { AgentBlockerActions, AgentBlockerBody, BoundaryAccessSummary, boundaryAccessWhy } from '../src/ui/components/attention/AgentBlockerCard.tsx';
 import { SandboxAccessDecisions } from '../src/ui/components/projects/SandboxAccessDecisions.tsx';
 
 const KEY = 'ab0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd';
@@ -174,6 +174,39 @@ test('the card shows the decrypted target and four answers; each sends its scope
     }
     assert.deepEqual(done, ['Allowed', 'Allowed', 'Allowed', 'Denied']);
   });
+});
+
+// The deck loads cards with view=light: no details, only the compact `boundary`
+// field. The card must still name the target and seal an Allow for it (M1.8b).
+function lightBoundaryItem(targetSealed: string, resource = 'host'): any {
+  const { details: _omitted, title: _t, rationale: _r, operations: _o, ...rest } = boundaryItem(targetSealed, resource);
+  return { ...rest, details: {}, boundary: { resource, target_sealed: targetSealed } };
+}
+
+test('a light-view card names the target, says what is asked, and seals Allow for it', async () => {
+  await withDom(hubRoutes, async ({ store, render, calls, settle }) => {
+    await unlockVault(store, '63'.repeat(32));
+    const key = getActiveVaultKey();
+    const item = lightBoundaryItem(await encryptVaultText('github.com:443', key));
+    assert.deepEqual(boundaryAccessOf(item), { resource: 'host', resourceLabel: 'Network host', targetSealed: item.boundary.target_sealed });
+    const body = await render(React.createElement(BoundaryAccessSummary, { item }));
+    assert.equal(body.querySelector('[data-debug-id="attention-boundary-target"]')?.textContent, 'github.com:443');
+    assert.match(body.textContent ?? '', /Network host/);
+    assert.match(body.querySelector('[data-debug-id="attention-boundary-why"]')?.textContent ?? '', /open a network connection to this address/);
+    assert.doesNotMatch(body.textContent ?? '', /\(sealed\)|Outside access/);
+
+    const host = await render(React.createElement(AgentBlockerActions, { item: { ...item, details: { blocker_kind: 'boundary_access' } }, hiddenCards: noHide }));
+    const allow = host.querySelector('[data-debug-id="attention-blocker-allow_once-bac_1"]') as HTMLButtonElement;
+    await act(async () => { allow.dispatchEvent(new (globalThis as any).window.MouseEvent('click', { bubbles: true })); });
+    await settle();
+    const last = calls.filter((c) => c.method === 'POST').pop()!;
+    const opened = JSON.parse(await decryptVaultCommand(last.body.sealed_op, key));
+    assert.equal(opened.params.resource, 'host');
+    assert.equal(opened.params.target, 'github.com:443', 'the seal names the light-view target');
+  });
+  // The full view (details.input) still wins when present.
+  assert.equal(boundaryAccessOf({ details: { input: { resource: 'browser', target_sealed: 'vault:v2:a' } }, boundary: { resource: 'host', target_sealed: 'vault:v2:b' } }).resource, 'browser');
+  assert.equal(boundaryAccessWhy('browser'), 'A sandboxed agent wants to control the shared browser from its box.');
 });
 
 test('the shared browser is never offered for a project and the card states the risk', async () => {

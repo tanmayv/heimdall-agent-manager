@@ -85,6 +85,11 @@ Attention_Item :: struct {
 	sealed_title: string, // opaque task or memory title, never plaintext
 	tool_input_preview: string,
 	tool_input_preview_incomplete: bool,
+	// A sandbox's boundary_access request (§5.12): what it asks to reach. The
+	// light view carries these instead of details.input, so the card can name
+	// the target and seal an answer for it. The target stays vault text.
+	boundary_resource: string,
+	boundary_target_sealed: string,
 	link_task_chains: map[string]string, // owned task-link routes, never display text
 	memory_group: string, // stable across pages; member IDs remain in action_refs
 	question_group: ^contracts.Multi_Question_Group, // sealed labels and text from the chat source
@@ -374,6 +379,8 @@ attention_blocker_item :: proc(blk: agent_service.Owner_Blocker) -> Attention_It
 		},
 		tool_input_preview = preview,
 		tool_input_preview_incomplete = is_permission && preview_incomplete,
+		boundary_resource = text(in_obj, "resource") if is_boundary && has_input else "",
+		boundary_target_sealed = text(in_obj, "target_sealed") if is_boundary && has_input else "",
 		reason = ATTENTION_REASON_PERMISSION if is_permission else ATTENTION_REASON_BOUNDARY_ACCESS if is_boundary else ATTENTION_REASON_TERMINAL_PROMPT if blk.kind == agent_service.AGENT_BLOCKER_KIND_TERMINAL_PROMPT else "startup",
 		// The agent is stalled until someone answers: always top of the deck.
 		urgency = ATTENTION_URGENCY_ERROR,

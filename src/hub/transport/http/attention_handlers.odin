@@ -246,6 +246,14 @@ write_attention_item_json :: proc(b: ^strings.Builder, item: card_service.Attent
 		strings.write_string(b, `,"details":`)
 		strings.write_string(b, c.details_json if c.details_json != "" else "{}")
 	}
+	if light && item.boundary_resource != "" {
+		// details is omitted here; a boundary_access card still needs its target.
+		strings.write_string(b, `,"boundary":{"resource":"`)
+		write_handler_json_string(b, item.boundary_resource)
+		strings.write_string(b, `","target_sealed":"`)
+		write_handler_json_string(b, item.boundary_target_sealed)
+		strings.write_string(b, `"}`)
+	}
 	strings.write_string(b, `,"action_refs":`)
 	strings.write_string(b, c.action_refs_json if c.action_refs_json != "" else "{}")
 	strings.write_string(b, `,"context":{"chain_id":"`)
