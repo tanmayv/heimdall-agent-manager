@@ -7,6 +7,7 @@ import "core:path/filepath"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:time"
 import contracts "odin_test:contracts"
 
 @(private = "file")
@@ -137,11 +138,11 @@ Apl_Fake :: struct {
 apl_fake: Apl_Fake
 
 @(private = "file")
-apl_fake_runner :: proc(args: []string) -> (string, bool) {
+apl_fake_runner :: proc(args: []string, budget: time.Duration) -> (string, bool) {
 	sync.lock(&apl_fake.mu)
 	defer sync.unlock(&apl_fake.mu)
 	line := strings.join(args, " ", context.temp_allocator)
-	append(&apl_fake.calls, strings.clone(line))
+	append(&apl_fake.calls, fmt.aprintf("%v| %s", budget, line))
 	sub := strings.join(args[1:], " ", context.temp_allocator)
 	switch {
 	case sub == "system status --format json":
@@ -156,6 +157,9 @@ apl_fake_runner :: proc(args: []string) -> (string, bool) {
 		return strings.clone(apl_inspect_json(args[len(args) - 1], apl_fake.stored_digest, "arm64", apl_fake.version)), true
 	case strings.has_prefix(sub, "image pull"), strings.has_prefix(sub, "image load"):
 		apl_fake.have_image = true
+		return strings.clone(""), true
+	case strings.has_prefix(sub, "image delete"):
+		apl_fake.have_image = false
 		return strings.clone(""), true
 	case strings.has_prefix(sub, "save --format oci-archive"):
 		return strings.clone(""), true
@@ -214,17 +218,42 @@ test_sandbox_apple_ensure_image_fake_runtime :: proc(t: ^testing.T) {
 	calls := apl_calls_joined()
 	testing.expect(t, strings.contains(calls, "/fake/podman save --format oci-archive -o "), calls)
 	testing.expect(t, strings.contains(calls, "/fake/container image load -i "), calls)
+	// Budgets: image transfers get minutes, the start outlives its --timeout, probes stay short.
+	testing.expect(t, strings.contains(calls, fmt.tprintf("%v| /fake/podman save --format oci-archive", SANDBOX_APPLE_IMAGE_BUDGET)), calls)
+	testing.expect(t, strings.contains(calls, fmt.tprintf("%v| /fake/container image load -i ", SANDBOX_APPLE_IMAGE_BUDGET)), calls)
+	testing.expect(t, strings.contains(calls, fmt.tprintf("%v| /fake/container system start --disable-kernel-install --timeout 60", SANDBOX_APPLE_START_BUDGET)), calls)
+	testing.expect(t, strings.contains(calls, fmt.tprintf("%v| /fake/container system status --format json", SANDBOX_APPLE_PROBE_TIMEOUT)), calls)
+	testing.expect(t, SANDBOX_APPLE_START_BUDGET > 60 * time.Second && SANDBOX_APPLE_IMAGE_BUDGET >= 5 * time.Minute, "budgets")
 	pins_path, _ := filepath.join({root, "sandbox-apple", SANDBOX_APPLE_PINS_FILE}, context.temp_allocator)
 	pins, _ := os.read_entire_file(pins_path, context.temp_allocator)
 	testing.expect_value(t, bridge_sandbox_apple_pin_lookup(string(pins), APL_LOCAL_REF), APL_LOCAL_INDEX)
 	fi, st_err := os.stat(filepath.dir(pins_path), context.temp_allocator)
 	testing.expect(t, st_err == nil && (transmute(u32)fi.mode & 0o077) == 0, "state dir is owner-only")
 
-	// 3. Same ref, store now holds a different digest: refused (pin mismatch).
-	sync.atomic_store(&sandbox_apple_healthy, false)
+	// 3. Monitor: healthy, then the store holds a different digest while the
+	// services keep answering: the tick turns unhealthy and stays unhealthy
+	// (a passing service probe never restores health for a refused image).
+	testing.expect(t, bridge_sandbox_apple_monitor_tick(APL_LOCAL_REF, cli), "tick while all is well")
 	apl_fake.stored_digest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
-	testing.expect(t, !bridge_sandbox_apple_ensure_image(APL_LOCAL_REF, cli), "pin mismatch refused")
-	testing.expect(t, !sync.atomic_load(&sandbox_apple_healthy), "still unhealthy")
+	testing.expect(t, !bridge_sandbox_apple_monitor_tick(APL_LOCAL_REF, cli), "pin mismatch refused")
+	testing.expect(t, !sync.atomic_load(&sandbox_apple_healthy), "unhealthy")
+	testing.expect(t, apl_fake.running, "services still answer")
+	testing.expect(t, !bridge_sandbox_apple_monitor_tick(APL_LOCAL_REF, cli), "next tick: still refused")
+	testing.expect(t, !sync.atomic_load(&sandbox_apple_healthy), "stays unhealthy")
+	// Services stop, then come back: still the refused image, still unhealthy.
+	apl_fake.running = false
+	testing.expect(t, !bridge_sandbox_apple_monitor_tick(APL_LOCAL_REF, cli), "restarted services, image still refused")
+	testing.expect(t, !sync.atomic_load(&sandbox_apple_healthy), "unhealthy after restart")
+
+	// 3b. A local ref already in container's store but never pinned: the first
+	// pin still comes from a fresh Podman export (export first, then replace).
+	root = apl_fake_reset(t)
+	bridge_config.local_endpoint_run_dir = root
+	apl_fake.running, apl_fake.have_image, apl_fake.stored_digest, apl_fake.version = true, true, APL_LOCAL_INDEX, version
+	testing.expect(t, bridge_sandbox_apple_ensure_image(APL_LOCAL_REF, cli), "pinned from podman")
+	calls = apl_calls_joined()
+	save_at, del_at, load_at := strings.index(calls, "podman save"), strings.index(calls, "image delete"), strings.index(calls, "image load")
+	testing.expect(t, save_at >= 0 && del_at > save_at && load_at > del_at, calls)
 
 	// 4. Version label mismatch: refused.
 	root = apl_fake_reset(t)

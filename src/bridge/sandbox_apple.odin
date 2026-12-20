@@ -39,9 +39,14 @@ import "core:time"
 // (localhost/...), exported from the host's Podman store as an OCI archive and
 // loaded. The stored index digest is pinned: a registry ref must be stored
 // under exactly its own digest; a local ref (whose OCI archive gets a new index
-// digest on export) is pinned on first load in <state>/sandbox-apple/image-pins
-// and must match afterwards. The org.heimdall.version label must equal the
-// bridge version, as for Podman.
+// digest on export) is pinned in <state>/sandbox-apple/image-pins and must match
+// afterwards. Its first pin always comes from a fresh export of the image the
+// ref names in Podman (content-addressed there), replacing anything already
+// stored under that name, so the first pin needs the host Podman (VM) up. This
+// is trust-on-first-use for development refs only; release builds use registry
+// refs. The org.heimdall.version label must equal the bridge version, as for
+// Podman. Health becomes true only through a full ensure (services AND image),
+// never from a service probe alone. A3 must launch by the pinned digest.
 
 Sandbox_Runtime :: enum u8 {
 	None, // no usable runtime: launches fail closed
@@ -69,8 +74,22 @@ sandbox_auto_prefers_apple := false
 // does not advertise sandbox launches, so the hub never routes one here.
 sandbox_apple_launch_ready := false
 
-// sandbox_apple_runner runs a host command for the Apple runtime (fake in tests).
-sandbox_apple_runner: proc(args: []string) -> (string, bool) = vcs_run
+// Command budgets. Probes are short; the service start outlives its own
+// --timeout; image transfers move a ~264 MB OCI archive (S2 image) and get minutes.
+SANDBOX_APPLE_PROBE_TIMEOUT :: 20 * time.Second
+SANDBOX_APPLE_START_BUDGET  :: 90 * time.Second // > SANDBOX_APPLE_START_TIMEOUT_S
+SANDBOX_APPLE_IMAGE_BUDGET  :: 10 * time.Minute // pull, podman save, image load
+
+// sandbox_apple_runner runs a host command for the Apple runtime within a
+// budget (fake in tests). Returns stdout (caller-owned) and exit 0.
+sandbox_apple_runner: proc(args: []string, budget: time.Duration) -> (string, bool) = sandbox_apple_run_default
+
+@(private = "file")
+sandbox_apple_run_default :: proc(args: []string, budget: time.Duration) -> (string, bool) {
+	out, err_out, ok := vcs_run_capture(args, budget)
+	delete(err_out)
+	return out, ok
+}
 
 sandbox_apple_healthy: bool // atomic
 
@@ -182,10 +201,24 @@ bridge_sandbox_runtime_resolve :: proc() -> (rt: Sandbox_Runtime, reason: string
 		rt, reason = bridge_sandbox_runtime_select(setting, host, true)
 	}
 	if rt == .None {
-		fmt.println("bridge sandbox: no sandbox runtime -", reason)
+		sandbox_runtime_log_none_once(reason)
 		return .None, reason
 	}
 	return sandbox_runtime_record(rt, reason), reason
+}
+
+@(private = "file")
+sandbox_runtime_none_logged: string // heap-owned, under sandbox_runtime_mutex
+
+// sandbox_runtime_log_none_once: detection retries; say why only when it changes.
+@(private = "file")
+sandbox_runtime_log_none_once :: proc(reason: string) {
+	sync.mutex_lock(&sandbox_runtime_mutex)
+	defer sync.mutex_unlock(&sandbox_runtime_mutex)
+	if sandbox_runtime_none_logged == reason do return
+	delete(sandbox_runtime_none_logged, runtime.heap_allocator())
+	sandbox_runtime_none_logged = strings.clone(reason, runtime.heap_allocator())
+	fmt.println("bridge sandbox: no sandbox runtime -", reason)
 }
 
 // ---- the container CLI ------------------------------------------------------------
@@ -229,7 +262,7 @@ bridge_sandbox_apple_version_at_least :: proc(major, minor: int) -> bool {
 
 // bridge_sandbox_apple_version_ok: container is Apple's CLI at 1.8 or later.
 bridge_sandbox_apple_version_ok :: proc(container: string) -> bool {
-	out, ok := sandbox_apple_runner({container, "--version"})
+	out, ok := sandbox_apple_runner({container, "--version"}, SANDBOX_APPLE_PROBE_TIMEOUT)
 	defer delete(out)
 	if !ok do return false
 	ma, mi, parsed := bridge_sandbox_apple_parse_version(out)
@@ -254,7 +287,7 @@ bridge_sandbox_apple_parse_macos_major :: proc(out: string) -> int {
 
 @(private = "file")
 sandbox_apple_macos_major :: proc() -> int {
-	out, ok := sandbox_apple_runner({"/usr/bin/sw_vers", "-productVersion"})
+	out, ok := sandbox_apple_runner({"/usr/bin/sw_vers", "-productVersion"}, SANDBOX_APPLE_PROBE_TIMEOUT)
 	defer delete(out)
 	return bridge_sandbox_apple_parse_macos_major(out) if ok else 0
 }
@@ -273,12 +306,12 @@ bridge_sandbox_apple_parse_status :: proc(out: string) -> (running: bool, ok: bo
 @(private = "file")
 sandbox_apple_probe :: proc(container: string) -> bool {
 	if container == "" do return false
-	out, ok := sandbox_apple_runner({container, "system", "status", "--format", "json"})
+	out, ok := sandbox_apple_runner({container, "system", "status", "--format", "json"}, SANDBOX_APPLE_PROBE_TIMEOUT)
 	defer delete(out)
 	if !ok do return false
 	running, parsed := bridge_sandbox_apple_parse_status(strings.clone(out, context.temp_allocator))
 	if !parsed || !running do return false
-	list, listed := sandbox_apple_runner({container, "list", "--all", "--format", "json"})
+	list, listed := sandbox_apple_runner({container, "list", "--all", "--format", "json"}, SANDBOX_APPLE_PROBE_TIMEOUT)
 	defer delete(list)
 	if !listed do return false
 	return bridge_sandbox_apple_list_ok(strings.clone(list, context.temp_allocator))
@@ -303,7 +336,7 @@ bridge_sandbox_apple_ensure_running :: proc(container: string) -> bool {
 	}
 	if sandbox_apple_probe(container) do return true
 	fmt.println("bridge sandbox: starting Apple container services")
-	out, started := sandbox_apple_runner({container, "system", "start", "--disable-kernel-install", "--timeout", SANDBOX_APPLE_START_TIMEOUT_S})
+	out, started := sandbox_apple_runner({container, "system", "start", "--disable-kernel-install", "--timeout", SANDBOX_APPLE_START_TIMEOUT_S}, SANDBOX_APPLE_START_BUDGET)
 	delete(out)
 	if started && sandbox_apple_probe(container) do return true
 	fmt.println("bridge sandbox: Apple container services did not come up; if this Mac has no container kernel yet, run `container system start` once in a terminal")
@@ -321,24 +354,25 @@ bridge_sandbox_apple_set_healthy :: proc(healthy: bool) -> bool {
 @(private = "file")
 sandbox_apple_monitor_running: bool
 
-// bridge_sandbox_apple_monitor_start probes every SANDBOX_APPLE_MONITOR_EVERY.
-// A failed probe marks the runtime unhealthy (launches fail closed) and runs
-// the image ensure again, which restarts stopped services.
+// bridge_sandbox_apple_monitor_start re-verifies the runtime every
+// SANDBOX_APPLE_MONITOR_EVERY (bridge_sandbox_apple_monitor_tick).
 bridge_sandbox_apple_monitor_start :: proc() {
 	if _, won := sync.atomic_compare_exchange_strong(&sandbox_apple_monitor_running, false, true); !won do return
 	thread.run(proc() {
 		for {
 			time.sleep(SANDBOX_APPLE_MONITOR_EVERY)
-			container := bridge_sandbox_apple_container_path()
-			if sandbox_apple_probe(container) {
-				bridge_sandbox_apple_set_healthy(true)
-			} else {
-				if bridge_sandbox_apple_set_healthy(false) do fmt.println("bridge sandbox: Apple container services stopped answering; sandbox launches fail until they are back")
-				_ = bridge_sandbox_apple_ensure_image(bridge_sandbox_image_ref_configured(), container)
-			}
+			bridge_sandbox_apple_monitor_tick(bridge_sandbox_image_ref_configured(), bridge_sandbox_apple_container_path())
 			free_all(context.temp_allocator)
 		}
 	})
+}
+
+// bridge_sandbox_apple_monitor_tick: health comes only from a full
+// bridge_sandbox_apple_ensure_image (services answering AND the image present,
+// pinned and version-matched), never from a service probe alone, so a refused
+// image can never read as healthy. Stopped services are restarted on the way.
+bridge_sandbox_apple_monitor_tick :: proc(image_ref, container: string) -> bool {
+	return bridge_sandbox_apple_ensure_image(image_ref, container)
 }
 
 // ---- image ------------------------------------------------------------------------
@@ -416,19 +450,20 @@ bridge_sandbox_apple_pin_check :: proc(ref, stored_digest, pinned: string) -> Sa
 
 @(private = "file")
 sandbox_apple_inspect :: proc(container, ref: string) -> (Sandbox_Apple_Image, bool) {
-	out, ok := sandbox_apple_runner({container, "image", "inspect", "--", ref})
+	out, ok := sandbox_apple_runner({container, "image", "inspect", "--", ref}, SANDBOX_APPLE_PROBE_TIMEOUT)
 	defer delete(out)
 	if !ok do return {}, false
 	return bridge_sandbox_apple_parse_image(strings.clone(out, context.temp_allocator), ref)
 }
 
-// sandbox_apple_load brings a missing image in: pull a registry ref, or export
-// a local ref from the host Podman store as an OCI archive (0700 state dir,
-// removed afterwards) and load it.
+// sandbox_apple_load brings the image in: pull a registry ref, or export a
+// local ref from the host Podman store as an OCI archive (0700 state dir,
+// removed afterwards) and load it. replace drops an image already stored under
+// the ref, but only once the export has succeeded.
 @(private = "file")
-sandbox_apple_load :: proc(container, ref, state_dir: string) -> bool {
+sandbox_apple_load :: proc(container, ref, state_dir: string, replace := false) -> bool {
 	if !bridge_sandbox_apple_ref_is_local(ref) {
-		out, ok := sandbox_apple_runner({container, "image", "pull", "--", ref})
+		out, ok := sandbox_apple_runner({container, "image", "pull", "--", ref}, SANDBOX_APPLE_IMAGE_BUDGET)
 		delete(out)
 		if !ok do fmt.println("bridge sandbox: cannot pull", ref, "into Apple's container store")
 		return ok
@@ -441,13 +476,17 @@ sandbox_apple_load :: proc(container, ref, state_dir: string) -> bool {
 	at := strings.last_index(ref, "@sha256:")
 	archive, _ := filepath.join({state_dir, strings.concatenate({"image-", ref[at + len("@sha256:"):][:16], ".oci.tar"}, context.temp_allocator)}, context.temp_allocator)
 	defer os.remove(archive)
-	saved_out, saved := sandbox_apple_runner({podman, "save", "--format", "oci-archive", "-o", archive, "--", ref})
+	saved_out, saved := sandbox_apple_runner({podman, "save", "--format", "oci-archive", "-o", archive, "--", ref}, SANDBOX_APPLE_IMAGE_BUDGET)
 	delete(saved_out)
 	if !saved {
 		fmt.println("bridge sandbox: cannot export", ref, "from the host Podman store")
 		return false
 	}
-	out, loaded := sandbox_apple_runner({container, "image", "load", "-i", archive})
+	if replace {
+		del_out, _ := sandbox_apple_runner({container, "image", "delete", "--", ref}, SANDBOX_APPLE_PROBE_TIMEOUT)
+		delete(del_out)
+	}
+	out, loaded := sandbox_apple_runner({container, "image", "load", "-i", archive}, SANDBOX_APPLE_IMAGE_BUDGET)
 	delete(out)
 	if !loaded do fmt.println("bridge sandbox: cannot load", ref, "into Apple's container store")
 	return loaded
@@ -468,47 +507,66 @@ sandbox_apple_pin_record :: proc(pins_path, ref, digest: string) -> bool {
 
 // bridge_sandbox_apple_ensure_image brings the Apple runtime to healthy for
 // image_ref: services running, the image present (loaded if missing), its
-// stored digest pinned and its version label matching this bridge. Any
-// missing piece leaves the runtime unhealthy, so launches fail closed.
+// stored digest pinned and its version label matching this bridge. It is the
+// only way health becomes true; any missing piece sets it false, so launches
+// fail closed. A refusal is logged once per distinct reason (the monitor
+// re-runs this every 30 s).
 bridge_sandbox_apple_ensure_image :: proc(image_ref, container: string) -> bool {
-	if !bridge_sandbox_image_ref_pinned(image_ref) {
-		fmt.println("bridge sandbox: the sandbox image must be referenced by digest:", image_ref)
-		return false
-	}
-	if !bridge_sandbox_apple_ensure_running(container) do return false
+	digest, why := sandbox_apple_verify(image_ref, container)
+	ok := why == ""
+	was := bridge_sandbox_apple_set_healthy(ok)
+	sandbox_apple_log_refusal_once(why)
+	if ok && !was do fmt.println("bridge sandbox: Apple container runtime healthy with", image_ref, "(", digest, ")")
+	if !ok && was do fmt.println("bridge sandbox: Apple container runtime unhealthy; sandbox launches fail until it is back")
+	return ok
+}
+
+@(private = "file")
+sandbox_apple_refusal_logged: string // heap-owned, under sandbox_runtime_mutex
+
+@(private = "file")
+sandbox_apple_log_refusal_once :: proc(why: string) {
+	sync.mutex_lock(&sandbox_runtime_mutex)
+	defer sync.mutex_unlock(&sandbox_runtime_mutex)
+	if sandbox_apple_refusal_logged == why do return
+	delete(sandbox_apple_refusal_logged, runtime.heap_allocator())
+	sandbox_apple_refusal_logged = strings.clone(why, runtime.heap_allocator())
+	if why != "" do fmt.println("bridge sandbox:", why)
+}
+
+// sandbox_apple_verify: "" when healthy (with the stored index digest), else
+// why not (temp string).
+@(private = "file")
+sandbox_apple_verify :: proc(image_ref, container: string) -> (digest: string, why: string) {
+	if !bridge_sandbox_image_ref_pinned(image_ref) do return "", fmt.tprint("the sandbox image must be referenced by digest:", image_ref)
+	if !bridge_sandbox_apple_ensure_running(container) do return "", "Apple container services are not running"
 	state_dir := bridge_sandbox_state_dir("sandbox-apple")
-	if state_dir == "" do return false
+	if state_dir == "" do return "", "no bridge state directory for the Apple runtime"
 	_ = os.make_directory_all(state_dir)
 	_ = os.chmod(state_dir, {.Read_User, .Write_User, .Execute_User})
-	img, have := sandbox_apple_inspect(container, image_ref)
-	if !have {
-		if !sandbox_apple_load(container, image_ref, state_dir) do return false
-		img, have = sandbox_apple_inspect(container, image_ref)
-		if !have {
-			fmt.println("bridge sandbox:", image_ref, "is not in Apple's container store after loading (or has no arm64 variant)")
-			return false
-		}
-	}
 	pins_path, _ := filepath.join({state_dir, SANDBOX_APPLE_PINS_FILE}, context.temp_allocator)
 	pins, _ := os.read_entire_file(pins_path, context.temp_allocator)
 	pinned := bridge_sandbox_apple_pin_lookup(string(pins), image_ref)
+	img, have := sandbox_apple_inspect(container, image_ref)
+	// A local ref's first pin always comes from the image the ref names in the
+	// host Podman store, never from whatever already sits under that name in
+	// container's store.
+	fresh_local := bridge_sandbox_apple_ref_is_local(image_ref) && pinned == ""
+	if !have || fresh_local {
+		if !sandbox_apple_load(container, image_ref, state_dir, replace = have) do return "", fmt.tprint("cannot bring", image_ref, "into Apple's container store")
+		img, have = sandbox_apple_inspect(container, image_ref)
+		if !have do return "", fmt.tprint(image_ref, "is not in Apple's container store after loading (or has no arm64 variant)")
+	}
 	switch bridge_sandbox_apple_pin_check(image_ref, img.index_digest, pinned) {
 	case .Mismatch:
-		fmt.println("bridge sandbox: refused", image_ref, "- Apple's container store holds it under", img.index_digest, "which does not match its pin; remove the image or", pins_path, "to re-pin")
-		return false
+		return "", fmt.tprint("refused", image_ref, "- Apple's container store holds it under", img.index_digest, "which does not match its pin; remove the image or", pins_path, "to re-pin")
 	case .Pin_New:
-		if !sandbox_apple_pin_record(pins_path, image_ref, img.index_digest) {
-			fmt.println("bridge sandbox: cannot record the image pin in", pins_path)
-			return false
-		}
+		if !sandbox_apple_pin_record(pins_path, image_ref, img.index_digest) do return "", fmt.tprint("cannot record the image pin in", pins_path)
 		fmt.println("bridge sandbox: pinned", image_ref, "as", img.index_digest, "in Apple's container store")
 	case .Ok:
 	}
 	if r := bridge_sandbox_image_check(image_ref, img.version_label); r != .None {
-		fmt.println("bridge sandbox: refused", image_ref, "-", bridge_sandbox_image_refusal_text(r))
-		return false
+		return "", fmt.tprint("refused", image_ref, "-", bridge_sandbox_image_refusal_text(r))
 	}
-	bridge_sandbox_apple_set_healthy(true)
-	fmt.println("bridge sandbox: Apple container runtime healthy with", image_ref, "(", img.index_digest, ")")
-	return true
+	return img.index_digest, ""
 }
