@@ -160,9 +160,17 @@ Skill_Detail :: struct {
 	updated_at:       string          `json:"updated_at"`,
 }
 
+// One row of GET /api/v1/skills/<slug>/revisions (newest first). The sealed
+// text of a revision is read with GET /api/v1/skills/<slug>?revision=N.
+Skill_Revision_Summary :: struct {
+	revision:   i64    `json:"revision"`,
+	blob_hash:  string `json:"blob_hash"`,
+	created_at: string `json:"created_at"`,
+}
+
 // POST /api/v1/skills (create) and PATCH /api/v1/skills/<slug> (edit) body.
 // Every text field except slug and source is a whole vault envelope (unless the
-// owner has no vault). PATCH ignores slug and source, requires
+// owner has no vault). PATCH refuses slug and source (400), requires
 // expected_revision (parse with parse_integers = true), and any change creates
 // a new revision. The optional install on create is detected by key presence:
 // core:encoding/json cannot bind a nullable pointer field.

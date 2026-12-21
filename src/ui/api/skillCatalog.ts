@@ -117,10 +117,18 @@ export interface SkillDetail {
   updated_at: string;
 }
 
+/** One row of GET /api/v1/skills/<slug>/revisions (newest first, metadata only). */
+export interface SkillRevisionSummary {
+  revision: number;
+  blob_hash: string;
+  created_at: string;
+}
+
 /**
  * POST /api/v1/skills and PATCH /api/v1/skills/<slug> body. Text fields other
  * than slug and source are whole vault envelopes. PATCH requires
- * `expected_revision`; `install` is accepted on create only.
+ * `expected_revision`, refuses `slug`/`source`, and keeps absent text fields;
+ * `install` is accepted on create only.
  */
 export interface SkillWrite {
   slug: string;
