@@ -12,6 +12,7 @@ import domain "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
 import iface "odin_test:hub/repository/iface"
 import ownership "odin_test:hub/service/ownership"
+import placement "odin_test:hub/service/placement"
 
 SKILL_USAGE_LOADS_WINDOW_DAYS :: 30
 SKILL_USAGE_GROUPS_MAX :: 1000
@@ -249,21 +250,45 @@ fill_usage_stats :: proc(s: ^Skill_Service, owner: domain.User_ID, rows: []contr
 }
 
 // bridge_deliveries_for is the per-bridge delivery state of one skill (§4.3).
+// Rows carry the bridge's label. For a catalog skill, each of the owner's
+// non-revoked bridges that does not advertise catalog_skill_v1 is flagged
+// needs_update, with a row of its own when it reported nothing (T9).
 bridge_deliveries_for :: proc(s: ^Skill_Service, owner: domain.User_ID, kind, ref: string) -> ([]contracts.Skill_Bridge_Delivery, domain.Domain_Error) {
-	if s.usage == nil || s.usage.bridge_deliveries == nil do return {}, {}
 	rows: []iface.Skill_Bridge_Delivery_Row
-	err: domain.Domain_Error
-	{
-		context.allocator = context.temp_allocator
-		rows, err = s.usage.bridge_deliveries(s.usage.ctx, string(owner), kind, ref)
+	if s.usage != nil && s.usage.bridge_deliveries != nil {
+		err: domain.Domain_Error
+		{
+			context.allocator = context.temp_allocator
+			rows, err = s.usage.bridge_deliveries(s.usage.ctx, string(owner), kind, ref)
+		}
+		if err.code != .None do return nil, err
 	}
-	if err.code != .None do return nil, err
-	out := make([]contracts.Skill_Bridge_Delivery, len(rows))
-	for r, i in rows {
-		out[i] = contracts.Skill_Bridge_Delivery{
+	bridges: []domain.Bridge
+	if s.bridges != nil && s.bridges.list_by_owner != nil {
+		context.allocator = context.temp_allocator
+		// Labels and features are decoration: a failed read leaves them out.
+		bridges, _ = iface.bridge_list_by_owner(s.bridges, owner)
+	}
+	catalog := kind == contracts.SKILL_KIND_WIRE[.Catalog]
+	out := make([dynamic]contracts.Skill_Bridge_Delivery, 0, len(rows) + len(bridges))
+	for r in rows {
+		d := contracts.Skill_Bridge_Delivery{
 			bridge_id = strings.clone(r.bridge_id), delivered = r.delivered, skipped = r.skipped, revision = r.revision,
 			last_reported_at = strings.clone(r.last_reported_at), reason = strings.clone(r.reason),
 		}
+		for b in bridges {
+			if b.bridge_id != r.bridge_id do continue
+			d.bridge_label = strings.clone(b.label)
+			d.needs_update = catalog && !placement.bridge_has_feature(b, contracts.BRIDGE_FEATURE_CATALOG_SKILL_V1)
+		}
+		append(&out, d)
 	}
-	return out, {}
+	if catalog {
+		outer: for b in bridges {
+			if b.status == .Revoked || placement.bridge_has_feature(b, contracts.BRIDGE_FEATURE_CATALOG_SKILL_V1) do continue
+			for r in rows do if r.bridge_id == b.bridge_id do continue outer
+			append(&out, contracts.Skill_Bridge_Delivery{bridge_id = strings.clone(b.bridge_id), bridge_label = strings.clone(b.label), needs_update = true})
+		}
+	}
+	return out[:], {}
 }
