@@ -394,14 +394,15 @@ Skill_Usage_Quality_Entry :: struct {
 // 0.108.0):
 //   claude/pty  Exact: R1 (Skill tool), R2 (Read) and R3 (Bash) each recorded
 //               one event in a real session.
-//   claude/acp  Best_Effort: the ACP tool.start carries an empty rawInput (the
-//               adapter streams input), so loads are recorded only by the
-//               heimdall plugin hooks the ACP child also runs (follow-up T6b).
 //   codex/*     unverified: no codex binary on the test bridge.
 //   others      no session yet; Best_Effort where a rule can fire.
+// T6b session (2026-12-21, same versions, heimdall plugin hooks disabled):
+//   claude/acp  Exact: the ACP runtime matches the streamed tool input
+//               (acp_events_tool); R1, R2 and R3 each recorded one event with
+//               no plugin hook running. (T6 had Best_Effort: hooks only.)
 skill_usage_quality_table := [?]Skill_Usage_Quality_Entry {
 	{"claude", "pty", .Exact},
-	{"claude", "acp", .Best_Effort},
+	{"claude", "acp", .Exact},
 	{"codex", "pty", .Best_Effort},
 	{"codex", "acp", .Best_Effort},
 	{"antigravity", "pty", .Best_Effort},
