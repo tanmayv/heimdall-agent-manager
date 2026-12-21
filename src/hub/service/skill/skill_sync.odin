@@ -154,8 +154,12 @@ notify_skill_sync :: proc(s: ^Skill_Service, owner: domain.User_ID, scopes: []Sk
 				sent, err = project_service.bridge_command_send_runtime(s.bridge_command_sink, command)
 			}
 			// Offline bridges converge on reconnect (§4.2); nothing to retry.
-			if sent do frames += 1
-			else if err.code != .Bridge_Offline do fmt.eprintln("skills sync: frame to bridge", target.bridge_id, "not sent:", err.message)
+			if sent {
+				frames += 1
+				fmt.println("skills sync: bridge", target.bridge_id, "told to sync", len(ids), "instance(s)")
+			} else {
+				fmt.eprintln("skills sync: frame to bridge", target.bridge_id, "not sent (it syncs on reconnect):", err.message)
+			}
 		}
 	}
 	return frames

@@ -507,7 +507,12 @@ test_skill_sync_frame_only_queues_ids :: proc(t: ^testing.T) {
 	sync.mutex_lock(&ss_test_mu); defer sync.mutex_unlock(&ss_test_mu)
 	_ = ss_drain()
 	defer _ = ss_drain()
-	bridge_hub_cmd_skills_sync(nil, `{"type":"skills_sync","protocol_version":1,"agent_instance_ids":["inst_q1","inst_q2","inst_q1","../x",""]}`)
+	// The reader path: a known, inline (unqueued) command, then the command table.
+	frame :: `{"type":"skills_sync","protocol_version":1,"agent_instance_ids":["inst_q1","inst_q2","inst_q1","../x",""]}`
+	spec, known := bridge_command_spec(contracts.SKILLS_SYNC_FRAME)
+	testing.expect(t, known && !spec.queued, "skills_sync is a known inline command")
+	testing.expect(t, !bridge_command_dispatch(nil, frame, 0), "the dispatcher hands skills_sync to the command table")
+	bridge_hub_handle_command(nil, frame)
 	testing.expect(t, !sync.atomic_load(&bridge_skill_sync_running), "the handler starts no work on the socket thread")
 	got := ss_drain()
 	testing.expect_value(t, strings.join(got, ",", context.temp_allocator), "inst_q1,inst_q2")

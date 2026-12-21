@@ -56,6 +56,7 @@ BRIDGE_SKILL_SYNC_READ_MAX :: 4 * 1024 * 1024
 BRIDGE_SKILL_SYNC_STATE_MAX_AGE_S :: 7 * 24 * 60 * 60
 BRIDGE_SKILL_SYNC_NOTICE_NAMES_MAX :: 8
 BRIDGE_SKILL_SYNC_NOTICE_ORIGIN :: "skills_sync"
+@(private = "file") SKILL_SYNC_NO_STATE :: "no live-sync state for this run"
 
 // The manifest key a sync refetches with, and the version last applied.
 Bridge_Skill_Sync_Key :: struct {
@@ -112,7 +113,8 @@ bridge_skill_sync_apply_mutex: sync.Mutex
 // thread: it only queues the ids (§4.2). The frame carries ids only.
 bridge_hub_cmd_skills_sync :: proc(conn: ^ws.Connection, text: string) {
 	ids, _ := bridge_provider_json_extract_string_array(text, "agent_instance_ids", context.temp_allocator)
-	bridge_skill_sync_request(ids)
+	queued := bridge_skill_sync_request(ids)
+	fmt.println("skills sync: hub frame queued", queued, "of", len(ids), "instance(s)")
 }
 
 // bridge_skill_sync_request queues instance ids for a sync, each at most once;
@@ -238,7 +240,10 @@ bridge_skill_sync_run_one :: proc(instance_id: string) {
 	hub := Bridge_Skill_Sync_Hub{hub_url = bridge_config.daemon_url, credential = credential, cache = &bootstrap_global_cache}
 	r := bridge_skill_sync_instance(instance_id, bridge_skill_sync_run_dir(instance_id), bridge_skill_sync_state_dir(), bridge_skill_sync_hub_fetch, &hub, &bootstrap_global_cache)
 	switch r.outcome {
-	case .Skipped, .Unchanged:
+	case .Unchanged:
+	case .Skipped:
+		// Runs launched before live sync (no state) are common after an update; quiet.
+		if r.detail != SKILL_SYNC_NO_STATE do fmt.println("skills sync:", instance_id, "skipped:", r.detail)
 	case .Failed:
 		fmt.eprintln("skills sync:", instance_id, "failed:", r.detail)
 	case .Applied:
@@ -476,7 +481,7 @@ bridge_skill_sync_instance :: proc(instance_id, run_dir, state_dir: string, fetc
 	}
 	state_path := skill_sync_state_path(state_dir, instance_id)
 	raw, have := skill_sync_read_file(state_path)
-	if !have do return {outcome = .Skipped, detail = "no live-sync state for this run"}
+	if !have do return {outcome = .Skipped, detail = SKILL_SYNC_NO_STATE}
 	old, parsed := bridge_skill_sync_parse_state(raw, instance_id)
 	if !parsed do return {outcome = .Skipped, detail = "the run predates live sync"}
 
