@@ -1,0 +1,11 @@
+{
+  "sessionUpdate": "tool_call",
+  "toolCallId": "acp-read-01",
+  "title": "Read SKILL.md",
+  "kind": "read",
+  "status": "pending",
+  "rawInput": {},
+  "locations": [
+    {"path": "{{RUN_DIR}}/.claude/skills/deploy-notes/SKILL.md", "line": 1}
+  ]
+}

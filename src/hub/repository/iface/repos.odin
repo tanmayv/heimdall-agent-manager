@@ -23,5 +23,6 @@ Repositories :: struct {
 	push_subscriptions: Push_Repository,
 	cards: Card_Repository,
 	issues: Issue_Repository,
+	skills: Skill_Repository,
 	attention: Attention_Repository,
 }

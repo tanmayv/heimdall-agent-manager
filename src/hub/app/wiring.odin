@@ -49,6 +49,7 @@ import vault_directory_service "odin_test:hub/service/vault_directory"
 import card_service "odin_test:hub/service/card"
 import retention_service "odin_test:hub/service/retention"
 import issue_service "odin_test:hub/service/issue"
+import skill_service "odin_test:hub/service/skill"
 import http "odin_test:hub/transport/http"
 import appstream "odin_test:lib/appstream"
 import platform "odin_test:hub/platform"
@@ -128,6 +129,7 @@ App_Graph :: struct {
 	sqlite_cards: sqlite.Card_Repo_SQLite,
 	sqlite_attention: sqlite.Attention_Repo_SQLite,
 	sqlite_issues: sqlite.Issue_Repo_SQLite,
+	sqlite_skills: sqlite.Skill_Repo_SQLite,
 	sqlite_shell_sessions: sqlite.Shell_Session_Repo_SQLite,
 	sqlite_experiments: sqlite.Experiment_Repo_SQLite,
 	sqlite_agent_writes: sqlite.Agent_Write_Repo_SQLite,
@@ -196,6 +198,12 @@ App_Graph :: struct {
 	// Shared retention worker (one policy per data type); started by run().
 	retention: retention_service.Worker,
 	telemetry_last_prune_ms: i64,
+	// Skill usage ingest and retention (docs/plans/skills-catalog-and-usage.md §5).
+	sqlite_skill_usage: sqlite.Skill_Usage_Repo_SQLite,
+	skill_usage_repo: iface.Skill_Usage_Repository,
+	skill_usage: skill_service.Skill_Usage_Service,
+	skill_usage_handlers: http.Skill_Usage_Handlers,
+	skill_usage_last_prune_ms: i64,
 	shell_session_repo: iface.Shell_Session_Repository,
 	experiment_repo: iface.Experiment_Repository,
 	agent_write_repo: iface.Agent_Write_Repository,
@@ -217,6 +225,7 @@ App_Graph :: struct {
 	acp_redetector: provider_service.ACP_Redetector,
 	card_handlers: http.Card_Handlers,
 	issues: issue_service.Issue_Service,
+	skills: skill_service.Skill_Service,
 	issue_handlers: http.Issue_Handlers,
 	router: http.Router,
 }
@@ -480,6 +489,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.repos.cards = sqlite.new_card_repository(&graph.sqlite_cards, &graph.db)
 	graph.repos.attention = sqlite.new_attention_repository(&graph.sqlite_attention, &graph.db)
 	graph.repos.issues = sqlite.new_issue_repository(&graph.sqlite_issues, &graph.db)
+	graph.repos.skills = sqlite.new_skill_repository(&graph.sqlite_skills, &graph.db)
 	graph.shell_session_repo = sqlite.new_shell_session_repository(&graph.sqlite_shell_sessions, &graph.db)
 	graph.experiment_repo = sqlite.new_experiment_repository(&graph.sqlite_experiments, &graph.db)
 	graph.agent_write_repo = sqlite.new_agent_write_repository(&graph.sqlite_agent_writes, &graph.db)
@@ -765,6 +775,9 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		vault = &graph.vault_directory,
 		experiments = &graph.experiment_repo,
 	}
+	graph.skill_usage_repo = sqlite.new_skill_usage_repository(&graph.sqlite_skill_usage, &graph.db)
+	graph.skill_usage = skill_service.new_skill_usage_service(&graph.skill_usage_repo, &graph.repos.agents)
+	graph.skill_usage_handlers = http.Skill_Usage_Handlers{bridge = &graph.bridge_handlers, usage = &graph.skill_usage}
 	graph.task_engine.vcs_show_file = http.bridge_vcs_show_file_callback
 	graph.task_engine.vcs_show_file_ctx = rawptr(&graph.bridge_handlers)
 	bridge_log_service.start(&graph.bridge_logs)
@@ -793,7 +806,11 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 			webhook_secret = config.github_webhook_secret, web_url = config.github_web_url, api_url = config.github_api_url, public_app_origin = config.public_app_origin,
 			private_key = config.github_private_key}}
 	graph.search_handlers = http.Search_Handlers{auth = &graph.auth, search = &graph.search}
-	graph.skills_handlers = http.Skills_Handlers{auth = &graph.auth}
+	graph.skills = skill_service.new_skill_service(&graph.repos.skills, &graph.repos.content, &graph.vault_directory_repo, &graph.clock, &graph.ids)
+	graph.skills.agents = &graph.repos.agents
+	graph.skills.projects = &graph.repos.projects
+	graph.agents.skills = &graph.skills
+	graph.skills_handlers = http.Skills_Handlers{auth = &graph.auth, skills = &graph.skills}
 	graph.push_handlers = http.Push_Handlers{auth = &graph.auth, push = &graph.push, vapid_public_key = config.vapid_public_key}
 	graph.device_auth_handlers = http.Device_Auth_Handlers{service = &graph.device_auth, auth = &graph.auth, push = &graph.push, public_app_origin = config.public_app_origin, ui_origin = config.ui_origin, vault = &graph.vault_directory, event_bus = &graph.event_bus, pairing_hub_origins = config.pairing_hub_origin_list, bridges = &graph.bridges}
 	graph.vault_directory_handlers = http.Vault_Directory_Handlers{auth = &graph.auth, vault = &graph.vault_directory, device_auth = &graph.device_auth, bridges = &graph.bridges, event_bus = &graph.event_bus, push = &graph.push, public_app_origin = config.public_app_origin}
@@ -1115,7 +1132,18 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "DELETE", "/api/v1/me/push-subscriptions", rawptr(&graph.push_handlers), http.delete_push_subscription_handler)
 	http.router_add_upgrade(&graph.router, "GET", "/api/v1/user-ws", rawptr(&graph.user_handlers), http.user_ws_upgrade_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/search", rawptr(&graph.search_handlers), http.search_handler)
+	// Skill catalog (docs/plans/skills-catalog-and-usage.md §3.2).
+	http.router_add(&graph.router, "GET", "/api/v1/skills", rawptr(&graph.skills_handlers), http.list_skills_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/skills", rawptr(&graph.skills_handlers), http.create_skill_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/skills/*", rawptr(&graph.skills_handlers), http.skill_detail_handler)
+	http.router_add(&graph.router, "PATCH", "/api/v1/skills/*", rawptr(&graph.skills_handlers), http.patch_skill_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/skills/*/revisions", rawptr(&graph.skills_handlers), http.list_skill_revisions_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/skills/*/archive", rawptr(&graph.skills_handlers), http.archive_skill_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/skills/*/restore", rawptr(&graph.skills_handlers), http.restore_skill_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/skill-installs", rawptr(&graph.skills_handlers), http.list_skill_installs_handler)
+	http.router_add(&graph.router, "PUT", "/api/v1/skill-installs", rawptr(&graph.skills_handlers), http.put_skill_install_handler)
+	http.router_add(&graph.router, "DELETE", "/api/v1/skill-installs/*", rawptr(&graph.skills_handlers), http.delete_skill_install_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/skill-effective", rawptr(&graph.skills_handlers), http.skill_effective_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/knowledge-topics", rawptr(&graph.agent_action_handlers), http.knowledge_topics_read_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/knowledge-topics", rawptr(&graph.agent_action_handlers), http.knowledge_topics_write_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/knowledge-topics/batch", rawptr(&graph.agent_action_handlers), http.knowledge_topics_batch_handler)
@@ -1483,6 +1511,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/bridge/agents/*/bootstrap-manifest", rawptr(&graph.bridge_handlers), http.bridge_agent_manifest_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bridge/blobs/*", rawptr(&graph.bridge_handlers), http.bridge_blob_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridge/blobs", rawptr(&graph.bridge_handlers), http.bridge_blobs_handler)
+	http.router_add(&graph.router, "POST", contracts.SKILL_USAGE_PATH, rawptr(&graph.skill_usage_handlers), http.skill_usage_ingest_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bridges", rawptr(&graph.bridge_handlers), http.list_bridges_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/shells/*/input", rawptr(&graph.bridge_handlers), http.bridge_shell_input_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/shells/*/resize", rawptr(&graph.bridge_handlers), http.bridge_shell_resize_handler)

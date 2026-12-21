@@ -1,0 +1,12 @@
+{
+ "session_id": "5d1c0e7a-skill-0001",
+ "transcript_path": "/home/dev/.claude/projects/-home-dev-run/5d1c0e7a-skill-0001.jsonl",
+ "cwd": "{{RUN_DIR}}",
+ "permission_mode": "bypassPermissions",
+ "hook_event_name": "PreToolUse",
+ "tool_name": "Skill",
+ "tool_input": {
+  "skill": "deploy-notes"
+ },
+ "tool_use_id": "toolu_skill_fixture_01"
+}

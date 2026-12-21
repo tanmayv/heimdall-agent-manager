@@ -21,6 +21,7 @@ import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
 import platform "odin_test:hub/platform"
 import shell_session_svc "odin_test:hub/service/shell_session"
+import skill_service "odin_test:hub/service/skill"
 import taskchain_service "odin_test:hub/service/taskchain"
 import vault_directory_service "odin_test:hub/service/vault_directory"
 
@@ -237,6 +238,19 @@ reaper_sweep_once :: proc(graph: ^App_Graph) {
 		if now_ms - graph.telemetry_last_prune_ms >= 60 * 60 * 1000 {
 			if sqlite.telemetry_prune(&graph.db, now_ms) {
 				graph.telemetry_last_prune_ms = now_ms
+			} else {
+				sweep_ok = false
+			}
+		}
+	}
+
+	// Skill usage retention (plan §2.3): raw events and stale delivery rows
+	// past 90 days, hourly like telemetry; rollups are kept.
+	{
+		now_ms := time.to_unix_nanoseconds(time.now()) / 1_000_000
+		if now_ms - graph.skill_usage_last_prune_ms >= 60 * 60 * 1000 {
+			if _, _, prune_err := skill_service.prune_usage(&graph.skill_usage, time.now()); prune_err.code == .None {
+				graph.skill_usage_last_prune_ms = now_ms
 			} else {
 				sweep_ok = false
 			}

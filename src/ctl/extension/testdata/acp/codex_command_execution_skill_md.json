@@ -1,0 +1,14 @@
+{
+  "toolCallId": "item-cmd-01",
+  "name": "commandExecution",
+  "kind": "execute",
+  "title": "/bin/zsh -lc 'cat .codex/skills/deploy-notes/SKILL.md'",
+  "status": "in_progress",
+  "rawInput": {
+    "type": "commandExecution",
+    "id": "item-cmd-01",
+    "command": "/bin/zsh -lc 'cat .codex/skills/deploy-notes/SKILL.md'",
+    "cwd": "{{RUN_DIR}}",
+    "status": "inProgress"
+  }
+}
