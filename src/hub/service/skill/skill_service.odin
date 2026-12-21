@@ -18,6 +18,7 @@ import domain "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
 import iface "odin_test:hub/repository/iface"
 import ownership "odin_test:hub/service/ownership"
+import project_service "odin_test:hub/service/project"
 import vault "odin_test:lib/vault"
 
 Skill_Service :: struct {
@@ -33,6 +34,11 @@ Skill_Service :: struct {
 	// project target can be verified, so such installs answer Not_Found.
 	agents:          ^iface.Agent_Repository,
 	projects:        ^iface.Project_Repository,
+	// Live sync (skill_sync.odin): running instances are read from agents, the
+	// frame goes through the same sink as wake_agent, and bridges gates it on
+	// the catalog_skill_v1 feature. A sink without a sender disables live sync.
+	bridges:             ^iface.Bridge_Repository,
+	bridge_command_sink: project_service.Bridge_Command_Sink,
 }
 
 new_skill_service :: proc(
@@ -249,6 +255,7 @@ update_skill :: proc(s: ^Skill_Service, auth: contracts.Auth_Context, slug: stri
 		revision = next, updated_at = now,
 	})
 	if !updated do return {}, false, upd_err
+	notify_skill_sync_skill(s, owner, current.skill_id)
 	return catalog_detail(saved, next), true, {}
 }
 
@@ -262,6 +269,7 @@ set_skill_status :: proc(s: ^Skill_Service, auth: contracts.Auth_Context, slug: 
 	if current.status == wire do return catalog_detail(current, cur_rev), true, {}
 	saved, updated, upd_err := iface.skill_set_status(s.skills, owner, current.skill_id, wire, platform.clock_now(s.clock))
 	if !updated do return {}, false, upd_err
+	notify_skill_sync_skill(s, owner, current.skill_id)
 	return catalog_detail(saved, cur_rev), true, {}
 }
 
