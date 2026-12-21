@@ -39,10 +39,13 @@ test_skill_catalog_slug_rule :: proc(t: ^testing.T) {
 
 @(test)
 test_skill_usage_quality_defaults :: proc(t: ^testing.T) {
-	// No recorded sessions yet (§5.3): nothing is Exact.
-	for e in skill_usage_quality_table do testing.expect(t, e.quality != .Exact, e.provider)
-	testing.expect_value(t, skill_usage_quality("claude", "pty"), Skill_Usage_Quality.Best_Effort)
-	testing.expect_value(t, skill_usage_quality("claude", ""), Skill_Usage_Quality.Best_Effort)
+	// Only claude over PTY has a recorded session with every rule firing (T6
+	// spike, §5.3); nothing else is Exact.
+	for e in skill_usage_quality_table do testing.expect(t, e.quality != .Exact || (e.provider == "claude" && e.transport == "pty"), e.provider)
+	testing.expect_value(t, skill_usage_quality("claude", "pty"), Skill_Usage_Quality.Exact)
+	testing.expect_value(t, skill_usage_quality("claude", ""), Skill_Usage_Quality.Exact)
+	testing.expect_value(t, skill_usage_quality("claude", "acp"), Skill_Usage_Quality.Best_Effort)
+	testing.expect_value(t, skill_usage_quality("codex", "pty"), Skill_Usage_Quality.Best_Effort)
 	testing.expect_value(t, skill_usage_quality("codex", "acp"), Skill_Usage_Quality.Best_Effort)
 	testing.expect_value(t, skill_usage_quality("pi", "pty"), Skill_Usage_Quality.Not_Tracked)
 	testing.expect_value(t, skill_usage_quality("copilot", "pty"), Skill_Usage_Quality.Not_Tracked)

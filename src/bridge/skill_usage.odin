@@ -18,7 +18,7 @@ package main
 //   R2 file_read    a read-type tool whose file_path / path / filePath /
 //                   absolute_path input, or ACP location, is a delivered
 //                   <run_dir>/<skill_dir>/<slug>/SKILL.md;
-//   R3 command_read a tool whose command / cmd input contains a delivered
+//   R3 command_read a tool whose command / cmd / CommandLine input contains a delivered
 //                   <skill_dir>/<slug>/SKILL.md.
 //
 // Lock: bridge_skill_usage_mutex is a leaf. No file or network I/O runs under
@@ -204,8 +204,9 @@ bridge_skill_usage_match :: proc(tool: json.Object, run_dir: string, rows: []Bri
 		if len(out) > 0 do return
 	}
 
-	// R3: a command that names a delivered SKILL.md.
-	for key in ([]string{"command", "cmd"}) {
+	// R3: a command that names a delivered SKILL.md. Antigravity's run_command
+	// names it CommandLine (src/ctl/extension/antigravity.odin).
+	for key in ([]string{"command", "cmd", "CommandLine", "command_line"}) {
 		text: string
 		switch v in input[key] {
 		case json.String:

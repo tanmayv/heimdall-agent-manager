@@ -185,6 +185,9 @@ test_skill_usage_rules_fire_on_fixtures :: proc(t: ^testing.T) {
 	// A skill that is not in the delivered table (skipped, or the user's own) never matches.
 	other := `{"schema":"ham.ext.v1","event":"tool.start","tool":{"name":"Skill","use_id":"o1","input":{"skill":"not-delivered"}}}`
 	testing.expect_value(t, bridge_skill_usage_observe_in("inst_su_claude", 9, claude_dir, "claude", other, now + 90_000_000), 0)
+	// Antigravity's run_command (ACP and hooks) carries CommandLine.
+	agy := `{"schema":"ham.ext.v1","event":"tool.start","tool":{"name":"run_command","use_id":"a1","input":{"CommandLine":"head -n 3 .claude/skills/deploy-notes/SKILL.md","Cwd":"/x"}}}`
+	testing.expect_value(t, bridge_skill_usage_observe_in("inst_su_claude", 9, claude_dir, "antigravity", agy, now + 93_000_000), 1)
 	// A write to SKILL.md is not a read.
 	write := strings.concatenate({`{"schema":"ham.ext.v1","event":"tool.start","tool":{"name":"Write","use_id":"w1","input":{"file_path":"`, claude_dir, `/.claude/skills/deploy-notes/SKILL.md"}}}`}, context.temp_allocator)
 	testing.expect_value(t, bridge_skill_usage_observe_in("inst_su_claude", 9, claude_dir, "claude", write, now + 95_000_000), 0)
