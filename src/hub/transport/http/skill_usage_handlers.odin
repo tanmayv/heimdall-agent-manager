@@ -32,3 +32,39 @@ skill_usage_ingest_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if merr != nil do return respond_error(domain.domain_error(.Internal_Error, "cannot encode skill usage result"), req.request_id)
 	return respond_success(string(body), req.request_id, auth_ctx_server_time(req))
 }
+
+// GET /api/v1/skill-usage?skill=&agent_id=&provider=&from=&to=&group_by=
+// -> Skill_Usage_Report (owner session; §3.2).
+skill_usage_report_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Skills_Handlers)(ctx)
+	auth, ok, auth_resp := require_auth(h.auth, req)
+	if !ok do return auth_resp
+	report, err := skill_service.skill_usage_report(h.skills, auth, skill_service.Skill_Usage_Report_Input{
+		skill    = query_value(req.query, "skill"),
+		agent_id = query_value(req.query, "agent_id"),
+		provider = query_value(req.query, "provider"),
+		from     = query_value(req.query, "from"),
+		to       = query_value(req.query, "to"),
+		group_by = query_value(req.query, "group_by"),
+	})
+	if err.code != .None do return respond_error(err, req.request_id)
+	return respond_success_typed(report, req.request_id, auth_ctx_server_time(req))
+}
+
+// GET /api/v1/skill-usage/events?skill=&agent_id=&cursor=&limit=
+// -> [Skill_Usage_Event_View], newest first; next_cursor is the last seq.
+skill_usage_events_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Skills_Handlers)(ctx)
+	auth, ok, auth_resp := require_auth(h.auth, req)
+	if !ok do return auth_resp
+	page, err := skill_service.skill_usage_events(h.skills, auth, skill_service.Skill_Usage_Events_Input{
+		skill    = query_value(req.query, "skill"),
+		agent_id = query_value(req.query, "agent_id"),
+		cursor   = query_value(req.query, "cursor"),
+		limit    = query_int(req.query, "limit", skill_service.SKILL_USAGE_EVENTS_DEFAULT_LIMIT),
+	})
+	if err.code != .None do return respond_error(err, req.request_id)
+	data, merr := json.marshal(page.rows, allocator = context.temp_allocator)
+	if merr != nil do return respond_error(domain.domain_error(.Internal_Error, "failed to encode the response"), req.request_id)
+	return respond_list(string(data), contracts.API_Page{limit = len(page.rows), next_cursor = page.next_cursor, has_more = page.has_more}, req.request_id, auth_ctx_server_time(req))
+}

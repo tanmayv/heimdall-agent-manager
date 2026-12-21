@@ -183,6 +183,98 @@ Skill_Detail :: struct {
 	installs:         []Skill_Install `json:"installs"`,
 	created_at:       string          `json:"created_at"`,
 	updated_at:       string          `json:"updated_at"`,
+	// Per-bridge delivery state from skill_deliveries (§4.3), by bridge_id.
+	deliveries:       []Skill_Bridge_Delivery `json:"deliveries"`,
+}
+
+// Skill_Bridge_Delivery summarises one bridge's skill_deliveries rows for a
+// skill (§4.3): how many of its instances hold the skill or skipped it, the
+// newest delivered revision and report time, and the reason of the newest
+// skipped row ("" when none was skipped).
+Skill_Bridge_Delivery :: struct {
+	bridge_id:        string `json:"bridge_id"`,
+	delivered:        int    `json:"delivered"`,
+	skipped:          int    `json:"skipped"`,
+	revision:         i64    `json:"revision"`,
+	last_reported_at: string `json:"last_reported_at"`,
+	reason:           string `json:"reason"`,
+}
+
+// GET /api/v1/skill-usage group_by values (§3.2). Day, skill, agent and
+// provider read the daily rollup unless the window starts at a time of day
+// inside the raw-event retention; chain always reads raw events.
+Skill_Usage_Group :: enum u8 { Day, Skill, Agent, Provider, Chain }
+
+SKILL_USAGE_GROUP_WIRE := [Skill_Usage_Group]string {
+	.Day      = "day",
+	.Skill    = "skill",
+	.Agent    = "agent",
+	.Provider = "provider",
+	.Chain    = "chain",
+}
+
+skill_usage_group_parse :: proc(value: string) -> (Skill_Usage_Group, bool) {
+	for name, v in SKILL_USAGE_GROUP_WIRE do if name == value do return v, true
+	return {}, false
+}
+
+// One group of GET /api/v1/skill-usage. key is the group value (a UTC day, an
+// agent_id, a provider or a chain_id); for group_by=skill it is the slug and
+// skill_kind/skill_ref carry the identity. delivered is 0 when read from raw
+// events (deliveries are counted in the rollup only).
+Skill_Usage_Row :: struct {
+	key:        string `json:"key"`,
+	skill_kind: string `json:"skill_kind"`,
+	skill_ref:  string `json:"skill_ref"`,
+	loads:      i64    `json:"loads"`,
+	delivered:  i64    `json:"delivered"`,
+}
+
+// One row of the compiled coverage table, as sent to clients (REQ-SKILL-7).
+Skill_Usage_Quality_Wire :: struct {
+	provider:  string `json:"provider"`,
+	transport: string `json:"transport"`,
+	quality:   string `json:"quality"`,
+}
+
+// GET /api/v1/skill-usage response. source is "daily" or "events". quality
+// lists the compiled table (skill_usage_quality) plus a not_tracked row for
+// any provider seen in the data that the table does not name.
+Skill_Usage_Report :: struct {
+	group_by: string                     `json:"group_by"`,
+	from:     string                     `json:"from"`,
+	to:       string                     `json:"to"`,
+	source:   string                     `json:"source"`,
+	rows:     []Skill_Usage_Row          `json:"rows"`,
+	quality:  []Skill_Usage_Quality_Wire `json:"quality"`,
+}
+
+// One row of GET /api/v1/skill-usage/events (newest first, keyset on seq).
+Skill_Usage_Event_View :: struct {
+	seq:            i64    `json:"seq"`,
+	slug:           string `json:"slug"`,
+	skill_kind:     string `json:"skill_kind"`,
+	skill_ref:      string `json:"skill_ref"`,
+	skill_revision: i64    `json:"skill_revision"`,
+	agent_id:       string `json:"agent_id"`,
+	instance_id:    string `json:"instance_id"`,
+	chain_id:       string `json:"chain_id"`,
+	task_id:        string `json:"task_id"`,
+	project_id:     string `json:"project_id"`,
+	bridge_id:      string `json:"bridge_id"`,
+	provider:       string `json:"provider"`,
+	signal:         string `json:"signal"`,
+	occurred_at:    string `json:"occurred_at"`,
+}
+
+// skill_usage_quality_rows renders the compiled table for clients
+// (temp-allocated).
+skill_usage_quality_rows :: proc() -> []Skill_Usage_Quality_Wire {
+	out := make([]Skill_Usage_Quality_Wire, len(skill_usage_quality_table), context.temp_allocator)
+	for e, i in skill_usage_quality_table {
+		out[i] = Skill_Usage_Quality_Wire{provider = e.provider, transport = e.transport, quality = SKILL_USAGE_QUALITY_WIRE[e.quality]}
+	}
+	return out
 }
 
 // One row of GET /api/v1/skills/<slug>/revisions (newest first). The sealed

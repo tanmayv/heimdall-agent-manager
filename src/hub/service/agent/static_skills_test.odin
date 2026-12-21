@@ -17,6 +17,10 @@ test_static_skills_ham_ctl_reference_content :: proc(t: ^testing.T) {
 			testing.expect(t, strings.contains(skill.content, "task-chain create --title"), "ham-ctl-reference must document task-chain create")
 			testing.expect(t, strings.contains(skill.content, "--coordinator"), "ham-ctl-reference must document coordinator flag")
 			testing.expect(t, !strings.contains(skill.content, "Pub/Sub subscription mechanism"), "ham-ctl-reference must not document removed Pub/Sub subscriptions")
+			// Skills T7 (REQ-SKILL-9): agents read the catalog and cannot install.
+			for phrase in ([]string{"## skill — browse the skill catalog", "skill list [--installed]", "skill show <slug>", "Agents cannot install", "memory propose --type skill", "`skill`"}) {
+				testing.expectf(t, strings.contains(skill.content, phrase), "ham-ctl-reference must document %q", phrase)
+			}
 		}
 	}
 	testing.expect(t, found, "AGENT_SCAFFOLD_SKILLS must contain ham-ctl-reference")
