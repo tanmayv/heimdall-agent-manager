@@ -205,14 +205,29 @@ Skill_Detail :: struct {
 // Skill_Bridge_Delivery summarises one bridge's skill_deliveries rows for a
 // skill (§4.3): how many of its instances hold the skill or skipped it, the
 // newest delivered revision and report time, and the reason of the newest
-// skipped row ("" when none was skipped).
+// skipped row ("" when none was skipped). For a catalog skill, every owner
+// bridge that does not advertise BRIDGE_FEATURE_CATALOG_SKILL_V1 is listed with
+// needs_update = true (it receives no catalog skills, §4.3), even with no rows.
 Skill_Bridge_Delivery :: struct {
 	bridge_id:        string `json:"bridge_id"`,
+	bridge_label:     string `json:"bridge_label"`, // "" when the bridge is unknown
 	delivered:        int    `json:"delivered"`,
 	skipped:          int    `json:"skipped"`,
 	revision:         i64    `json:"revision"`,
 	last_reported_at: string `json:"last_reported_at"`,
 	reason:           string `json:"reason"`,
+	needs_update:     bool   `json:"needs_update"`,
+}
+
+// POST /api/v1/skills/<mem-slug>/convert body (§2.6, ticket T9). installs is
+// the explicit install list (slug may be omitted). keep_targeting asks the Hub
+// to use the memory's own targeting; it is accepted only when that targeting
+// maps to installs exactly, otherwise 409 targeting_not_convertible. With
+// keep_targeting, a non-empty installs list must name the same scopes.
+Skill_Convert_Write :: struct {
+	slug:           string                `json:"slug"`,
+	keep_targeting: bool                  `json:"keep_targeting"`,
+	installs:       []Skill_Install_Write `json:"installs"`,
 }
 
 // GET /api/v1/skill-usage group_by values (§3.2). Day, skill, agent and

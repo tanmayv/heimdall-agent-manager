@@ -8,9 +8,10 @@
 
 import { cookieJsonFetch, cookieJsonFetchEnvelope, cookieMutation, customQueryError } from '../cookieFetch';
 import { heimdallApi } from '../heimdallApi';
-import { SKILL_DELIVERY_REASONS } from '../skillCatalog';
+import { SKILL_DELIVERY_REASONS, SKILL_USAGE_GROUPS, isSkillKind, isSkillUsageQuality } from '../skillCatalog';
 import type {
   SkillBridgeDelivery,
+  SkillConvertWrite,
   SkillDeliveryReason,
   SkillDetail,
   SkillEffective,
@@ -21,6 +22,11 @@ import type {
   SkillRevisionSummary,
   SkillSource,
   SkillSummary,
+  SkillUsageEventView,
+  SkillUsageGroup,
+  SkillUsageQualityRow,
+  SkillUsageReport,
+  SkillUsageRow,
   SkillWrite,
 } from '../skillCatalog';
 import { sealSkillText, serializeSkillFiles } from '../../utils/vaultSkills';
@@ -32,6 +38,7 @@ const SKILL_PAGE_MAX = 8;
 
 const LIST_TAG = { type: 'Skill' as const, id: 'LIST' };
 const INSTALLS_TAG = { type: 'Skill' as const, id: 'INSTALLS' };
+const USAGE_TAG = { type: 'Skill' as const, id: 'USAGE' };
 const skillTag = (slug: string) => ({ type: 'Skill' as const, id: `skill:${slug}` });
 
 function isUnlocked(api: { getState: () => unknown }): boolean {
@@ -101,13 +108,93 @@ export function normalizeSkillBridgeDelivery(raw: any): SkillBridgeDelivery {
   const reason = String(raw?.reason || '');
   return {
     bridge_id: String(raw?.bridge_id || ''),
+    bridge_label: String(raw?.bridge_label || ''),
     delivered: Number(raw?.delivered || 0),
     skipped: Number(raw?.skipped || 0),
     revision: Number(raw?.revision || 0),
     last_reported_at: String(raw?.last_reported_at || ''),
     reason: ((SKILL_DELIVERY_REASONS as readonly string[]).includes(reason) ? reason : '') as SkillDeliveryReason,
+    needs_update: raw?.needs_update === true,
   };
 }
+
+/** Normalise a usage report. Quality rows are kept exactly as the API sent them (REQ-SKILL-7). */
+export function normalizeSkillUsageReport(raw: any): SkillUsageReport {
+  const group = String(raw?.group_by || 'day');
+  return {
+    group_by: ((SKILL_USAGE_GROUPS as readonly string[]).includes(group) ? group : 'day') as SkillUsageGroup,
+    from: String(raw?.from || ''),
+    to: String(raw?.to || ''),
+    source: raw?.source === 'events' ? 'events' : 'daily',
+    rows: asArray(raw?.rows).map((row: any): SkillUsageRow => ({
+      key: String(row?.key || ''),
+      skill_kind: (isSkillKind(row?.skill_kind) ? row.skill_kind : '') as SkillUsageRow['skill_kind'],
+      skill_ref: String(row?.skill_ref || ''),
+      loads: Number(row?.loads || 0),
+      delivered: Number(row?.delivered || 0),
+    })),
+    quality: asArray(raw?.quality)
+      .filter((row: any) => isSkillUsageQuality(row?.quality))
+      .map((row: any): SkillUsageQualityRow => ({
+        provider: String(row?.provider || ''),
+        transport: String(row?.transport || ''),
+        quality: row.quality,
+      })),
+  };
+}
+
+export function normalizeSkillUsageEvent(raw: any): SkillUsageEventView {
+  return {
+    seq: Number(raw?.seq || 0),
+    slug: String(raw?.slug || ''),
+    skill_kind: (isSkillKind(raw?.skill_kind) ? raw.skill_kind : 'catalog') as SkillUsageEventView['skill_kind'],
+    skill_ref: String(raw?.skill_ref || ''),
+    skill_revision: Number(raw?.skill_revision || 0),
+    agent_id: String(raw?.agent_id || ''),
+    instance_id: String(raw?.instance_id || ''),
+    chain_id: String(raw?.chain_id || ''),
+    task_id: String(raw?.task_id || ''),
+    project_id: String(raw?.project_id || ''),
+    bridge_id: String(raw?.bridge_id || ''),
+    provider: String(raw?.provider || ''),
+    signal: String(raw?.signal || 'skill_tool') as SkillUsageEventView['signal'],
+    occurred_at: String(raw?.occurred_at || ''),
+  };
+}
+
+/** GET /api/v1/skill-usage arguments; every field is optional. */
+export type SkillUsageQuery = {
+  skill?: string;
+  agentId?: string;
+  provider?: string;
+  /** YYYY-MM-DD (UTC) or RFC 3339. */
+  from?: string;
+  to?: string;
+  groupBy?: SkillUsageGroup;
+};
+
+export function skillUsagePath(arg: SkillUsageQuery): string {
+  const params = new URLSearchParams();
+  if (arg.skill) params.set('skill', arg.skill);
+  if (arg.agentId) params.set('agent_id', arg.agentId);
+  if (arg.provider) params.set('provider', arg.provider);
+  if (arg.from) params.set('from', arg.from);
+  if (arg.to) params.set('to', arg.to);
+  params.set('group_by', arg.groupBy || 'day');
+  return `/skill-usage?${params.toString()}`;
+}
+
+export type SkillUsageEventsQuery = { skill?: string; agentId?: string; limit?: number };
+export type SkillUsageEventsPage = { rows: SkillUsageEventView[]; next_cursor: string; has_more: boolean };
+
+/** Plain input of a conversion; `installs` is the explicit list the Hub receives. */
+export type ConvertSkillInput = {
+  /** The memory skill's slug (`mem-…`). */
+  memSlug: string;
+  /** The memory id, so its cached record is refreshed after the archive. */
+  memoryId: string;
+  body: SkillConvertWrite;
+};
 
 /**
  * Fetch every row of `GET /api/v1/skills`, following the slug keyset cursor. The
@@ -310,6 +397,56 @@ export const skillsApi = heimdallApi.injectEndpoints({
       },
       invalidatesTags: (_result, _error, { slug }) => [LIST_TAG, INSTALLS_TAG, skillTag(slug)],
     }),
+    getSkillUsage: build.query<SkillUsageReport, SkillUsageQuery>({
+      queryFn: async (arg) => {
+        try {
+          return { data: normalizeSkillUsageReport(await cookieJsonFetch(skillUsagePath(arg))) };
+        } catch (error) {
+          return { error: customQueryError(error) as any };
+        }
+      },
+      providesTags: [USAGE_TAG],
+    }),
+    listSkillUsageEvents: build.query<SkillUsageEventsPage, SkillUsageEventsQuery>({
+      queryFn: async ({ skill, agentId, limit }) => {
+        try {
+          const params = new URLSearchParams();
+          if (skill) params.set('skill', skill);
+          if (agentId) params.set('agent_id', agentId);
+          if (limit) params.set('limit', String(limit));
+          const query = params.toString();
+          const body = await cookieJsonFetchEnvelope(`/skill-usage/events${query ? `?${query}` : ''}`);
+          return {
+            data: {
+              rows: asArray(body?.data ?? body).map(normalizeSkillUsageEvent),
+              next_cursor: String(body?.page?.next_cursor || ''),
+              has_more: Boolean(body?.page?.has_more),
+            },
+          };
+        } catch (error) {
+          return { error: customQueryError(error) as any };
+        }
+      },
+      providesTags: [USAGE_TAG],
+    }),
+    convertSkill: build.mutation<SkillDetail, ConvertSkillInput>({
+      queryFn: async ({ memSlug, body }) => {
+        try {
+          const raw = await cookieMutation(`/skills/${encodeURIComponent(memSlug)}/convert`, 'POST', body);
+          return { data: normalizeSkillDetail(raw, body.slug) };
+        } catch (error) {
+          return { error: customQueryError(error) as any };
+        }
+      },
+      // The memory is archived in the same transaction: refresh it and its lists.
+      invalidatesTags: (_result, _error, { memSlug, memoryId }) => [
+        LIST_TAG,
+        INSTALLS_TAG,
+        skillTag(memSlug),
+        { type: 'Memory' as const, id: 'ALL' },
+        { type: 'Memory' as const, id: memoryId },
+      ],
+    }),
   }),
 });
 
@@ -325,4 +462,7 @@ export const {
   useSetSkillArchivedMutation,
   usePutSkillInstallMutation,
   useDeleteSkillInstallMutation,
+  useGetSkillUsageQuery,
+  useListSkillUsageEventsQuery,
+  useConvertSkillMutation,
 } = skillsApi;

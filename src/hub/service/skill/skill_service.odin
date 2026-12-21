@@ -42,6 +42,10 @@ Skill_Service :: struct {
 	// the catalog_skill_v1 feature. A sink without a sender disables live sync.
 	bridges:             ^iface.Bridge_Repository,
 	bridge_command_sink: project_service.Bridge_Command_Sink,
+	// Memory conversion (skill_convert.odin): one unit of work spans the new
+	// skill, its installs and the memory archive. nil/empty = conversion off.
+	uow_factory:    ^iface.Unit_Of_Work_Factory,
+	memory_archive: Skill_Memory_Archive_Hook,
 }
 
 new_skill_service :: proc(

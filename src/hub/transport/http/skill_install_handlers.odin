@@ -58,6 +58,46 @@ skill_effective_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	return respond_success_typed(effective, req.request_id, auth_ctx_server_time(req))
 }
 
+// POST /api/v1/skills/<mem-slug>/convert {slug, keep_targeting?, installs: [...]}
+// -> 201 Skill_Detail of the new catalog skill (§2.6, ticket T9). 409
+// targeting_not_convertible when keep_targeting is asked for a memory whose
+// targeting the catalog cannot express.
+convert_skill_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Skills_Handlers)(ctx)
+	auth, ok, auth_resp := require_auth(h.auth, req)
+	if !ok do return auth_resp
+	obj, parse_err := skill_request_object(req.body)
+	if parse_err.code != .None do return respond_error(parse_err, req.request_id)
+	input: skill_service.Skill_Convert_Input
+	if raw, found := obj["slug"]; found {
+		s, is_string := raw.(json.String)
+		if !is_string do return respond_error(domain.domain_error(.Validation_Failed, "slug must be a string"), req.request_id)
+		input.slug = string(s)
+	}
+	if raw, found := obj["keep_targeting"]; found && !json_is_null(raw) {
+		b, is_bool := raw.(json.Boolean)
+		if !is_bool do return respond_error(domain.domain_error(.Validation_Failed, "keep_targeting must be a boolean"), req.request_id)
+		input.keep_targeting = bool(b)
+	}
+	if raw, found := obj["installs"]; found && !json_is_null(raw) {
+		list, is_array := raw.(json.Array)
+		if !is_array do return respond_error(domain.domain_error(.Validation_Failed, "installs must be an array"), req.request_id)
+		if len(list) > skill_service.SKILL_CONVERT_INSTALLS_MAX do return respond_error(domain.domain_error(.Validation_Failed, "too many installs in one conversion"), req.request_id)
+		installs := make([]skill_service.Skill_Install_Input, len(list), context.temp_allocator)
+		for item, i in list {
+			install_obj, is_obj := item.(json.Object)
+			if !is_obj do return respond_error(domain.domain_error(.Validation_Failed, "each install must be an object"), req.request_id)
+			install, install_err := skill_install_input(install_obj)
+			if install_err.code != .None do return respond_error(install_err, req.request_id)
+			installs[i] = install
+		}
+		input.installs = installs
+	}
+	detail, created, err := skill_service.convert_memory_skill(h.skills, auth, path_part(req.path, 4), input)
+	if !created do return respond_error(err, req.request_id)
+	return respond_success_typed(detail, req.request_id, auth_ctx_server_time(req), 201)
+}
+
 json_is_null :: proc(v: json.Value) -> bool {
 	_, is_null := v.(json.Null)
 	return is_null
