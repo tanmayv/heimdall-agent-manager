@@ -381,17 +381,17 @@ bridge_skill_usage_event_id :: proc(instance_id: string, run_count: int, launche
 
 // skill_usage_enqueue_locked appends one event, dropping the oldest at
 // capacity. Caller holds bridge_skill_usage_mutex; ev strings are cloned.
+// log_dropped is the total dropped so far when a drop line is due (else 0);
+// the caller logs it with skill_usage_log_dropped after unlocking.
 @(private = "file")
-skill_usage_enqueue_locked :: proc(ev: contracts.Skill_Usage_Event) {
+skill_usage_enqueue_locked :: proc(ev: contracts.Skill_Usage_Event) -> (log_dropped: int) {
 	context.allocator = skill_usage_heap()
 	if len(bridge_skill_usage_queue) >= SKILL_USAGE_QUEUE_MAX {
 		old := bridge_skill_usage_queue[0]
 		skill_usage_event_destroy(&old)
 		ordered_remove(&bridge_skill_usage_queue, 0)
 		bridge_skill_usage_dropped += 1
-		if bridge_skill_usage_dropped == 1 || bridge_skill_usage_dropped % 100 == 0 {
-			fmt.eprintfln("skill usage: queue full (%d); dropped %d oldest event(s) since start", SKILL_USAGE_QUEUE_MAX, bridge_skill_usage_dropped)
-		}
+		if bridge_skill_usage_dropped == 1 || bridge_skill_usage_dropped % 100 == 0 do log_dropped = bridge_skill_usage_dropped
 	}
 	append(&bridge_skill_usage_queue, contracts.Skill_Usage_Event{
 		event_id = strings.clone(ev.event_id), instance_id = strings.clone(ev.instance_id),
@@ -399,14 +399,22 @@ skill_usage_enqueue_locked :: proc(ev: contracts.Skill_Usage_Event) {
 		skill_revision = ev.skill_revision, provider = strings.clone(ev.provider),
 		signal = strings.clone(ev.signal), occurred_at = strings.clone(ev.occurred_at),
 	})
+	return
+}
+
+// skill_usage_log_dropped writes the drop line; never under the leaf lock.
+@(private = "file")
+skill_usage_log_dropped :: proc(dropped: int) {
+	if dropped > 0 do fmt.eprintfln("skill usage: queue full (%d); dropped %d oldest event(s) since start", SKILL_USAGE_QUEUE_MAX, dropped)
 }
 
 // bridge_skill_usage_enqueue_event queues one event (strings are cloned),
 // dropping the oldest at capacity.
 bridge_skill_usage_enqueue_event :: proc(ev: contracts.Skill_Usage_Event) {
 	sync.mutex_lock(&bridge_skill_usage_mutex)
-	defer sync.mutex_unlock(&bridge_skill_usage_mutex)
-	skill_usage_enqueue_locked(ev)
+	dropped := skill_usage_enqueue_locked(ev)
+	sync.mutex_unlock(&bridge_skill_usage_mutex)
+	skill_usage_log_dropped(dropped)
 }
 
 @(private = "file")
@@ -440,6 +448,8 @@ bridge_skill_usage_observe_in :: proc(instance_id: string, rec_run_count: int, r
 
 	now_s := now_ms / 1000
 	occurred := bridge_format_rfc3339_utc_ms(now_s * 1000) // temp
+	dropped := 0
+	defer skill_usage_log_dropped(dropped) // runs after the unlock below
 	sync.mutex_lock(&bridge_skill_usage_mutex)
 	defer sync.mutex_unlock(&bridge_skill_usage_mutex)
 	t, _ := skill_usage_table_find_locked(instance_id)
@@ -460,10 +470,10 @@ bridge_skill_usage_observe_in :: proc(instance_id: string, rec_run_count: int, r
 		}
 		id := bridge_skill_usage_event_id(instance_id, run_count, t.launched_at, row.kind, row.ref, now_s, context.temp_allocator)
 		revision := row.revision if row.kind == .Catalog else 0
-		skill_usage_enqueue_locked({
+		if n := skill_usage_enqueue_locked({
 			event_id = id, instance_id = instance_id, skill_kind = contracts.SKILL_KIND_WIRE[row.kind], skill_ref = row.ref,
 			skill_revision = revision, provider = provider, signal = contracts.SKILL_USAGE_SIGNAL_WIRE[m.signal], occurred_at = occurred,
-		})
+		}); n > 0 do dropped = n
 		queued += 1
 	}
 	return
@@ -509,6 +519,8 @@ bridge_skill_usage_report_from_manifest :: proc(raw: string) -> (report: contrac
 bridge_skill_usage_enqueue_delivery :: proc(report: contracts.Skill_Delivery_Report) {
 	if report.instance_id == "" do return
 	context.allocator = skill_usage_heap()
+	dropped_report := false
+	defer if dropped_report do fmt.eprintln("skill usage: delivery report queue full; dropped the oldest report") // after the unlock
 	sync.mutex_lock(&bridge_skill_usage_mutex)
 	defer sync.mutex_unlock(&bridge_skill_usage_mutex)
 	for e, i in bridge_skill_usage_reports {
@@ -522,7 +534,7 @@ bridge_skill_usage_enqueue_delivery :: proc(report: contracts.Skill_Delivery_Rep
 		old := bridge_skill_usage_reports[0]
 		skill_usage_report_destroy(&old.report)
 		ordered_remove(&bridge_skill_usage_reports, 0)
-		fmt.eprintln("skill usage: delivery report queue full; dropped the oldest report")
+		dropped_report = true
 	}
 	items := make([]contracts.Skill_Delivery_Item, min(len(report.items), contracts.SKILL_DELIVERY_ITEMS_MAX))
 	for &it, i in items {
@@ -562,18 +574,52 @@ bridge_skill_usage_note_launch :: proc(instance_id: string, files: []Bridge_Boot
 
 // ------------------------------------------------------------------ flush
 
-// bridge_skill_usage_tick runs on the Hub heartbeat loop. It starts a flush
-// worker every SKILL_USAGE_FLUSH_INTERVAL_MS, or at once when a full batch is
-// waiting; HTTP never runs on the socket thread.
+// After a retryable failure the next flush waits SKILL_USAGE_FLUSH_INTERVAL_MS
+// doubled per consecutive failure, up to this cap.
+SKILL_USAGE_BACKOFF_MAX_MS :: 5 * 60 * 1000
+
+bridge_skill_usage_failures: int // consecutive retryable flush failures
+bridge_skill_usage_retry_at_ms: i64 // no flush before this time (0 = none)
+
+// bridge_skill_usage_flush_due decides (and records) whether a flush starts
+// now: every SKILL_USAGE_FLUSH_INTERVAL_MS, or at once when a full batch waits
+// and the last flush did not fail. After a retryable failure nothing is sent
+// before the backoff ends, so a Hub answering 429/5xx is not hammered.
+bridge_skill_usage_flush_due :: proc(now_ms: i64) -> bool {
+	sync.mutex_lock(&bridge_skill_usage_mutex)
+	defer sync.mutex_unlock(&bridge_skill_usage_mutex)
+	if len(bridge_skill_usage_queue) + len(bridge_skill_usage_reports) == 0 do return false
+	if now_ms < bridge_skill_usage_retry_at_ms do return false
+	full := len(bridge_skill_usage_queue) >= contracts.SKILL_USAGE_BATCH_MAX && bridge_skill_usage_failures == 0
+	due := now_ms - bridge_skill_usage_last_flush_ms >= SKILL_USAGE_FLUSH_INTERVAL_MS
+	if !(due || full) do return false
+	bridge_skill_usage_last_flush_ms = now_ms
+	return true
+}
+
+// bridge_skill_usage_note_outcome records a flush result: a retryable failure
+// starts or doubles the backoff; a sent or dropped batch clears it.
+bridge_skill_usage_note_outcome :: proc(outcome: Bridge_Skill_Flush_Outcome, now_ms: i64) {
+	sync.mutex_lock(&bridge_skill_usage_mutex)
+	defer sync.mutex_unlock(&bridge_skill_usage_mutex)
+	switch outcome {
+	case .Retry:
+		bridge_skill_usage_failures += 1
+		delay := i64(SKILL_USAGE_FLUSH_INTERVAL_MS) << uint(min(bridge_skill_usage_failures - 1, 8))
+		bridge_skill_usage_retry_at_ms = now_ms + min(delay, SKILL_USAGE_BACKOFF_MAX_MS)
+	case .Sent, .Dropped:
+		bridge_skill_usage_failures = 0
+		bridge_skill_usage_retry_at_ms = 0
+	case .Nothing:
+	}
+}
+
+// bridge_skill_usage_tick runs on the Hub heartbeat loop and starts a flush
+// worker when bridge_skill_usage_flush_due says so; HTTP never runs on the
+// socket thread.
 bridge_skill_usage_tick :: proc(now_ms: i64) {
 	if bridge_hub_is_enroll_only_runtime() do return
-	sync.mutex_lock(&bridge_skill_usage_mutex)
-	pending := len(bridge_skill_usage_queue) + len(bridge_skill_usage_reports)
-	full := len(bridge_skill_usage_queue) >= contracts.SKILL_USAGE_BATCH_MAX
-	due := now_ms - bridge_skill_usage_last_flush_ms >= SKILL_USAGE_FLUSH_INTERVAL_MS
-	if pending > 0 && (due || full) do bridge_skill_usage_last_flush_ms = now_ms
-	sync.mutex_unlock(&bridge_skill_usage_mutex)
-	if pending == 0 || !(due || full) do return
+	if !bridge_skill_usage_flush_due(now_ms) do return
 	if _, ok := sync.atomic_compare_exchange_strong(&bridge_skill_usage_flushing, false, true); !ok do return
 	context.allocator = skill_usage_heap()
 	if thread.create_and_start(bridge_skill_usage_worker, self_cleanup = true) == nil {
@@ -587,8 +633,9 @@ bridge_skill_usage_worker :: proc() {
 	defer free_all(context.temp_allocator)
 	credential := bridge_credential_snapshot()
 	defer delete(credential)
-	if credential == "" do return
-	_ = bridge_skill_usage_flush(credential)
+	// No credential yet (renewal, enrollment): back off like a refused batch.
+	outcome := bridge_skill_usage_flush(credential) if credential != "" else Bridge_Skill_Flush_Outcome.Retry
+	bridge_skill_usage_note_outcome(outcome, bridge_runtime_now_ms())
 }
 
 Bridge_Skill_Flush_Outcome :: enum { Nothing, Sent, Dropped, Retry }
@@ -698,4 +745,6 @@ bridge_skill_usage_reset :: proc() {
 	bridge_skill_usage_reports = nil
 	bridge_skill_usage_dropped = 0
 	bridge_skill_usage_last_flush_ms = 0
+	bridge_skill_usage_failures = 0
+	bridge_skill_usage_retry_at_ms = 0
 }

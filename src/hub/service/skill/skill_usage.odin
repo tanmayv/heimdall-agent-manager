@@ -5,6 +5,8 @@
 // come from the bridge token and the Hub's own instance record.
 package skill
 
+import "core:crypto/sha2"
+import "core:fmt"
 import "core:strings"
 import "core:time"
 import contracts "odin_test:contracts"
@@ -50,6 +52,23 @@ skill_usage_id_valid :: proc(value: string) -> bool {
 		if !ok do return false
 	}
 	return true
+}
+
+// skill_usage_stored_event_id is the key the Hub stores for a bridge event
+// id: "sku_" + hex sha256(owner|bridge|event_id) (temp-allocated). A retry from
+// the same bridge maps to the same key (idempotent), while a bridge can never
+// claim the key of another owner's or bridge's event by predicting its id.
+skill_usage_stored_event_id :: proc(owner, bridge_id, event_id: string) -> string {
+	key := strings.join({owner, bridge_id, event_id}, "|", context.temp_allocator)
+	ctx: sha2.Context_256
+	sha2.init_256(&ctx)
+	sha2.update(&ctx, transmute([]byte)key)
+	digest: [sha2.DIGEST_SIZE_256]byte
+	sha2.final(&ctx, digest[:])
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, "sku_")
+	for x in digest do fmt.sbprintf(&b, "%02x", x)
+	return strings.to_string(b)
 }
 
 @(private = "file")
@@ -146,7 +165,7 @@ ingest_usage :: proc(s: ^Skill_Usage_Service, owner, bridge_id: string, batch: c
 		if !owned { res.rejected += 1; continue }
 		revision := e.skill_revision if parsed[i].kind == .Catalog else 0
 		append(&rows, iface.Skill_Usage_Event_Row{
-			event_id = e.event_id, owner_user_id = owner, skill_kind = e.skill_kind, skill_ref = e.skill_ref, skill_revision = revision,
+			event_id = skill_usage_stored_event_id(owner, bridge_id, e.event_id), owner_user_id = owner, skill_kind = e.skill_kind, skill_ref = e.skill_ref, skill_revision = revision,
 			agent_id = inst.agent_id, instance_id = e.instance_id, chain_id = inst.chain_id, task_id = inst.task_id, project_id = inst.project_id,
 			bridge_id = bridge_id, provider = e.provider, signal = e.signal,
 			// Canonical form: its first ten bytes are the UTC rollup day.

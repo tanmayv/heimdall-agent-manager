@@ -101,10 +101,14 @@ test_skill_usage_ingest_idempotent_rollup_and_fill :: proc(t: ^testing.T) {
 	testing.expect_value(t, usage_count(&f.db, "SELECT loads FROM skill_usage_daily WHERE owner_user_id='usr_a' AND day='2026-12-21' AND skill_kind='catalog' AND skill_ref='skl_deploy' AND agent_id='agt_mine' AND provider='claude'"), 2)
 	testing.expect_value(t, usage_count(&f.db, "SELECT loads FROM skill_usage_daily WHERE day='2026-12-20' AND skill_ref='ham-ctl-reference'"), 1)
 	// The Hub fills agent, chain, task, project, bridge and owner itself.
-	testing.expect_value(t, usage_text(&f.db, "SELECT agent_id||'/'||chain_id||'/'||task_id||'/'||project_id||'/'||bridge_id||'/'||owner_user_id FROM skill_usage_events WHERE event_id='sku_1'"), "agt_mine/chain_1/task_1/proj_1/brg_a/usr_a")
-	testing.expect_value(t, usage_count(&f.db, "SELECT skill_revision FROM skill_usage_events WHERE event_id='sku_1'"), 3)
+	// Events are stored under a key scoped to owner and bridge.
+	id1 := skill_usage_stored_event_id("usr_a", "brg_a", "sku_1")
+	id3 := skill_usage_stored_event_id("usr_a", "brg_a", "sku_3")
+	testing.expect(t, id1 != "sku_1" && strings.has_prefix(id1, "sku_") && len(id1) == 68)
+	testing.expect_value(t, usage_text(&f.db, fmt.tprintf("SELECT agent_id||'/'||chain_id||'/'||task_id||'/'||project_id||'/'||bridge_id||'/'||owner_user_id FROM skill_usage_events WHERE event_id='%s'", id1)), "agt_mine/chain_1/task_1/proj_1/brg_a/usr_a")
+	testing.expect_value(t, usage_count(&f.db, fmt.tprintf("SELECT skill_revision FROM skill_usage_events WHERE event_id='%s'", id1)), 3)
 	// Built-in and memory loads carry revision 0 whatever the bridge sent.
-	testing.expect_value(t, usage_count(&f.db, "SELECT skill_revision FROM skill_usage_events WHERE event_id='sku_3'"), 0)
+	testing.expect_value(t, usage_count(&f.db, fmt.tprintf("SELECT skill_revision FROM skill_usage_events WHERE event_id='%s'", id3)), 0)
 
 	// A resent batch (bridge retry) creates no rows and does not double the rollup.
 	res, err = ingest_usage(&f.service, "usr_a", "brg_a", {events = events}, usage_now())
@@ -118,6 +122,14 @@ test_skill_usage_ingest_idempotent_rollup_and_fill :: proc(t: ^testing.T) {
 	res, _ = ingest_usage(&f.service, "usr_a", "brg_a", {events = mixed}, usage_now())
 	testing.expect(t, res.accepted == 1 && res.duplicates == 1)
 	testing.expect_value(t, usage_count(&f.db, "SELECT loads FROM skill_usage_daily WHERE day='2026-12-21' AND skill_ref='skl_deploy'"), 3)
+
+	// Another owner's bridge sending the same (predictable) event id is a
+	// separate event: an id cannot be squatted across owners.
+	theirs := []contracts.Skill_Usage_Event{usage_event("sku_1", "inst_other_owner", "builtin", "ham-ctl-reference", "2026-12-21T10:00:00Z")}
+	res, err = ingest_usage(&f.service, "usr_b", "brg_a", {events = theirs}, usage_now())
+	testing.expect_value(t, err.code, domain.Error_Code.None)
+	testing.expect(t, res.accepted == 1 && res.duplicates == 0)
+	testing.expect_value(t, usage_count(&f.db, "SELECT COUNT(*) FROM skill_usage_events WHERE owner_user_id='usr_b'"), 1)
 }
 
 @(test)
@@ -245,7 +257,7 @@ test_skill_usage_prune_keeps_rollups :: proc(t: ^testing.T) {
 	testing.expect_value(t, events, 1)
 	// Old and not running, plus the deleted instance's row.
 	testing.expect_value(t, deliveries, 2)
-	testing.expect_value(t, usage_text(&f.db, "SELECT group_concat(event_id) FROM skill_usage_events"), "sku_recent")
+	testing.expect_value(t, usage_text(&f.db, "SELECT group_concat(event_id) FROM skill_usage_events"), skill_usage_stored_event_id("usr_a", "brg_a", "sku_recent"))
 	testing.expect_value(t, usage_count(&f.db, "SELECT COUNT(*) FROM skill_usage_daily WHERE day='2026-09-01'"), 1)
 	// A running instance keeps its rows however old; a recent report of a stopped one stays.
 	testing.expect_value(t, usage_count(&f.db, "SELECT COUNT(*) FROM skill_deliveries WHERE instance_id='inst_mine'"), 1)

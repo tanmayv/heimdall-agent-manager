@@ -377,6 +377,59 @@ test_skill_usage_flush_retry_keeps_ids_and_queue_is_bounded :: proc(t: ^testing.
 	testing.expect_value(t, len(su_queue_snapshot("inst_su_bound")), SKILL_USAGE_QUEUE_MAX - contracts.SKILL_USAGE_BATCH_MAX)
 }
 
+// Every tick decision runs the same path as bridge_skill_usage_tick
+// (flush_due), with the worker's flush and outcome inline instead of on a thread.
+@(private = "file")
+su_tick :: proc(now_ms: i64) -> bool {
+	if !bridge_skill_usage_flush_due(now_ms) do return false
+	bridge_skill_usage_note_outcome(bridge_skill_usage_flush("cred", su_fetch, "http://hub.invalid"), now_ms)
+	return true
+}
+
+@(test)
+test_skill_usage_full_queue_backs_off_after_retryable_errors :: proc(t: ^testing.T) {
+	sync.mutex_lock(&su_test_mu); defer sync.mutex_unlock(&su_test_mu)
+	context.allocator = runtime.heap_allocator()
+	bridge_skill_usage_reset(); defer bridge_skill_usage_reset()
+	su_fetch_reset(); defer su_fetch_reset()
+	for i in 0..<contracts.SKILL_USAGE_BATCH_MAX + 44 {
+		bridge_skill_usage_enqueue_event({event_id = fmt.tprintf("sku_storm_%04d", i), instance_id = "inst_su_storm", skill_kind = "builtin",
+			skill_ref = "ham-ctl-reference", provider = "claude", signal = "skill_tool", occurred_at = "2026-12-21T10:00:00Z"})
+	}
+	start := i64(1_800_000_000_000)
+	// A full queue flushes at once; the Hub answers 429.
+	su_fetch_status = 429
+	for step in 0..<2000 do su_tick(start + i64(step) * 5) // 10 s of 5 ms runtime ticks
+	testing.expect_value(t, len(su_fetch_bodies), 1)
+	// The first retry waits one interval (+10 s); its 503 doubles the wait to
+	// 20 s (+30 s); that 503 doubles it again to 40 s (+70 s).
+	su_fetch_status = 503
+	for ms := i64(10_000); ms < 30_000; ms += 5 do su_tick(start + ms)
+	testing.expect_value(t, len(su_fetch_bodies), 2)
+	for ms := i64(30_000); ms < 70_000; ms += 5 do su_tick(start + ms)
+	testing.expect_value(t, len(su_fetch_bodies), 3)
+	sync.mutex_lock(&bridge_skill_usage_mutex)
+	failures, retry_at := bridge_skill_usage_failures, bridge_skill_usage_retry_at_ms
+	sync.mutex_unlock(&bridge_skill_usage_mutex)
+	testing.expect_value(t, failures, 3)
+	testing.expect_value(t, retry_at, start + 70_000)
+	// Nothing left the queue while the Hub refused it.
+	testing.expect_value(t, len(su_queue_snapshot("inst_su_storm")), contracts.SKILL_USAGE_BATCH_MAX + 44)
+	// Recovery: the next attempt after the backoff succeeds and clears it.
+	su_fetch_status = 200
+	testing.expect(t, su_tick(retry_at))
+	testing.expect_value(t, len(su_queue_snapshot("inst_su_storm")), 44)
+	sync.mutex_lock(&bridge_skill_usage_mutex)
+	testing.expect(t, bridge_skill_usage_failures == 0 && bridge_skill_usage_retry_at_ms == 0)
+	sync.mutex_unlock(&bridge_skill_usage_mutex)
+	// The cap holds however long the Hub stays down.
+	bridge_skill_usage_note_outcome(.Retry, 0)
+	for _ in 0..<20 do bridge_skill_usage_note_outcome(.Retry, 0)
+	sync.mutex_lock(&bridge_skill_usage_mutex)
+	testing.expect_value(t, bridge_skill_usage_retry_at_ms, i64(SKILL_USAGE_BACKOFF_MAX_MS))
+	sync.mutex_unlock(&bridge_skill_usage_mutex)
+}
+
 @(test)
 test_skill_usage_delivery_report_from_launch_manifest :: proc(t: ^testing.T) {
 	sync.mutex_lock(&su_test_mu); defer sync.mutex_unlock(&su_test_mu)
