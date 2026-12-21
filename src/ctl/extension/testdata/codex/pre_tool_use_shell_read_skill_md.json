@@ -1,0 +1,12 @@
+{
+  "session_id": "codex-skill-0001",
+  "turn_id": "codex-skill-turn-01",
+  "cwd": "{{RUN_DIR}}",
+  "hook_event_name": "PreToolUse",
+  "permission_mode": "default",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "sed -n 1,200p .codex/skills/deploy-notes/SKILL.md"
+  },
+  "tool_use_id": "codex-skill-call-01"
+}

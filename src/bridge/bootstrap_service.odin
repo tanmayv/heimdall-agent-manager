@@ -945,7 +945,9 @@ bridge_bootstrap_manifest_file :: proc(instance_id: string, files: []Bridge_Boot
 		strings.write_string(&mb, "{\"relative_path\":\""); bridge_bootstrap_json_string(&mb, f.relative_path)
 		strings.write_string(&mb, "\",\"kind\":\""); bridge_bootstrap_json_string(&mb, f.kind); strings.write_string(&mb, "\"}")
 	}
-	fmt.sbprintf(&mb, "],\"run_count\":%d,\"skills\":[", bridge_agent_instance_run_count(instance_id))
+	// launched_at tells runs apart in skill usage event ids when the Hub sent
+	// no run_count (plan §5.4).
+	fmt.sbprintf(&mb, "],\"run_count\":%d,\"launched_at\":%d,\"skills\":[", bridge_agent_instance_run_count(instance_id), time.to_unix_seconds(time.now()))
 	row :: proc(mb: ^strings.Builder, first: ^bool, slug, path: string, kind: contracts.Skill_Kind, ref: string, revision: i64, status: contracts.Skill_Delivery_Status, reason: contracts.Skill_Delivery_Reason) {
 		if !first^ do strings.write_byte(mb, ',')
 		first^ = false
@@ -1147,6 +1149,7 @@ bridge_bootstrap_publish_file_set :: proc(manifest_json: string, d: Bridge_Boots
 	if !build_res.ok do return build_res
 	// Publish for the wrapper RPCs BEFORE freeing; the store clones what it keeps.
 	bridge_bootstrap_fileset_store_put(d.instance_id, provider, files[:])
+	bridge_skill_usage_note_launch(d.instance_id, files[:])
 	bridge_bootstrap_free_file_set(files)
 	return Bridge_Bootstrap_Result{ok = true, stage = "published"}
 }
@@ -1175,6 +1178,7 @@ bridge_bootstrap_materialize_run_dir :: proc(manifest_json: string, d: Bridge_Bo
 		}
 		if f.kind == "TASK_MD" do bridge_bootstrap_store_task_marker(clean, f)
 	}
+	bridge_skill_usage_note_launch(d.instance_id, files[:])
 	if credential != "" {
 		delivered := make([dynamic]string, context.temp_allocator)
 		for f in files do append(&delivered, ..f.delivered_memories[:])

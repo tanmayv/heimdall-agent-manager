@@ -145,6 +145,8 @@ bridge_ext_ingest :: proc(rec: Bridge_Local_Agent_Token_Record, params: string, 
 		}
 		defer contracts.ext_event_destroy(&ev)
 		bridge_tool_live_event(rec, ev, raw)
+		// Skill loads (skill_usage.odin): tool.start of a delivered skill only.
+		_ = bridge_skill_usage_observe(rec, ev, raw, now)
 		if bridge_startup_event(ev) {
 			// A launch's first readiness completes a context rollover restart (T6).
 			if _, newly_ready := bridge_startup_accept(rec, now); newly_ready do bridge_rollover_on_start_success(instance_id)
