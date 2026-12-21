@@ -15,7 +15,9 @@ import contracts "odin_test:contracts"
 import ext "odin_test:ctl/extension"
 import httpc "odin_test:lib/httpc"
 
-@(private = "file") su_test_mu: sync.Mutex
+// Serializes every test that touches the skill usage queues and caches
+// (skill_usage_test.odin and the live skill sync tests in skill_sync_test.odin).
+su_test_mu: sync.Mutex
 
 SU_FIXTURE_CLAUDE_SKILL :: #load("../ctl/extension/testdata/claude/pre_tool_use_skill.json", string)
 SU_FIXTURE_CLAUDE_SKILL_END :: #load("../ctl/extension/testdata/claude/post_tool_use_skill.json", string)

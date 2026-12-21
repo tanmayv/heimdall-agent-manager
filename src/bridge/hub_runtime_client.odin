@@ -447,6 +447,16 @@ bridge_hub_runtime_worker :: proc() {
 		roster: Pty_Host_Reply
 		if !bridge_pty_host_daemon_known_silent() do roster = bridge_pty_liveness_roster()
 		hello := bridge_hub_hello_json(roster.agents)
+		{
+			// Live skill sync (§4.2): every (re)connect re-syncs each running
+			// instance by its cached ETag. Only queued here; the worker starts from
+			// the connected loop's tick, after bridge_ready.
+			survivors := make([dynamic]string, context.temp_allocator)
+			seen := make(map[string]bool, allocator = context.temp_allocator)
+			bridge_add_pty_survivors(&survivors, &seen, roster.agents)
+			for &id in survivors do id = strings.clone(id, context.temp_allocator) // the roster is freed next
+			bridge_skill_sync_on_connect(survivors[:])
+		}
 		pty_host_reply_delete(roster)
 		if !ws.send_text(&conn, hello) {
 			log_failure(&last_failure, &attempts, "WS connected but sending hello failed (connection dropped immediately)", .hub_connect_failed, blog_sym(.stage, .hello), blog_sym(.reason, .write_error))
@@ -940,6 +950,7 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		bridge_acp_runtime_probe_tick(now)
 		bridge_memory_archive_tick(now)
 		bridge_skill_usage_tick(bridge_runtime_now_ms())
+		bridge_skill_sync_tick()
 		// Give all drains a turn between bounded app-stream bursts. Readiness wakes
 		// an idle turn immediately, while the timeout still services other producers
 		// and timers that do not signal this wait.
@@ -1203,6 +1214,7 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{"capture_agent_pane", bridge_hub_handle_pane_capture_command},
 	{"get_agent_pane", bridge_hub_handle_get_agent_pane},
 	{"wake_agent", bridge_hub_handle_wake_agent},
+	{contracts.SKILLS_SYNC_FRAME, bridge_hub_cmd_skills_sync},
 	{"agent_pty_input", bridge_hub_handle_agent_pty_input},
 	{"agent_pty_resize", bridge_hub_handle_agent_pty_resize},
 	{"shell_pty_input", bridge_hub_handle_shell_pty_input},
