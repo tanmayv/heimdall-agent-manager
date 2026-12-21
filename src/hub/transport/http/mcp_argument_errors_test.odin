@@ -48,6 +48,7 @@ mcp_argument_sample :: proc(tool,field:string)->json.Value {
 		if tool=="apps.control" do return json.String("stop")
 		return json.String("recheck") if tool=="tasks.control" else json.String("caps")
 	case "manifest_path":return json.String(".ninjy/apps/a.json")
+	case "scope_kind":return json.String("global")
 	case "release":return json.Object{"kind"=json.String("branch"),"ref"=json.String("main")}
 	case "content_type":return json.String("text/plain")
 	case "max_parallel":return json.Integer(2)
@@ -154,6 +155,18 @@ test_mcp_argument_refusals_for_combinations_and_wire :: proc(t:^testing.T) {
 		{"instances.reconfigure",strings.concatenate({move,`,"expected_operation_revision":2`}),"retry_request_id is required"},
 		{"instances.reconfigure",strings.concatenate({move,`,"retry_request_id":"r","expected_operation_revision":2`}),"retry_request_id is invalid"},
 		{"fleet.read",`"bridge_id":"brg_a","application_id":"fleet_apply_a"`,"application_id is not accepted"},
+		{"skills.install",`"slug":"notes","scope_kind":"project"`,"scope_id is required"},
+		{"skills.install",`"slug":"notes","scope_kind":"global","scope_id":"proj_a"`,"scope_id is not accepted"},
+		{"skills.install",`"slug":"notes","scope_kind":"everyone"`,"scope_kind is invalid"},
+		{"skills.install",`"slug":"notes","scope_kind":"global","pinned_revision":-1`,"pinned_revision is invalid"},
+		{"skills.get",`"slug":"Not A Slug"`,"slug is invalid"},
+		{"skills.get",`"slug":"notes","revision":0`,"revision is invalid"},
+		{"skills.list",`"limit":101`,"limit is invalid"},
+		{"skills.list",`"source":"gallery"`,"source is invalid"},
+		{"skills.usage",`"events":true,"group_by":"day"`,"group_by is not accepted"},
+		{"skills.usage",`"cursor":"5"`,"cursor is not accepted"},
+		{"skills.usage",`"events":true,"limit":201`,"limit is invalid"},
+		{"skills.usage",`"group_by":"week"`,"group_by is invalid"},
 	}) {
 		value,err:=json.parse_string(strings.concatenate({"{",step.args,"}"}),parse_integers=true)
 		obj,_:=value.(json.Object)

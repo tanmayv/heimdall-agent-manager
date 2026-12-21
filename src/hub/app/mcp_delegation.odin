@@ -58,6 +58,8 @@ configure_mcp_delegation :: proc(graph: ^App_Graph) -> (bool, string) {
 	graph.mcp_control_handlers.mutate_resource=mcp_mutate_resource
 	graph.mcp_control_handlers.apps=mcp_apps_call
 	graph.mcp_control_handlers.mutate_apps=mcp_apps_write
+	graph.mcp_control_handlers.skills=mcp_skills_call
+	graph.mcp_control_handlers.mutate_skills=mcp_skills_write
 	graph.mcp_control_handlers.control.content=&graph.content
 	graph.mcp_control_handlers.topic_cards=&graph.cards
 	graph.mcp_control_handlers.control.projects=&graph.projects

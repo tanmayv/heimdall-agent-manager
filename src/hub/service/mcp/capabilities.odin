@@ -68,6 +68,9 @@ scope_allows_tool :: proc(scope,tool:string)->bool {
 	// Neither apps capability implies the other.
 	case "apps.list","apps.get","apps.runs":capability="mcp:apps:read"
 	case "apps.create","apps.update","apps.configure","apps.control":capability="mcp:apps:write"
+	// Neither skills capability implies the other.
+	case "skills.list","skills.get","skills.usage":capability="mcp:skills:read"
+	case "skills.install":capability="mcp:skills:write"
 	case:return false
 	}
 	return vault.control_scope_has(scope,capability)

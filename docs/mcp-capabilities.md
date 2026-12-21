@@ -22,10 +22,12 @@ read add `list/get`; their writes add `create/update/archive`. Issue read adds
 `artifacts.create/update/delete` and `artifacts.comments.create/resolve`. Apps read
 (`mcp:apps:read`) adds `apps.list`, `apps.get` and `apps.runs`; apps write
 (`mcp:apps:write`) adds `apps.create`, `apps.update` and `apps.configure`
-([Apps](#apps)). Neither implies the other.
+([Apps](#apps)). Neither implies the other. Skills read (`mcp:skills:read`)
+adds `skills.list`, `skills.get` and `skills.usage`; skills write
+(`mcp:skills:write`) adds `skills.install` ([Skills](#skills)).
 
 The optional scopes are `mcp:<resource>:read` and `mcp:<resource>:write` for tasks,
-agents, memories, projects, issues, artifacts and apps. Runtime sessions use
+agents, memories, projects, issues, artifacts, apps and skills. Runtime sessions use
 `mcp:instances:read` and `mcp:instances:control`; runtime discovery belongs to the
 read permission. Task placement configuration belongs to task write. Write does
 not imply read. Approval authority and permission-mode escalation are excluded.
@@ -45,7 +47,8 @@ them on the consent page.
 The signed order of the capabilities is append-only: `mcp:apps:read` and
 `mcp:apps:write` come after `mcp:chains:message`, so every scope string signed
 before them stays valid with exactly the rights it listed. Existing connections do
-not gain the apps permissions; reconnect to request them.
+not gain the apps permissions; reconnect to request them. `mcp:skills:read` and
+`mcp:skills:write` are appended after `mcp:topics:write` the same way.
 
 Legacy consent uses version 1 and `heimdall-mcp-consent/v1`. Expanded consent uses
 version 2 and a distinct `heimdall-mcp-consent/v2` signature domain, with the full
@@ -610,6 +613,17 @@ A missing or foreign record returns `not_found: check <arguments> with <tools>`
 run_id` with `apps.list and apps.runs`, `app_id and bridge_id` with `apps.list and
 bridges.list` for `apps.configure`, or `app_id, env, version and run_id` with
 `apps.get and apps.runs` for `apps.control`).
+
+## Skills
+
+The skill catalog tools are described with the catalog in
+[reference/skills-catalog.md](reference/skills-catalog.md) "MCP". In short:
+`skills.list`, `skills.get` and `skills.usage` need `mcp:skills:read`;
+`skills.install` needs `mcp:skills:write`. Replies are built on the Hub as the
+owner; only a skill's sealed title, description and body travel through the
+read relay (as `skill` records keyed by slug) and are merged back fail-closed.
+Usage and installs carry no sealed text, so they need no decrypting party.
+Built-in and memory skills answer `skill_read_only` to `skills.install`.
 
 ## Memories, projects and issues
 

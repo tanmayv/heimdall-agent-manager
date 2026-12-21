@@ -37,6 +37,8 @@ MCP_Control_Handlers :: struct {
 	mutate_resource:mcp.Resource_Mutate_Proc,
 	apps:mcp.Apps_Proc,
 	mutate_apps:mcp.Apps_Write_Proc,
+	skills:mcp.Skills_Proc,
+	mutate_skills:mcp.Skills_Write_Proc,
 	// Optional approved enrolled-bridge transport. It receives no client token.
 	bridge_ctx:rawptr,
 	bridge_transform:proc(ctx:rawptr,job:vault.Control_Job)->(string,bool),
@@ -81,6 +83,7 @@ mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool
 	if name=="chains.message" do return mcp_message_arguments(value)
 	if mcp.resource_tool(name) do return mcp_resource_arguments(name,value)
 	if mcp.apps_tool(name) || mcp.apps_write(name) do return mcp_apps_arguments(name,value)
+	if mcp.skills_tool(name) || mcp.skills_write(name) do return mcp_skills_arguments(name,value)
 	if mcp.runtime_tool(name) do return mcp_runtime_arguments(name,value)
 	if mcp.catalog_tool(name) do return mcp_catalog_arguments(name,value)
 	if name=="tasks.create" || name=="tasks.update" || name=="tasks.control" || name=="chains.configure" || name=="chains.update" do return mcp_task_write_arguments(name,value)
@@ -294,6 +297,15 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 	}
 	if mcp.resource_write(string(name)) do return mcp_resource_write_call(h,id,raw,view,string(name),args.resource,handle,started)
 	if mcp.apps_write(string(name)) do return mcp_apps_write_call(h,id,raw,view,string(name),args.apps,handle,started)
+	if mcp.skills_write(string(name)) {
+		// An install seals nothing and is an idempotent upsert by (skill, scope),
+		// so a retry with the same arguments converges on the same install row.
+		if h.mutate_skills==nil do return mcp_tool_result(id,"request_failed",true)
+		result,code:=h.mutate_skills(h.create_ctx,raw,view,string(name),args.skills)
+		if code=="invalid_token" do return mcp_unauthorized(h)
+		if code!="" do return mcp_tool_error(id,string(name),code)
+		return mcp_tool_result(id,result,false)
+	}
 	if mcp.runtime_tool(string(name)) {
 		if h.runtime==nil do return mcp_tool_result(id,"request_failed",true)
 		cancellation:=MCP_Runtime_Cancellation{h=h,handle=handle,started=started}
@@ -366,20 +378,24 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 	if mcp.catalog_tool(string(name)) do op.tool=string(name)
 	if mcp.resource_tool(string(name)) do op.tool=string(name)
 	is_apps:=mcp.apps_tool(string(name))
+	is_skills:=mcp.skills_tool(string(name))
 	apps_read:mcp.Apps_Read
-	if is_apps do op.tool=string(name)
+	if is_apps || is_skills do op.tool=string(name)
 	defer if mcp.resource_kind(string(name))=="artifact" {for row in data.records {for key in ([]string{"name","description","content","content_base64"}) {if text,typed:=row[key].(json.String);typed && len(text)>0 do crypto.zero_explicit(raw_data(text),len(text))}}}
 	if !op.seal {
 		code:string
-		if is_apps {
-			if h.apps==nil do return mcp_tool_result(id,"request_failed",true)
-			apps_read,code=h.apps(h.create_ctx,view,string(name),args.apps)
+		if is_apps || is_skills {
+			// Both build the reply on the Hub and relay only their sealed text.
+			if is_apps && h.apps==nil || is_skills && h.skills==nil do return mcp_tool_result(id,"request_failed",true)
+			if is_apps {apps_read,code=h.apps(h.create_ctx,view,string(name),args.apps)} else {apps_read,code=h.skills(h.create_ctx,view,string(name),args.skills)}
 			if code=="invalid_token" do return mcp_unauthorized(h)
 			if code!="" do return mcp_tool_error(id,string(name),code)
 			// Nothing sealed to open (apps.runs, or no apps): no decrypting party needed.
 			if len(apps_read.names.records)==0 {
 				encoded,eerr:=json.marshal(apps_read.body,allocator=context.temp_allocator)
 				if eerr!=nil do return mcp_tool_result(id,"request_failed",true)
+				// Skills relay every sealed field, so none may remain here.
+				if is_skills && strings.contains(string(encoded),vault.VAULT_V2_PREFIX) do return mcp_tool_result(id,"decryption_unavailable",true)
 				return mcp_tool_result(id,string(encoded),false)
 			}
 			data=apps_read.names
@@ -426,8 +442,9 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		return mcp_tool_result(id,string(encoded),code!="")
 	}
 	if !mcp.control_result_ok(data,result.response) do return mcp_tool_result(id,"decryption_unavailable",true)
-	if is_apps {
-		merged,merged_ok:=mcp.apps_merge(apps_read,result.response)
+	if is_apps || is_skills {
+		merged:string;merged_ok:bool
+		if is_apps {merged,merged_ok=mcp.apps_merge(apps_read,result.response)} else {merged,merged_ok=mcp.skills_merge(apps_read,result.response)}
 		if !merged_ok do return mcp_tool_result(id,"decryption_unavailable",true)
 		defer crypto.zero_explicit(raw_data(merged),len(merged))
 		return mcp_tool_result(id,merged,false)
