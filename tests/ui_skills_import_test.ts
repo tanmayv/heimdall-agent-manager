@@ -143,5 +143,10 @@ test('browser File inputs: one SKILL.md, a .zip, or a folder', async () => {
   const folder = await importSkillFromFiles([folderFile('pdf-tools/SKILL.md', SKILL_MD), folderFile('pdf-tools/scripts/a.sh', 'echo a')]);
   assert.deepEqual(folder.files, [{ path: 'scripts/a.sh', content: 'echo a' }]);
 
+  // A cloned skill folder's .git directory is skipped before the count and size limits.
+  const gitObjects = Array.from({ length: 300 }, (_, i) => folderFile(`pdf-tools/.git/objects/${i}`, 'x'.repeat(16 * 1024)));
+  const cloned = await importSkillFromFiles([folderFile('pdf-tools/SKILL.md', SKILL_MD), ...gitObjects]);
+  assert.deepEqual(cloned.files, []);
+
   await assert.rejects(importSkillFromFiles([]), /Choose a SKILL\.md/);
 });

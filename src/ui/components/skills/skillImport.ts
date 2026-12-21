@@ -305,13 +305,16 @@ export async function importSkillFromFiles(list: ArrayLike<File>): Promise<Impor
     if (limitErrors.length) throw new SkillImportError(limitErrors.join(' '));
     return skill;
   }
-  if (files.length > SKILL_ZIP_LIMITS.entries) throw new SkillImportError(`That folder has ${files.length} files; a skill can carry at most ${SKILL_FILES_MAX} extra files.`);
-  const total = files.reduce((sum, file) => sum + file.size, 0);
+  // Skip OS and VCS junk (.git/, .DS_Store, __MACOSX/) BEFORE the count and size
+  // checks: a cloned skill folder carries a .git directory that is never imported.
+  const relPath = (file: File) => (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+  const kept = files.filter((file) => !isJunkPath(relPath(file)));
+  if (kept.length > SKILL_ZIP_LIMITS.entries) throw new SkillImportError(`That folder has ${kept.length} files; a skill can carry at most ${SKILL_FILES_MAX} extra files.`);
+  const total = kept.reduce((sum, file) => sum + file.size, 0);
   if (total > SKILL_ZIP_LIMITS.expandedBytes) throw new SkillImportError('That folder is larger than the skill size limits.');
   const entries: ImportEntry[] = [];
-  for (const file of files) {
-    const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
-    entries.push({ path: rel, bytes: await fileBytes(file) });
+  for (const file of kept) {
+    entries.push({ path: relPath(file), bytes: await fileBytes(file) });
   }
   return importSkillEntries(entries);
 }
