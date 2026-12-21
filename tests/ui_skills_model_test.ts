@@ -28,6 +28,24 @@ import {
   validateSkillSlug,
   type ScopeNamer,
 } from '../src/ui/components/skills/skillModel.ts';
+import { normalizeSkillDetail } from '../src/ui/api/endpoints/skills.ts';
+
+test('skill detail keeps per-bridge delivery status and drops unknown skip reasons (T7)', () => {
+  const detail = normalizeSkillDetail({
+    slug: 'pdf-tools',
+    deliveries: [
+      { bridge_id: 'brg_1', delivered: 2, skipped: 0, revision: 3, last_reported_at: '2026-12-21T10:00:00Z', reason: '' },
+      { bridge_id: 'brg_2', delivered: 0, skipped: 1, revision: 0, last_reported_at: '2026-12-21T09:00:00Z', reason: 'vault_locked' },
+      { bridge_id: 'brg_3', skipped: 1, reason: 'bogus' },
+    ],
+  });
+  assert.deepEqual(detail.deliveries.map((d) => [d.bridge_id, d.delivered, d.skipped, d.revision, d.reason]), [
+    ['brg_1', 2, 0, 3, ''],
+    ['brg_2', 0, 1, 0, 'vault_locked'],
+    ['brg_3', 0, 1, 0, ''],
+  ]);
+  assert.deepEqual(normalizeSkillDetail({ slug: 'agent-memory' }).deliveries, []);
+});
 
 function row(partial: Partial<SkillSummary> & { slug: string }): SkillSummary {
   return {
