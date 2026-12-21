@@ -1,0 +1,21 @@
+# run run_18ef88801525dbe1_ec4fc1f4eb3e
+# start 2026-12-21T12:32:15Z status exited exit 0 ms 9506
+$ podman machine start >/dev/null 2>&1; podman info --format "{{.Host.Arch}}" && time WRANGLER_DOCKER_BIN=podman npx wrangler deploy 2>&1 | grep -v -i "token\|bearer" | tail -40
+
+arm64
+
+ ⛅️ wrangler 4.176.1
+────────────────────
+
+Cloudflare collects anonymous telemetry about your usage of Wrangler. Learn more at https://github.com/cloudflare/workers-sdk/tree/main/packages/wrangler/telemetry.md
+
+
+  
+  To continue without logging in, rerun this command with `--temporary`. Wrangler will use a temporary account and print a claim URL.
+
+
+🪵  Logs were written to "/Users/<user>/.wrangler/logs/wrangler-2026-12-21_12-32-25_281.log"
+
+real	0m0.692s
+user	0m0.430s
+sys	0m0.109s

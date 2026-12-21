@@ -1,0 +1,37 @@
+# run run_18ef88801525dbe1_8d12bd76e143
+# start 2026-12-21T12:40:13Z status exited exit 0 ms 6710
+$ HEIMDALL_E2E_NATS_BIN=$HOME/.cache/heimdall-ci/nats-server/nats-server scripts/local-hub.sh start --name c0 --build none --bin-dir $HOME/.local/state/heimdall-local/bin/a4 --no-ui --hub-port 47181 --proxy-port 47180 --ui-port 47173 --oidc-port 47190 2>&1 | tail -25; scripts/local-hub.sh status --name c0 2>&1 | tail -8
+
+npm warn install-scripts   protobufjs@7.6.6 (postinstall: node scripts/postinstall)
+npm warn install-scripts
+npm warn install-scripts Run `npm install-scripts ls` to review, or `npm install-scripts approve <pkg>` to allow.
+[local-hub] approver init: created dev_886b68a854084566ac3cad1488c049ed (0470fe59…)
+[local-hub] paid: seed: created sample-coordinator agt_18f345407deecb68
+[local-hub] paid: seed: created sample-worker agt_18f345407e05d5d8
+[local-hub] paid: seed: created sample-test-command mem_18f345407e2c64f0
+[local-hub] paid: seed: created sample-review-habit mem_18f345407e5b25b0
+[local-hub] paid: seed: 4 created, 0 skipped
+[local-hub] plans: paid -> hobbyist (custom)
+[local-hub] approver init: created dev_2cf17c62ce8b3af510f8f3efc7d307fe (0445ac46…)
+[local-hub] plans: tanmay -> free (free)
+hub instance 'c0' (/Users/<user>/.local/state/heimdall-local/hubs/c0)
+  hub: running (pid 21958)
+  proxy: running (pid 21978)
+  ui: stopped
+  oidc: running (pid 21945)
+  nats: running (pid 21924)
+  nats    : nats://127.0.0.1:54636
+  hub api : http://127.0.0.1:47181
+  proxy   : http://127.0.0.1:47180  (bridge enrollment approvals)
+  ui      : http://127.0.0.1:47173
+  oidc    : http://127.0.0.1:47190/application/o/heimdall-native/  (mock, dev only)
+  approver: /Users/<user>/.local/state/heimdall-local/hubs/c0/approver/device.json
+  account : paid on hobbyist (/_dev/login?user=paid)
+  nats: running (pid 21924)
+  nats    : nats://127.0.0.1:54636
+  hub api : http://127.0.0.1:47181
+  proxy   : http://127.0.0.1:47180  (bridge enrollment approvals)
+  ui      : http://127.0.0.1:47173
+  oidc    : http://127.0.0.1:47190/application/o/heimdall-native/  (mock, dev only)
+  approver: /Users/<user>/.local/state/heimdall-local/hubs/c0/approver/device.json
+  account : paid on hobbyist (/_dev/login?user=paid)

@@ -1,0 +1,9 @@
+# run run_18ef88801525dbe1_90b9d9bba3f1
+# start 2026-12-21T13:08:25Z status exited exit 0 ms 305843
+$ node c0-agent-probe2.tmp.mjs brg_18f346b72e3c2160 agt_18f345407dababd0 claude claude-sonnet-5-5 2>&1 | grep -v "^GET\|^POST /api/v1/bridges\|^provider" | tail -40
+
+POST /api/v1/agent-instances 201 {"data":{"agent_instance_id":"inst_18f346ca15ac1890","agent_id":"agt_18f345407dababd0","bridge_id":"brg_18f346b72e3c2160","display_name":"coordinator #1","provider":"claude","provider_profile":"claude","runtime_transport":"pty","runtime_transport_override":"","launch_epoch":"","model":"claude-sonnet-5-5","provider_group_id":"","provider_group_strategy":"","project_id":"","project_path":"","chain_i
+instance inst_18f346ca15ac1890
+3037 {"runtime_status":"launching","startup_status":"starting","activity_status":"unknown","status_message":"","stop_reason":"","provider_session_id":""}
+9068 {"runtime_status":"starting","startup_status":"starting","activity_status":"active","status_message":"lifecycle","stop_reason":"","provider_session_id":""}
+12082 {"runtime_status":"starting","startup_status":"starting","activity_status":"idle","status_message":"lifecycle","stop_reason":"","provider_session_id":""}
