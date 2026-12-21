@@ -380,6 +380,12 @@ ham-ctl hub templates update --template-id tmpl_123 --memory-budget-bytes 10000
   }
   ```
 
+#### 3. Catalog Skills (installed, not memories)
+- Skills the owner adds or imports in the Skills section are **not memories**: they live in the skill catalog (`skills`, `skill_revisions`, `skill_installs`) and reach agents by **install scope** (global, project, role template or agent; the most specific install wins), not by memory targeting. See [skills-catalog.md](skills-catalog.md).
+- For bridges advertising `catalog_skill_v1`, both manifest builders append the agent's effective catalog set after static and memory skills as `{name: <slug>, hash: <blob hash>}`. The `heimdall.catalog-skill.v1` blob is rendered from `skill_revisions` on demand, never put in the fragment cache, and the bridge generates its frontmatter. Title, description, body and files stay sealed on the Hub, as for memory skills.
+- Installing, disabling, pinning, revising or archiving a catalog skill also updates **running** agents through a skills-only `skills_sync` (the run directory's other files are not rewritten).
+- Memory skills (`mem-<id>`) keep everything in this section: approval gate, conjunctive targeting, fragment cache. Agents still create skills only by proposing a `skill` memory; they can list and read catalog skills (`ham-ctl skill list|show`) but never install them.
+
 ### 5.3 Bridge Materialization (`bridge_bootstrap_fetch_and_materialize`)
 
 Upon receiving the bootstrap response, the Bridge unpacks the payload directly into the agent's instance directory:
@@ -506,3 +512,4 @@ ls -la .agents/skills/
 | **Prompt Assembly** | Inlines `fact` & `habit`; filters out `skill`, `episode`, `expertise` | `src/hub/service/agent/agent_service.odin:480-498, 1685-1710` |
 | **Run-Dir Materialization**| Unpacks `AGENTS.md`, materializes skills, writes CLI wrapper | `src/bridge/bootstrap_service.odin:39-95` |
 | **Integrity Tracking** | `heimdall-bootstrap-manifest.json` | `src/bridge/bootstrap_service.odin:52-59` |
+| **Catalog Skills** | Install scopes (most specific wins), sealed revisions, `catalog_skill_v1` manifest entries, live `skills_sync`, id-only usage | `src/hub/service/skill/`, [skills-catalog.md](skills-catalog.md) |

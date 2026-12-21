@@ -39,6 +39,8 @@ export function mcpJobScopeAllowed(scope: string, tool: string | undefined, oper
   // Only a sealed app name/description is relayed (vault.control_job_scope_ok).
   if (['apps.list', 'apps.get'].includes(tool)) return operation === 'read' && scope.split(' ').includes('mcp:apps:read');
   if (['apps.create', 'apps.update'].includes(tool)) return operation === 'seal_resource' && scope.split(' ').includes('mcp:apps:write');
+  // Only a skill's sealed title/description/body is relayed; usage and installs never become jobs.
+  if (['skills.list', 'skills.get'].includes(tool)) return operation === 'read' && scope.split(' ').includes('mcp:skills:read');
   // External agents seal only the label and conversation link (vault.CONTROL_SEAL_EXTERNAL).
   if (['instances.attach_external', 'instances.update_external'].includes(tool)) return operation === 'seal_resource' && scope.split(' ').includes('mcp:claims');
   // An external agent's inbox: messages are opened for reading, a reply is sealed (vault.control_job_scope_ok).
@@ -80,11 +82,12 @@ const catalogFields: Record<string, { fields: string[]; text: string[] }> = {
   instance: { fields: ['agent_instance_id', 'agent_id', 'bridge_id', 'display_name', 'provider', 'provider_profile', 'model', 'runtime_status', 'startup_status', 'activity_status', 'project_id', 'chain_id', 'current_task_id', 'current_task_role', 'revision', 'configuration_revision', 'permission_mode', 'created_at', 'updated_at', 'last_seen_at'], text: ['display_name'] },
   bridge: { fields: ['bridge_id', 'label', 'status', 'machine_os', 'machine_arch', 'version', 'plan_disabled', 'enrollment_pending', 'eligible', 'created_at', 'last_seen_at'], text: ['label'] },
   app: { fields: ['app_id', 'name', 'name_error', 'description', 'description_error'], text: ['name', 'description'] },
+  skill: { fields: ['slug', 'title', 'title_error', 'description', 'description_error', 'body', 'body_error'], text: ['title', 'description', 'body'] },
   // inbox.read (external agents): only the body is sealed (vault CONTROL_FIELDS_INBOX_MESSAGE).
   inbox_message: { fields: ['message_id', 'conversation_id', 'direction', 'sender_agent_instance_id', 'body', 'message_type', 'created_at', 'read_at'], text: ['body'] },
   provider: { fields: ['bridge_id', 'provider', 'provider_profile', 'display_name', 'label', 'enabled', 'profile_state', 'detection_state', 'models_state', 'models_source', 'models_checked_at', 'eligible', 'models', 'models_next_cursor'], text: ['display_name', 'label'] },
 };
-const catalogToolKinds: Record<string, string> = { ...resourceToolKinds, 'agents.list': 'agent', 'agents.get': 'agent', 'instances.list': 'instance', 'instances.get': 'instance', 'bridges.list': 'bridge', 'providers.list': 'provider', 'apps.list': 'app', 'apps.get': 'app', 'inbox.read': 'inbox_message' };
+const catalogToolKinds: Record<string, string> = { ...resourceToolKinds, 'agents.list': 'agent', 'agents.get': 'agent', 'instances.list': 'instance', 'instances.get': 'instance', 'bridges.list': 'bridge', 'providers.list': 'provider', 'apps.list': 'app', 'apps.get': 'app', 'skills.list': 'skill', 'skills.get': 'skill', 'inbox.read': 'inbox_message' };
 async function readable(raw: Record<string, unknown>, fields: string[], textFields: string[], keyring: VaultKeyring, owner: string, allowSystem = false): Promise<Record<string, unknown>> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || (raw.owner_user_id !== undefined && raw.owner_user_id !== owner && !(allowSystem && raw.owner_user_id === 'system' && raw.read_only === true))) throw new Error('MCP record owner mismatch');
   const out: Record<string, unknown> = {};

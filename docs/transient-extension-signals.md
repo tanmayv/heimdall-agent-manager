@@ -5,7 +5,9 @@ live-tool reduction. Extension-sourced activity never queues immediate status
 pushes; the normal coalesced control-plane heartbeat samples local activity.
 Explicit readiness and lifecycle status remain independent. It does not queue
 or forward raw events. No lifecycle or
-completion event has a durable exception. The local instance metadata cache is
+completion event has a durable exception. The one durable record derived from
+extension events is skill usage (see [Skill usage](#skill-usage-the-durable-exception)).
+The local instance metadata cache is
 bounded to 256 instances; native tool state retains its existing bounded reducer.
 
 ## Token usage snapshot
@@ -323,6 +325,29 @@ bytes. Controls batch at most 64 members / 32 KiB. Slow viewers disconnect.
 Blocker display snapshots use the same leased demand, while local permission
 handling remains independent. Viewer reconnects stop after six connections or
 120 seconds per failure episode.
+
+## Skill usage: the durable exception
+
+Skill loads are the one thing extension ingestion keeps beyond the live
+reducers ([reference/skills-catalog.md](reference/skills-catalog.md) "Usage").
+At `tool.start`, the bridge matches the tool call against the instance's table
+of Heimdall-delivered skills (a `Skill` tool naming a delivered slug, a read of
+its `SKILL.md`, or a shell command containing that path) and queues one usage
+event per skill per 60-second window. The Hub stores it in
+`skill_usage_events` (90 days) and a daily rollup.
+
+The exception is deliberately narrow:
+
+- An event carries ids (skill, revision, agent, instance, chain, task, project,
+  bridge), the provider, the signal kind and a time. It never carries tool
+  input, file paths, command text, prompts or skill content, and the raw
+  extension event is not forwarded or stored.
+- Only skills Heimdall delivered can match; the user's own provider skills and
+  plugins never produce an event.
+- It is first-party product data, like the memory usage counters, so it is not
+  gated by the bridge telemetry opt-in.
+- Nothing else (lifecycle, completion, permission, tool activity) gains
+  durable history from this path.
 
 ## Compatibility and rollout
 

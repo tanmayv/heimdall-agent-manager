@@ -15,7 +15,9 @@ import contracts "odin_test:contracts"
 import ext "odin_test:ctl/extension"
 import httpc "odin_test:lib/httpc"
 
-@(private = "file") su_test_mu: sync.Mutex
+// Serializes every test that touches the skill usage queues and caches
+// (skill_usage_test.odin and the live skill sync tests in skill_sync_test.odin).
+su_test_mu: sync.Mutex
 
 SU_FIXTURE_CLAUDE_SKILL :: #load("../ctl/extension/testdata/claude/pre_tool_use_skill.json", string)
 SU_FIXTURE_CLAUDE_SKILL_END :: #load("../ctl/extension/testdata/claude/post_tool_use_skill.json", string)
@@ -26,6 +28,11 @@ SU_FIXTURE_ACP_NAMED :: #load("../ctl/extension/testdata/acp/tool_call_skill_nam
 SU_FIXTURE_ACP_UNNAMED :: #load("../ctl/extension/testdata/acp/tool_call_skill_unnamed.json", string)
 SU_FIXTURE_ACP_READ :: #load("../ctl/extension/testdata/acp/tool_call_read_skill_md.json", string)
 SU_FIXTURE_CODEX_APP_SERVER :: #load("../ctl/extension/testdata/acp/codex_command_execution_skill_md.json", string)
+// claude-agent-acp 0.108.0 streamed tool calls (T6b): a tool_call with
+// rawInput {}, partial tool_call_updates, then the completion.
+SU_FIXTURE_ACP_STREAM_SKILL :: #load("../ctl/extension/testdata/acp/claude_streamed_skill.json", string)
+SU_FIXTURE_ACP_STREAM_READ :: #load("../ctl/extension/testdata/acp/claude_streamed_read_skill_md.json", string)
+SU_FIXTURE_ACP_STREAM_BASH :: #load("../ctl/extension/testdata/acp/claude_streamed_bash_skill_md.json", string)
 
 @(private = "file")
 su_root :: proc(name: string) -> string {
@@ -469,4 +476,177 @@ test_skill_usage_delivery_report_from_launch_manifest :: proc(t: ^testing.T) {
 	for e in bridge_skill_usage_reports do if e.report.instance_id == id do left += 1
 	sync.mutex_unlock(&bridge_skill_usage_mutex)
 	testing.expect_value(t, left, 0)
+}
+
+// su_acp_updates parses a streamed ACP fixture: a JSON array of session/update
+// update objects, with {{RUN_DIR}} filled in (temp-allocated).
+@(private = "file")
+su_acp_updates :: proc(fixture, run_dir: string) -> []json.Object {
+	native, _ := strings.replace_all(fixture, "{{RUN_DIR}}", run_dir, context.temp_allocator)
+	value, _ := json.parse_string(native, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
+	items, _ := value.(json.Array)
+	out := make([dynamic]json.Object, context.temp_allocator)
+	for item in items {
+		o, _ := item.(json.Object)
+		append(&out, o)
+	}
+	return out[:]
+}
+
+// su_acp_setup points the bridge run-dir root at a fresh test directory and
+// writes the instance manifest there, so bridge_taskv2_lease_run_dir finds it
+// the way the ACP runtime's token record does. Caller holds
+// bridge_test_config_mutex; undo with su_acp_teardown.
+@(private = "file")
+su_acp_setup :: proc(t: ^testing.T, name, id: string) -> (root, run_dir: string, saved: Bridge_Config, rec: Bridge_Local_Agent_Token_Record) {
+	root = strings.clone(su_root(name), runtime.heap_allocator())
+	saved = bridge_config
+	bridge_config.local_endpoint_run_dir = root
+	run_dir = bridge_runtime_default_run_dir(id)
+	su_write_manifest(t, run_dir, id, ".claude/skills", 3)
+	rec = Bridge_Local_Agent_Token_Record{agent_instance_id = id, instance_token = "fixture-su-acp", run_count = 3, role = .Agent}
+	return
+}
+
+@(private = "file")
+su_acp_teardown :: proc(root, run_dir: string, saved: Bridge_Config) {
+	bridge_config = saved
+	os.remove_all(root)
+	delete(run_dir)
+	delete(root, runtime.heap_allocator())
+}
+
+@(private = "file")
+su_acp_runtime_destroy :: proc(r: ^ACP_Runtime) {
+	context.allocator = runtime.heap_allocator()
+	acp_tools_destroy(r)
+	acp_state_delete(&r.client.state)
+	delete(r.d.error)
+}
+
+@(test)
+test_skill_usage_acp_streamed_input_matches_once :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	sync.mutex_lock(&su_test_mu); defer sync.mutex_unlock(&su_test_mu)
+	context.allocator = runtime.heap_allocator()
+	bridge_skill_usage_reset(); defer bridge_skill_usage_reset()
+	prev_ingest := acp_events_ingest; acp_events_ingest = t5_ingest
+	defer { acp_events_ingest = prev_ingest; t5_reset_events() }
+	id := "inst_su_acp_stream"
+	root, run_dir, saved, rec := su_acp_setup(t, "acp-stream", id)
+	defer su_acp_teardown(root, run_dir, saved)
+
+	inline :: proc(raw: string) -> []json.Object { return su_acp_updates(raw, "") }
+	// fires_at: index of the update after which the one event is queued (-1: never).
+	Case :: struct { name: string, updates: []json.Object, fires_at: int, signal: string }
+	cases := []Case{
+		{"R1 Skill tool, input streamed after an empty tool_call", su_acp_updates(SU_FIXTURE_ACP_STREAM_SKILL, run_dir), 1, "skill_tool"},
+		{"R2 Read of SKILL.md, input streamed", su_acp_updates(SU_FIXTURE_ACP_STREAM_READ, run_dir), 1, "file_read"},
+		{"R3 Bash read of SKILL.md, input streamed", su_acp_updates(SU_FIXTURE_ACP_STREAM_BASH, run_dir), 1, "command_read"},
+		// The first partial field is not the command yet: the next update matches.
+		{"R3 when the first partial field is not the command", inline(`[`+
+			`{"sessionUpdate":"tool_call","toolCallId":"b2","name":"Bash","title":"Terminal","kind":"execute","status":"pending","rawInput":{}},`+
+			`{"sessionUpdate":"tool_call_update","toolCallId":"b2","title":"Terminal","kind":"execute","rawInput":{"description":"peek"}},`+
+			`{"sessionUpdate":"tool_call_update","toolCallId":"b2","kind":"execute","rawInput":{"description":"peek","command":"cat .claude/skills/deploy-notes/SKILL.md"}},`+
+			`{"sessionUpdate":"tool_call_update","toolCallId":"b2","status":"completed"}]`), 2, "command_read"},
+		// Input that only arrives with the completion never counts.
+		{"empty input until completion", inline(`[`+
+			`{"sessionUpdate":"tool_call","toolCallId":"s2","name":"Skill","title":"Load skill","kind":"other","status":"pending","rawInput":{}},`+
+			`{"sessionUpdate":"tool_call_update","toolCallId":"s2","status":"completed","rawInput":{"skill":"deploy-notes"}}]`), -1, ""},
+		{"a call first seen complete", inline(`[`+
+			`{"sessionUpdate":"tool_call","toolCallId":"s3","name":"Skill","title":"Load skill","kind":"other","status":"completed","rawInput":{"skill":"deploy-notes"}}]`), -1, ""},
+		{"a tool call on no skill", inline(`[`+
+			`{"sessionUpdate":"tool_call","toolCallId":"b3","name":"Bash","title":"Terminal","kind":"execute","status":"pending","rawInput":{}},`+
+			`{"sessionUpdate":"tool_call_update","toolCallId":"b3","kind":"execute","rawInput":{"command":"ls"}},`+
+			`{"sessionUpdate":"tool_call_update","toolCallId":"b3","status":"completed"}]`), -1, ""},
+	}
+	for c in cases {
+		// Each case starts with empty coalescing state, so every load is visible.
+		bridge_skill_usage_reset()
+		client: ACP_RPC_Client
+		r := ACP_Runtime{client = &client, session = "s", provider = "claude", rec = rec}
+		testing.expectf(t, len(c.updates) > 0, "%s: fixture parsed", c.name)
+		for u, i in c.updates {
+			acp_events_tool(&r, u)
+			want := 1 if c.fires_at >= 0 && i >= c.fires_at else 0
+			got := len(su_queue_snapshot(id))
+			testing.expectf(t, got == want, "%s: after update %d: %d event(s), want %d", c.name, i, got, want)
+		}
+		if c.signal != "" {
+			q := su_queue_snapshot(id)
+			if len(q) == 1 {
+				testing.expectf(t, q[0].signal == c.signal, "%s: signal %q", c.name, q[0].signal)
+				testing.expectf(t, q[0].provider == "claude" && q[0].skill_kind == "catalog" && q[0].skill_ref == "skl_deploy" && q[0].skill_revision == 3, "%s: %s %s/%s rev %d", c.name, q[0].provider, q[0].skill_kind, q[0].skill_ref, q[0].skill_revision)
+			}
+		}
+		su_acp_runtime_destroy(&r)
+	}
+	// The runtime still emits one tool.start and one tool.end per call.
+	testing.expect_value(t, t5_tool_event_count("tool.start", "toolu_acp_stream_skill_01"), 1)
+	testing.expect_value(t, t5_tool_event_count("tool.end", "toolu_acp_stream_skill_01"), 1)
+
+	// The decision is journaled: a runtime recovered after a bridge restart
+	// (coalescing state lost) does not count the same call again.
+	bridge_skill_usage_reset()
+	updates := su_acp_updates(SU_FIXTURE_ACP_STREAM_SKILL, run_dir)
+	client: ACP_RPC_Client
+	r := ACP_Runtime{client = &client, session = "s", provider = "claude", rec = rec}
+	defer su_acp_runtime_destroy(&r)
+	acp_events_tool(&r, updates[0]); acp_events_tool(&r, updates[1])
+	testing.expect_value(t, len(su_queue_snapshot(id)), 1)
+	testing.expect(t, acp_tools_checkpoint(&r, &client.state))
+	bridge_skill_usage_reset()
+	restored := ACP_Runtime{client = &client, session = "s", provider = "claude", rec = rec}
+	defer { context.allocator = runtime.heap_allocator(); acp_tools_destroy(&restored) }
+	acp_events_tool(&restored, updates[2])
+	testing.expect_value(t, len(su_queue_snapshot(id)), 0)
+	if tool := restored.tools.entries["toolu_acp_stream_skill_01"]; tool != nil do testing.expect(t, tool.skill_checked)
+}
+
+@(test)
+test_skill_usage_acp_and_plugin_hook_coalesce_to_one_event :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	sync.mutex_lock(&su_test_mu); defer sync.mutex_unlock(&su_test_mu)
+	context.allocator = runtime.heap_allocator()
+	bridge_skill_usage_reset(); defer bridge_skill_usage_reset()
+	prev_ingest := acp_events_ingest; acp_events_ingest = t5_ingest
+	defer { acp_events_ingest = prev_ingest; t5_reset_events() }
+	id := "inst_su_acp_hook"
+	root, run_dir, saved, rec := su_acp_setup(t, "acp-hook", id)
+	defer su_acp_teardown(root, run_dir, saved)
+
+	// An ACP child that loads the user's heimdall plugin sees the same Skill
+	// call twice: as the plugin's PreToolUse hook and on the ACP stream.
+	native, _ := strings.replace_all(SU_FIXTURE_CLAUDE_SKILL, "{{RUN_DIR}}", run_dir, context.temp_allocator)
+	mapped, err := ext.claude_map_hook(native, "2026-12-21T10:00:00Z")
+	testing.expect_value(t, err, ext.Hook_Error.None)
+	hook_params := ext.event_params(mapped.events[:])
+	updates := su_acp_updates(SU_FIXTURE_ACP_STREAM_SKILL, run_dir)
+	for hook_first in ([]bool{true, false}) {
+		bridge_skill_usage_reset()
+		client: ACP_RPC_Client
+		r := ACP_Runtime{client = &client, session = "s", provider = "claude", rec = rec}
+		if hook_first { res := bridge_ext_ingest(rec, hook_params, bridge_runtime_now_ms()); bridge_ext_ingest_result_destroy(&res) }
+		for u in updates[:len(updates) - 1] do acp_events_tool(&r, u)
+		// Before the completion, only a match marks the call: the ACP path saw the
+		// load itself (coalesced into the hook's event when the hook came first).
+		tool := r.tools.entries["toolu_acp_stream_skill_01"]
+		testing.expectf(t, tool != nil && tool.skill_checked && !tool.ended, "hook first %v: ACP call matched before completion", hook_first)
+		acp_events_tool(&r, updates[len(updates) - 1])
+		if !hook_first { res := bridge_ext_ingest(rec, hook_params, bridge_runtime_now_ms()); bridge_ext_ingest_result_destroy(&res) }
+		q := su_queue_snapshot(id)
+		testing.expectf(t, len(q) == 1, "hook first %v: %d event(s), want 1", hook_first, len(q))
+		if len(q) == 1 do testing.expect(t, q[0].signal == "skill_tool" && q[0].skill_ref == "skl_deploy")
+		su_acp_runtime_destroy(&r)
+	}
+
+	// bridge_ext_ingest leaves ACP events to the runtime: a complete ACP
+	// tool.start records nothing there, while the same event from a hook does.
+	acp_raw := `{"schema":"ham.ext.v1","provider":"claude","ext_version":"` + ACP_EXT_VERSION + `","event":"tool.start","ts":"2026-12-21T10:00:00Z","session_id":"s","payload":{},"tool":{"name":"Skill","use_id":"u1","input":{"skill":"deploy-notes"}}}`
+	hook_raw := `{"schema":"ham.ext.v1","provider":"claude","ext_version":"0.1.0","event":"tool.start","ts":"2026-12-21T10:00:00Z","session_id":"s","payload":{},"tool":{"name":"Skill","use_id":"u1","input":{"skill":"deploy-notes"}}}`
+	bridge_skill_usage_reset()
+	res := bridge_ext_ingest(rec, acp_raw, bridge_runtime_now_ms()); bridge_ext_ingest_result_destroy(&res)
+	testing.expect_value(t, len(su_queue_snapshot(id)), 0)
+	res = bridge_ext_ingest(rec, hook_raw, bridge_runtime_now_ms()); bridge_ext_ingest_result_destroy(&res)
+	testing.expect_value(t, len(su_queue_snapshot(id)), 1)
 }

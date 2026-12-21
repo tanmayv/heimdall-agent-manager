@@ -84,6 +84,10 @@ CONTROL_FIELDS_APP := [?]string{"app_id","name","name_error","description","desc
 CONTROL_TEXT_APP := [?]string{"name","description"}
 // apps.create/apps.update seal only these; manifest path, rule and ids stay plain.
 CONTROL_SEAL_APP := [?]string{"name","description"}
+// skills.list/skills.get relay only a skill's slug and its sealed title,
+// description and (skills.get) body; the Hub merges the opened text back.
+CONTROL_FIELDS_SKILL := [?]string{"slug","title","title_error","description","description_error","body","body_error"}
+CONTROL_TEXT_SKILL := [?]string{"title","description","body"}
 // instances.attach_external/update_external seal the label and the provider
 // conversation link; kind, ids and revision stay plain.
 CONTROL_SEAL_EXTERNAL := [?]string{"label","conversation_url"}

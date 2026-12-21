@@ -36,6 +36,8 @@ New memories cannot target a bridge or several agents, projects or roles. Existi
 
 Template is the optional role filter (`--template`), not a type.
 
+Catalog skills (added in the Skills section) are not memories: the owner installs and edits them in the UI; you can only read them with `ham-ctl skill list|show`, so suggest a new one as a `skill` memory.
+
 ## Propose, review, approve
 - Every proposal needs a descriptive title, a type, an actionable body and concrete evidence. Read existing memories first to avoid duplicates; never store secrets.
 - Agents propose with `ham-ctl memory propose`; the memory is `pending`.

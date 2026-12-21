@@ -15,6 +15,10 @@ control_job_scope_ok :: proc(scope,tool,operation:string)->bool {
 	case "apps.list","apps.get":return operation=="read" && control_scope_has(scope,"mcp:apps:read")
 	// Only the name and description of apps.create/apps.update are sealed.
 	case "apps.create","apps.update":return operation=="seal_resource" && control_scope_has(scope,"mcp:apps:write")
+	// Only a skill's sealed title, description and body are relayed; usage and
+	// installs carry no sealed text, so skills.usage and skills.install never
+	// become jobs.
+	case "skills.list","skills.get":return operation=="read" && control_scope_has(scope,"mcp:skills:read")
 	case "instances.attach_external","instances.update_external":return operation=="seal_resource" && control_scope_has(scope,"mcp:claims")
 	case "inbox.read":return operation=="read" && control_scope_has(scope,"mcp:claims")
 	case "inbox.send":return operation=="seal_message" && control_scope_has(scope,"mcp:claims")

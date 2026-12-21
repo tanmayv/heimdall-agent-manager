@@ -6,6 +6,8 @@
 //   2. Skills: in-memory contracts.AGENT_SCAFFOLD_SKILLS scan (slug + contents), owner-INDEPENDENT
 //      (same result for any owner), real /skills/<slug> route, matched_field
 //      name|content. Typed parent filters (SEARCH-8) do NOT apply to skills.
+//   2a. Catalog skills: the caller's own catalog skills by slug only (title and
+//      body are sealed), same slug tiers and route; other owners never see them.
 //   2b. Comment typed scoping: task_ids/chain_ids surface the comment; negation drops it.
 //   3. Preview boundaries: leading/trailing ellipses, bracketed match preserving
 //      the original case, and whitespace collapsed.
@@ -48,7 +50,7 @@ main :: proc() {
 	check(mig_ok, fmt.tprintf("run_migrations: %s", mig_err.message))
 
 	// Owner A: a chain, a task in it, and a comment on that task.
-	run(&conn, "INSERT INTO task_chains(chain_id,owner_user_id,title,kind,status,coordinator_agent_instance_id,created_at,updated_at) VALUES('chain_a','user_a','Alpha chain','team','active','',$ts,$ts);")
+	run(&conn, "INSERT INTO task_chains(chain_id,owner_user_id,title,kind,status,coordinator_agent_instance_id,created_at,updated_at) VALUES('chain_a','user_a','Alpha chain','mixed_work','active','',$ts,$ts);")
 	run(&conn, "INSERT INTO tasks(task_id,chain_id,owner_user_id,title,created_at,updated_at) VALUES('task_a','chain_a','user_a','Alpha task',$ts,$ts);")
 	run(&conn, fmt.tprintf("INSERT INTO task_comments(comment_id,task_id,chain_id,owner_user_id,author_agent_instance_id,body,created_at,updated_at) VALUES('cmt_a','task_a','chain_a','user_a','inst_1','%s','%s','%s');", COMMENT_BODY, TS, TS))
 	// A dangling comment whose task does not exist for the owner: the JOIN must drop it.
@@ -63,6 +65,7 @@ main :: proc() {
 	skill_provider_basics(&repo)
 	skill_owner_independent(&repo)
 	skill_positive_filter_excludes(&repo)
+	catalog_skill_owner_scoped(&conn, &repo)
 	exclude_matches_preview_only(&repo)
 	preview_boundaries(&repo)
 
@@ -76,8 +79,8 @@ COMMENT_BODY :: "The quick brown fox jumps over the lazy dog\n\n   near the ZEBR
 run :: proc(conn: ^sqlite.Conn, sql: string) {
 	stmt := strings.trim_space(sql)
 	// tiny $ts substitution keeps the fixed inserts readable.
-	final, _ := strings.replace_all(stmt, "$ts", fmt.tprintf("'%s'", TS))
-	defer delete(final)
+	final, allocated := strings.replace_all(stmt, "$ts", fmt.tprintf("'%s'", TS))
+	defer if allocated do delete(final)
 	check(sqlite.exec(conn, final), fmt.tprintf("seed insert failed: %s", final))
 }
 
@@ -199,6 +202,49 @@ skill_positive_filter_excludes :: proc(repo: ^iface.Search_Repository) {
 	negation := query_scope(repo, "user_a", "deploy", "skill", "", "", "chain_x")
 	_, kept := find(negation.hits, "deploy-runbook")
 	check(kept, "negation-only must keep skills")
+}
+
+// catalog_skill_owner_scoped: catalog skills (docs/plans/skills-catalog-and-usage.md
+// §3.6) are found by slug for their owner only, with the built-in slug tiers and
+// the /skills/<slug> route. Title and body are sealed and never searched.
+catalog_skill_owner_scoped :: proc(conn: ^sqlite.Conn, repo: ^iface.Search_Repository) {
+	run(conn, "INSERT INTO skills(skill_id,owner_user_id,slug,source,title,description,status,created_at,updated_at) VALUES('skl_a1','user_a','release-notes','user','vault:v2:sealedtitle','','active',$ts,$ts);")
+	run(conn, "INSERT INTO skills(skill_id,owner_user_id,slug,source,title,description,status,created_at,updated_at) VALUES('skl_a2','user_a','old-release-checklist','user','','','archived',$ts,$ts);")
+	run(conn, "INSERT INTO skills(skill_id,owner_user_id,slug,source,title,description,status,created_at,updated_at) VALUES('skl_b1','user_b','release-secret-b','user','','','active',$ts,$ts);")
+
+	a := query(repo, "user_a", "release", "skill", "")
+	hit, ok := find(a.hits, "release-notes")
+	check(ok, "owner A must find their catalog skill by slug")
+	check(hit.route == "/skills/release-notes" && hit.matched_field == "name" && hit.score == 90, fmt.tprintf("catalog slug prefix hit: route %q field %q score %d", hit.route, hit.matched_field, hit.score))
+	check(hit.sublabel == "catalog skill", fmt.tprintf("catalog sublabel, got %q", hit.sublabel))
+	arch, arch_ok := find(a.hits, "old-release-checklist")
+	check(arch_ok && arch.score == 70 && arch.sublabel == "archived catalog skill", "an archived catalog skill is still found (interior slug match, archived sublabel)")
+	_, leaked := find(a.hits, "release-secret-b")
+	check(!leaked, "owner A must not see owner B's catalog skill")
+
+	b := query(repo, "user_b", "release", "skill", "")
+	_, b_own := find(b.hits, "release-secret-b")
+	_, b_leak := find(b.hits, "release-notes")
+	check(b_own && !b_leak, "owner B sees only their own catalog skill")
+
+	exact := query(repo, "user_a", "release-notes", "skill", "")
+	ehit, eok := find(exact.hits, "release-notes")
+	check(eok && ehit.score == 100, "exact catalog slug => score 100")
+	// Token-AND over the slug: every token must be in the slug.
+	multi := query(repo, "user_a", "checklist old", "skill", "")
+	_, mok := find(multi.hits, "old-release-checklist")
+	check(mok, "multi-token query matches the catalog slug in any order")
+	// Sealed text is never searched.
+	sealed := query(repo, "user_a", "sealedtitle", "skill", "")
+	check(len(sealed.hits) == 0, "sealed title text must not match")
+	// Built-ins are still global next to the owner's catalog skills.
+	both := query(repo, "user_b", "deploy", "skill", "")
+	_, builtin := find(both.hits, "deploy-runbook")
+	check(builtin, "built-in skills remain visible to every owner")
+	// A positive typed filter excludes parentless catalog skills too.
+	positive := query_scope(repo, "user_a", "release", "skill", "task_a", "", "")
+	_, scoped := find(positive.hits, "release-notes")
+	check(!scoped, "a positive typed filter must exclude catalog skills")
 }
 
 // exclude_matches_preview_only proves exclusion works on the preview path: the

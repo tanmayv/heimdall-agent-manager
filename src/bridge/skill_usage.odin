@@ -2,8 +2,10 @@ package main
 
 // Skill usage capture (docs/plans/skills-catalog-and-usage.md §5).
 //
-// Every tool.start that reaches bridge_ext_ingest (provider hooks and the ACP
-// and codex app-server runtimes alike) is matched against the instance's
+// Every provider hook tool.start that reaches bridge_ext_ingest, and every ACP
+// or codex app-server tool call from its first non-terminal update with a
+// non-empty rawInput until a rule matches (acp_events_tool; ACP input is
+// streamed, so its tool.start may still be empty), is matched against the instance's
 // delivered skill table, read from heimdall-bootstrap-manifest.json in its run
 // directory. A match becomes one Skill_Usage_Event holding ids, provider,
 // signal kind and a time only: never tool input, paths, command text or
@@ -426,19 +428,31 @@ skill_usage_event_destroy :: proc(ev: ^contracts.Skill_Usage_Event) {
 }
 
 // bridge_skill_usage_observe is the bridge_ext_ingest hook: it records a skill
-// load for a tool.start event (never tool.end) of a delivered skill.
+// load for a provider hook tool.start event (never tool.end) of a delivered
+// skill. ACP runtime events (ext_version acp-*) are skipped here: their
+// tool.start often precedes the streamed input, so acp_events_tool matches
+// them itself through bridge_skill_usage_observe_tool once the input arrives.
 bridge_skill_usage_observe :: proc(rec: Bridge_Local_Agent_Token_Record, ev: contracts.Ext_Event, raw: string, now_ms: i64) -> int {
-	if ev.kind != .Tool_Start || rec.agent_instance_id == "" do return 0
+	if ev.kind != .Tool_Start || strings.has_prefix(ev.ext_version, ACP_EXT_VERSION_PREFIX) do return 0
+	return bridge_skill_usage_observe_tool(rec, ev.provider, raw, now_ms)
+}
+
+// bridge_skill_usage_observe_tool matches one tool.start-shaped ham.ext.v1
+// event (raw JSON with a tool object) of rec's instance; returns the number of
+// events queued. matched, when given, is set when a rule matched a delivered
+// skill, whether the load was queued or coalesced into an earlier event.
+bridge_skill_usage_observe_tool :: proc(rec: Bridge_Local_Agent_Token_Record, provider, raw: string, now_ms: i64, matched: ^bool = nil) -> int {
+	if rec.agent_instance_id == "" do return 0
 	// Cheap pre-filter: every rule needs "skill" or "SKILL.md" in the event.
 	if !strings.contains(raw, "SKILL.md") && !skill_usage_contains_ci(raw, "skill") do return 0
 	run_dir := bridge_taskv2_lease_run_dir(rec)
 	if run_dir == "" do return 0
-	return bridge_skill_usage_observe_in(rec.agent_instance_id, rec.run_count, run_dir, ev.provider, raw, now_ms)
+	return bridge_skill_usage_observe_in(rec.agent_instance_id, rec.run_count, run_dir, provider, raw, now_ms, matched)
 }
 
-// bridge_skill_usage_observe_in is bridge_skill_usage_observe with its inputs
-// resolved: it returns the number of events queued.
-bridge_skill_usage_observe_in :: proc(instance_id: string, rec_run_count: int, run_dir, provider, raw: string, now_ms: i64) -> (queued: int) {
+// bridge_skill_usage_observe_in is bridge_skill_usage_observe_tool with its
+// inputs resolved: it returns the number of events queued.
+bridge_skill_usage_observe_in :: proc(instance_id: string, rec_run_count: int, run_dir, provider, raw: string, now_ms: i64, matched: ^bool = nil) -> (queued: int) {
 	value, err := json.parse_string(raw, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
 	if err != .None do return 0
 	root, _ := value.(json.Object)
@@ -456,6 +470,7 @@ bridge_skill_usage_observe_in :: proc(instance_id: string, rec_run_count: int, r
 	if t == nil do return 0
 	matches := make([dynamic]Bridge_Skill_Match, context.temp_allocator)
 	bridge_skill_usage_match(tool, run_dir, t.rows[:], &matches)
+	if matched != nil do matched^ = len(matches) > 0
 	run_count := rec_run_count if rec_run_count > 0 else t.run_count
 	for m in matches {
 		row := t.rows[m.row]

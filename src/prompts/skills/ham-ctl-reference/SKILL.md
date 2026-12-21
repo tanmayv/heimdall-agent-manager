@@ -1,6 +1,6 @@
 ---
 name: ham-ctl-reference
-description: Authoritative reference for exact ham-ctl syntax, for every agent — flags, positional ids and valid values for bridge, agents, task-chain (create, propose, publish, directory, fleet, token-usage, graph/scope/complete), task (authoring and control), lease, review, workflow, issue, automations, webhooks, extension, context and voice transfer. Load when you need a flag or valid value you do not remember. Chat, shell, events, claims, memory, artifact, app and action-card detail is owned by other skills (pointer table inside).
+description: Authoritative reference for exact ham-ctl syntax, for every agent — flags, positional ids and valid values for bridge, agents, task-chain (create, propose, publish, directory, fleet, token-usage, graph/scope/complete), task (authoring and control), lease, review, workflow, issue, skill, automations, webhooks, extension, context and voice transfer. Load when you need a flag or valid value you do not remember. Chat, shell, events, claims, memory, artifact, app and action-card detail is owned by other skills (pointer table inside).
 ---
 
 # ham-ctl command reference
@@ -16,7 +16,7 @@ Conventions:
 - Each command prints a single JSON response line.
 - `./bin/ham-ctl <group> --help` is the built-in reference of any group; `./bin/ham-ctl --help` lists all groups.
 
-Groups: `bridge`, `agents`, `task-chain`, `task`, `workflow`, `lease`, `review`, `issue`, `chat`, `memory`, `artifact`, `app`, `shell`, `events`, `automations`, `extension`, `context`, `voice`, `start-success`.
+Groups: `bridge`, `agents`, `task-chain`, `task`, `workflow`, `lease`, `review`, `issue`, `chat`, `memory`, `skill`, `artifact`, `app`, `shell`, `events`, `automations`, `extension`, `context`, `voice`, `start-success`.
 
 Groups documented elsewhere (the owner holds every verb, flag and valid value; do not look here):
 
@@ -84,9 +84,7 @@ before new native work and recovery. See `docs/fleet-management.md`.
 
 
 ## task-chain — your task chains
-Authenticated agent instances may perform the following operations on **any chain of their owner**;
-caller chain membership and coordinator status are not required. The authenticated instance and
-target resources must belong to the same owner; cross-owner access remains refused.
+Any authenticated agent instance may do the following on **any chain of its owner**, without chain membership or coordinator status; cross-owner access is refused.
 
 | Category | Supported surface | Guards that still apply |
 | --- | --- | --- |
@@ -142,9 +140,7 @@ access never substitutes for a verdict. Unpublish is unsupported.
 
 
 ### Relevant directories (`task-chain directory`)
-Any authenticated agent of the owner may list/add/update/remove relevant directories; referenced bridges must belong to that owner.
-
-Associate one or more working directories (local checkouts, CitC workspaces, repos) with a task chain so participating agents and the UI know which workspaces/directories are in scope. Directories are also embedded directly in `task-chain show [<chain-id>]` and `GET /api/v1/task-chains/:id` output under the `"directories"` array.
+Working directories (checkouts, CitC workspaces, repos) in scope for a chain; also embedded under `"directories"` in `task-chain show [<chain-id>]` and `GET /api/v1/task-chains/:id`. Any authenticated agent of the owner may list/add/update/remove them; referenced bridges must belong to that owner.
 
 - `task-chain directory list [--chain <id>]` — list relevant directories for a task chain (`--chain` defaults to your current chain).
 - `task-chain directory add --path <path> [--bridge <bridge_id>] [--vcs-kind <kind>] [--chain <id>]` — associate a directory with the chain.
@@ -152,24 +148,7 @@ Associate one or more working directories (local checkouts, CitC workspaces, rep
 - `task-chain directory remove <directory-id> [--chain <id>]` — disassociate a directory from the chain.
 
 #### Directory JSON shape (lean payload)
-Directory objects carry only operational fields; timestamps (`created_at`, `updated_at`) and owner fields are omitted:
-
-```json
-{
-  "directory_id": "dir_18d7a123bc45de67",
-  "path": "/usr/local/google/home/tanmayvijay/heimdall-cloudtop",
-  "bridge_id": "brg_18d03379a7d6d47b",
-  "vcs_kind": "git",
-  "vcs": {}
-}
-```
-
-Fields:
-- `directory_id`: Unique identifier for the directory record (`dir_...`).
-- `path`: Target directory path on the bridge host.
-- `bridge_id`: Identifier of the bridge where the directory resides.
-- `vcs_kind`: Version control system kind (`git`, `citc`, `jj`, or empty).
-- `vcs`: Object containing VCS-specific details (branch, commit, status, etc.).
+Operational fields only (no timestamps or owner fields): `directory_id` (`dir_...`), `path` (on the bridge host), `bridge_id` (where it resides), `vcs_kind` (`git`, `citc`, `jj`, or empty), `vcs` (object with VCS details: branch, commit, status, etc.).
 
 
 ### Token usage (`task-chain token-usage`)
@@ -177,17 +156,9 @@ Fields:
 
 
 ### Fleet management (`task-chain fleet`)
-Any authenticated agent of the chain owner may configure, inspect, pause/resume or delete fleet rows without chain membership/coordinator status. Referenced durable agents and bridges must share that owner; capacity and placement validation still apply. Deletion uses `DELETE /api/v1/task-chains/{chain-id}/fleets/{agent-id}`; there is no dedicated `task-chain fleet delete` CLI verb.
+Per-chain concurrency caps and placement for durable agents (`agt_...`, not `inst_...`); Heimdall routes or provisions worker and reviewer instances within them. Any authenticated agent of the chain owner may configure, inspect, pause/resume or delete rows without membership/coordinator status; referenced agents and bridges must share that owner; capacity and placement validation still apply. Delete with `DELETE /api/v1/task-chains/{chain-id}/fleets/{agent-id}` (no `task-chain fleet delete` CLI verb).
 
-Configure and inspect agent concurrency caps and placement (fleets) for a task chain. Fleets allow tasks to be assigned to durable agent types (`agt_...`) instead of individual instances (`inst_...`). Heimdall dynamically routes or provisions worker and reviewer instances to satisfy fleet capacity and placement rules.
-
-Runtime selection belongs to shared bridge Fleet (`bridge fleet …`, above).
-After a bridge's first Apply, omit `--provider`, `--model` and `--bridge-models`
-from chain staffing updates. Legacy runtime changes/clears return
-`fleet_runtime_managed`; capacity, pause and bridge placement still work
-and preserve audit runtime fields. Legacy flags below remain compatibility
-controls for unconfigured bridges. Listing legacy fields is not the effective
-runtime policy on a configured bridge.
+Runtime selection belongs to shared bridge Fleet (`bridge fleet …`, above). After a bridge's first Apply, omit `--provider`, `--model` and `--bridge-models` from chain staffing updates: legacy runtime changes/clears return `fleet_runtime_managed`, while capacity, pause and bridge placement still work and preserve audit runtime fields. The legacy flags stay as compatibility controls for unconfigured bridges; listed legacy fields are not the effective runtime policy on a configured bridge.
 
 - `task-chain fleet list [<chain-id>]` — list fleet capacities, the pause switch (`paused`), placement (`bridge_id`, `provider`, `model`, `bridge_models`), and live active worker counts for a chain (defaults to current chain if omitted).
 - `task-chain fleet set <chain-id> --agent <agent_id> --capacity <N> [--min-warm <M>] [--idle-ttl <seconds>] [--bridge <bridge_id>] [--provider <p>] [--model <m>] [--bridge-models <json>] [--bridge-models-file <path>]` — configure fleet capacity and placement for an agent on the chain. A row only bounds how many instances of that agent run; work goes to a task's assignee and reviews to its reviewers.
@@ -196,36 +167,12 @@ runtime policy on a configured bridge.
 - `task-chain fleet resume [<chain-id>] --agent <agent_id>` — allow new leases again.
 
 #### Fleet JSON shape
-`task-chain fleet list` returns a JSON array of fleet configurations:
-```json
-[
-  {
-    "chain_id": "chain_18d711c5384a0119",
-    "agent_id": "agt_worker",
-    "capacity": 3,
-    "active_count": 1,
-    "min_warm": 0,
-    "idle_ttl_seconds": 300,
-    "paused": false,
-    "bridge_id": "brg_main",
-    "provider": "claude",
-    "model": "claude-opus-4-6",
-    "bridge_models": {},
-    "created_at": "2026-09-24T00:00:00Z",
-    "updated_at": "2026-09-24T00:00:00Z"
-  }
-]
-```
-
-Fields:
-- `chain_id`: Unique identifier of the task chain (`chain_...`).
-- `agent_id`: Durable agent template identifier (`agt_...`).
-- `capacity`: Maximum concurrent running worker instances allocated for this agent on the chain.
-- `active_count`: Currently active (running or busy) worker instances assigned to tasks in this chain.
-- `min_warm`: Minimum warm standby instances to maintain.
-- `idle_ttl_seconds`: Time before idle instances are stopped or decommissioned.
+`task-chain fleet list` returns a JSON array; each row has:
+- `chain_id` (`chain_...`), `agent_id` (durable agent, `agt_...`), `created_at`, `updated_at`.
+- `capacity`: max concurrent running instances of this agent on the chain; `active_count`: those running or busy on its tasks now.
+- `min_warm`: warm standby instances to keep; `idle_ttl_seconds`: time before idle instances are stopped.
 - `paused`: `true` stops new work and review leases for this row; live leases continue.
-- `bridge_id`: Optional chain staffing placement. `provider`, `model`, `bridge_models`: Legacy runtime audit/fallback values, authoritative only until that bridge's first shared Apply.
+- `bridge_id`: optional chain staffing placement. `provider`, `model`, `bridge_models` (object): legacy runtime audit/fallback values, authoritative only until that bridge's first shared Apply.
 
 ## task — ticket authoring and control
 Tickets are the work items in a chain. The CLI, API and events keep the technical name `task`: `ham-ctl task …` verbs, `task_…` ids, `/tasks/` routes and `[taskv2]` notifications.
@@ -240,9 +187,9 @@ A positional `<task-id>` identifies the task and is enough on its own (task ids 
 - `task update <task-id> [--title <t>] [--description <d>] [--priority p0|p1|p2] [--assignee <agt_id>] [--reviewer <agt_id|user,...>] [--review-focus <agt_id>=<text>]... [--depends-on <id,id>] [--bridge <bridge-id>] [--goal <g>] [--acceptance <a>]... [--input <ref>]... [--output-schema <task_list.v1|findings.v1>] [--on-output-workflow <name>] [--require-user-approval | --no-require-user-approval] [--brief-file <path.json>] [--expected-requirements-revision <n> --reason <text>]` — edit an existing task. `--goal` and `--acceptance` amend native requirements with optimistic concurrency: pass the revision just read from `task show` (`requirements_revision`) as `--expected-requirements-revision` with a `--reason`; acceptance flags replace the whole list; on conflict reread and reconcile. Existing ownership, terminal-task and workflow-stage restrictions still apply. Any agent instance of the task's owner may update it (chain membership is not required); dependency edits (`--depends-on`) use the same owner policy while preserving same-chain endpoints, DAG and started-input/consumption guards.
 - `task publish <task-id>` — any authenticated agent of the owner may publish an ordinary draft task in a published chain after validating its brief. A brief needs a non-empty `goal`, at least one `acceptance` item and an `assignee` (`422 brief_incomplete` lists what is missing; a missing assignee is `assignee_required`).
 - `task unblock <task-id> [--note <reason>]` — the owner or any of its agent instances clears a block and retries matching. Unavailable agents carry `blocked_on.kind=agent_not_running` (legacy `dispatch` is supported) and an agent/provider/model/bridge/error reason. Fix the cause first. The user can click **Start agent** (`agent.start {task_id}`) on the attention card or chat tray; failures keep the block, update its reason and show the error inline for retry. Updating the affected fleet row also clears its blocks. Infrastructure failures do not consume work attempt budget; a full fleet row is normal queueing. A task assigned to the coordinator's agent stays pull-only: an explicit user Start launches the coordinator before clearing the block, then it pulls the ready task.
-- `task recheck <task-id>` — owner or any of its agent instances: recompute what the Hub would decide for the task now — the review gate against the CURRENT reviewers and user-approval flag; dependency readiness; a `bridge_offline` agent block whose bridge is back; dispatch against fleet capacity, pause and bridge state; and a done task's pending/failed merge-back (only when the task was already done and no merge job for it is still running; a task the re-check itself moves to done gets its one merge from that transition). Never approves (it only counts verdicts already posted), never touches a task with a live lease, never spends an attempt; a call that changes nothing records nothing. Prints `{task, changed, actions[], reasons[], message}`: `actions` say what changed (`state: in_review → done`, `dispatched: work lease …`, `merge-back re-queued …`), `reasons` say what still holds it (`waiting on review from agt_x`, `agt_w: fleet full 2/2 on bridge …`, `agt_w: bridge … is offline`, `chain directory … already has a live work lease (vcs_kind "")`, `merge pending: the merge-back is in flight on bridge …`, `merge none: chain directory … has vcs_kind ""`). Use it instead of `task hold` + `task release` to unstick a task. Also `POST /api/v1/tasks/{id}/recheck` and the **Re-check** item in the task card menu.
-- `task hold <task-id> --reason <text>` — owner or any of its agent instances: stop dispatching the task until someone runs `task release`. No work or review lease is granted, the review gate freezes (verdicts are still recorded), and `task answer` is refused. A current lease is NOT revoked: its holder sees **Checkpoint Requested** in TASK.md and should `lease handoff`, after which the task parks in `backlog`. A hold never gives the user an Answer card: the user cannot answer a held task. A Review card the user already owes stays (their verdict is still recorded, and the gate resumes on release), and so does a nested agent-not-running **Start agent** action. Use it only to pause deliberately (re-routing to another identity or model, re-planning, waiting on an external event). Do NOT use it to postpone work (`lease switch`/`lease handoff`, `--depends-on`, `--priority`) or to ask the user (`lease block --waiting-on user`). Prints `{task, changed, checkpoint_requested, message}`; holding a held task is a no-op.
-- `task release <task-id>` — owner or any of its agent instances: clear a hold. The task can be dispatched again, and an `in_review` task has its gate re-evaluated. Release itself never changes the attempt number. A task that was handed off at a checkpoint continues as the same attempt, and review leases keep the current attempt. A fresh work grant still counts as usual: the first lease of a task that was never leased, or a new claim after ownership was explicitly released, starts a new attempt. Releasing an unheld task is a no-op.
+- `task recheck <task-id>` — owner or any of its agent instances: recompute what the Hub would decide for the task now — the review gate against the CURRENT reviewers and user-approval flag; dependency readiness; a `bridge_offline` agent block whose bridge is back; dispatch against fleet capacity, pause and bridge state; and a done task's pending/failed merge-back (only when the task was already done and no merge job for it is still running; a task the re-check itself moves to done gets its one merge from that transition). Never approves (it only counts verdicts already posted), never touches a task with a live lease, never spends an attempt; a call that changes nothing records nothing. Prints `{task, changed, actions[], reasons[], message}`: `actions` say what changed (e.g. `state: in_review → done`, `merge-back re-queued …`), `reasons` what still holds it (e.g. `waiting on review from agt_x`, `agt_w: fleet full 2/2 on bridge …`, `merge pending: …`). Use it instead of `task hold` + `task release` to unstick a task. Also `POST /api/v1/tasks/{id}/recheck` and the **Re-check** item in the task card menu.
+- `task hold <task-id> --reason <text>` — owner or any of its agent instances: no dispatch until `task release`: no work or review lease, the review gate freezes (verdicts still recorded), `task answer` is refused. A current lease is NOT revoked: its holder sees **Checkpoint Requested** in TASK.md and should `lease handoff`; the task then parks in `backlog`. The user gets no Answer card for a held task; a Review card they already owe stays (gate resumes on release), as does a nested agent-not-running **Start agent** action. Only for deliberate pauses (re-routing to another identity or model, re-planning, an external event); NOT to postpone work (`lease switch`/`lease handoff`, `--depends-on`, `--priority`) or to ask the user (`lease block --waiting-on user`). Prints `{task, changed, checkpoint_requested, message}`; holding a held task is a no-op.
+- `task release <task-id>` — owner or any of its agent instances: clear a hold; the task can be dispatched again and an `in_review` gate is re-evaluated. Release never changes the attempt number: a checkpoint handoff continues as the same attempt and review leases keep it; a fresh work grant (first lease ever, or a new claim after ownership was explicitly released) starts a new attempt as usual. Releasing an unheld task is a no-op.
 - `task comment <task-id> --body <t>` (or `--stdin`) `[--notify <id,id>]` — add a comment.
 - `task depend <task-id> --on <task-id>|task:<task-id>|workflow_run:<run-id> [--chain <id>]` — add one prerequisite to a ticket. A `workflow_run:` prerequisite becomes a chain-level graph edge on the whole run (the ticket stays ineligible until that run succeeds). Other typed refs (stage keys, `workflow:` names, issues) are rejected with guidance; use `task-chain depend` for run-on-ticket or run-on-run edges. `--depends-on` on `task create`/`task update` takes ticket ids only (`task:<id>` accepted) and `update --depends-on` replaces the whole list.
 - `task cancel <task-id>`: `chain-events-and-claims` "## Durable claims, cancellation and transfer".
@@ -260,16 +207,13 @@ Procedure, decisions and dead ends, checks and reviewing are owned by `worker-ta
 - `review post [<task-id>] --verdict approve|request_changes [--summary <reason>] [--findings-file <json>] [--task <id>] [--on-behalf-of user]` — findings `[{"path","line","severity","text"}]`; response `gate: waiting|approved|changes_requested`; coordinators pass `--on-behalf-of user` to record the user's verdict on tasks that require user approval (or gates whose approver is `user`); refused for an attempt your own agent authored (`author_self_review`; `coordinator-task-management` "## 6. Recording the user's verdict").
 
 ### Task states
-A task carries a `state`: `backlog`, `ready`, `in_progress`, `in_review`, `done`, `cancelled`.
-State is driven by the hub (leases, reviews, dependencies); agents do not set it directly.
-The v1 verbs `task status`, `task vote`, `task nudge` and `task set-current` no longer exist.
+`state`: `backlog`, `ready`, `in_progress`, `in_review`, `done`, `cancelled`; driven by the hub (leases, reviews, dependencies), never set by agents. The v1 verbs `task status`, `task vote`, `task nudge` and `task set-current` no longer exist.
 
 ### Mixed work
-All chains have `kind: mixed_work`. Choose tickets or workflow runs per item while
-keeping the same chain, coordinator, team, and directories. See coordinator-task-management.
+All chains are `kind: mixed_work`: tickets or workflow runs per item, same chain, coordinator, team and directories. See coordinator-task-management.
 
 ## workflow — runs inside a mixed-work task chain
-Any authenticated agent of the chain owner may start/retry/cancel runs and read their list, status, output and history without chain membership/coordinator status. Owner/reference isolation and active-chain, request/revision/execution, terminal-state and consumption rules still apply to controls. Workflow review gates retain their separate approver policy.
+Any authenticated agent of the chain owner may start/retry/cancel runs and read list, status, output and history (owner access, table above); controls keep owner/reference isolation and active-chain, request/revision/execution, terminal-state and consumption rules. Workflow review gates keep their separate approver policy.
 
 - `workflow templates` lists built-ins and owner definitions; `workflow define --file <definition.json>` saves a version.
 - `workflow run <ref> --chain <id> --request-id <stable-key> [--title <text>] [--input k=v ...] [--inputs-file <json>] [--after task:<id>|workflow_run:<id> ...]` snapshots a recipe into that chain. Reuse the request key on network retries.
@@ -294,7 +238,7 @@ Any authenticated agent of the chain owner may start/retry/cancel runs and read 
 - Placeholders per item: `{{item.<field>}}` for object items (`{{item.key}}` falls back to `id`, then `item_<index>`; an item `priority` overrides the stage priority), `{{item}}` for the whole item (a string item renders unquoted, a number as written, an object as JSON), plus `{{stage.index}}` and `{{stage.count}}`. Scalar items have no fields: `{{item.<field>}}` is empty (except `{{item.key}}`, which is `item_<index>`) and item `priority` does not apply. `{{inputs.<name>}}` for an array input renders the JSON array (or its declared default).
 
 ### Mixed-work graph, scope, and completion
-Same verbs and flags in agent mode and user mode. The chain is positional (`task-chain graph <chain-id>`) or `--chain <id>`; `graph`, `depend`, `remove-dependency` and `scope` default to your own chain, `complete` always needs an explicit chain id. Reads and mutations allow any authenticated agent of the chain owner without chain membership/coordinator status. Mutations retain active-chain checks; typed endpoints must belong to this same chain, and DAG, started-input and consumption guards remain.
+Same verbs and flags in agent and user mode; chain positional or `--chain <id>`. `graph`, `depend`, `remove-dependency` and `scope` default to your chain; `complete` needs an explicit chain id. Owner access as above (table); mutations keep active-chain, same-chain endpoint, DAG, started-input and consumption guards.
 - `task-chain graph [<chain-id>]` reads dependency (with dependency ids) and scope history plus `work_revision`.
 - `task-chain depend [<chain-id>] --item task:<id>|workflow_run:<id> --on task:<id>|workflow_run:<id>` adds an acyclic prerequisite before the consumer starts (idempotent).
 - `task-chain remove-dependency [<chain-id>] --dependency <id> --reason <text>` explicitly removes an edge without erasing provenance or consumption receipts.
@@ -302,14 +246,10 @@ Same verbs and flags in agent mode and user mode. The chain is positional (`task
 - `task-chain complete <chain-id> --expected-work-revision <n> --summary <text>` explicitly accepts the final result. Every included item must succeed with required merges resolved, at least one success, no leases and no pending proposal; excluded work must be terminal. Read a fresh graph revision first (a stale one is a `work_changed` conflict). Finishing a batch never closes the chain automatically.
 - Generated stage tasks cannot be manually created, edited, reopened, or cancelled; use run controls. Historical executions remain readable.
 ## issue — track, discuss, and vote on issues and blockers
-Manage defects, toolchain quirks, environment problems, and out-of-scope bugs across
-the system. Supports lean list views, detail inspect with threaded comments, voting
-with single-vote enforcement per instance/user, and unvoting.
+Defects, toolchain quirks, environment problems and out-of-scope bugs, with threaded comments and one vote per instance/user. A positional `<issue-id>` follows the verb.
 
-A positional `<issue-id>` identifies the issue right after the verb.
-
-- `issue list [--status <new|fixed|obsolete>] [--scope <global|project|agent_id|bridge_id>] [--target-id <id>] [--chain <id>] [--query <text>] [--voter-id <id>] [--limit <limit>] [--offset <offset>]` — list issues. Returns a **lean payload** containing `description_preview`, `comment_count`, `vote_count`, and `has_voted` (when voter ID is supplied), omitting the full description and comments array.
-- `issue show <issue-id> [--voter-id <id>]` — show full issue details, including the full `description`, metadata, `closed_at`, `vote_count`, `comment_count`, `has_voted` (for the specified or caller identity), and embedded `comments` array.
+- `issue list [--status <new|fixed|obsolete>] [--scope <global|project|agent_id|bridge_id>] [--target-id <id>] [--chain <id>] [--query <text>] [--voter-id <id>] [--limit <limit>] [--offset <offset>]` — **lean payload**: `description_preview`, `comment_count`, `vote_count`, `has_voted` (with a voter ID); no full description or comments.
+- `issue show <issue-id> [--voter-id <id>]` — full detail: `description`, metadata, `closed_at`, `vote_count`, `comment_count`, `has_voted` (specified or caller identity) and embedded `comments`.
 - `issue create --title <title> [--description <desc>] [--scope <global|project|agent_id|bridge_id>] [--target-id <id>] [--chain <id>] [--created-by <id>]` — create a new issue with status `new`.
 - `issue update <issue-id> [--title <title>] [--description <desc>] [--status <new|fixed|obsolete>] [--scope <scope>] [--target-id <id>] [--chain <id>]` — update an issue. Setting status to `fixed` or `obsolete` automatically populates the `closed_at` timestamp; setting back to `new` clears `closed_at`.
 - `issue comment <issue-id> --body <body> [--stdin] [--author-id <id>] [--author-name <name>]` — add a comment to an issue.
@@ -319,41 +259,23 @@ A positional `<issue-id>` identifies the issue right after the verb.
 - `issue delete <issue-id>` (or `issue remove <issue-id>`) — permanently delete an issue, including its comments and votes.
 
 ### Issue statuses and scopes
-- **Statuses**:
-  - `new` — open issue (default upon creation).
-  - `fixed` — resolved issue (sets `closed_at`).
-  - `obsolete` — discarded / no longer relevant (sets `closed_at`).
-- **Scopes** (`--scope` / `--scope-type`):
-  - `global` — system-wide or cross-project defects (default).
-  - `project` — project-specific defects (`--target-id` specifies project ID).
-  - `agent_id` (alias `agent`) — agent template or runtime instance issues (`--target-id` specifies agent ID).
-  - `bridge_id` (alias `bridge`) — host/bridge-specific issues (`--target-id` specifies bridge ID).
+- **Statuses**: `new` (open, default on create), `fixed` (resolved) and `obsolete` (no longer relevant); both closing statuses set `closed_at`.
+- **Scopes** (`--scope` / `--scope-type`): `global` (system-wide or cross-project, default), `project`, `agent_id` (alias `agent`: agent template or runtime instance), `bridge_id` (alias `bridge`: host-specific); `--target-id` names the project, agent or bridge.
 
 ### Issue JSON shapes
-`issue list` returns the lean shape; `issue show`, `issue create` and `issue update` return the detail shape.
-```json
-{
-  "issue_id": "iss_18d7a123bc45de67", "title": "Compiler segfault on empty generic struct",
-  "description_preview": "Reproduces when compiling with -vet-unused...",
-  "status": "new", "scope_type": "project", "target_id": "proj_18c6879e443756f1",
-  "chain_id": "chain_18d711c5384a0119", "created_by": "inst_18d78eed201a0bcf",
-  "created_at": "2026-09-22T14:00:00Z", "updated_at": "2026-09-22T14:05:00Z", "closed_at": "",
-  "vote_count": 3, "comment_count": 2, "has_voted": false
-}
-```
+`issue list` returns the lean shape; `issue show`, `issue create` and `issue update` the detail shape. Lean fields: `issue_id` (`iss_…`), `title`, `description_preview`, `status`, `scope_type`, `target_id`, `chain_id`, `created_by`, `created_at`, `updated_at`, `closed_at` (`""` while open), `vote_count`, `comment_count`, `has_voted`.
 The detail shape replaces `description_preview` with the full `description` and adds `comments[]`, each `{comment_id: "icmt_…", issue_id, author_id, author_name, body, created_at, updated_at}`.
 Search before filing (`issue list --query "<text>"`) and vote (`issue vote <id>`) instead of filing a duplicate.
 
 ## extension — harness extension hooks (provider hooks → ham.ext.v1)
 Provider plugins call these from their hook processes; agents rarely run them by hand.
-- `extension hook <provider>` — reads the provider's native hook JSON on stdin, maps it to
-  `ham.ext.v1`, and sends it to the Bridge (`agent.extension.event`). Providers: `claude`
-  (plugin in `extensions/claude-code`). `PermissionRequest` instead blocks on
-  `agent.extension.permission` (up to 300s, or less with `HEIMDALL_EXT_PERMISSION_TIMEOUT_MS`)
-  and prints Claude's allow/deny JSON. It prints nothing when there is no decision. The hook
-  registers a stable `blocker_id` and re-registers it (250ms→2s backoff) if the Bridge restarts
-  while it waits, so the prompt reappears as an agent blocker. Every other event prints nothing
-  and uses a 500ms socket timeout.
+- `extension hook <provider>` — maps the provider's native hook JSON (stdin) to `ham.ext.v1`
+  and sends it to the Bridge (`agent.extension.event`). Providers: `claude` (plugin in
+  `extensions/claude-code`). `PermissionRequest` instead blocks on `agent.extension.permission`
+  (up to 300s, or less with `HEIMDALL_EXT_PERMISSION_TIMEOUT_MS`) and prints Claude's allow/deny
+  JSON, or nothing without a decision; it registers a stable `blocker_id` and re-registers it
+  (250ms→2s backoff) if the Bridge restarts, so the prompt reappears as an agent blocker. Other
+  events print nothing and use a 500ms socket timeout.
 - `extension event --stdin` — sends canonical `ham.ext.v1` event(s) on stdin (one object or
   `{"events":[…]}`) and prints the Bridge reply.
 - `extension status` — `agent.extension.status` for this instance: provider, version,
@@ -363,6 +285,11 @@ Provider plugins call these from their hook processes; agents rarely run them by
 
 ## context — instance snapshot
 - `context` — one-shot snapshot of this instance: chain, current task, and unread counts. Takes no arguments.
+
+## skill — browse the skill catalog
+- `skill list [--installed] [--source builtin|memory|user|imported] [--status active|archived] [--query <slug text>] [--cursor <slug>] [--limit <n>]` — skills your owner's agents can receive, with revision, installs, `loads_30d`, `last_used_at`.
+- `skill show <slug> [--revision <n>]` — decrypted body and files, installs, per-bridge delivery.
+- Agents cannot install, enable, disable or uninstall skills or read usage (user verbs). To add one: `memory propose --type skill`.
 
 ## automations — event and cron rules
 
@@ -422,32 +349,14 @@ a clear conflict error. Deleted automations free capacity.
 
 ## Agent webhook management
 
-Use the authenticated agent group, scoped to the instance owner:
-
-```bash
-ham-ctl automations webhooks create --name 'CI build'
-ham-ctl automations webhooks list
-ham-ctl automations webhooks show wh_1
-ham-ctl automations webhooks rotate wh_1
-ham-ctl automations webhooks disable wh_1
-ham-ctl automations webhooks enable wh_1
-ham-ctl automations webhooks test wh_1 --token-file webhook.secret --body-file sample.json
-ham-ctl automations webhooks delete wh_1
-```
+Use the authenticated agent group, scoped to the instance owner: `ham-ctl automations webhooks create --name 'CI build'`, then `list`, and `show|rotate|disable|enable|delete <wh_id>`, and `test wh_1 --token-file webhook.secret --body-file sample.json`.
 
 Create and rotate return a token and both bearer/secret URLs **once**; save them securely. Rotation immediately
 invalidates the old token. List/show/enable/disable never return tokens or hashes.
 Foreign and unknown webhook IDs return not found. Use each verb's `--help` for
 flags and examples; global transport flags are `--bridge-endpoint` and `--agent-token`.
 
-`test` requires the current webhook token. Prefer `--token-file <path>`
-(whitespace trimmed) to keep the secret out of argv and transcripts; `--token`
-also accepts it inline. A disabled owned webhook returns a clear conflict.
-Relay failed-auth limits are keyed by authenticated owner, separate from public
-IP limits; global and per-webhook limits still apply. It accepts a JSON-object
-`--body-file` or inline `--data` (default `{}`). It POSTs through normal ingress, subject to the same
-enabled state, token checks, body/depth and rate limits. It emits a **real**
-`webhook.received` event and can fire automations; it is not a dry run.
+`test` requires the current webhook token: prefer `--token-file <path>` (whitespace trimmed; keeps it out of argv and transcripts) over inline `--token`. A disabled owned webhook returns a clear conflict. Relay failed-auth limits are keyed by authenticated owner, separate from public IP limits; global and per-webhook limits still apply. It takes a JSON-object `--body-file` or inline `--data` (default `{}`) and POSTs through normal ingress (same enabled state, token checks, body/depth and rate limits). It emits a **real** `webhook.received` event and can fire automations; it is not a dry run.
 The relay marks samples with the agent-instance actor and `data._test=true`.
 To exclude them, add `{"not":{"field":"data._test","op":"eq","value":true}}`
 to the rule. This does **not** test public networking, proxies or TLS. For that:

@@ -141,6 +141,71 @@ export interface SkillDetail {
   installs: SkillInstall[];
   created_at: string;
   updated_at: string;
+  /** Per-bridge delivery state from skill_deliveries, by bridge_id. */
+  deliveries: SkillBridgeDelivery[];
+}
+
+/**
+ * One bridge's delivery state for a skill: instances holding it or skipping it,
+ * the newest delivered revision and report time, and the newest skip reason.
+ */
+export interface SkillBridgeDelivery {
+  bridge_id: string;
+  delivered: number;
+  skipped: number;
+  revision: number;
+  last_reported_at: string;
+  reason: SkillDeliveryReason;
+}
+
+/** GET /api/v1/skill-usage `group_by` values. */
+export const SKILL_USAGE_GROUPS = ['day', 'skill', 'agent', 'provider', 'chain'] as const;
+export type SkillUsageGroup = (typeof SKILL_USAGE_GROUPS)[number];
+
+/**
+ * One group of GET /api/v1/skill-usage. `key` is the day, agent_id, provider,
+ * chain_id, or (group_by=skill) the slug. `delivered` is 0 when read from raw events.
+ */
+export interface SkillUsageRow {
+  key: string;
+  skill_kind: SkillKind | '';
+  skill_ref: string;
+  loads: number;
+  delivered: number;
+}
+
+export interface SkillUsageQualityRow {
+  provider: string;
+  transport: string;
+  quality: SkillUsageQuality;
+}
+
+/** GET /api/v1/skill-usage response. Quality labels come from here (REQ-SKILL-7). */
+export interface SkillUsageReport {
+  group_by: SkillUsageGroup;
+  from: string;
+  to: string;
+  source: 'daily' | 'events';
+  rows: SkillUsageRow[];
+  quality: SkillUsageQualityRow[];
+}
+
+/** One row of GET /api/v1/skill-usage/events (newest first, keyset on seq). */
+export interface SkillUsageEventView {
+  seq: number;
+  slug: string;
+  skill_kind: SkillKind;
+  skill_ref: string;
+  skill_revision: number;
+  agent_id: string;
+  instance_id: string;
+  chain_id: string;
+  task_id: string;
+  project_id: string;
+  bridge_id: string;
+  provider: string;
+  signal: SkillUsageSignal;
+  occurred_at: string;
 }
 
 /** One row of GET /api/v1/skills/<slug>/revisions (newest first, metadata only). */

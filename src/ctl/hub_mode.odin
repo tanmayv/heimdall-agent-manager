@@ -44,9 +44,10 @@ ctl_hub_user_mode :: proc(cmd: []string, args: []string) {
 	if resource == "delivery" { ctl_hub_delivery(hub, action, args, pos(cmd, idx + 2)); return }
 	if resource == "artifacts" || resource == "artifact" { ctl_hub_artifacts(hub, cmd[idx + 1:], args); return }
 	if resource == "memories" || resource == "memory" { ctl_hub_memories(hub, cmd[idx + 1:], args); return }
+	if resource == "skills" || resource == "skill" { ctl_skill_user_run(hub, cmd[idx + 1:], args); return }
 	if resource == "cards" || resource == "card" { ctl_hub_cards(hub, cmd[idx + 1:], args); return }
 	if resource == "issues" || resource == "issue" { ctl_issues_command(cmd[idx:], args); return }
-	fmt.println("usage: ham-ctl hub <me|health|agents|templates|launch|chats|tasks|task-chains|projects|repos|delivery|artifacts|memories|cards|issues> ...")
+	fmt.println("usage: ham-ctl hub <me|health|agents|templates|launch|chats|tasks|task-chains|projects|repos|delivery|artifacts|memories|skills|cards|issues> ...")
 }
 
 Ctl_Agent_Create_Body :: struct {
@@ -606,6 +607,7 @@ print_hub_help :: proc(cmd: []string) {
 	if resource == "projects" { fmt.println("ham-ctl hub projects <list|create|show|update>\nPurpose: manage Hub projects.\nExamples:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... projects list\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... projects create --name demo --repo-url https://example/repo.git"); return }
 	if resource == "artifacts" { fmt.println("ham-ctl hub artifacts <list|create|show|content|update|delete|versions|rollback>\nPurpose: manage Hub artifacts.\n  show|content <id> [--version N]   (also artifact://<id>@vN)\n    show --version N prints that version's metadata object (version_no, size, sha256, sealed change_summary); a missing vN exits 1 with code not_found.\n  versions <id> [--limit N] [--before N]\n  rollback <id> --to-version N --base-version M [--summary <vault:v2 sealed>]\n  New content versions, outline and patch need the vault keyring: use agent-mode `ham-ctl artifact update|patch`.\nExamples:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... artifacts list\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... artifacts create --name notes --content 'hello'\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... artifacts versions art_123"); return }
 	if resource == "memories" || resource == "memory" { fmt.println("ham-ctl hub memories <list|create|show|content|approve|reject|archive>\nPurpose: manage Hub memories.\nExamples:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories list\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories show mem_123\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories content mem_123\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories create --project proj_123 --body 'Use nix check.' --title 'Test command'"); return }
+	if resource == "skills" || resource == "skill" { print_help_skill(); return }
 	if resource == "cards" || resource == "card" {
 		fmt.println("ham-ctl hub cards — action cards (user/Hub mode)")
 		fmt.println("")

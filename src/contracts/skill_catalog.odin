@@ -94,6 +94,21 @@ SKILL_USAGE_BATCH_MAX :: 256
 SKILL_DELIVERY_REPORTS_MAX :: 16
 SKILL_DELIVERY_ITEMS_MAX :: 128
 
+// Live sync (§4.2): the Hub tells a bridge which of its running instances may
+// have a changed skill set. The frame carries instance ids only; the bridge
+// refetches each instance's manifest and applies a skills-only diff. Sent only
+// to bridges advertising BRIDGE_FEATURE_CATALOG_SKILL_V1, at most
+// SKILLS_SYNC_FRAME_IDS_MAX ids per frame.
+SKILLS_SYNC_FRAME :: "skills_sync"
+SKILLS_SYNC_FRAME_VERSION :: 1
+SKILLS_SYNC_FRAME_IDS_MAX :: 256
+
+Skills_Sync_Frame :: struct {
+	type:               string   `json:"type"`, // SKILLS_SYNC_FRAME
+	protocol_version:   int      `json:"protocol_version"`,
+	agent_instance_ids: []string `json:"agent_instance_ids"`,
+}
+
 // One extra file of a revision. Path is relative to the skill directory.
 Skill_File :: struct {
 	path:    string `json:"path"`,
@@ -183,6 +198,98 @@ Skill_Detail :: struct {
 	installs:         []Skill_Install `json:"installs"`,
 	created_at:       string          `json:"created_at"`,
 	updated_at:       string          `json:"updated_at"`,
+	// Per-bridge delivery state from skill_deliveries (§4.3), by bridge_id.
+	deliveries:       []Skill_Bridge_Delivery `json:"deliveries"`,
+}
+
+// Skill_Bridge_Delivery summarises one bridge's skill_deliveries rows for a
+// skill (§4.3): how many of its instances hold the skill or skipped it, the
+// newest delivered revision and report time, and the reason of the newest
+// skipped row ("" when none was skipped).
+Skill_Bridge_Delivery :: struct {
+	bridge_id:        string `json:"bridge_id"`,
+	delivered:        int    `json:"delivered"`,
+	skipped:          int    `json:"skipped"`,
+	revision:         i64    `json:"revision"`,
+	last_reported_at: string `json:"last_reported_at"`,
+	reason:           string `json:"reason"`,
+}
+
+// GET /api/v1/skill-usage group_by values (§3.2). Day, skill, agent and
+// provider read the daily rollup unless the window starts at a time of day
+// inside the raw-event retention; chain always reads raw events.
+Skill_Usage_Group :: enum u8 { Day, Skill, Agent, Provider, Chain }
+
+SKILL_USAGE_GROUP_WIRE := [Skill_Usage_Group]string {
+	.Day      = "day",
+	.Skill    = "skill",
+	.Agent    = "agent",
+	.Provider = "provider",
+	.Chain    = "chain",
+}
+
+skill_usage_group_parse :: proc(value: string) -> (Skill_Usage_Group, bool) {
+	for name, v in SKILL_USAGE_GROUP_WIRE do if name == value do return v, true
+	return {}, false
+}
+
+// One group of GET /api/v1/skill-usage. key is the group value (a UTC day, an
+// agent_id, a provider or a chain_id); for group_by=skill it is the slug and
+// skill_kind/skill_ref carry the identity. delivered is 0 when read from raw
+// events (deliveries are counted in the rollup only).
+Skill_Usage_Row :: struct {
+	key:        string `json:"key"`,
+	skill_kind: string `json:"skill_kind"`,
+	skill_ref:  string `json:"skill_ref"`,
+	loads:      i64    `json:"loads"`,
+	delivered:  i64    `json:"delivered"`,
+}
+
+// One row of the compiled coverage table, as sent to clients (REQ-SKILL-7).
+Skill_Usage_Quality_Wire :: struct {
+	provider:  string `json:"provider"`,
+	transport: string `json:"transport"`,
+	quality:   string `json:"quality"`,
+}
+
+// GET /api/v1/skill-usage response. source is "daily" or "events". quality
+// lists the compiled table (skill_usage_quality) plus a not_tracked row for
+// any provider seen in the data that the table does not name.
+Skill_Usage_Report :: struct {
+	group_by: string                     `json:"group_by"`,
+	from:     string                     `json:"from"`,
+	to:       string                     `json:"to"`,
+	source:   string                     `json:"source"`,
+	rows:     []Skill_Usage_Row          `json:"rows"`,
+	quality:  []Skill_Usage_Quality_Wire `json:"quality"`,
+}
+
+// One row of GET /api/v1/skill-usage/events (newest first, keyset on seq).
+Skill_Usage_Event_View :: struct {
+	seq:            i64    `json:"seq"`,
+	slug:           string `json:"slug"`,
+	skill_kind:     string `json:"skill_kind"`,
+	skill_ref:      string `json:"skill_ref"`,
+	skill_revision: i64    `json:"skill_revision"`,
+	agent_id:       string `json:"agent_id"`,
+	instance_id:    string `json:"instance_id"`,
+	chain_id:       string `json:"chain_id"`,
+	task_id:        string `json:"task_id"`,
+	project_id:     string `json:"project_id"`,
+	bridge_id:      string `json:"bridge_id"`,
+	provider:       string `json:"provider"`,
+	signal:         string `json:"signal"`,
+	occurred_at:    string `json:"occurred_at"`,
+}
+
+// skill_usage_quality_rows renders the compiled table for clients
+// (temp-allocated).
+skill_usage_quality_rows :: proc() -> []Skill_Usage_Quality_Wire {
+	out := make([]Skill_Usage_Quality_Wire, len(skill_usage_quality_table), context.temp_allocator)
+	for e, i in skill_usage_quality_table {
+		out[i] = Skill_Usage_Quality_Wire{provider = e.provider, transport = e.transport, quality = SKILL_USAGE_QUALITY_WIRE[e.quality]}
+	}
+	return out
 }
 
 // One row of GET /api/v1/skills/<slug>/revisions (newest first). The sealed
@@ -287,14 +394,15 @@ Skill_Usage_Quality_Entry :: struct {
 // 0.108.0):
 //   claude/pty  Exact: R1 (Skill tool), R2 (Read) and R3 (Bash) each recorded
 //               one event in a real session.
-//   claude/acp  Best_Effort: the ACP tool.start carries an empty rawInput (the
-//               adapter streams input), so loads are recorded only by the
-//               heimdall plugin hooks the ACP child also runs (follow-up T6b).
 //   codex/*     unverified: no codex binary on the test bridge.
 //   others      no session yet; Best_Effort where a rule can fire.
+// T6b session (2026-12-21, same versions, heimdall plugin hooks disabled):
+//   claude/acp  Exact: the ACP runtime matches the streamed tool input
+//               (acp_events_tool); R1, R2 and R3 each recorded one event with
+//               no plugin hook running. (T6 had Best_Effort: hooks only.)
 skill_usage_quality_table := [?]Skill_Usage_Quality_Entry {
 	{"claude", "pty", .Exact},
-	{"claude", "acp", .Best_Effort},
+	{"claude", "acp", .Exact},
 	{"codex", "pty", .Best_Effort},
 	{"codex", "acp", .Best_Effort},
 	{"antigravity", "pty", .Best_Effort},

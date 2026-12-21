@@ -129,7 +129,7 @@ main :: proc() {
 		switch cmd[0] {
 		case "bridge", "bridges", "agents", "task-chain", "task-chains",
 		     "task", "tasks", "events", "channel", "channels", "chat", "chats", "artifact", "artifacts",
-		     "automations", "memory", "topic", "cards", "card", "action", "actions", "context", "search", "shell",
+		     "automations", "memory", "skill", "skills", "topic", "cards", "card", "action", "actions", "context", "search", "shell",
 		     "issue", "issues", "project", "projects", "lease", "review", "verify",
 		     "workflow", "workflows", "app", "apps", "voice", "repos", "delivery":
 			ctl_agent_mode(cmd[:], os.args)
@@ -148,6 +148,12 @@ main :: proc() {
 
 	if cmd[0]=="topic" {
 		ctl_hub_topic(cmd[1:],os.args)
+		return
+	}
+
+	// Skill catalog, user mode (owner REST; skill.odin). Agents were routed above.
+	if cmd[0] == "skill" || cmd[0] == "skills" {
+		ctl_skill_user_mode(cmd[:], os.args)
 		return
 	}
 

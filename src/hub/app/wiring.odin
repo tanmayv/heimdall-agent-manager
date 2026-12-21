@@ -809,12 +809,16 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.skills = skill_service.new_skill_service(&graph.repos.skills, &graph.repos.content, &graph.vault_directory_repo, &graph.clock, &graph.ids)
 	graph.skills.agents = &graph.repos.agents
 	graph.skills.projects = &graph.repos.projects
+	graph.skills.usage = &graph.skill_usage_repo
+	// Live sync of skill changes to running instances (§4.2).
+	graph.skills.bridges = &graph.repos.bridges
+	graph.skills.bridge_command_sink = bridge_command_sink
 	graph.agents.skills = &graph.skills
 	graph.skills_handlers = http.Skills_Handlers{auth = &graph.auth, skills = &graph.skills}
 	graph.push_handlers = http.Push_Handlers{auth = &graph.auth, push = &graph.push, vapid_public_key = config.vapid_public_key}
 	graph.device_auth_handlers = http.Device_Auth_Handlers{service = &graph.device_auth, auth = &graph.auth, push = &graph.push, public_app_origin = config.public_app_origin, ui_origin = config.ui_origin, vault = &graph.vault_directory, event_bus = &graph.event_bus, pairing_hub_origins = config.pairing_hub_origin_list, bridges = &graph.bridges}
 	graph.vault_directory_handlers = http.Vault_Directory_Handlers{auth = &graph.auth, vault = &graph.vault_directory, device_auth = &graph.device_auth, bridges = &graph.bridges, event_bus = &graph.event_bus, push = &graph.push, public_app_origin = config.public_app_origin}
-	graph.agent_action_handlers = http.Agent_Action_Handlers{chain_chat_origin = chain_chat_origin, webhooks = &graph.webhook_handlers, automations = &graph.action_handlers, auth = &graph.auth, agents = &graph.agents, bridges = &graph.bridges, content = &graph.content, taskchains = &graph.taskchains, search = &graph.search, event_bus = &graph.event_bus, push = &graph.push, public_app_origin = config.public_app_origin, task_engine = &graph.task_engine}
+	graph.agent_action_handlers = http.Agent_Action_Handlers{chain_chat_origin = chain_chat_origin, webhooks = &graph.webhook_handlers, automations = &graph.action_handlers, auth = &graph.auth, agents = &graph.agents, bridges = &graph.bridges, content = &graph.content, taskchains = &graph.taskchains, search = &graph.search, event_bus = &graph.event_bus, push = &graph.push, public_app_origin = config.public_app_origin, task_engine = &graph.task_engine, skills = &graph.skills}
 	graph.actions = actions_service.Service{
   filter_limits=actions_service.filter_limits(config.action_filter_limits),
   snapshot_limits=actions_service.snapshot_limits(config.action_snapshot_limits),
@@ -1144,6 +1148,8 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "PUT", "/api/v1/skill-installs", rawptr(&graph.skills_handlers), http.put_skill_install_handler)
 	http.router_add(&graph.router, "DELETE", "/api/v1/skill-installs/*", rawptr(&graph.skills_handlers), http.delete_skill_install_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/skill-effective", rawptr(&graph.skills_handlers), http.skill_effective_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/skill-usage", rawptr(&graph.skills_handlers), http.skill_usage_report_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/skill-usage/events", rawptr(&graph.skills_handlers), http.skill_usage_events_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/knowledge-topics", rawptr(&graph.agent_action_handlers), http.knowledge_topics_read_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/knowledge-topics", rawptr(&graph.agent_action_handlers), http.knowledge_topics_write_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/knowledge-topics/batch", rawptr(&graph.agent_action_handlers), http.knowledge_topics_batch_handler)
@@ -1480,6 +1486,9 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/memory/list", rawptr(&graph.agent_action_handlers), http.agent_action_memory_list_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/memory/show", rawptr(&graph.agent_action_handlers), http.agent_action_memory_show_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/memory/content", rawptr(&graph.agent_action_handlers), http.agent_action_memory_content_handler)
+	// Skill catalog reads for agents (REQ-SKILL-9: read-only, no install route).
+	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/skill/list", rawptr(&graph.agent_action_handlers), http.agent_action_skill_list_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/skill/show", rawptr(&graph.agent_action_handlers), http.agent_action_skill_show_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/cards/create", rawptr(&graph.agent_action_handlers), http.agent_action_card_create_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/cards/list", rawptr(&graph.agent_action_handlers), http.agent_action_card_list_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/cards/show", rawptr(&graph.agent_action_handlers), http.agent_action_card_show_handler)

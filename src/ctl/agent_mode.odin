@@ -71,6 +71,7 @@ ctl_agent_mode :: proc(cmd: []string, args: []string) {
 	case "chat", "chats", "conversation", "conversations": ctl_v2_chat(endpoint, token, rest, args); return
 	case "topic":         ctl_v2_topic(endpoint, token, rest, args); return
 	case "memory":        ctl_v2_memory(endpoint, token, rest, args); return
+	case "skill", "skills": ctl_v2_skill(endpoint, token, rest, args); return
 	case "artifact", "artifacts": ctl_v2_artifact(endpoint, token, rest, args); return
 	case "cards", "card":         ctl_v2_cards(endpoint, token, rest, args); return
 	case "action", "actions":     ctl_v2_action(endpoint, token, rest, args); return
@@ -2138,6 +2139,7 @@ print_agent_help :: proc(cmd: []string) {
 	case "artifact", "artifacts": print_help_artifact(); return
 	case "topic": print_help_topic(); return
 	case "memory": print_help_memory(); return
+	case "skill", "skills": print_help_skill(); return
 	case "cards", "card", "action", "actions": print_help_cards(); return
 	case "shell":     print_help_shell(); return
 	case "extension", "extensions": print_help_extension(); return
@@ -2168,6 +2170,7 @@ print_help_overview :: proc() {
 	fmt.println("  channel     Read and answer Telegram and WhatsApp messages (bot only)")
 	fmt.println("  chat        Read your inbox / send to the user or another agent")
 	fmt.println("  memory      List, show, read, or propose memories")
+	fmt.println("  skill       Browse the skill catalog (list, show); installs are the user's")
 	fmt.println("  artifact    Create / read / outline / patch / version artifacts")
 	fmt.println("  automations Event/cron prompts: create, list, show, update, delete, runs, trigger-types, filter-test")
 	fmt.println("  action      Action cards (create, list, show, accept, discard)")

@@ -8,7 +8,10 @@
 
 import { cookieJsonFetch, cookieJsonFetchEnvelope, cookieMutation, customQueryError } from '../cookieFetch';
 import { heimdallApi } from '../heimdallApi';
+import { SKILL_DELIVERY_REASONS } from '../skillCatalog';
 import type {
+  SkillBridgeDelivery,
+  SkillDeliveryReason,
   SkillDetail,
   SkillEffective,
   SkillFile,
@@ -90,6 +93,19 @@ export function normalizeSkillDetail(raw: any, slug = ''): SkillDetail {
     installs: asArray(raw?.installs).map(normalizeSkillInstall),
     created_at: String(raw?.created_at || ''),
     updated_at: String(raw?.updated_at || ''),
+    deliveries: asArray(raw?.deliveries).map(normalizeSkillBridgeDelivery),
+  };
+}
+
+export function normalizeSkillBridgeDelivery(raw: any): SkillBridgeDelivery {
+  const reason = String(raw?.reason || '');
+  return {
+    bridge_id: String(raw?.bridge_id || ''),
+    delivered: Number(raw?.delivered || 0),
+    skipped: Number(raw?.skipped || 0),
+    revision: Number(raw?.revision || 0),
+    last_reported_at: String(raw?.last_reported_at || ''),
+    reason: ((SKILL_DELIVERY_REASONS as readonly string[]).includes(reason) ? reason : '') as SkillDeliveryReason,
   };
 }
 

@@ -284,6 +284,29 @@ test('apps reads open only the app name and description under signed mcp:apps:re
   await assert.rejects(read({ app_id: 'app_a', name: `${token.slice(0, -8)}` }), 'malformed armor fails closed');
 });
 
+test('skills reads open only the skill title, description and body under signed mcp:skills:read', async () => {
+  for (const tool of ['skills.list', 'skills.get']) {
+    assert.equal(mcpJobScopeAllowed('mcp:chains mcp:skills:read', tool, 'read'), true, tool);
+    assert.equal(mcpJobScopeAllowed('mcp:chains mcp:skills:write', tool, 'read'), false, 'write never implies read');
+    assert.equal(mcpJobScopeAllowed('mcp:chains mcp:memories:read', tool, 'read'), false);
+    assert.equal(mcpJobScopeAllowed('mcp:chains mcp:skills:read', tool, 'seal_resource'), false);
+  }
+  for (const tool of ['skills.usage', 'skills.install']) assert.equal(mcpJobScopeAllowed('mcp:chains mcp:skills:read mcp:skills:write', tool, 'read'), false, `${tool} relays nothing`);
+  const f = await mcpWorkerFixture(Date.now(), 'mcp:chains mcp:skills:read');
+  const token = JSON.parse(f.job.payload).chain.title;
+  const read = async (record: Record<string, unknown>, tool = 'skills.get') => {
+    const job = { ...f.job, tool, operation: 'read' as const, payload: JSON.stringify({ records_kind: 'skill', records: [{ owner_user_id: f.job.owner, ...record }] }) };
+    job.digest = await mcpJobDigest(job);
+    await verifyMcpWorkerJob(job, f.identity, f.chain, job.resource, f.now);
+    return JSON.parse(await transformMcpWorkerJob(job, f.keyring)).records[0];
+  };
+  // Extra fields (anything beyond slug, the three texts and their errors) are dropped.
+  assert.deepEqual(await read({ slug: 'notes', title: token, description: '', body: token, installs: [{ scope_kind: 'global' }] }), { slug: 'notes', title: 'worker secret title', description: '', body: 'worker secret title' });
+  assert.deepEqual(await read({ slug: 'notes', title: token, body_error: 'field_too_large' }, 'skills.list'), { slug: 'notes', title: 'worker secret title', body_error: 'field_too_large' });
+  await assert.rejects(read({ slug: 'notes', title: `${token.slice(0, -8)}` }), 'malformed armor fails closed');
+  await assert.rejects(read({ slug: 'notes', title: token }, 'skills.usage'), 'usage relays nothing');
+});
+
 test('apps.create/apps.update seal only the app name and description under signed mcp:apps:write', async () => {
   for (const tool of ['apps.create', 'apps.update']) {
     assert.equal(mcpJobScopeAllowed('mcp:chains mcp:apps:write', tool, 'seal_resource'), true, tool);

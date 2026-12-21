@@ -144,7 +144,8 @@ bootstrap_cache_has :: proc(cache: ^Bootstrap_Cache, hash_str: string) -> bool {
 	defer sync.mutex_unlock(&cache.lock)
 	item, ok := cache.items[hash_str]
 	if !ok do return false
-	if _, err := os.stat(item.path, context.allocator); err != nil {
+	// The file info is scratch (it was never freed when allocated on context.allocator).
+	if _, err := os.stat(item.path, context.temp_allocator); err != nil {
 		delete(item.hash)
 		delete(item.path)
 		delete_key(&cache.items, hash_str)

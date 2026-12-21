@@ -52,10 +52,10 @@ bridge_bootstrap_backoff_sleep :: proc(attempt: int) {
 // bridge_bootstrap_http_get_retry issues a GET with retry/backoff. It treats a
 // transport failure OR a 5xx/429 as retriable; any other status is returned to
 // the caller to interpret (200/304/404/...). The final response+ok are returned.
-bridge_bootstrap_http_get_retry :: proc(req: httpc.Request, deadline_ns: i64 = 0) -> (httpc.Response, httpc.Error) {
+bridge_bootstrap_http_get_retry :: proc(req: httpc.Request, deadline_ns: i64 = 0, fetch: Bridge_Hub_Fetch = bridge_hub_http_send) -> (httpc.Response, httpc.Error) {
 	get := req
 	get.method = .GET
-	return bridge_http_request_retry(get, deadline_ns = deadline_ns)
+	return bridge_http_request_retry(get, deadline_ns = deadline_ns, fetch = fetch)
 }
 
 bridge_bootstrap_materialize_local_provider_test :: proc(run_dir, bridge_endpoint, agent_token, instance_id, provider: string) -> bool {
@@ -385,6 +385,24 @@ bridge_bootstrap_descriptor_from_launch :: proc(command_json: string) -> Bridge_
 // All hub calls retry individually with backoff; failures surface the stage +
 // HTTP status via Bridge_Bootstrap_Result.
 bridge_bootstrap_conditional_manifest :: proc(hub_url, bridge_token, provider: string, d: Bridge_Bootstrap_Descriptor, cache: ^Bootstrap_Cache, deadline_ns: i64 = 0) -> (string, Bridge_Bootstrap_Result) {
+	manifest_json, res := bridge_bootstrap_manifest_get(hub_url, bridge_token, provider, d, cache, deadline_ns)
+	if !res.ok do return "", res
+
+	// Resolve every fragment/skill hash: served from disk (HIT) or fetched per-hash
+	// from the hub (FETCH). Each fetch is individually retriable.
+	if blob_res := bridge_bootstrap_fetch_missing_blobs(hub_url, httpc.bearer(bridge_token), manifest_json, cache, deadline_ns); !blob_res.ok {
+		delete(manifest_json)
+		return "", blob_res
+	}
+	return manifest_json, Bridge_Bootstrap_Result{ok = true, stage = "done"}
+}
+
+// bridge_bootstrap_manifest_get is the manifest half of
+// bridge_bootstrap_conditional_manifest: the conditional GET, answered from the
+// persisted manifest on 304. It fetches no blobs, so a live skill sync can stop
+// here when the manifest version is the one the instance already has. The
+// caller owns the returned manifest JSON. fetch is the HTTP seam (tests).
+bridge_bootstrap_manifest_get :: proc(hub_url, bridge_token, provider: string, d: Bridge_Bootstrap_Descriptor, cache: ^Bootstrap_Cache, deadline_ns: i64 = 0, fetch: Bridge_Hub_Fetch = bridge_hub_http_send) -> (string, Bridge_Bootstrap_Result) {
 	auth := httpc.bearer(bridge_token)
 
 	// Load any persisted ETag/manifest for this key to drive If-None-Match.
@@ -403,7 +421,7 @@ bridge_bootstrap_conditional_manifest :: proc(hub_url, bridge_token, provider: s
 		resp, http_err := bridge_bootstrap_http_get_retry({
 			url = bridge_hub_url(hub_url), path = {"api", "v1", "bridge", "agents", d.agent_id, "bootstrap-manifest"},
 			query = {{"role", d.role}, {"provider", provider}, {"project", d.project_id}}, headers = headers_dyn[:],
-		}, deadline_ns)
+		}, deadline_ns, fetch)
 		defer httpc.response_destroy(&resp)
 		if http_err != .None {
 			return "", Bridge_Bootstrap_Result{ok = false, stage = "manifest_get", http_status = resp.status, detail = "conditional manifest GET failed after retries"}
@@ -421,9 +439,9 @@ bridge_bootstrap_conditional_manifest :: proc(hub_url, bridge_token, provider: s
 			if !data_ok {
 				return "", Bridge_Bootstrap_Result{ok = false, stage = "manifest_get", http_status = 200, detail = "manifest 200 missing data object"}
 			}
-			// NOTE: data_obj is an ALIAS into resp.body (not an owned clone), so it
-			// must NOT be freed here — the response is destroyed by the defer above.
-			// version is json_unescape'd (owned) so it IS freed.
+			// data_obj is an owned copy (jsonx.extract_raw_object always allocates),
+			// as is version; both are freed here.
+			defer delete(data_obj)
 			version := bridge_provider_json_extract_string(data_obj, "version", "")
 			defer delete(version)
 			// Reconstruct the ETag from the manifest body, the same derivation the hub
@@ -437,21 +455,14 @@ bridge_bootstrap_conditional_manifest :: proc(hub_url, bridge_token, provider: s
 			return "", Bridge_Bootstrap_Result{ok = false, stage = "manifest_get", http_status = resp.status, detail = "unexpected manifest status"}
 		}
 	}
-
-	// Resolve every fragment/skill hash: served from disk (HIT) or fetched per-hash
-	// from the hub (FETCH). Each fetch is individually retriable.
-	if res := bridge_bootstrap_fetch_missing_blobs(hub_url, auth, manifest_json, cache, deadline_ns); !res.ok {
-		delete(manifest_json)
-		return "", res
-	}
-	return manifest_json, Bridge_Bootstrap_Result{ok = true, stage = "done"}
+	return manifest_json, Bridge_Bootstrap_Result{ok = true, stage = "manifest_done"}
 }
 
 // bridge_bootstrap_fetch_missing_blobs walks the manifest's assembly + skill
 // hashes and ensures each is present in the disk cache, fetching only the missing
 // ones via GET /api/v1/bridge/blobs/{hash} (BRG-2). Logs HIT(disk) vs FETCH(hub)
 // per hash (LOG-1).
-bridge_bootstrap_fetch_missing_blobs :: proc(hub_url: string, auth: httpc.Header, manifest_json: string, cache: ^Bootstrap_Cache, deadline_ns: i64 = 0) -> Bridge_Bootstrap_Result {
+bridge_bootstrap_fetch_missing_blobs :: proc(hub_url: string, auth: httpc.Header, manifest_json: string, cache: ^Bootstrap_Cache, deadline_ns: i64 = 0, fetch: Bridge_Hub_Fetch = bridge_hub_http_send) -> Bridge_Bootstrap_Result {
 	hashes := bridge_bootstrap_collect_manifest_hashes(manifest_json)
 	defer { for h in hashes do delete(h); delete(hashes) }
 	headers := [?]httpc.Header{auth}
@@ -464,7 +475,7 @@ bridge_bootstrap_fetch_missing_blobs :: proc(hub_url: string, auth: httpc.Header
 			continue
 		}
 		// The hash ("sha256:<hex>") is one path segment; httpc encodes its ':'.
-		resp, http_err := bridge_bootstrap_http_get_retry({url = bridge_hub_url(hub_url), path = {"api", "v1", "bridge", "blobs", h}, headers = headers[:]}, deadline_ns)
+		resp, http_err := bridge_bootstrap_http_get_retry({url = bridge_hub_url(hub_url), path = {"api", "v1", "bridge", "blobs", h}, headers = headers[:]}, deadline_ns, fetch)
 		if http_err != .None || resp.status != 200 {
 			status := resp.status
 			httpc.response_destroy(&resp)
@@ -486,16 +497,19 @@ bridge_bootstrap_fetch_missing_blobs :: proc(hub_url: string, auth: httpc.Header
 
 // bridge_bootstrap_collect_manifest_hashes returns every fragment (files[].
 // assembly[].hash) and skill (skills[].hash) hash referenced by the manifest, in
-// document order. Caller owns the returned strings.
+// document order. Caller owns the returned strings. The extracted arrays and
+// objects are owned copies (jsonx always allocates) and freed here.
 bridge_bootstrap_collect_manifest_hashes :: proc(manifest_json: string) -> [dynamic]string {
 	out := make([dynamic]string)
 	if files_array, files_ok := bridge_provider_json_extract_array(manifest_json, "files"); files_ok {
+		defer delete(files_array)
 		file_objs := bridge_provider_json_top_level_objects(files_array)
 		defer bridge_bootstrap_free_object_slice(file_objs)
 		for f_obj in file_objs {
 			h_direct := bridge_bootstrap_memory_hash(f_obj)
 			if h_direct != "" { append(&out, h_direct) } else { delete(h_direct) }
 			if ass_arr, got := bridge_provider_json_extract_array(f_obj, "assembly"); got {
+				defer delete(ass_arr)
 				ass_objs := bridge_provider_json_top_level_objects(ass_arr)
 				defer bridge_bootstrap_free_object_slice(ass_objs)
 				for a_obj in ass_objs {
@@ -506,6 +520,7 @@ bridge_bootstrap_collect_manifest_hashes :: proc(manifest_json: string) -> [dyna
 		}
 	}
 	if skills_array, skills_ok := bridge_provider_json_extract_array(manifest_json, "skills"); skills_ok {
+		defer delete(skills_array)
 		skill_objs := bridge_provider_json_top_level_objects(skills_array)
 		defer bridge_bootstrap_free_object_slice(skill_objs)
 		for s_obj in skill_objs {
@@ -515,6 +530,7 @@ bridge_bootstrap_collect_manifest_hashes :: proc(manifest_json: string) -> [dyna
 	}
 	// BT-3: the single-template blob hash (must be cached to render).
 	if tpl_obj, ok := bridge_provider_json_extract_object(manifest_json, "template"); ok {
+		defer delete(tpl_obj)
 		h := bridge_provider_json_extract_string(tpl_obj, "hash", "")
 		if h != "" { append(&out, h) } else { delete(h) }
 	}
@@ -522,6 +538,7 @@ bridge_bootstrap_collect_manifest_hashes :: proc(manifest_json: string) -> [dyna
 	// inlines tiny values, so these are usually skipped; a hash-only variable is
 	// fetched as a blob).
 	if vars_arr, ok := bridge_provider_json_extract_array(manifest_json, "variables"); ok {
+		defer delete(vars_arr)
 		var_objs := bridge_provider_json_top_level_objects(vars_arr)
 		defer bridge_bootstrap_free_object_slice(var_objs)
 		for v_obj in var_objs {
@@ -934,9 +951,12 @@ bridge_bootstrap_append_skills :: proc(files: ^[dynamic]Bridge_Bootstrap_File, s
 }
 
 // bridge_bootstrap_manifest_file renders heimdall-bootstrap-manifest.json: the
-// managed files, and the delivered skill table (plan §4.1, §5.4) with one row
-// per skill written (status delivered, with its SKILL.md path) or skipped.
-bridge_bootstrap_manifest_file :: proc(instance_id: string, files: []Bridge_Bootstrap_File, skipped: []Bridge_Skill_Skipped) -> Bridge_Bootstrap_File {
+// managed files, the delivered skill table (plan §4.1, §5.4) with one row per
+// skill written (status delivered, with its SKILL.md path) or skipped, and the
+// manifest key and version a live skill sync refetches with (§4.2). A launch
+// stamps run_count and launched_at now; a sync passes the run's own values
+// (sync_run.launched_at != 0) so the run keeps its identity.
+bridge_bootstrap_manifest_file :: proc(instance_id: string, files: []Bridge_Bootstrap_File, skipped: []Bridge_Skill_Skipped, sync_key := Bridge_Skill_Sync_Key{}, sync_run := Bridge_Skill_Sync_Run{}) -> Bridge_Bootstrap_File {
 	mb := strings.builder_make()
 	strings.write_string(&mb, "{\"agent_instance_id\":\""); bridge_bootstrap_json_string(&mb, instance_id)
 	strings.write_string(&mb, "\",\"managed_files\":[")
@@ -945,9 +965,20 @@ bridge_bootstrap_manifest_file :: proc(instance_id: string, files: []Bridge_Boot
 		strings.write_string(&mb, "{\"relative_path\":\""); bridge_bootstrap_json_string(&mb, f.relative_path)
 		strings.write_string(&mb, "\",\"kind\":\""); bridge_bootstrap_json_string(&mb, f.kind); strings.write_string(&mb, "\"}")
 	}
+	strings.write_string(&mb, "],\"sync\":{\"agent_id\":\""); bridge_bootstrap_json_string(&mb, sync_key.agent_id)
+	strings.write_string(&mb, "\",\"role\":\""); bridge_bootstrap_json_string(&mb, sync_key.role)
+	strings.write_string(&mb, "\",\"provider\":\""); bridge_bootstrap_json_string(&mb, sync_key.provider)
+	strings.write_string(&mb, "\",\"project_id\":\""); bridge_bootstrap_json_string(&mb, sync_key.project_id)
+	strings.write_string(&mb, "\",\"manifest_version\":\""); bridge_bootstrap_json_string(&mb, sync_key.manifest_version)
+	strings.write_string(&mb, "\"}")
 	// launched_at tells runs apart in skill usage event ids when the Hub sent
 	// no run_count (plan §5.4).
-	fmt.sbprintf(&mb, "],\"run_count\":%d,\"launched_at\":%d,\"skills\":[", bridge_agent_instance_run_count(instance_id), time.to_unix_seconds(time.now()))
+	run_count, launched_at := sync_run.run_count, sync_run.launched_at
+	if launched_at == 0 {
+		run_count = bridge_agent_instance_run_count(instance_id)
+		launched_at = time.to_unix_seconds(time.now())
+	}
+	fmt.sbprintf(&mb, ",\"run_count\":%d,\"launched_at\":%d,\"skills\":[", run_count, launched_at)
 	row :: proc(mb: ^strings.Builder, first: ^bool, slug, path: string, kind: contracts.Skill_Kind, ref: string, revision: i64, status: contracts.Skill_Delivery_Status, reason: contracts.Skill_Delivery_Reason) {
 		if !first^ do strings.write_byte(mb, ',')
 		first^ = false
@@ -1095,8 +1126,11 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 		append(&files, bridge_bootstrap_task_file(d.pack_json, &prose, &recall, allowed_memory))
 	}
 
-	// heimdall-bootstrap-manifest.json: managed files and the delivered skill table.
-	append(&files, bridge_bootstrap_manifest_file(d.instance_id, files[:], skipped[:]))
+	// heimdall-bootstrap-manifest.json: managed files, the delivered skill table
+	// and the key a live skill sync refetches this manifest with (§4.2).
+	manifest_version := bridge_skill_sync_manifest_version(manifest_json, context.temp_allocator)
+	sync_key := Bridge_Skill_Sync_Key{agent_id = d.agent_id, role = d.role, provider = provider, project_id = d.project_id, manifest_version = manifest_version}
+	append(&files, bridge_bootstrap_manifest_file(d.instance_id, files[:], skipped[:], sync_key))
 
 	return files, Bridge_Bootstrap_Result{ok = true, stage = "done"}
 }
@@ -1149,6 +1183,12 @@ bridge_bootstrap_publish_file_set :: proc(manifest_json: string, d: Bridge_Boots
 	if !build_res.ok do return build_res
 	// Publish for the wrapper RPCs BEFORE freeing; the store clones what it keeps.
 	bridge_bootstrap_fileset_store_put(d.instance_id, provider, files[:])
+	{
+		// The wrapper writes this run dir; record its sync state the same way.
+		sync.mutex_lock(&bridge_skill_sync_apply_mutex)
+		defer sync.mutex_unlock(&bridge_skill_sync_apply_mutex)
+		bridge_skill_sync_note_launch_locked(bridge_skill_sync_state_dir(), d.instance_id, files[:])
+	}
 	bridge_skill_usage_note_launch(d.instance_id, files[:])
 	bridge_bootstrap_free_file_set(files)
 	return Bridge_Bootstrap_Result{ok = true, stage = "published"}
@@ -1168,15 +1208,23 @@ bridge_bootstrap_materialize_run_dir :: proc(manifest_json: string, d: Bridge_Bo
 	if !build_res.ok do return build_res
 	defer bridge_bootstrap_free_file_set(files)
 
-	// Clean slate on every (re)launch: delete the entire run_dir tree then recreate.
-	bridge_prespawn_clean_slate(clean)
+	{
+		// A live skill sync (skill_sync.odin) never writes a run_dir while it is
+		// being clean-slated and rewritten.
+		sync.mutex_lock(&bridge_skill_sync_apply_mutex)
+		defer sync.mutex_unlock(&bridge_skill_sync_apply_mutex)
 
-	for f in files {
-		// Refuses paths that leave run_dir; creates parent dirs, chmods the ctl shim.
-		if !bridge_bootstrap_place_file(clean, f) {
-			return Bridge_Bootstrap_Result{ok = false, stage = "write_run_dir", detail = strings.concatenate({"failed to write ", f.relative_path})}
+		// Clean slate on every (re)launch: delete the entire run_dir tree then recreate.
+		bridge_prespawn_clean_slate(clean)
+
+		for f in files {
+			// Refuses paths that leave run_dir; creates parent dirs, chmods the ctl shim.
+			if !bridge_bootstrap_place_file(clean, f) {
+				return Bridge_Bootstrap_Result{ok = false, stage = "write_run_dir", detail = strings.concatenate({"failed to write ", f.relative_path})}
+			}
+			if f.kind == "TASK_MD" do bridge_bootstrap_store_task_marker(clean, f)
 		}
-		if f.kind == "TASK_MD" do bridge_bootstrap_store_task_marker(clean, f)
+		bridge_skill_sync_note_launch_locked(bridge_skill_sync_state_dir(), d.instance_id, files[:])
 	}
 	bridge_skill_usage_note_launch(d.instance_id, files[:])
 	if credential != "" {

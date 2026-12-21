@@ -1,0 +1,37 @@
+[
+  {
+    "_meta": {"claudeCode": {"toolName": "Skill"}},
+    "sessionUpdate": "tool_call",
+    "toolCallId": "toolu_acp_stream_skill_01",
+    "name": "Skill",
+    "rawInput": {},
+    "status": "pending",
+    "title": "Load skill",
+    "kind": "other",
+    "content": []
+  },
+  {
+    "_meta": {"claudeCode": {"toolName": "Skill"}},
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "toolu_acp_stream_skill_01",
+    "rawInput": {"skill": "deploy-notes"},
+    "title": "Load skill: deploy-notes",
+    "kind": "other"
+  },
+  {
+    "_meta": {"claudeCode": {"toolName": "Skill"}},
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "toolu_acp_stream_skill_01",
+    "rawInput": {"skill": "deploy-notes", "args": "staging"},
+    "title": "Load skill: deploy-notes",
+    "kind": "other",
+    "content": []
+  },
+  {
+    "_meta": {"claudeCode": {"toolName": "Skill"}},
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "toolu_acp_stream_skill_01",
+    "status": "completed",
+    "rawOutput": "Launching skill: deploy-notes"
+  }
+]

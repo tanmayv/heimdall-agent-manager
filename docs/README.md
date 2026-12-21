@@ -27,6 +27,7 @@ Groups:
 - [runtime-registry.md](runtime-registry.md): how the hub keeps connection-scoped runtime state (connection generations, mutexes, instance lifecycle) bounded.
 - [context-rollover-recovery.md](context-rollover-recovery.md): unique handoff identities, safe-idle restart and bounded notification recovery.
 - [reference/heimdall_memory_system_and_bootstrap.md](reference/heimdall_memory_system_and_bootstrap.md): the federated memory system and agent run-dir bootstrap across hub, bridge and `ham-ctl`.
+- [reference/skills-catalog.md](reference/skills-catalog.md): the skill catalog, install scopes, sealing rule, delivery, id-only usage capture and the REST, `ham-ctl`, MCP and search surfaces.
 - [recall.md](recall.md): Bridge-local evaluation, measured baselines, and the offline fixture runner.
 - [reference/db-telemetry.md](reference/db-telemetry.md): hub DB latency and lock-contention telemetry (phase 1): configuration, metrics and call-site attribution.
 - [retention.md](retention.md): the shared retention worker, the cards policy, its off switch and metrics, and the operator procedure for the first cleanup.

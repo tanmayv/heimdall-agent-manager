@@ -1,0 +1,37 @@
+[
+  {
+    "_meta": {"claudeCode": {"toolName": "Bash"}},
+    "sessionUpdate": "tool_call",
+    "toolCallId": "toolu_acp_stream_bash_01",
+    "name": "Bash",
+    "rawInput": {},
+    "status": "pending",
+    "title": "Terminal",
+    "kind": "execute",
+    "content": []
+  },
+  {
+    "_meta": {"claudeCode": {"toolName": "Bash"}},
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "toolu_acp_stream_bash_01",
+    "rawInput": {"command": "head -n 5 .claude/skills/deploy-notes/SKILL.md"},
+    "title": "head -n 5 .claude/skills/deploy-notes/SKILL.md",
+    "kind": "execute"
+  },
+  {
+    "_meta": {"claudeCode": {"toolName": "Bash"}},
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "toolu_acp_stream_bash_01",
+    "rawInput": {"command": "head -n 5 .claude/skills/deploy-notes/SKILL.md", "description": "Show the skill header"},
+    "title": "head -n 5 .claude/skills/deploy-notes/SKILL.md",
+    "kind": "execute",
+    "content": []
+  },
+  {
+    "_meta": {"claudeCode": {"toolName": "Bash"}},
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "toolu_acp_stream_bash_01",
+    "status": "completed",
+    "rawOutput": "---\nname: deploy-notes"
+  }
+]

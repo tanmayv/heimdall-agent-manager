@@ -18,6 +18,7 @@ import domain "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
 import iface "odin_test:hub/repository/iface"
 import ownership "odin_test:hub/service/ownership"
+import project_service "odin_test:hub/service/project"
 import vault "odin_test:lib/vault"
 
 Skill_Service :: struct {
@@ -33,6 +34,14 @@ Skill_Service :: struct {
 	// project target can be verified, so such installs answer Not_Found.
 	agents:          ^iface.Agent_Repository,
 	projects:        ^iface.Project_Repository,
+	// Usage reads (skill_usage_query.odin): list stats, detail deliveries and
+	// the usage routes. nil = no usage data (stats stay zero).
+	usage:           ^iface.Skill_Usage_Repository,
+	// Live sync (skill_sync.odin): running instances are read from agents, the
+	// frame goes through the same sink as wake_agent, and bridges gates it on
+	// the catalog_skill_v1 feature. A sink without a sender disables live sync.
+	bridges:             ^iface.Bridge_Repository,
+	bridge_command_sink: project_service.Bridge_Command_Sink,
 }
 
 new_skill_service :: proc(
@@ -249,6 +258,7 @@ update_skill :: proc(s: ^Skill_Service, auth: contracts.Auth_Context, slug: stri
 		revision = next, updated_at = now,
 	})
 	if !updated do return {}, false, upd_err
+	notify_skill_sync_skill(s, owner, current.skill_id)
 	return catalog_detail(saved, next), true, {}
 }
 
@@ -262,6 +272,7 @@ set_skill_status :: proc(s: ^Skill_Service, auth: contracts.Auth_Context, slug: 
 	if current.status == wire do return catalog_detail(current, cur_rev), true, {}
 	saved, updated, upd_err := iface.skill_set_status(s.skills, owner, current.skill_id, wire, platform.clock_now(s.clock))
 	if !updated do return {}, false, upd_err
+	notify_skill_sync_skill(s, owner, current.skill_id)
 	return catalog_detail(saved, cur_rev), true, {}
 }
 
@@ -318,7 +329,8 @@ memory_skill_status :: proc(m: domain.Memory) -> (string, bool) {
 	return "", false // pending proposals and other states are not skills yet
 }
 
-@(private = "file")
+// memory_skills lists the owner's active and archived skill memories
+// (temp-allocated).
 memory_skills :: proc(s: ^Skill_Service, owner: domain.User_ID) -> ([]domain.Memory, domain.Domain_Error) {
 	if s.content == nil do return nil, {}
 	memories, err := iface.content_list_memories(s.content, owner)
@@ -349,14 +361,23 @@ get_skill :: proc(s: ^Skill_Service, auth: contracts.Auth_Context, slug: string,
 	if !ok do return {}, false, err
 	if content, builtin := contracts.agent_scaffold_skill(slug); builtin {
 		if revision > 0 do return {}, false, domain.domain_error(.Not_Found, "built-in skills have no revisions")
-		return builtin_detail(slug, content), true, {}
+		detail := builtin_detail(slug, content)
+		deliveries, del_err := bridge_deliveries_for(s, owner, contracts.SKILL_KIND_WIRE[.Builtin], slug)
+		if del_err.code != .None do return {}, false, del_err
+		detail.deliveries = deliveries
+		return detail, true, {}
 	}
 	if strings.has_prefix(slug, domain.SKILL_MEMORY_SLUG_PREFIX) {
 		if revision > 0 do return {}, false, domain.domain_error(.Not_Found, "memory skills have no revisions")
 		memories, list_err := memory_skills(s, owner)
 		if list_err.code != .None do return {}, false, list_err
 		for m in memories {
-			if domain.skill_memory_slug(m.memory_id, context.temp_allocator) == slug do return memory_detail(m, slug), true, {}
+			if domain.skill_memory_slug(m.memory_id, context.temp_allocator) != slug do continue
+			detail := memory_detail(m, slug)
+			deliveries, del_err := bridge_deliveries_for(s, owner, contracts.SKILL_KIND_WIRE[.Memory], m.memory_id)
+			if del_err.code != .None do return {}, false, del_err
+			detail.deliveries = deliveries
+			return detail, true, {}
 		}
 		return {}, false, domain.domain_error(.Not_Found, "skill not found")
 	}
@@ -369,6 +390,9 @@ get_skill :: proc(s: ^Skill_Service, auth: contracts.Auth_Context, slug: string,
 	installs, inst_err := skill_installs_for(s, owner, row.skill_id)
 	if inst_err.code != .None do return {}, false, inst_err
 	detail.installs = installs
+	deliveries, del_err := bridge_deliveries_for(s, owner, contracts.SKILL_KIND_WIRE[.Catalog], row.skill_id)
+	if del_err.code != .None do return {}, false, del_err
+	detail.deliveries = deliveries
 	return detail, true, {}
 }
 
@@ -453,6 +477,7 @@ list_skills :: proc(s: ^Skill_Service, auth: contracts.Auth_Context, input: Skil
 	}
 
 	slice.sort_by(rows[:], proc(a, b: contracts.Skill_Summary) -> bool { return a.slug < b.slug })
+	if stats_err := fill_usage_stats(s, owner, rows[:]); stats_err.code != .None do return {}, stats_err
 	query := strings.to_lower(strings.trim_space(input.query), context.temp_allocator)
 	limit := input.limit
 	if limit <= 0 do limit = SKILL_LIST_DEFAULT_LIMIT
