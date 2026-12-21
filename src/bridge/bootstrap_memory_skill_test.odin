@@ -543,7 +543,11 @@ test_catalog_skill_refusals_and_limits :: proc(t: ^testing.T) {
 		{"trailing slash", unsafe("dir/"), .Invalid},
 		{"empty path", unsafe(""), .Invalid},
 		{"control char", unsafe("a\nb.md"), .Invalid},
-		{"duplicate path", catalog_blob("paths", "skl_paths", 1, "T", "D", "B", []contracts.Skill_File{{path = "Doc.md", content = "1"}, {path = "doc.md", content = "2"}}, sealed = false), .Invalid},
+		{"under SKILL.md", unsafe("SKILL.md/x.md"), .Invalid},
+		{"file then its dir", catalog_blob("paths", "skl_paths", 1, "T", "D", "B", []contracts.Skill_File{{path = "scripts", content = "1"}, {path = "scripts/run.sh", content = "2"}}, sealed = false), .Invalid},
+		{"dir then file", catalog_blob("paths", "skl_paths", 1, "T", "D", "B", []contracts.Skill_File{{path = "a/b/c.md", content = "1"}, {path = "a/b", content = "2"}}, sealed = false), .Invalid},
+		{"case-folded dir", catalog_blob("paths", "skl_paths", 1, "T", "D", "B", []contracts.Skill_File{{path = "A", content = "1"}, {path = "a/b", content = "2"}}, sealed = false), .Invalid},
+		{"duplicate path",catalog_blob("paths", "skl_paths", 1, "T", "D", "B", []contracts.Skill_File{{path = "Doc.md", content = "1"}, {path = "doc.md", content = "2"}}, sealed = false), .Invalid},
 		{"files not JSON", `{"format":"heimdall.catalog-skill.v1","skill_id":"skl_j","revision":1,"name":"json-files","body":"B","files":"not json"}`, .Invalid},
 		{"body too large", catalog_blob("big-body", "skl_big", 1, "T", "D", big_body, sealed = false), .Limit},
 		{"too many files", catalog_blob("many-files", "skl_many", 1, "T", "D", "B", many, sealed = false), .Limit},
@@ -555,6 +559,11 @@ test_catalog_skill_refusals_and_limits :: proc(t: ^testing.T) {
 		testing.expectf(t, !ok && r.reason == c.reason && r.content == "" && len(r.files) == 0, "%s: ok=%v reason=%v", c.label, ok, r.reason)
 		bridge_bootstrap_rendered_skill_destroy(&r)
 	}
+	// Shared prefixes that are not directories do not conflict.
+	siblings := []contracts.Skill_File{{path = "a", content = "1"}, {path = "ab/c", content = "2"}, {path = "ab/d", content = "3"}, {path = "docs/SKILL.md", content = "4"}}
+	sr, sok := bridge_bootstrap_render_hub_skill("entry", catalog_blob("siblings", "skl_sib", 1, "T", "D", "B", siblings, sealed = false))
+	testing.expect(t, sok && len(sr.files) == len(siblings), "non-conflicting paths render")
+	bridge_bootstrap_rendered_skill_destroy(&sr)
 	// The limits are inclusive: exactly at the maximum still renders.
 	at_max := make([]contracts.Skill_File, contracts.SKILL_FILES_MAX, context.temp_allocator)
 	for &f, i in at_max do f = {path = fmt.tprintf("d/f%d.md", i), content = "x"}

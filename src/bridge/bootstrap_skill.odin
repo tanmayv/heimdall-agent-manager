@@ -258,8 +258,10 @@ bridge_bootstrap_catalog_skill_files :: proc(files_json: string, out: ^[dynamic]
 	for f, i in parsed {
 		total += len(f.content)
 		if !bridge_bootstrap_skill_extra_path_valid(f.path) do return .Invalid
-		// Case-insensitive file systems would merge these into one file.
-		for prev in parsed[:i] do if strings.equal_fold(prev.path, f.path) do return .Invalid
+		// Case-insensitive file systems would merge these into one file, and a
+		// path that is also another's directory ("a" and "a/b") cannot be written:
+		// either would fail the whole launch at write time instead of this skill.
+		for prev in parsed[:i] do if bridge_bootstrap_skill_paths_conflict(prev.path, f.path) do return .Invalid
 	}
 	if total > contracts.SKILL_FILES_MAX_BYTES do return .Limit
 	for f in parsed do append(out, contracts.Skill_File{path = strings.clone(f.path), content = strings.clone(f.content)})
@@ -273,7 +275,19 @@ SKILL_EXTRA_PATH_MAX :: 255
 bridge_bootstrap_skill_extra_path_valid :: proc(path: string) -> bool {
 	if len(path) > SKILL_EXTRA_PATH_MAX || !bridge_bootstrap_relative_path_safe(path) do return false
 	for ch in path do if ch < 0x20 || ch == 0x7f || ch == '\\' do return false
-	return !strings.equal_fold(path, "SKILL.md")
+	// Neither SKILL.md itself nor a file beneath a SKILL.md directory.
+	first := path
+	if slash := strings.index_byte(path, '/'); slash >= 0 do first = path[:slash]
+	return !strings.equal_fold(first, "SKILL.md")
+}
+
+// Two extra-file paths conflict when they are equal or one is a directory of
+// the other, compared case-insensitively.
+bridge_bootstrap_skill_paths_conflict :: proc(a, b: string) -> bool {
+	if len(a) == len(b) do return strings.equal_fold(a, b)
+	short, long := a, b
+	if len(a) > len(b) do short, long = b, a
+	return long[len(short)] == '/' && strings.equal_fold(short, long[:len(short)])
 }
 
 // bridge_bootstrap_skill_generate writes SKILL.md with generated frontmatter
