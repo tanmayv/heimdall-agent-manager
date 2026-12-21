@@ -129,8 +129,8 @@ bridge_bootstrap_skill_relative_path :: proc(provider, skill_name: string) -> st
 	if skill_dir == "" do skill_dir = bridge_provider_default_skill_dir(provider)
 	if skill_dir == "" do return ""
 	name := bridge_bootstrap_safe_path_part(skill_name)
-	if name == "" do name = "heimdall-ctl-communication"
-	path := strings.concatenate({strings.trim_right(skill_dir, "/"), "/", name, "/SKILL.md"})
+	defer delete(name)
+	path := strings.concatenate({strings.trim_right(skill_dir, "/"), "/", name if name != "" else "heimdall-ctl-communication", "/SKILL.md"})
 	// skill_dir comes from the provider catalog; a path that leaves the run dir is dropped.
 	if !bridge_bootstrap_relative_path_safe(path) {
 		fmt.eprintfln("bootstrap: refusing unsafe skill path for provider %q", provider)
@@ -816,13 +816,153 @@ bridge_bootstrap_is_placeholder_key :: proc(key: string) -> bool {
 Bridge_Bootstrap_File :: struct {
 	file_id:       string, // stable id = relative_path
 	relative_path: string,
-	kind:          string, // AGENTS_MD | SKILL | CTL_WRAPPER | MANIFEST
+	kind:          string, // AGENTS_MD | SKILL | SKILL_FILE | CTL_WRAPPER | MANIFEST
 	content:       string,
 	mode:          int,
 	delivered_memories: [dynamic]string,
 	task_pack_marker: string,
 	topic_bytes: int, // optional, generation-bound recall suffix on MEMORY.md or TASK.md
 	topic_generation: i64,
+	// Skill identity for SKILL and SKILL_FILE entries (plan §4.1): builtin+slug,
+	// memory+memory_id or catalog+skill_id; skill_slug and skill_ref are owned.
+	skill_kind:     contracts.Skill_Kind,
+	skill_slug:     string,
+	skill_ref:      string,
+	skill_revision: i64,
+}
+
+// A Hub skill entry that was not materialized, kept for the delivered skill
+// table (plan §5.4 reports skipped skills with their reason). ref is owned.
+Bridge_Skill_Skipped :: struct {
+	kind:     contracts.Skill_Kind,
+	ref:      string,
+	revision: i64,
+	reason:   contracts.Skill_Delivery_Reason,
+}
+
+bridge_bootstrap_free_skipped :: proc(skipped: [dynamic]Bridge_Skill_Skipped) {
+	for s in skipped do delete(s.ref)
+	delete(skipped)
+}
+
+// bridge_bootstrap_append_skills appends every skill of a launch: the compiled
+// built-ins first (F11), then each Hub skills[] entry rendered from the cache.
+// A Hub entry on a built-in name or path is never written, nor a second entry
+// for a path already taken. Memory and catalog skills together are capped at
+// SKILL_DELIVERED_PER_AGENT_MAX; the rest are skipped with reason Limit. Entries
+// that are not written go to skipped (bounded by SKILL_DELIVERY_ITEMS_MAX).
+// Only a missing cached blob fails the launch.
+bridge_bootstrap_append_skills :: proc(files: ^[dynamic]Bridge_Bootstrap_File, skipped: ^[dynamic]Bridge_Skill_Skipped, skill_objs: []string, provider: string, cache: ^Bootstrap_Cache) -> Bridge_Bootstrap_Result {
+	taken := make(map[string]bool, allocator = context.temp_allocator)
+	builtin_paths := make(map[string]bool, allocator = context.temp_allocator)
+	for skill in contracts.AGENT_SCAFFOLD_SKILLS {
+		path := bridge_bootstrap_skill_relative_path(provider, skill.slug)
+		if strings.trim_space(path) == "" { delete(path); continue }
+		builtin_paths[strings.clone(path, context.temp_allocator)] = true
+		append(files, Bridge_Bootstrap_File{file_id = strings.clone(path), relative_path = path, kind = "SKILL", content = strings.clone(strings.trim_left_space(skill.content)), mode = 0o644,
+			skill_kind = .Builtin, skill_slug = strings.clone(skill.slug), skill_ref = strings.clone(skill.slug)})
+	}
+	delivered := 0
+	dropped := 0
+	skip :: proc(skipped: ^[dynamic]Bridge_Skill_Skipped, dropped: ^int, r: ^Bridge_Rendered_Skill, reason: contracts.Skill_Delivery_Reason) {
+		if len(skipped) >= contracts.SKILL_DELIVERY_ITEMS_MAX { dropped^ += 1; return }
+		append(skipped, Bridge_Skill_Skipped{kind = r.kind, ref = r.ref, revision = r.revision, reason = reason})
+		r.ref = "" // ownership moved
+	}
+	for s_obj in skill_objs {
+		name := bridge_provider_json_extract_string(s_obj, "name", "")
+		h := bridge_provider_json_extract_string(s_obj, "hash", "")
+		defer { delete(name); delete(h) }
+		if compiled, is_builtin := contracts.agent_scaffold_skill(name); is_builtin {
+			bridge_bootstrap_scaffold_drift("skill", name, h, compiled)
+			continue
+		}
+		content: string
+		found: bool
+		if cache != nil do content, found = bootstrap_cache_get(cache, h)
+		if !found do return Bridge_Bootstrap_Result{ok = false, stage = "assemble", detail = "skill blob missing from cache"}
+		r, valid := bridge_bootstrap_render_hub_skill(name, content, identity_only = delivered >= contracts.SKILL_DELIVERED_PER_AGENT_MAX)
+		delete(content)
+		if !valid {
+			if r.reason == .Limit && delivered >= contracts.SKILL_DELIVERED_PER_AGENT_MAX {
+				fmt.eprintln("bridge bootstrap skill:", bridge_pty_notice_text(r.ref, PTY_NOTICE_NAME_MAX, context.temp_allocator), "skipped: more than", contracts.SKILL_DELIVERED_PER_AGENT_MAX, "skills for this agent")
+			}
+			skip(skipped, &dropped, &r, r.reason)
+			bridge_bootstrap_rendered_skill_destroy(&r)
+			continue
+		}
+		path := bridge_bootstrap_skill_relative_path(provider, r.name)
+		if strings.trim_space(path) == "" || path in builtin_paths || path in taken {
+			if path in builtin_paths do fmt.eprintln("bridge bootstrap skill:", path, "refused: a Hub skill may not replace a built-in skill")
+			else if path in taken do fmt.eprintln("bridge bootstrap skill:", path, "refused: another Hub skill already uses this path")
+			delete(path)
+			skip(skipped, &dropped, &r, .Invalid)
+			bridge_bootstrap_rendered_skill_destroy(&r)
+			continue
+		}
+		// Extra files resolve under the skill's own directory: <skill_dir>/<slug>/<path>.
+		skill_root := path[:len(path) - len("SKILL.md")]
+		extra := make([dynamic]string, 0, len(r.files), context.temp_allocator)
+		paths_ok := true
+		for f in r.files {
+			rel := strings.concatenate({skill_root, f.path}, context.temp_allocator)
+			if !bridge_bootstrap_relative_path_safe(rel) || rel in taken { paths_ok = false; break }
+			append(&extra, rel)
+		}
+		if !paths_ok {
+			fmt.eprintln("bridge bootstrap skill:", path, "refused: unsafe extra file path")
+			delete(path)
+			skip(skipped, &dropped, &r, .Invalid)
+			bridge_bootstrap_rendered_skill_destroy(&r)
+			continue
+		}
+		taken[strings.clone(path, context.temp_allocator)] = true
+		append(files, Bridge_Bootstrap_File{file_id = strings.clone(path), relative_path = path, kind = "SKILL", content = r.content, mode = 0o644,
+			skill_kind = r.kind, skill_slug = strings.clone(r.name), skill_ref = strings.clone(r.ref), skill_revision = r.revision})
+		r.content = ""
+		for &f, i in r.files {
+			taken[extra[i]] = true
+			append(files, Bridge_Bootstrap_File{file_id = strings.clone(extra[i]), relative_path = strings.clone(extra[i]), kind = "SKILL_FILE", content = f.content, mode = 0o644,
+				skill_kind = r.kind, skill_slug = strings.clone(r.name), skill_ref = strings.clone(r.ref), skill_revision = r.revision})
+			f.content = ""
+		}
+		bridge_bootstrap_rendered_skill_destroy(&r)
+		delivered += 1
+	}
+	if dropped > 0 do fmt.eprintln("bridge bootstrap skill:", dropped, "skipped skills left out of the delivered skill table")
+	return Bridge_Bootstrap_Result{ok = true}
+}
+
+// bridge_bootstrap_manifest_file renders heimdall-bootstrap-manifest.json: the
+// managed files, and the delivered skill table (plan §4.1, §5.4) with one row
+// per skill written (status delivered, with its SKILL.md path) or skipped.
+bridge_bootstrap_manifest_file :: proc(instance_id: string, files: []Bridge_Bootstrap_File, skipped: []Bridge_Skill_Skipped) -> Bridge_Bootstrap_File {
+	mb := strings.builder_make()
+	strings.write_string(&mb, "{\"agent_instance_id\":\""); bridge_bootstrap_json_string(&mb, instance_id)
+	strings.write_string(&mb, "\",\"managed_files\":[")
+	for f, i in files {
+		if i > 0 do strings.write_byte(&mb, ',')
+		strings.write_string(&mb, "{\"relative_path\":\""); bridge_bootstrap_json_string(&mb, f.relative_path)
+		strings.write_string(&mb, "\",\"kind\":\""); bridge_bootstrap_json_string(&mb, f.kind); strings.write_string(&mb, "\"}")
+	}
+	fmt.sbprintf(&mb, "],\"run_count\":%d,\"skills\":[", bridge_agent_instance_run_count(instance_id))
+	row :: proc(mb: ^strings.Builder, first: ^bool, slug, path: string, kind: contracts.Skill_Kind, ref: string, revision: i64, status: contracts.Skill_Delivery_Status, reason: contracts.Skill_Delivery_Reason) {
+		if !first^ do strings.write_byte(mb, ',')
+		first^ = false
+		strings.write_string(mb, "{\"slug\":\""); bridge_bootstrap_json_string(mb, slug)
+		strings.write_string(mb, "\",\"skill_kind\":\""); strings.write_string(mb, contracts.SKILL_KIND_WIRE[kind])
+		strings.write_string(mb, "\",\"skill_ref\":\""); bridge_bootstrap_json_string(mb, ref)
+		fmt.sbprintf(mb, "\",\"revision\":%d,\"status\":\"%s\",\"reason\":\"%s\",\"path\":\"", revision, contracts.SKILL_DELIVERY_STATUS_WIRE[status], contracts.SKILL_DELIVERY_REASON_WIRE[reason])
+		bridge_bootstrap_json_string(mb, path)
+		strings.write_string(mb, "\"}")
+	}
+	first := true
+	for f in files do if f.kind == "SKILL" {
+		row(&mb, &first, f.skill_slug, f.relative_path, f.skill_kind, f.skill_ref, f.skill_revision, .Delivered, .None)
+	}
+	for s in skipped do row(&mb, &first, "", "", s.kind, s.ref, s.revision, .Skipped, s.reason)
+	strings.write_string(&mb, "]}")
+	return Bridge_Bootstrap_File{file_id = strings.clone("heimdall-bootstrap-manifest.json"), relative_path = strings.clone("heimdall-bootstrap-manifest.json"), kind = "MANIFEST", content = strings.to_string(mb), mode = 0o644}
 }
 
 // bridge_bootstrap_build_file_set assembles the complete FINISHED file set in
@@ -869,6 +1009,7 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 	append(&files, Bridge_Bootstrap_File{file_id = strings.clone(agents_md_name), relative_path = strings.clone(agents_md_name), kind = "AGENTS_MD", content = agents_md, mode = 0o644})
 
 	if files_array, files_ok := bridge_provider_json_extract_array(manifest_json, "files"); files_ok {
+		defer delete(files_array)
 		file_objs := bridge_provider_json_top_level_objects(files_array)
 		defer bridge_bootstrap_free_object_slice(file_objs)
 		for f_obj in file_objs {
@@ -919,42 +1060,17 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 
 	// F11: built-in skills are written from this bridge's compiled copies. A Hub
 	// skill entry that lands on a built-in path is ignored (drift is logged); any
-	// other Hub skill is user content and must be a sealed memory skill.
-	builtin_paths := make(map[string]bool, allocator = context.temp_allocator)
-	for skill in contracts.AGENT_SCAFFOLD_SKILLS {
-		path := bridge_bootstrap_skill_relative_path(provider, skill.slug)
-		if strings.trim_space(path) == "" { delete(path); continue }
-		builtin_paths[strings.clone(path, context.temp_allocator)] = true
-		append(&files, Bridge_Bootstrap_File{file_id = strings.clone(path), relative_path = path, kind = "SKILL", content = strings.clone(strings.trim_left_space(skill.content)), mode = 0o644})
-	}
-	if skills_array, skills_ok := bridge_provider_json_extract_array(manifest_json, "skills"); skills_ok {
+	// other Hub skill is user content and must be a sealed memory or catalog skill.
+	skipped := make([dynamic]Bridge_Skill_Skipped)
+	defer bridge_bootstrap_free_skipped(skipped)
+	{
+		skills_array, _ := bridge_provider_json_extract_array(manifest_json, "skills")
+		defer delete(skills_array)
 		skill_objs := bridge_provider_json_top_level_objects(skills_array)
 		defer bridge_bootstrap_free_object_slice(skill_objs)
-		for s_obj in skill_objs {
-			name := bridge_provider_json_extract_string(s_obj, "name", "")
-			h := bridge_provider_json_extract_string(s_obj, "hash", "")
-			if compiled, is_builtin := contracts.agent_scaffold_skill(name); is_builtin {
-				bridge_bootstrap_scaffold_drift("skill", name, h, compiled)
-				delete(name); delete(h)
-				continue
-			}
-			content, found := bootstrap_cache_get(cache, h)
-			if !found {
-				delete(name); delete(h)
-				bridge_bootstrap_free_file_set(files)
-				return nil, Bridge_Bootstrap_Result{ok = false, stage = "assemble", detail = "skill blob missing from cache"}
-			}
-			plain_name, rendered, valid := bridge_bootstrap_render_skill(name, content)
-			delete(content); delete(name); delete(h)
-			if !valid do continue
-			content = rendered
-			path := bridge_bootstrap_skill_relative_path(provider, plain_name)
-			delete(plain_name)
-			if strings.trim_space(path) == "" || path in builtin_paths {
-				if path in builtin_paths do fmt.eprintln("bridge bootstrap skill:", path, "refused: a Hub skill may not replace a built-in skill")
-				delete(path); delete(content); continue
-			}
-			append(&files, Bridge_Bootstrap_File{file_id = strings.clone(path), relative_path = path, kind = "SKILL", content = content, mode = 0o644})
+		if res := bridge_bootstrap_append_skills(&files, &skipped, skill_objs, provider, cache); !res.ok {
+			bridge_bootstrap_free_file_set(files)
+			return nil, res
 		}
 	}
 
@@ -977,17 +1093,8 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 		append(&files, bridge_bootstrap_task_file(d.pack_json, &prose, &recall, allowed_memory))
 	}
 
-	// heimdall-bootstrap-manifest.json listing the managed files.
-	mb := strings.builder_make()
-	strings.write_string(&mb, "{\"agent_instance_id\":\""); strings.write_string(&mb, d.instance_id)
-	strings.write_string(&mb, "\",\"managed_files\":[")
-	for f, i in files {
-		if i > 0 do strings.write_byte(&mb, ',')
-		strings.write_string(&mb, "{\"relative_path\":\""); bridge_bootstrap_json_string(&mb, f.relative_path)
-		strings.write_string(&mb, "\",\"kind\":\""); bridge_bootstrap_json_string(&mb, f.kind); strings.write_string(&mb, "\"}")
-	}
-	strings.write_string(&mb, "]}")
-	append(&files, Bridge_Bootstrap_File{file_id = strings.clone("heimdall-bootstrap-manifest.json"), relative_path = strings.clone("heimdall-bootstrap-manifest.json"), kind = "MANIFEST", content = strings.to_string(mb), mode = 0o644})
+	// heimdall-bootstrap-manifest.json: managed files and the delivered skill table.
+	append(&files, bridge_bootstrap_manifest_file(d.instance_id, files[:], skipped[:]))
 
 	return files, Bridge_Bootstrap_Result{ok = true, stage = "done"}
 }
@@ -1025,6 +1132,8 @@ bridge_bootstrap_free_file_set :: proc(files: [dynamic]Bridge_Bootstrap_File) {
 		delete(f.task_pack_marker)
 		for id in f.delivered_memories do delete(id)
 		delete(f.delivered_memories)
+		delete(f.skill_slug)
+		delete(f.skill_ref)
 	}
 	delete(files)
 }
@@ -1163,6 +1272,7 @@ bridge_bootstrap_fetch_manifest_and_materialize :: proc(hub_url, bridge_token, i
 	if !files_ok do return false
 
 	skills_array, _ := bridge_provider_json_extract_array(data_obj, "skills")
+	defer delete(skills_array)
 
 	// top_level_objects returns freshly-cloned object substrings; free each slice
 	// (and its elements) at function end. Scalars extracted below (hashes, names)
@@ -1316,25 +1426,11 @@ bridge_bootstrap_fetch_manifest_and_materialize :: proc(hub_url, bridge_token, i
 		kind = "AGENTS_MD", content = bridge_bootstrap_decrypt_owned(strings.clone(strings.to_string(agents_md_b))), mode = 0o644,
 	})
 
-	for s_obj in skill_objs {
-		name := bridge_provider_json_extract_string(s_obj, "name", "")
-		h := bridge_provider_json_extract_string(s_obj, "hash", "")
-		content := ""
-		if cache != nil {
-			got, found := bootstrap_cache_get(cache, h)
-			if !found { delete(name); delete(h); return false }
-			content = got
-		}
-		plain_name, rendered, valid := bridge_bootstrap_render_skill(name, content)
-		delete(content); delete(name); delete(h)
-		if !valid do continue
-		content = rendered
-		path := bridge_bootstrap_skill_relative_path(provider, plain_name)
-		delete(plain_name)
-		if strings.trim_space(path) == "" { delete(path); if content != "" do delete(content); continue }
-		// content is an owned clone from the cache; hand ownership to the file entry.
-		append(&files, Bridge_Bootstrap_File{file_id = strings.clone(path), relative_path = path, kind = "SKILL", content = content, mode = 0o644})
-	}
+	// Same skill assembly as the primary path: compiled built-ins (F11), then
+	// sealed memory and catalog skills from the cache.
+	skipped := make([dynamic]Bridge_Skill_Skipped)
+	defer bridge_bootstrap_free_skipped(skipped)
+	if !bridge_bootstrap_append_skills(&files, &skipped, skill_objs, provider, cache).ok do return false
 
 	for f_obj in file_objs {
 		kind := bridge_provider_json_extract_string(f_obj, "kind", "")
@@ -1399,19 +1495,7 @@ bridge_bootstrap_fetch_manifest_and_materialize :: proc(hub_url, bridge_token, i
 		})
 	}
 
-	mb := strings.builder_make()
-	strings.write_string(&mb, "{\"agent_instance_id\":\""); strings.write_string(&mb, instance_id)
-	strings.write_string(&mb, "\",\"managed_files\":[")
-	for f, i in files {
-		if i > 0 do strings.write_byte(&mb, ',')
-		strings.write_string(&mb, "{\"relative_path\":\""); bridge_bootstrap_json_string(&mb, f.relative_path)
-		strings.write_string(&mb, "\",\"kind\":\""); bridge_bootstrap_json_string(&mb, f.kind); strings.write_string(&mb, "\"}")
-	}
-	strings.write_string(&mb, "]}")
-	append(&files, Bridge_Bootstrap_File{
-		file_id = strings.clone("heimdall-bootstrap-manifest.json"), relative_path = strings.clone("heimdall-bootstrap-manifest.json"),
-		kind = "MANIFEST", content = strings.to_string(mb), mode = 0o644,
-	})
+	append(&files, bridge_bootstrap_manifest_file(instance_id, files[:], skipped[:]))
 
 	bridge_bootstrap_fileset_store_put(instance_id, provider, files[:])
 	return true
