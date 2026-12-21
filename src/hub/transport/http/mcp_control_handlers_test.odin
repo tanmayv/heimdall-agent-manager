@@ -329,6 +329,26 @@ test_mcp_control_url_only_http_forwarding_and_sensitive_response :: proc(t:^test
 	testing.expect(t,strings.has_prefix(wire,"HTTP/1.1 200") && strings.contains(wire,"Cache-Control: no-store") && strings.contains(wire,"usr_alice_fixture secret") && !strings.contains(wire,"vault:v2:"))
 }
 
+// The server instructions lead with Ninjy's purpose so a model reaches for it on
+// questions about the user's work, then keep every safety rule.
+@(test)
+test_mcp_control_instructions_lead_with_purpose_and_keep_rules :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	f:=mcp_control_fixture(t);defer mcp_control_close(f)
+	init:=mcp_control_request(&f.h,f.token,`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	parsed,err:=json.parse_string(init.body,allocator=context.temp_allocator)
+	if !testing.expect(t,init.status==200 && err==nil,init.body) do return
+	root,_:=parsed.(json.Object)
+	result,_:=root["result"].(json.Object)
+	text,_:=result["instructions"].(json.String)
+	instructions:=string(text)
+	testing.expectf(t,strings.has_prefix(instructions,"Ninjy is the user's system of record"),"%s",instructions)
+	for phrase in ([]string{"what am I working on","this week","status of X","what did we decide","remember","chains.list","memories.list","memories.create","stays pending","no free-text search or recall tool","Use only the tools in tools/list"}) do testing.expectf(t,strings.contains(instructions,phrase),"missing %q",phrase)
+	testing.expect(t,strings.has_suffix(instructions,strings.concatenate({"Rules: ",MCP_CONTROL_RULES})))
+	testing.expect(t,strings.index(instructions,"Rules: ")>strings.index(instructions,"chains.list"))
+	for rule in ([]string{"Act as the connected user","Task and runtime writes can dispatch work","Reuse a stable request_id","configuration_revision","Runtime acceptance is not readiness","Hold and checkpoint active task leases","Chain creation launches a fresh coordinator","Coordinator messages appear as the connected user","stopping condition and budget","catalog_cursor","Never automatically retry an ambiguous chains.create result","Default decryption requires an approved unlocked device","hosted decryption requires explicit connection consent"}) do testing.expectf(t,strings.contains(MCP_CONTROL_RULES,rule),"rule %q missing",rule)
+}
+
 mcp_large_body :: proc(prefix,suffix:string)->string {
 	pad:=strings.repeat("x",MCP_CONTROL_MAX_BODY_BYTES+1024,context.temp_allocator)
 	return strings.concatenate({prefix,pad,suffix},context.temp_allocator)
