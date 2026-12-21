@@ -21,6 +21,8 @@ export const HEIMDALL_TAG_TYPES = [
   'AgentTemplate',
   'AgentInstances',
   'Memory',
+  // Skills catalog: list, detail, revisions and installs (endpoints/skills.ts).
+  'Skill',
   'Project',
   'Projects',
   'Workspace',
