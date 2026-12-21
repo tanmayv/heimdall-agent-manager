@@ -1402,3 +1402,228 @@ test_sandbox_boundary_access_flood_bounded :: proc(t: ^testing.T) {
 	time.sleep(500 * time.Millisecond)
 	testing.expectf(t, access_state.lookups <= SANDBOX_EGRESS_CONNECTS_PER_MIN, "hub lookups bounded per box (%d)", access_state.lookups)
 }
+
+// ---- A5: ham-ctl browser (agent.browser.*) behind the browser boundary card ------
+
+@(private = "file")
+Verb_Ask :: struct { conn: Caller_Conn, method: string, refused: bool, message: string, done: sync.Sema }
+
+@(private = "file")
+verb_ask_start :: proc(instance, method: string) -> ^Verb_Ask {
+	a := new(Verb_Ask, runtime.heap_allocator())
+	a.conn = Caller_Conn{transport = .Channel, channel_instance = instance, channel_token_hash = strings.concatenate({"hash_", instance}, runtime.heap_allocator())}
+	a.method = method
+	thread.run_with_poly_data(a, proc(a: ^Verb_Ask) {
+		_, refused, message := bridge_sandbox_channel_admit(&a.conn, a.method, `{}`)
+		a.refused, a.message = refused, message
+		sync.sema_post(&a.done)
+	})
+	return a
+}
+
+@(private = "file")
+verb_admit :: proc(instance, method: string) -> (refused: bool, message: string) {
+	conn := Caller_Conn{transport = .Channel, channel_instance = instance, channel_token_hash = strings.concatenate({"hash_", instance}, context.temp_allocator)}
+	_, refused, message = bridge_sandbox_channel_admit(&conn, method, `{}`)
+	return
+}
+
+// A box's agent.browser.* calls ask with the browser card. Allow admits them for
+// the launch; deny, no answer and a launch without a boundary refuse with a
+// message the agent can act on, and each is audited as boundary_access (never
+// as capability_refused).
+@(test)
+test_sandbox_browser_verbs_allow_deny_timeout_no_boundary :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	saved_obs := sandbox_event_observer
+	defer sandbox_event_observer = saved_obs
+	sandbox_event_observer = test_events_observe
+	test_events_reset()
+	saved_seams := access_seams()
+	defer access_restore(saved_seams)
+	saved_timeout := sandbox_access_ask_timeout_ms
+	defer sandbox_access_ask_timeout_ms = saved_timeout
+	sandbox_access_ask_timeout_ms = 5000
+
+	d, _ := contracts.provider_descriptor("claude")
+	b := bridge_sandbox_boundary_new(d.sandbox_model)
+	tb := test_box_open("inst_m15_bv", b)
+	bridge_sandbox_boundary_release(b)
+	if !testing.expect(t, tb != nil, "channel") do return
+	defer test_box_close("inst_m15_bv", tb)
+
+	// Deny: refused with the user's answer; nothing is kept, so the next command asks again.
+	a := verb_ask_start("inst_m15_bv", "agent.browser.open")
+	rid, input, summary := access_wait_pending("inst_m15_bv")
+	if !testing.expect(t, rid != "", "the browser card was raised") do return
+	testing.expectf(t, strings.contains(input, `"resource":"browser"`) && strings.contains(input, ACCESS_KEY) && strings.contains(summary, "shared browser"), "the same browser card as the stream: %s / %s", input, summary)
+	testing.expect(t, bridge_ext_permission_decide("inst_m15_bv", rid, "deny", ""), "user denies")
+	sync.sema_wait(&a.done)
+	testing.expectf(t, a.refused && strings.contains(a.message, "the user denied"), "deny refuses with a clear message: %q", a.message)
+	testing.expect(t, test_events_find("boundary_access|deny", "user refused (once)"), "the user's deny is recorded")
+	testing.expect_value(t, len(access_state.remembers), 0)
+
+	// The refusal reaches the box as capability_refused with that message.
+	conn := Caller_Conn{transport = .Channel, channel_instance = "inst_m15_bv", channel_token_hash = "hash_inst_m15_bv"}
+	Reply :: struct { conn: ^Caller_Conn, refused_clearly: bool, done: sync.Sema }
+	rp := new(Reply, context.temp_allocator)
+	rp.conn = &conn
+	thread.run_with_poly_data(rp, proc(r: ^Reply) {
+		text := bridge_local_endpoint_handle_jsonl_line(`{"v":1,"id":"q","method":"agent.browser.tabs","params":{}}`, r.conn)
+		r.refused_clearly = strings.contains(text, `"capability_refused"`) && strings.contains(text, "the user denied")
+		delete(text)
+		sync.sema_post(&r.done)
+	})
+	rid_q, _, _ := access_wait_pending("inst_m15_bv")
+	testing.expect(t, bridge_ext_permission_decide("inst_m15_bv", rid_q, "deny", ""), "user denies again")
+	sync.sema_wait(&rp.done)
+	testing.expect(t, rp.refused_clearly, "the box sees capability_refused with the user's answer")
+
+	// No answer: refused on the timeout.
+	sandbox_access_ask_timeout_ms = 200
+	refused, message := verb_admit("inst_m15_bv", "agent.browser.snapshot")
+	testing.expectf(t, refused && strings.contains(message, "did not answer"), "timeout refuses: %q", message)
+	testing.expect(t, test_events_find("boundary_access|timeout", `"resource":"browser"`), "the timeout is recorded")
+
+	// Allow once: this command and the following ones of this launch, with no new card.
+	sandbox_access_ask_timeout_ms = 5000
+	a2 := verb_ask_start("inst_m15_bv", "agent.browser.open")
+	rid2, _, _ := access_wait_pending("inst_m15_bv")
+	testing.expect(t, bridge_ext_permission_decide("inst_m15_bv", rid2, "allow", "", Bridge_Permission_Seal{sealed = true, target = SANDBOX_BROWSER_TARGET, resource = SANDBOX_BROWSER_RESOURCE}), "user allows once")
+	sync.sema_wait(&a2.done)
+	testing.expectf(t, !a2.refused, "allow admits the command: %q", a2.message)
+	testing.expect(t, test_events_find("boundary_access|allow", "user approved (once)"), "the allow is recorded")
+	lookups := access_state.lookups
+	for m in ([]string{"agent.browser.tabs", "agent.browser.snapshot", "agent.browser.click", "agent.browser.record_stop"}) {
+		r, why := verb_admit("inst_m15_bv", m)
+		testing.expectf(t, !r, "%s is admitted for the launch: %q", m, why)
+	}
+	rid_none, _, _ := access_pending("inst_m15_bv")
+	testing.expect(t, rid_none == "" && access_state.lookups == lookups, "no further card and no further hub lookup")
+	testing.expect_value(t, len(access_state.remembers), 0) // once: nothing remembered
+	// Past the gate the call is routed like any agent verb (here: no token record).
+	routed := bridge_local_endpoint_handle_jsonl_line(`{"v":1,"id":"r","method":"agent.browser.tabs","params":{}}`, &conn)
+	defer delete(routed)
+	testing.expectf(t, !strings.contains(routed, "capability_refused") && strings.contains(routed, "unauthenticated"), "an approved call reaches the bridge's browser route: %s", routed)
+	// Only the browser verbs: the rest of the refused families stay refused.
+	r_sf, _ := verb_admit("inst_m15_bv", "agent.secure_form.run")
+	r_st, _ := verb_admit("inst_m15_bv", "agent.stream.share")
+	testing.expect(t, r_sf && r_st, "secure forms and tab sharing stay refused")
+	// An allow-once for one box admits no other.
+	b3 := bridge_sandbox_boundary_new(d.sandbox_model)
+	tb3 := test_box_open("inst_m15_bv3", b3)
+	bridge_sandbox_boundary_release(b3)
+	if !testing.expect(t, tb3 != nil, "second channel") do return
+	defer test_box_close("inst_m15_bv3", tb3)
+	sandbox_access_ask_timeout_ms = 200
+	r_other, _ := verb_admit("inst_m15_bv3", "agent.browser.tabs")
+	testing.expect(t, r_other, "another box is asked, not admitted")
+
+	// No boundary: refused, never asked.
+	box, ok := bridge_sandbox_channel_open("inst_m15_bvn", "hash_inst_m15_bvn", "chain_t", "proj_t")
+	if !testing.expect(t, ok, "channel without a boundary") do return
+	defer { bridge_sandbox_channel_close("inst_m15_bvn"); local_socket.close(box) }
+	r_nb, why_nb := verb_admit("inst_m15_bvn", "agent.browser.open")
+	rid_nb, _, _ := access_pending("inst_m15_bvn")
+	testing.expectf(t, r_nb && strings.contains(why_nb, "no boundary") && rid_nb == "", "no boundary refuses without a card: %q", why_nb)
+	testing.expect(t, test_events_find("boundary_access|deny", "no sandbox boundary"), "and is audited")
+	// A caller with no live channel gets nothing.
+	r_stale, _ := verb_admit("inst_m15_gone", "agent.browser.open")
+	testing.expect(t, r_stale, "no live launch: refused")
+	// Vault locked: the user cannot be asked.
+	access_state.locked = true
+	r_lock, why_lock := verb_admit("inst_m15_bv3", "agent.browser.open")
+	testing.expectf(t, r_lock && strings.contains(why_lock, "vault is locked"), "locked vault refuses: %q", why_lock)
+}
+
+// One remembered chain decision answers both ways to the browser: the
+// agent.browser.* verbs and the CDP stream ask under the same resource and
+// target. It is never project-wide, a remembered deny refuses both, and a
+// revocation ends the verbs' launch grant at once.
+@(test)
+test_sandbox_browser_verbs_share_the_chain_grant_with_the_stream :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	saved_obs := sandbox_event_observer
+	defer sandbox_event_observer = saved_obs
+	sandbox_event_observer = test_events_observe
+	test_events_reset()
+	saved_seams := access_seams()
+	defer access_restore(saved_seams)
+	saved_timeout := sandbox_access_ask_timeout_ms
+	defer sandbox_access_ask_timeout_ms = saved_timeout
+	sandbox_access_ask_timeout_ms = 5000
+	l := echo_start()
+	defer net.close(l)
+	ep, _ := net.bound_endpoint(l)
+	echo_port = ep.port
+	saved_dial := sandbox_access_local_dialer
+	defer sandbox_access_local_dialer = saved_dial
+	sandbox_access_local_dialer = proc(host: string, port: int) -> (net.TCP_Socket, bool) {
+		s, err := net.dial_tcp(net.IP4_Loopback, echo_port)
+		return s, err == nil
+	}
+	saved_port := sync.atomic_load(&browser_proxy_port_bound)
+	defer sync.atomic_store(&browser_proxy_port_bound, saved_port)
+	sync.atomic_store(&browser_proxy_port_bound, u16(echo_port))
+
+	d, _ := contracts.provider_descriptor("claude")
+	b := bridge_sandbox_boundary_new(d.sandbox_model)
+	tb := test_box_open("inst_m15_bg", b)
+	bridge_sandbox_boundary_release(b)
+	if !testing.expect(t, tb != nil, "channel") do return
+	defer test_box_close("inst_m15_bg", tb)
+
+	// `ham-ctl browser` asks; the user allows for the project: kept for the chain only.
+	a := verb_ask_start("inst_m15_bg", "agent.browser.open")
+	rid, _, _ := access_wait_pending("inst_m15_bg")
+	testing.expect(t, bridge_ext_permission_decide("inst_m15_bg", rid, "allow", "", Bridge_Permission_Seal{sealed = true, scope = "project", target = SANDBOX_BROWSER_TARGET, resource = SANDBOX_BROWSER_RESOURCE}), "allow")
+	sync.sema_wait(&a.done)
+	want_mac, _ := access_mac("proj_t", "chain_t", "browser", ACCESS_KEY, "allow", "chain")
+	testing.expectf(t, !a.refused && len(access_state.remembers) == 1 && access_state.remembers[0] == fmt.tprintf("browser|chain|allow|%s", want_mac), "remembered for the chain, never the project: %v", access_state.remembers[:])
+
+	// The hub now serves that chain grant: the CDP stream of the same chain needs no card.
+	access_state.remembered = "allow"
+	br := sandboxchan.mux_open(&tb.mux, sandboxchan.TUNNEL_KIND_BROWSER)
+	_ = sandboxchan.stream_write(br, transmute([]byte)string("GET /json/version"))
+	got, _ := test_read_until(br, "GET /json/version")
+	testing.expectf(t, strings.contains(got, "GET /json/version"), "the stream is covered by the same grant: %q", got)
+	rid_s, _, _ := access_pending("inst_m15_bg")
+	testing.expect(t, rid_s == "", "no card for the stream")
+	// And the other way round: a new launch of the chain uses the verbs with no card.
+	b2 := bridge_sandbox_boundary_new(d.sandbox_model)
+	tb2 := test_box_open("inst_m15_bg2", b2)
+	bridge_sandbox_boundary_release(b2)
+	if !testing.expect(t, tb2 != nil, "second channel") do return
+	defer test_box_close("inst_m15_bg2", tb2)
+	r2, why2 := verb_admit("inst_m15_bg2", "agent.browser.tabs")
+	rid2, _, _ := access_pending("inst_m15_bg2")
+	testing.expectf(t, !r2 && rid2 == "", "the remembered chain grant admits the verbs: %q", why2)
+	testing.expect(t, test_events_find("boundary_access|allow", "remembered decision (chain)"), "audited as a remembered decision")
+
+	// The user revokes: the open stream is reset and the verbs' grants end.
+	frame := fmt.tprintf(`{{"type":"sandbox_access_revoked","decision_id":"sad_t","resource":"browser","target_key":"%s","chain_id":"chain_t","project_id":"proj_t"}}`, ACCESS_KEY)
+	testing.expect(t, bridge_sandbox_access_handle_revoked(frame), "revoke frame applied")
+	_, ended := test_read_until(br, "never")
+	testing.expect(t, ended, "the revoked stream is reset")
+	sandboxchan.stream_release(br)
+	testing.expect(t, test_events_find("boundary_access|revoked", "ham-ctl browser access ended"), "the verbs' revocation is audited")
+	// A hub that still serves the row is not trusted for a revoked key; the box is asked again.
+	sandbox_access_ask_timeout_ms = 200
+	for inst in ([]string{"inst_m15_bg", "inst_m15_bg2"}) {
+		r, why := verb_admit(inst, "agent.browser.snapshot")
+		testing.expectf(t, r && strings.contains(why, "did not answer"), "%s: after the revocation the verbs ask again: %q", inst, why)
+	}
+
+	// A project-wide browser row (which no bridge writes) is not trusted either.
+	sandbox_access_key_unrevoke("browser", ACCESS_KEY)
+	access_state.scope = "project"
+	r_p, _ := verb_admit("inst_m15_bg", "agent.browser.tabs")
+	testing.expect(t, r_p, "a project-wide browser grant is never honoured")
+	// A remembered deny refuses the verbs with no card.
+	access_state.scope, access_state.remembered = "chain", "deny"
+	r_d, why_d := verb_admit("inst_m15_bg", "agent.browser.open")
+	rid_d, _, _ := access_pending("inst_m15_bg")
+	testing.expectf(t, r_d && strings.contains(why_d, "remembered decision") && rid_d == "", "remembered deny: %q", why_d)
+}

@@ -246,6 +246,11 @@ browser_record_stop :: proc(p: Browser_Agent_Params, caller: Browser_Agent_Calle
 	kept: string
 	size: int
 	if mp4, kept, size, code, message = browser_record_encode(r, end_ms); code != "" do return
+	if kept != "" && bridge_sandbox_request_is_channel() {
+		// A sandbox box has no view of the bridge's disk, and gets no host path.
+		_ = os.remove(kept)
+		return "", "too_large", "the recording is too large to return to a sandbox; record a shorter clip"
+	}
 	result := Browser_Record_Result{
 		data = base64.encode(mp4) if kept == "" else "", path = kept, bytes = size, frames = len(r.offsets),
 		width = browser_record_even(r.width), height = browser_record_even(r.height),

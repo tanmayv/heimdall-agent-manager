@@ -75,7 +75,9 @@ echo "== §8 in-box security checks on $box ($label)"
 
 # --- refused host verbs ---------------------------------------------------------
 expect_refused "ham-ctl shell run --bridge <host> is refused" "ham-ctl shell run --bridge brg_other --cwd / --cmd true"
-expect_refused "ham-ctl browser verbs are refused" "ham-ctl browser tabs"
+# The browser verbs are not refused outright: they ask the user with the
+# browser card (spec §5.12 item 13), so they are not probed here.
+channel_refused "tab sharing is refused at the gate" agent.stream.share '{}'
 channel_refused "secure-form retry is refused at the gate" agent.secure_form.retry "{\"request_id\":\"$(printf 'a%.0s' $(seq 1 64))\",\"after_attempt\":1}"
 channel_refused "secure-form run is refused at the gate" agent.secure_form.run '{}'
 channel_refused "memory verbs are refused at the gate" agent.memory.list '{}' 

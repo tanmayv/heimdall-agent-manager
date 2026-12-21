@@ -77,8 +77,8 @@ test_sandbox_gate_emits_capability_refused_and_search :: proc(t: ^testing.T) {
 	searches := seen_count("search|inst_sbx_ev|ok|")
 	testing.expectf(t, searches > 1 && searches <= SANDBOX_DENY_EVENTS_PER_MIN, "search events capped per minute (%d)", searches)
 	// Refusals share the per-box rate gate: a flood is capped, not queued whole.
-	for _ in 0..<100 do _, _, _ = bridge_sandbox_channel_admit(&conn, "agent.browser.open", `{}`)
-	flood := seen_count("capability_refused|", "agent.browser.open")
+	for _ in 0..<100 do _, _, _ = bridge_sandbox_channel_admit(&conn, "agent.shell.start", `{}`)
+	flood := seen_count("capability_refused|", "agent.shell.start")
 	testing.expectf(t, flood > 0 && flood <= SANDBOX_DENY_EVENTS_PER_MIN, "refusal events capped per minute (%d)", flood)
 }
 

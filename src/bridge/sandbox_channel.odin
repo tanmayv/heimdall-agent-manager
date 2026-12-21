@@ -32,6 +32,12 @@ Sandbox_Channel :: struct {
 	mux:       sandboxchan.Mux,
 	boundary:  ^Sandbox_Boundary, // the launch's routes out; nil = none (all refused)
 	closed:    bool, // registry mutex
+	// `ham-ctl browser` (agent.browser.*): the target key the user's browser
+	// decision was given under, kept for this launch ("" = not granted). Heap;
+	// registry mutex. browser_ask serialises the question, so commands sent
+	// together raise one card.
+	browser_grant_key: string,
+	browser_ask:       sync.Mutex,
 	// refs: the reader thread plus every in-flight request. The socket is closed
 	// and the struct freed only when the last one drops, so a late reply can
 	// never be written to a reused fd number (it fails on writer.closed).
@@ -61,6 +67,7 @@ sandbox_channel_release :: proc(ch: ^Sandbox_Channel) {
 	bridge_sandbox_boundary_release(ch.boundary)
 	heap := runtime.heap_allocator()
 	delete(ch.instance_id, heap); delete(ch.token_hash, heap); delete(ch.chain_id, heap); delete(ch.project_id, heap)
+	delete(ch.browser_grant_key, heap)
 	free(ch, heap)
 }
 
@@ -259,7 +266,7 @@ bridge_sandbox_tunnel_serve :: proc(t: ^Sandbox_Tunnel_Serve) {
 	case sandboxchan.TUNNEL_KIND_MODEL:
 		bridge_sandbox_model_serve(t.ch, t.st)
 	case sandboxchan.TUNNEL_KIND_BROWSER:
-		bridge_sandbox_local_serve(t.ch, t.st, "browser", "shared-browser", "127.0.0.1", int(browser_proxy_bound_port()))
+		bridge_sandbox_local_serve(t.ch, t.st, SANDBOX_BROWSER_RESOURCE, SANDBOX_BROWSER_TARGET, "127.0.0.1", int(browser_proxy_bound_port()))
 	case:
 		if strings.has_prefix(t.kind, sandboxchan.TUNNEL_KIND_SERVICE_PREFIX) {
 			name := t.kind[len(sandboxchan.TUNNEL_KIND_SERVICE_PREFIX):]
@@ -378,6 +385,12 @@ sandbox_channel_method_allowed :: proc(method: string) -> bool {
 // every refusal is a capability_refused event (rate-gated per box) and every
 // admitted recall/search a search event; the query is in the sealed detail.
 bridge_sandbox_channel_admit :: proc(conn: ^Caller_Conn, method, params: string) -> (out_params: string, refused: bool, message: string) {
+	if browser_agent_local_method(method) {
+		// Not part of the profile: the user decides, on the browser boundary card.
+		// The decision is audited as boundary_access, so no capability_refused here.
+		if ok, why := bridge_sandbox_browser_verb_admit(conn); !ok do return "", true, why
+		return params, false, ""
+	}
 	out_params, refused, message = sandbox_channel_admit_profile(conn, method, params)
 	if refused {
 		detail, _ := json.marshal(struct{type, method, reason: string}{"capability_refused", method, message}, allocator = context.temp_allocator)
@@ -571,6 +584,117 @@ sandbox_channel_scope_query :: proc(conn: ^Caller_Conn, object: json.Object) -> 
 	out, merr := json.marshal(object, allocator = ta)
 	if merr != nil do return "", true, "cannot rewrite search scope"
 	return string(out), false, ""
+}
+
+// ---- ham-ctl browser (agent.browser.*) behind the browser boundary decision -------
+
+// The one browser target: the bridge's shared browser. The tunnel stream (raw
+// CDP, in the box 127.0.0.1:9222) and the agent.browser.* verbs ask under the
+// same resource and target, so one remembered chain decision answers both.
+SANDBOX_BROWSER_RESOURCE :: "browser"
+SANDBOX_BROWSER_TARGET   :: "shared-browser"
+
+// Bumped by every browser revocation: a decision read before one is not kept.
+@(private = "file")
+sandbox_browser_revoke_epoch: int
+
+// sandbox_channel_acquire: the live channel of the request's launch, with a
+// reference the caller drops (sandbox_channel_release); nil when there is none.
+@(private = "file")
+sandbox_channel_acquire :: proc(conn: ^Caller_Conn) -> ^Sandbox_Channel {
+	if conn == nil do return nil
+	sync.mutex_lock(&sandbox_channels_mutex)
+	defer sync.mutex_unlock(&sandbox_channels_mutex)
+	ch, exists := sandbox_channels[conn.channel_instance]
+	if !exists || ch.closed || ch.token_hash != conn.channel_token_hash do return nil
+	sync.atomic_add(&ch.refs, 1)
+	return ch
+}
+
+@(private = "file")
+sandbox_browser_granted :: proc(ch: ^Sandbox_Channel) -> bool {
+	sync.mutex_lock(&sandbox_channels_mutex)
+	defer sync.mutex_unlock(&sandbox_channels_mutex)
+	return ch.browser_grant_key != ""
+}
+
+// bridge_sandbox_browser_verb_admit gates one agent.browser.* call of a box
+// (spec §5.12). The first call asks the user with the `browser` boundary card,
+// or takes the remembered chain decision, exactly as a browser stream does. An
+// allow then holds for this launch of the box: every command is its own
+// request, so asking per command would be a card per click. It ends with the
+// launch, or at once when the decision is revoked. A refusal is not kept: the
+// next command asks again, within the question limits. message is what the box
+// sees.
+bridge_sandbox_browser_verb_admit :: proc(conn: ^Caller_Conn) -> (ok: bool, message: string) {
+	ch := sandbox_channel_acquire(conn)
+	if ch == nil do return false, "sandbox channel has no live launch"
+	defer sandbox_channel_release(ch)
+	if sandbox_browser_granted(ch) do return true, ""
+	// Ungranted calls are bounded per box like stream opens, before any vault or
+	// hub work. (No boundary: the check below refuses and audits it.)
+	if ch.boundary != nil && !bridge_sandbox_egress_admit(ch.boundary, bridge_sandbox_now_ms()) {
+		sandbox_access_event(ch, "deny", SANDBOX_BROWSER_RESOURCE, SANDBOX_BROWSER_TARGET, "stream open rate limit for this sandbox reached", gated = true)
+		return false, "too many shared-browser requests from this sandbox in the last minute; try again shortly"
+	}
+	sync.mutex_lock(&ch.browser_ask)
+	defer sync.mutex_unlock(&ch.browser_ask)
+	if sandbox_browser_granted(ch) do return true, "" // answered while this call waited
+	epoch := sync.atomic_load(&sandbox_browser_revoke_epoch)
+	allowed, key, why := bridge_sandbox_access_check_ex(ch, SANDBOX_BROWSER_RESOURCE, SANDBOX_BROWSER_TARGET)
+	if !allowed do return false, sandbox_browser_refusal_message(why)
+	sync.mutex_lock(&sandbox_channels_mutex)
+	defer sync.mutex_unlock(&sandbox_channels_mutex)
+	// A revocation that landed while the decision was being read wins.
+	if sync.atomic_load(&sandbox_browser_revoke_epoch) != epoch || ch.closed {
+		return false, "shared-browser access was revoked while this command was being approved; run it again to ask again"
+	}
+	heap := runtime.heap_allocator()
+	delete(ch.browser_grant_key, heap)
+	ch.browser_grant_key = strings.clone(key, heap)
+	return true, ""
+}
+
+@(private = "file")
+sandbox_browser_refusal_message :: proc(why: Sandbox_Access_Refusal) -> string {
+	switch why {
+	case .None:
+	case .User_Deny:       return "the user denied this sandbox access to the shared browser"
+	case .Remembered_Deny: return "shared-browser access is denied for this task chain (a remembered decision of the user, which only they can revoke)"
+	case .Timeout:         return "the user did not answer the shared-browser access request in time; run the command again to ask again"
+	case .Vault_Locked:    return "shared-browser access needs the user's approval, but the account vault is locked on this bridge, so they cannot be asked"
+	case .Too_Many:        return "too many access requests from this sandbox are waiting or were made in the last minute; try again later"
+	case .No_Boundary:     return "this sandbox has no boundary, so shared-browser access cannot be approved"
+	case .Mismatch:        return "the approval did not name this request and was not accepted; run the command again to ask again"
+	case .Not_Raised:      return "the shared-browser access request could not be raised; try again"
+	case .Cancelled:       return "the sandbox stopped before the shared-browser access request was answered"
+	}
+	return "shared-browser access was not approved"
+}
+
+// bridge_sandbox_browser_grants_revoke drops every launch grant given under key
+// (the user revoked the browser decision). It returns how many. Non-blocking:
+// it runs inline on the hub reader. A command already running finishes; the
+// next one asks again.
+bridge_sandbox_browser_grants_revoke :: proc(key: string) -> int {
+	if key == "" do return 0
+	sync.atomic_add(&sandbox_browser_revoke_epoch, 1)
+	Hit :: struct { instance_id, chain_id, project_id: string }
+	hits := make([dynamic]Hit, context.temp_allocator)
+	heap := runtime.heap_allocator()
+	sync.mutex_lock(&sandbox_channels_mutex)
+	for _, ch in sandbox_channels {
+		if ch.browser_grant_key != key do continue
+		delete(ch.browser_grant_key, heap)
+		ch.browser_grant_key = ""
+		append(&hits, Hit{strings.clone(ch.instance_id, context.temp_allocator), strings.clone(ch.chain_id, context.temp_allocator), strings.clone(ch.project_id, context.temp_allocator)})
+	}
+	sync.mutex_unlock(&sandbox_channels_mutex)
+	for h in hits {
+		detail, _ := json.marshal(struct{type, resource, target, note: string}{"boundary_access", SANDBOX_BROWSER_RESOURCE, SANDBOX_BROWSER_TARGET, "decision revoked; ham-ctl browser access ended"}, allocator = context.temp_allocator)
+		bridge_sandbox_event_emit("boundary_access", h.instance_id, h.chain_id, h.project_id, "revoked", string(detail))
+	}
+	return len(hits)
 }
 
 // ---- test seams -----------------------------------------------------------------

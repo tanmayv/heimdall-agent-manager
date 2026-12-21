@@ -8,7 +8,9 @@ import "core:path/filepath"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
+import contracts "odin_test:contracts"
 
 // Real Apple runtime launch on a Mac (opt-in: HEIMDALL_TEST_APPLE_REAL=1).
 // Needs the S2 image in container's store or the host Podman store, and a
@@ -177,4 +179,139 @@ test_sandbox_apple_real_refusals :: proc(t: ^testing.T) {
 	testing.expectf(t, code == 71 && strings.contains(out, "/opt is not read-only"), "self-check refused: %d %s", code, out)
 	// The image check: a container name running another digest does not match.
 	testing.expect(t, !bridge_sandbox_apple_container_image_matches("heimdall-does-not-exist", "sha256:117b722d2f02377ed86563c479a9f94c1bdb342af6e4fff14fe52b6caba82fbf"), "a missing container never matches")
+}
+
+// ---- A5: ham-ctl browser from a real Apple box (opt-in, as above) -----------------
+
+@(private = "file")
+Real_User :: struct {
+	instance: string,
+	answers:  []string, // the decision for each card, in order
+	cards:    int,      // atomic: cards seen
+	stop:     bool,     // atomic
+	done:     sync.Sema,
+}
+
+// real_user answers the box's boundary_access cards as the user's device would
+// (an allow is sealed and names the request), and counts every card raised.
+@(private = "file")
+real_user :: proc(u: ^Real_User) {
+	defer sync.sema_post(&u.done)
+	for !sync.atomic_load(&u.stop) {
+		rid := ""
+		sync.mutex_lock(&bridge_permission_mutex)
+		for p in bridge_permission_pending {
+			if p.agent_instance_id == u.instance && p.kind == SANDBOX_ACCESS_BLOCKER_KIND && !p.decided {
+				rid = strings.clone(p.request_id, context.temp_allocator)
+				break
+			}
+		}
+		sync.mutex_unlock(&bridge_permission_mutex)
+		if rid == "" {
+			time.sleep(20 * time.Millisecond)
+			continue
+		}
+		n := sync.atomic_add(&u.cards, 1) + 1 // atomic_add returns the previous value
+		answer := u.answers[n - 1] if n <= len(u.answers) else "deny"
+		seal := Bridge_Permission_Seal{sealed = true, target = SANDBOX_BROWSER_TARGET, resource = SANDBOX_BROWSER_RESOURCE} if answer == "allow" else Bridge_Permission_Seal{}
+		_ = bridge_ext_permission_decide(u.instance, rid, answer, "", seal)
+	}
+}
+
+// A real box runs `ham-ctl browser` over its real channel: the first command
+// raises the browser card and is refused with the user's answer; after an
+// allow the commands pass the sandbox gate with no further card. (The test
+// process is not an enrolled bridge with a running agent, so past the gate the
+// browser route answers `unauthenticated`; the commands themselves are
+// covered by the browser tests and the live demo.)
+@(test)
+test_sandbox_apple_real_browser_verbs_ask_the_user :: proc(t: ^testing.T) {
+	if os.get_env("HEIMDALL_TEST_APPLE_REAL", context.temp_allocator) != "1" do return
+	box_ctl := os.get_env("HEIMDALL_TEST_BOX_HAM_CTL", context.temp_allocator)
+	if !testing.expect(t, os.exists(strings.concatenate({box_ctl, "/ham-ctl"}, context.temp_allocator)), "HEIMDALL_TEST_BOX_HAM_CTL is a directory holding a Linux ham-ctl") do return
+	sync.lock(&sandbox_apple_test_mu)
+	defer sync.unlock(&sandbox_apple_test_mu)
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	saved_obs := sandbox_event_observer
+	defer sandbox_event_observer = saved_obs
+	sandbox_event_observer = proc(kind, instance_id, decision, detail: string) {
+		if !strings.has_prefix(instance_id, "inst_a5real") do return
+		sync.lock(&real_events_mu)
+		defer sync.unlock(&real_events_mu)
+		append(&real_events, strings.clone(fmt.tprintf("%s|%s|%s|%s", kind, instance_id, decision, detail), runtime.heap_allocator()))
+	}
+	// The test process has no unlocked vault and no hub: stand in for both. No
+	// decision is remembered, so every answer here is the card's.
+	saved_tag, saved_lookup, saved_mint, saved_remember := sandbox_access_tagger, sandbox_access_lookup, sandbox_access_minter, sandbox_access_rememberer
+	defer sandbox_access_tagger, sandbox_access_lookup, sandbox_access_minter, sandbox_access_rememberer = saved_tag, saved_lookup, saved_mint, saved_remember
+	sandbox_access_tagger = proc(resource, target, project_id: string) -> (string, string, bool) {
+		return "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5", "vault:v2:sealed-target", true
+	}
+	sandbox_access_lookup = proc(instance_id, resource, target_key: string) -> (Sandbox_Access_Remembered, bool) { return {}, true }
+	sandbox_access_minter = proc(project_id, chain_id, resource, target_key, decision, scope: string) -> (string, bool) { return "", false }
+	sandbox_access_rememberer = proc(instance_id, resource, target_key, target_sealed, scope, decision, grant_mac: string) -> bool { return false }
+
+	old_root := bridge_config.local_endpoint_run_dir
+	defer bridge_config.local_endpoint_run_dir = old_root
+	home := os.get_env("HOME", context.temp_allocator)
+	root, _ := filepath.join({home, ".cache", "a3real"}, context.temp_allocator)
+	_ = os.make_directory_all(root)
+	bridge_config.local_endpoint_run_dir = root
+	defer sync.atomic_store(&sandbox_apple_healthy, false)
+	cli := bridge_sandbox_apple_container_path()
+	if !testing.expect(t, bridge_sandbox_apple_ensure_image(REAL_REF, cli), "runtime healthy with the S2 image") do return
+
+	run_dir, _ := filepath.join({root, "run5"}, context.temp_allocator)
+	_ = os.make_directory_all(run_dir)
+	shim_dir := strings.concatenate({run_dir, ".sandbox-bin"}, context.temp_allocator)
+	testing.expect(t, bridge_sandbox_write_shim(shim_dir), "shim")
+	log_dir, _ := filepath.join({root, "logs"}, context.temp_allocator)
+	_ = os.make_directory_all(log_dir)
+	inst := "inst_a5real"
+	defer bridge_sandbox_forget_launch(inst)
+	defer bridge_sandbox_channel_close(inst)
+	defer bridge_sandbox_apple_channel_cleanup(inst)
+	spec := Sandbox_Launch_Spec{
+		instance_id = inst, chain_id = "chain_a5", project_id = "proj_a5", token_hash = "k_a5", bridge_id = "brg_a5real",
+		image_ref = REAL_REF, run_dir = run_dir, shim_dir = shim_dir,
+		provider_argv = {"sh", "-c", "ham-ctl browser open https://example.com; echo RC1=$?; ham-ctl browser open https://example.com; echo RC2=$?; ham-ctl browser tabs; echo RC3=$?; echo BOX-DONE; exit 5"},
+	}
+	// A real launch always carries a boundary (the launch takes this reference).
+	d, _ := contracts.provider_descriptor("claude")
+	bridge_sandbox_register_launch(spec, bridge_sandbox_boundary_new(d.sandbox_model))
+	sync.atomic_store(&sandbox_launch_on_apple, true)
+	defer sync.atomic_store(&sandbox_launch_on_apple, false)
+	wrapped, refused := sandbox_spawn_apple_argv(spec, "/unused/ham-ctl", log_dir)
+	if !testing.expect(t, !refused, "spawn prepared") do return
+	argv := real_after_cli(wrapped)
+	argv = real_insert_before_image(argv, REAL_REF, "--mount", strings.concatenate({"type=bind,source=", box_ctl, ",target=/hamtest,readonly"}, context.temp_allocator),
+		"-e", "PATH=/hamtest:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+
+	user := new(Real_User, runtime.heap_allocator())
+	user.instance = inst
+	user.answers = {"deny", "allow"}
+	thread.run_with_poly_data(user, real_user)
+	start := time.now()
+	out, code := real_run(argv)
+	took := time.since(start)
+	sync.atomic_store(&user.stop, true)
+	sync.sema_wait(&user.done)
+	fmt.println("real apple browser verbs:", code, "in", took, "\n", out)
+	testing.expect_value(t, code, 5)
+	testing.expect(t, strings.contains(out, "BOX-DONE"), "the box ran to the end")
+	rc1 := strings.index(out, "RC1=")
+	rc2 := strings.index(out, "RC2=")
+	rc3 := strings.index(out, "RC3=")
+	if !testing.expect(t, rc1 > 0 && rc2 > rc1 && rc3 > rc2, "three commands ran") do return
+	first, second, third := out[:rc1], out[rc1:rc2], out[rc2:rc3]
+	testing.expectf(t, strings.contains(first, "the user denied this sandbox access to the shared browser") && strings.contains(first, "capability_refused") && strings.has_prefix(out[rc1:], "RC1=1"), "deny: a clear refusal, exit 1: %q", first)
+	testing.expectf(t, !strings.contains(second, "capability_refused") && strings.contains(second, "unauthenticated"), "allow: the command passed the sandbox gate: %q", second)
+	testing.expectf(t, !strings.contains(third, "capability_refused") && strings.contains(third, "unauthenticated"), "the next command needed no card: %q", third)
+	testing.expect_value(t, sync.atomic_load(&user.cards), 2)
+	testing.expect(t, real_has_event("boundary_access|inst_a5real|asked|"), "asked is recorded")
+	testing.expect(t, real_has_event("boundary_access|inst_a5real|deny|"), "the user's deny is recorded")
+	testing.expect(t, real_has_event("boundary_access|inst_a5real|allow|"), "the user's allow is recorded")
+	testing.expect(t, !real_has_event("launch_failed|inst_a5real"), "no launch failure")
+	_, _ = real_run({cli, "delete", "--force", bridge_sandbox_container_name(inst, context.temp_allocator)})
 }

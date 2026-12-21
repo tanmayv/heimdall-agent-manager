@@ -127,28 +127,49 @@ sandbox_access_remembered_valid :: proc(ch: ^Sandbox_Channel, resource, key: str
 
 // ---- the decision -------------------------------------------------------------
 
+// Why a request was not admitted (None = it was). The caller of a request/reply
+// verb turns it into the message the box sees; streams are simply reset.
+Sandbox_Access_Refusal :: enum u8 {
+	None,
+	No_Boundary,     // the launch carries no boundary
+	Vault_Locked,    // the user cannot be asked
+	Remembered_Deny, // a remembered decision of the user
+	Too_Many,        // the question limits of this box
+	Not_Raised,      // the card could not be raised
+	Timeout,         // no answer
+	Mismatch,        // an allow that did not name this request
+	User_Deny,       // the user's answer
+	Cancelled,       // the box stopped before an answer
+}
+
 // bridge_sandbox_access_check decides one request. allowed=true admits it; key
 // is the target's tag (register the stream under it so a revoke can reset it).
 bridge_sandbox_access_check :: proc(ch: ^Sandbox_Channel, resource, target: string) -> (allowed: bool, key: string) {
+	allowed, key, _ = bridge_sandbox_access_check_ex(ch, resource, target)
+	return
+}
+
+// bridge_sandbox_access_check_ex is the same decision with the refusal reason.
+bridge_sandbox_access_check_ex :: proc(ch: ^Sandbox_Channel, resource, target: string) -> (allowed: bool, key: string, why: Sandbox_Access_Refusal) {
 	if ch.boundary == nil {
 		sandbox_access_event(ch, "deny", resource, target, "no sandbox boundary for this channel", gated = true)
-		return false, ""
+		return false, "", .No_Boundary
 	}
 	key_text, sealed, tagged := sandbox_access_tagger(resource, target, ch.project_id)
 	if !tagged {
 		sandbox_access_event(ch, "deny", resource, target, "the vault is locked, so the user cannot be asked", gated = true)
-		return false, ""
+		return false, "", .Vault_Locked
 	}
 	if rec, looked := sandbox_access_lookup(ch.instance_id, resource, key_text); looked && rec.decision != "" {
 		if sandbox_access_remembered_valid(ch, resource, key_text, rec) {
 			sandbox_access_event(ch, rec.decision, resource, target, fmt.tprintf("remembered decision (%s)", rec.scope), gated = rec.decision != "allow")
-			return rec.decision == "allow", strings.clone(key_text, context.temp_allocator)
+			return rec.decision == "allow", strings.clone(key_text, context.temp_allocator), .None if rec.decision == "allow" else .Remembered_Deny
 		}
 		sandbox_access_event(ch, "asked", resource, target, "a remembered allow failed verification and was ignored", gated = true)
 	}
 	if !sandbox_access_ask_admit(ch) {
 		sandbox_access_event(ch, "deny", resource, target, "too many access requests from this sandbox; not asked", gated = true)
-		return false, ""
+		return false, "", .Too_Many
 	}
 	defer sandbox_access_ask_done(ch)
 	request_id := fmt.tprintf("bxa_%s_%d", ch.instance_id, time.tick_now()._nsec)
@@ -164,7 +185,7 @@ bridge_sandbox_access_check :: proc(ch: ^Sandbox_Channel, resource, target: stri
 	})
 	if !registered {
 		sandbox_access_event(ch, "deny", resource, target, "the request could not be raised", gated = true)
-		return false, ""
+		return false, "", .Not_Raised
 	}
 	sandbox_access_event(ch, "asked", resource, target, "")
 	scope := ""
@@ -172,20 +193,20 @@ bridge_sandbox_access_check :: proc(ch: ^Sandbox_Channel, resource, target: stri
 	switch {
 	case timed_out:
 		sandbox_access_event(ch, "timeout", resource, target, "no answer; refused")
-		return false, ""
+		return false, "", .Timeout
 	case decision == "allow":
 		sandbox_access_event(ch, "allow", resource, target, fmt.tprintf("user approved (%s)", scope if scope != "" else "once"))
 	case decision == "deny" && reason == SANDBOX_SEALED_TARGET_MISMATCH:
 		sandbox_access_event(ch, "deny", resource, target, reason)
-		return false, ""
+		return false, "", .Mismatch
 	case decision == "deny":
 		sandbox_access_event(ch, "deny", resource, target, fmt.tprintf("user refused (%s)", scope if scope != "" else "once"))
 	case:
 		sandbox_access_event(ch, "deny", resource, target, "cancelled: the sandbox stopped before an answer", gated = true)
-		return false, ""
+		return false, "", .Cancelled
 	}
 	sandbox_access_remember(ch, resource, target, key_text, sealed, decision, scope)
-	return decision == "allow", strings.clone(key_text, context.temp_allocator)
+	return decision == "allow", strings.clone(key_text, context.temp_allocator), .None if decision == "allow" else .User_Deny
 }
 
 // sandbox_access_remember asks the hub to keep a chain/project decision the
@@ -351,6 +372,8 @@ bridge_sandbox_access_handle_revoked :: proc(text: string) -> bool {
 	if len(key) != 64 || !vault.is_lower_hex(key) do return false
 	sandbox_access_key_mark_revoked(resource, key)
 	_ = bridge_sandbox_access_revoke(resource, key)
+	// `ham-ctl browser` holds no stream: drop the launch grants made under this key.
+	if resource == SANDBOX_BROWSER_RESOURCE || resource == "" do bridge_sandbox_browser_grants_revoke(key)
 	return true
 }
 

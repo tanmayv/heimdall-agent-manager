@@ -56,6 +56,25 @@ ham-ctl browser screenshot <id> --out /tmp/page.png
   A rare video too large to pass back stays on the bridge's disk until it
   restarts; pass `--out` to copy it somewhere lasting.
 
+## In a sandbox
+
+In a sandbox box the shared browser is outside your boundary, so the owner
+decides. Use the same `ham-ctl browser` commands.
+
+- The first command shows the owner a browser access card. The command waits
+  up to 2 minutes for the answer; do not interrupt or repeat it meanwhile.
+- **Allow** runs the command, and the following ones need no new card while
+  your instance runs (or for the whole task chain, if the owner chose that).
+- **Deny** or no answer fails the command with exit 1 and the reason
+  (`capability_refused`). Do not loop on it: say what you need the browser
+  for and ask the owner, or carry on without it.
+- Raw CDP and Playwright connect to `http://127.0.0.1:9222` in the box
+  (`HEIMDALL_BROWSER_CDP_PORT` and the profile checks below do not apply
+  there). Each connection asks the same way and is covered by the same
+  chain-wide answer.
+- `secure-form` and `stream share` are not available in a sandbox. A
+  recording too large to pass back fails; record a shorter stretch.
+
 ## Raw CDP and Playwright
 
 Use the proxy directly only for what the browser commands do not cover.
