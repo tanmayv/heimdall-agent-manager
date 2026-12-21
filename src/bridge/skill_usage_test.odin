@@ -195,13 +195,19 @@ test_skill_usage_rules_fire_on_fixtures :: proc(t: ^testing.T) {
 
 @(test)
 test_skill_usage_ingest_hook_records_tool_start_only :: proc(t: ^testing.T) {
+	// bridge_config is shared by every bridge test: change it only under the
+	// config mutex, and point it at heap memory that outlives this test's
+	// temp allocator (other code may read it until the config is restored).
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
 	sync.mutex_lock(&su_test_mu); defer sync.mutex_unlock(&su_test_mu)
 	context.allocator = runtime.heap_allocator()
 	bridge_skill_usage_reset(); defer bridge_skill_usage_reset()
-	root := su_root("ingest"); defer os.remove_all(root)
-	saved := bridge_config.local_endpoint_run_dir
+	root := strings.clone(su_root("ingest"), runtime.heap_allocator())
+	defer delete(root, runtime.heap_allocator())
+	defer os.remove_all(root)
+	saved_config := bridge_config
 	bridge_config.local_endpoint_run_dir = root
-	defer bridge_config.local_endpoint_run_dir = saved
+	defer bridge_config = saved_config
 	id := "inst_su_ingest"
 	run_dir := bridge_runtime_default_run_dir(id); defer delete(run_dir)
 	su_write_manifest(t, run_dir, id, ".claude/skills", 3)
