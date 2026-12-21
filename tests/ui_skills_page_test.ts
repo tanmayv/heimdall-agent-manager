@@ -211,7 +211,8 @@ test('detail: a catalog skill decrypts, offers Edit, Install and Archive, and su
       assert.ok(byId(id), `missing data-debug-id ${id}`);
     }
     assert.equal(byId('skill-install-summary').textContent, 'All agents, except agents using the tpl_reviewer template');
-    assert.equal(byId('skill-detail-tab-usage'), null, 'the Usage tab belongs to T9');
+    assert.ok(byId('skill-detail-tab-usage'), 'catalog skills have a Usage tab (T9)');
+    assert.ok(byId('skill-deliveries-empty'), 'the Installs tab lists per-bridge delivery (T9)');
     assert.ok(!(globalThis as any).document.body.innerHTML.includes('vault:v2:'));
     await unmount(root, store);
   });

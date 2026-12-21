@@ -2,11 +2,12 @@
  * SkillDetailPage — `/skills/:slug` (docs/plans/skills-catalog-and-usage.md §6.3).
  * Replaces the read-only SkillViewerPage that the command palette opened.
  * ------------------------------------------------------------------
- * Overview, Installs and Revisions tabs; the Usage tab comes with ticket T9.
- * Built-in and memory skills are read-only here: no Edit, Install or Archive, and
- * only the Overview tab. Sealed fields decrypt through `useDecryptedText` and mask
- * while the vault is locked. Per-bridge delivery flags (T7) and the running-agent
- * sync count (T5) are not shown until those tickets provide the data.
+ * Overview, Installs, Usage and Revisions tabs. Built-in and memory skills are
+ * read-only here: no Edit, Install or Archive, and only the Overview and Usage tabs;
+ * an active memory skill offers "Convert to added skill" (§2.6, ticket T9). Sealed
+ * fields decrypt through `useDecryptedText` and mask while the vault is locked. The
+ * Installs tab lists per-bridge delivery with the "bridge needs an update" and "not
+ * delivered" flags (§4.3).
  */
 import React from 'react';
 import {
@@ -37,6 +38,7 @@ import {
   useGetSkillQuery,
   useLazyGetSkillQuery,
   useListSkillRevisionsQuery,
+  useListSkillsQuery,
   usePutSkillInstallMutation,
   useSetSkillArchivedMutation,
   useUpdateSkillMutation,
@@ -46,9 +48,13 @@ import { selectActiveVaultKey, selectIsVaultUnlocked } from '../../store/vaultSl
 import { getRouteSearch } from '../../utils/appLocation';
 import { maskVaultArmored } from '../../utils/vaultContent';
 import { SKILL_VAULT_LOCKED_MESSAGE, decryptSkillRecord, parseSkillFiles } from '../../utils/vaultSkills';
+import { SkillConvertDialog } from './SkillConvertDialog';
 import { SkillInstallDialog } from './SkillInstallDialog';
+import { SkillUsageTab } from './SkillUsageTab';
+import { deliveryViews } from './skillUsage';
 import {
   SKILL_DETAIL_TABS,
+  detailTabsFor,
   formatSkillDate,
   installSummarySentence,
   isMemorySkill,
@@ -109,7 +115,7 @@ function SkillFilesList({ files }: { files: string }) {
   );
 }
 
-function SkillOverview({ skill }: { skill: SkillDetail }) {
+function SkillOverview({ skill, onConvert }: { skill: SkillDetail; onConvert?: () => void }) {
   const description = useDecryptedText(skill.description);
   if (skill.source === 'builtin') {
     return (
@@ -131,8 +137,17 @@ function SkillOverview({ skill }: { skill: SkillDetail }) {
       {memory ? (
         <Alert tone="info" title="Managed on the Memory page" data-debug-id="skill-memory-note">
           <div className="flex flex-col items-start gap-2">
-            <span>This skill comes from an approved memory. Edit it and choose who gets it from the memory.</span>
-            <Button size="sm" variant="secondary" data-debug-id="skill-memory-open" onClick={() => navigateTo(memoryHrefForSkill(skill))}>Open memory</Button>
+            <span>
+              {skill.status === 'archived'
+                ? 'This skill came from a memory that is now archived. No agent receives it.'
+                : 'This skill comes from an approved memory. Edit it and choose who gets it from the memory, or convert it to an added skill to install it, keep revisions and pin versions.'}
+            </span>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" variant="secondary" data-debug-id="skill-memory-open" onClick={() => navigateTo(memoryHrefForSkill(skill))}>Open memory</Button>
+              {onConvert && skill.status !== 'archived' ? (
+                <Button size="sm" variant="primary" data-debug-id="skill-memory-convert" onClick={onConvert}>Convert to added skill</Button>
+              ) : null}
+            </div>
           </div>
         </Alert>
       ) : null}
@@ -253,7 +268,38 @@ function SkillInstalls({ skill, nameOf, onInstall }: { skill: SkillDetail; nameO
           description="Choose all agents, a project, a role template or one agent."
         />
       )}
+      <SkillDeliveries skill={skill} />
     </div>
+  );
+}
+
+const DELIVERY_TONE = { needs_update: 'warning', not_delivered: 'danger', delivered: 'success', waiting: 'neutral' } as const;
+const DELIVERY_LABEL = { needs_update: 'Needs an update', not_delivered: 'Not delivered', delivered: 'Delivered', waiting: 'Waiting' } as const;
+
+/** Per-bridge delivery as the bridges last reported it (§4.3). */
+function SkillDeliveries({ skill }: { skill: SkillDetail }) {
+  const views = deliveryViews(skill.deliveries, skill.installs);
+  return (
+    <section className="flex flex-col gap-2" aria-label="Delivery by bridge" data-debug-id="skill-deliveries">
+      <Text as="div" role="title">Delivery by bridge</Text>
+      {views.length === 0 ? (
+        <Text role="body-sm" tone="muted" data-debug-id="skill-deliveries-empty">
+          No bridge has reported this skill yet. Bridges report what they delivered when an agent launches or syncs.
+        </Text>
+      ) : (
+        <ul className="m-0 flex list-none flex-col gap-2 p-0">
+          {views.map((view) => (
+            <li key={view.bridgeId} className="flex flex-wrap items-center gap-3 rounded-[var(--radius-md)] border border-subtle bg-surface px-3 py-2" data-debug-id={`skill-delivery-${view.bridgeId}`}>
+              <span className="min-w-0 flex-1">
+                <Text as="div" role="body">{view.name}</Text>
+                <Text as="div" role="caption" tone="muted">{view.text}</Text>
+              </span>
+              <StatusPill tone={DELIVERY_TONE[view.flag]} data-debug-id={`skill-delivery-flag-${view.bridgeId}`}>{DELIVERY_LABEL[view.flag]}</StatusPill>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }
 
@@ -364,7 +410,12 @@ export default function SkillDetailPage({ slug }: { slug: string }) {
   const skill = query.data;
   const [tab, setTab] = React.useState<SkillDetailTab>(initialTab);
   const [installOpen, setInstallOpen] = React.useState(false);
+  const [convertOpen, setConvertOpen] = React.useState(false);
   const [confirmArchive, setConfirmArchive] = React.useState(false);
+  // Slugs already taken (any source), for the conversion dialog's name check.
+  const listQuery = useListSkillsQuery(undefined, { skip: !convertOpen });
+  const takenSlugs = React.useMemo(() => new Set((listQuery.data || []).map((row) => row.slug)), [listQuery.data]);
+  const builtinSlugs = React.useMemo(() => new Set((listQuery.data || []).filter((row) => row.source === 'builtin').map((row) => row.slug)), [listQuery.data]);
   const [setArchived, archiveState] = useSetSkillArchivedMutation();
   const [toasts, setToasts] = React.useState<ToastEntry[]>([]);
   const decryptedTitle = maskVaultArmored(useDecryptedText(skill?.title || '').text).trim();
@@ -401,8 +452,9 @@ export default function SkillDetailPage({ slug }: { slug: string }) {
 
   const readOnly = isSkillReadOnly(skill);
   const archived = skill.status === 'archived';
-  const tabs = readOnly ? SKILL_DETAIL_TABS.filter((entry) => entry.value === 'overview') : SKILL_DETAIL_TABS;
+  const tabs = detailTabsFor(skill);
   const activeTab = tabs.some((entry) => entry.value === tab) ? tab : 'overview';
+  const onConvert = isMemorySkill(skill) && !archived ? () => setConvertOpen(true) : undefined;
 
   const actions = readOnly ? null : (
     <div className="flex flex-wrap items-center gap-2" data-debug-id="skill-detail-actions">
@@ -464,19 +516,26 @@ export default function SkillDetailPage({ slug }: { slug: string }) {
                 <Tabs.Tab key={entry.value} value={entry.value} data-debug-id={`skill-detail-tab-${entry.value}`}>{entry.label}</Tabs.Tab>
               ))}
             </Tabs.List>
-            <Tabs.Panel value="overview" className="pt-4"><SkillOverview skill={skill} /></Tabs.Panel>
-            <Tabs.Panel value="installs" className="pt-4">
-              <SkillInstalls skill={skill} nameOf={nameOf} onInstall={() => setInstallOpen(true)} />
+            <Tabs.Panel value="overview" className="pt-4"><SkillOverview skill={skill} onConvert={onConvert} /></Tabs.Panel>
+            {!readOnly ? (
+              <Tabs.Panel value="installs" className="pt-4">
+                <SkillInstalls skill={skill} nameOf={nameOf} onInstall={() => setInstallOpen(true)} />
+              </Tabs.Panel>
+            ) : null}
+            <Tabs.Panel value="usage" className="pt-4">
+              {activeTab === 'usage' ? <SkillUsageTab skill={skill} nameOf={nameOf} /> : null}
             </Tabs.Panel>
-            <Tabs.Panel value="revisions" className="pt-4">
-              <SkillRevisions
-                skill={skill}
-                onRestored={(revision) => pushToast({ tone: 'success', title: `Revision ${revision} restored`, message: `Saved as revision ${skill.current_revision + 1}.` })}
-              />
-            </Tabs.Panel>
+            {!readOnly ? (
+              <Tabs.Panel value="revisions" className="pt-4">
+                <SkillRevisions
+                  skill={skill}
+                  onRestored={(revision) => pushToast({ tone: 'success', title: `Revision ${revision} restored`, message: `Saved as revision ${skill.current_revision + 1}.` })}
+                />
+              </Tabs.Panel>
+            ) : null}
           </Tabs>
         ) : (
-          <SkillOverview skill={skill} />
+          <SkillOverview skill={skill} onConvert={onConvert} />
         )}
       </div>
 
@@ -488,6 +547,22 @@ export default function SkillDetailPage({ slug }: { slug: string }) {
           catalog={catalog}
           onClose={() => setInstallOpen(false)}
           onInstalled={(message) => pushToast({ tone: 'success', title: message })}
+        />
+      ) : null}
+
+      {onConvert ? (
+        <SkillConvertDialog
+          open={convertOpen}
+          skill={skill}
+          catalog={catalog}
+          nameOf={nameOf}
+          takenSlugs={takenSlugs}
+          builtinSlugs={builtinSlugs}
+          onClose={() => setConvertOpen(false)}
+          onConverted={(detail) => {
+            setConvertOpen(false);
+            navigateTo(skillDetailHref(detail.slug, 'installs'));
+          }}
         />
       ) : null}
 

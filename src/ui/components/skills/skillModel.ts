@@ -73,6 +73,8 @@ export interface SkillListUrlState {
   project: string;
   template: string;
   agent: string;
+  /** Provider filter (T9): skills agents on this provider have loaded, from the usage API. */
+  provider: string;
 }
 
 export const EMPTY_SKILL_LIST_STATE: SkillListUrlState = {
@@ -82,6 +84,7 @@ export const EMPTY_SKILL_LIST_STATE: SkillListUrlState = {
   project: '',
   template: '',
   agent: '',
+  provider: '',
 };
 
 export function parseSkillListUrl(search: string): SkillListUrlState {
@@ -95,6 +98,7 @@ export function parseSkillListUrl(search: string): SkillListUrlState {
     project: String(params.get('project') || ''),
     template: String(params.get('template') || ''),
     agent: String(params.get('agent') || ''),
+    provider: String(params.get('provider') || ''),
   };
 }
 
@@ -107,12 +111,13 @@ export function skillListSearch(state: SkillListUrlState): string {
   if (state.project) params.set('project', state.project);
   if (state.template) params.set('template', state.template);
   if (state.agent) params.set('agent', state.agent);
+  if (state.provider) params.set('provider', state.provider);
   const query = params.toString();
   return query ? `?${query}` : '';
 }
 
 export function activeSkillFilterCount(state: SkillListUrlState): number {
-  return [state.source, state.project, state.template, state.agent].filter(Boolean).length;
+  return [state.source, state.project, state.template, state.agent, state.provider].filter(Boolean).length;
 }
 
 /** Which rows a tab shows. "All" is everything that is not archived. */
@@ -160,14 +165,21 @@ export function skillMatchesQuery(row: { slug: string; title?: string; descripti
   return [row.slug, row.title || '', row.description || ''].some((value) => value.toLowerCase().includes(needle));
 }
 
+/**
+ * `providerSlugs` is the set of slugs agents on `state.provider` have loaded (from
+ * `GET /api/v1/skill-usage?group_by=skill&provider=`). While it is still loading
+ * (undefined) the provider filter matches nothing rather than everything.
+ */
 export function filterSkills(
   rows: readonly SkillSummary[],
   installs: readonly SkillInstall[],
   state: SkillListUrlState,
+  providerSlugs?: ReadonlySet<string>,
 ): SkillSummary[] {
   return rows.filter((row) =>
     skillMatchesTab(row, state.tab)
     && (!state.source || row.source === state.source)
+    && (!state.provider || Boolean(providerSlugs?.has(row.slug)))
     && skillMatchesScope(row, installs, state)
     && skillMatchesQuery(row, state.q));
 }
@@ -246,6 +258,27 @@ export function installSummarySentence(installs: readonly SkillInstall[], nameOf
 
 export const MEMORY_SKILL_PREFIX = 'mem-';
 
+/**
+ * The slug of a memory-backed skill, mirroring `domain.skill_memory_slug`: the
+ * lower-cased memory id with a-z and 0-9 kept, runs of `-`, `_`, space, `.`, `/`
+ * and `:` turned into one `-`, anything else dropped, and dashes trimmed
+ * (`mem_18eb…` → `mem-18eb…`).
+ */
+export function memorySkillSlug(memoryId: string): string {
+  let out = '';
+  let lastDash = false;
+  for (const ch of String(memoryId || '').trim().toLowerCase()) {
+    if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+      out += ch;
+      lastDash = false;
+    } else if ('-_ ./:'.includes(ch)) {
+      if (!lastDash) out += '-';
+      lastDash = true;
+    }
+  }
+  return out.replace(/^-+|-+$/g, '');
+}
+
 /** '' when the name is acceptable, else the message shown under the field. */
 export function validateSkillSlug(slug: string, takenSlugs: ReadonlySet<string> = new Set(), builtinSlugs: ReadonlySet<string> = new Set()): string {
   if (!slug) return 'Choose a name for this skill.';
@@ -298,12 +331,19 @@ export function validateSkillFilePath(path: string): string {
 
 export const SKILLS_PATH = '/skills';
 
-export type SkillDetailTab = 'overview' | 'installs' | 'revisions';
+export type SkillDetailTab = 'overview' | 'installs' | 'usage' | 'revisions';
 export const SKILL_DETAIL_TABS: { value: SkillDetailTab; label: string }[] = [
   { value: 'overview', label: 'Overview' },
   { value: 'installs', label: 'Installs' },
+  { value: 'usage', label: 'Usage' },
   { value: 'revisions', label: 'Revisions' },
 ];
+
+/** Built-in and memory skills have no installs or revisions, but their usage is shown. */
+export function detailTabsFor(row: { source?: string; skill_id?: string } | null | undefined) {
+  if (!isSkillReadOnly(row)) return SKILL_DETAIL_TABS;
+  return SKILL_DETAIL_TABS.filter((entry) => entry.value === 'overview' || entry.value === 'usage');
+}
 
 export function skillListHref(state?: SkillListUrlState): string {
   return buildRouteHash(SKILLS_PATH, state ? skillListSearch(state) : '');
