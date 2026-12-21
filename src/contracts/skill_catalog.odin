@@ -94,6 +94,21 @@ SKILL_USAGE_BATCH_MAX :: 256
 SKILL_DELIVERY_REPORTS_MAX :: 16
 SKILL_DELIVERY_ITEMS_MAX :: 128
 
+// Live sync (§4.2): the Hub tells a bridge which of its running instances may
+// have a changed skill set. The frame carries instance ids only; the bridge
+// refetches each instance's manifest and applies a skills-only diff. Sent only
+// to bridges advertising BRIDGE_FEATURE_CATALOG_SKILL_V1, at most
+// SKILLS_SYNC_FRAME_IDS_MAX ids per frame.
+SKILLS_SYNC_FRAME :: "skills_sync"
+SKILLS_SYNC_FRAME_VERSION :: 1
+SKILLS_SYNC_FRAME_IDS_MAX :: 256
+
+Skills_Sync_Frame :: struct {
+	type:               string   `json:"type"`, // SKILLS_SYNC_FRAME
+	protocol_version:   int      `json:"protocol_version"`,
+	agent_instance_ids: []string `json:"agent_instance_ids"`,
+}
+
 // One extra file of a revision. Path is relative to the skill directory.
 Skill_File :: struct {
 	path:    string `json:"path"`,

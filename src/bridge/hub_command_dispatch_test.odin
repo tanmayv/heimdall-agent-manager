@@ -319,6 +319,8 @@ HUB_TO_BRIDGE_RUNTIME_FRAME_TYPES := []string{
 	"launch_agent", "launch_provider_test", "stop_agent", "force_reset_agent", "wake_agent",
 	"get_agent_pane", "capture_agent_pane",
 	"notify_agent_message", "notify_title_nudge", "notify_task_nudge", "notify_artifact_mention", "task_status_changed_notify",
+	// live skill sync (skill_sync.odin)
+	contracts.SKILLS_SYNC_FRAME,
 	// lsp
 	"lsp_start", "lsp_stop", "lsp_send",
 	// shell

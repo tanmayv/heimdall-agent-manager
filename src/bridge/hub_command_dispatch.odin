@@ -279,6 +279,10 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 	// queued job is dropped as stale when the connection ends.
 	case "bridge_enrollment_result":
 		return Bridge_Command_Spec{priority = .Control, queued = false, timeout_ms = 1000, cost_units = 1}, true
+	// Live skill sync (skill_sync.odin): inline on the reader, because the handler
+	// only pushes ids into the sync queue; its worker does the HTTP and file work.
+	case contracts.SKILLS_SYNC_FRAME:
+		return Bridge_Command_Spec{priority = .Control, queued = false, timeout_ms = 1000, cost_units = 1}, true
 	// REQ-EXT-PERM-1: resolves an in-memory permission waiter. Queued at interactive
 	// priority, not inline: an allow is sealed (sealed_op.odin) and opening it reads
 	// the keyring, which must not stall the hub reader.

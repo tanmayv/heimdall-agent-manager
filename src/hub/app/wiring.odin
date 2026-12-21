@@ -808,6 +808,9 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.skills.agents = &graph.repos.agents
 	graph.skills.projects = &graph.repos.projects
 	graph.skills.usage = &graph.skill_usage_repo
+	// Live sync of skill changes to running instances (§4.2).
+	graph.skills.bridges = &graph.repos.bridges
+	graph.skills.bridge_command_sink = bridge_command_sink
 	graph.agents.skills = &graph.skills
 	graph.skills_handlers = http.Skills_Handlers{auth = &graph.auth, skills = &graph.skills}
 	graph.push_handlers = http.Push_Handlers{auth = &graph.auth, push = &graph.push, vapid_public_key = config.vapid_public_key}

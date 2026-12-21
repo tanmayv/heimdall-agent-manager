@@ -152,7 +152,9 @@ write_install :: proc(s: ^Skill_Service, owner: domain.User_ID, row: domain.Skil
 		pinned_revision = input.pinned_revision, created_at = now, updated_at = now,
 	})
 	if err.code != .None do return {}, false, err
-	return install_wire(saved), created, {}
+	wire := install_wire(saved)
+	notify_skill_sync_install(s, owner, wire)
+	return wire, created, {}
 }
 
 delete_skill_install :: proc(s: ^Skill_Service, auth: contracts.Auth_Context, install_id: string) -> (contracts.Skill_Install, bool, domain.Domain_Error) {
@@ -162,7 +164,9 @@ delete_skill_install :: proc(s: ^Skill_Service, auth: contracts.Auth_Context, in
 	if install_id == "" do return {}, false, domain.domain_error(.Not_Found, "skill install not found")
 	deleted, found, err := iface.skill_install_delete(s.skills, owner, install_id)
 	if !found do return {}, false, err
-	return install_wire(deleted), true, {}
+	wire := install_wire(deleted)
+	notify_skill_sync_install(s, owner, wire)
+	return wire, true, {}
 }
 
 // create_skill_with_install is POST /api/v1/skills with an install object.
