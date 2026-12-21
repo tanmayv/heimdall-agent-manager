@@ -147,15 +147,31 @@ export interface SkillDetail {
 
 /**
  * One bridge's delivery state for a skill: instances holding it or skipping it,
- * the newest delivered revision and report time, and the newest skip reason.
+ * the newest delivered revision and report time, and the newest skip reason. For a
+ * catalog skill, owner bridges without `catalog_skill_v1` are listed with
+ * `needs_update` (they receive no catalog skills).
  */
 export interface SkillBridgeDelivery {
   bridge_id: string;
+  /** '' when the bridge is unknown. */
+  bridge_label: string;
   delivered: number;
   skipped: number;
   revision: number;
   last_reported_at: string;
   reason: SkillDeliveryReason;
+  needs_update: boolean;
+}
+
+/**
+ * POST /api/v1/skills/<mem-slug>/convert body. `installs` is the explicit list;
+ * `keep_targeting` is accepted only when the memory's targeting maps to installs
+ * exactly (otherwise 409 `targeting_not_convertible`).
+ */
+export interface SkillConvertWrite {
+  slug: string;
+  keep_targeting: boolean;
+  installs: SkillInstallWrite[];
 }
 
 /** GET /api/v1/skill-usage `group_by` values. */

@@ -4,7 +4,7 @@
  * ------------------------------------------------------------------
  * One implementation, two mounts, so the page and the pane cannot drift apart.
  *
- * Cards: Instructions · Details · Instances · Memory.
+ * Cards: Instructions · Details · Instances · Skills · Memory.
  *
  * What is deliberately absent:
  *  - **Created.** `created_at` is not serialised by `write_agent_json`
@@ -51,6 +51,7 @@ import { useListProjectsQuery } from '../../api/endpoints/projects';
 import { useFetchTaskChainSummaryQuery } from '../../api/endpoints/tasks';
 import { VaultText } from '../vault/VaultText';
 import PaginatedMemoriesSection from '../shared/PaginatedMemoriesSection';
+import { AgentSkillsSection } from '../skills/AgentSkillsSection';
 import { buildRouteHash } from '../../utils/appLocation';
 import { agentFailureSummary, agentStopReasonLabel } from '../../utils/agentStatus';
 import { AgentFailureNotice } from './AgentFailureNotice';
@@ -407,6 +408,8 @@ export function AgentDetailBody({
       </Card>
 
       <InstancesCard agentId={record.agentId} />
+
+      <AgentSkillsSection agentId={record.agentId} templateId={record.templateId || ''} />
     </>
   );
 

@@ -7,8 +7,9 @@
  * over the decrypted rows. All list state lives in the URL and is REPLACED, never
  * pushed.
  *
- * Usage (loads in 30 days, last used, sparkline) and the provider filter come with
- * usage data in ticket T9.
+ * Each card shows its 30-day usage line and, for skills used in that window, a
+ * sparkline (ticket T9). The provider filter keeps the skills agents on that
+ * provider have loaded, read from the usage API (`group_by=skill&provider=`).
  */
 import React from 'react';
 import {
@@ -35,8 +36,10 @@ import {
 import { useDecryptedIssues } from '../vault/VaultText';
 import { getRouteSearch } from '../../utils/appLocation';
 import { apiErrorText } from '../../api/cookieFetch';
-import { useListSkillInstallsQuery, useListSkillsQuery } from '../../api/endpoints/skills';
+import { useGetSkillUsageQuery, useListSkillInstallsQuery, useListSkillsQuery } from '../../api/endpoints/skills';
 import type { SkillInstall, SkillSummary } from '../../api/skillCatalog';
+import { SkillSparkline } from './SkillUsageChart';
+import { dailyUsageSeries, skillUsageLine, slugsWithLoads, usageProviderOptions, usageRange, utcDay } from './skillUsage';
 import {
   SKILL_FILTER_SOURCES,
   SKILL_TABS,
@@ -93,12 +96,30 @@ export function SkillCard({ row, installs, nameOf }: SkillCardProps) {
       >
         {description || <span className="italic text-faint">No description</span>}
       </p>
+      <div className="flex min-w-0 items-center justify-between gap-2 text-caption text-muted">
+        <span className="min-w-0" data-debug-id={`skill-row-usage-${row.slug}`}>{skillUsageLine(row.loads_30d, row.last_used_at)}</span>
+        {row.loads_30d > 0 ? <SkillCardSparkline slug={row.slug} loads={row.loads_30d} /> : null}
+      </div>
       <CollectionCardFooter className="mt-auto text-caption">
         <span className="min-w-0" data-debug-id={`skill-row-reach-${row.slug}`}>{skillReachText(row, installs, nameOf)}</span>
         {row.revision > 0 ? <span className="shrink-0 whitespace-nowrap">Revision {row.revision}</span> : null}
       </CollectionCardFooter>
     </CollectionCard>
   );
+}
+
+/**
+ * The 30-day sparkline of one card. Fetched only for skills used in the window, so
+ * the number of requests is bounded by the skills actually in use.
+ */
+function SkillCardSparkline({ slug, loads }: { slug: string; loads: number }) {
+  // One range per UTC day keeps the query key (and the RTK cache) stable.
+  const today = utcDay(Date.now());
+  const range = React.useMemo(() => usageRange(30), [today]);
+  const query = useGetSkillUsageQuery({ skill: slug, groupBy: 'day', from: range.from, to: range.to });
+  if (!query.data) return null;
+  const values = dailyUsageSeries(query.data.rows, range.days).map((day) => day.loads);
+  return <SkillSparkline values={values} label={`${slug}: ${loads} loads in the last 30 days, by day`} debugId={`skill-row-sparkline-${slug}`} />;
 }
 
 export default function SkillListPage() {
@@ -117,11 +138,25 @@ export default function SkillListPage() {
   const rows = useDecryptedIssues(skillsQuery.data || EMPTY_ROWS);
   const installs = installsQuery.data || EMPTY_INSTALLS;
   const bySlug = React.useMemo(() => installsBySlug(installs), [installs]);
-  const visible = React.useMemo(() => filterSkills(rows, installs, urlState), [rows, installs, urlState]);
+  // Provider filter (T9): the choices are the providers the usage API knows; the
+  // match set is the skills loaded by agents on the chosen provider.
+  const providersQuery = useGetSkillUsageQuery({ groupBy: 'provider' });
+  const providerOptions = React.useMemo(() => usageProviderOptions(providersQuery.data), [providersQuery.data]);
+  // '' (any) first, then every known provider plus the one in the URL.
+  const providerChoices = React.useMemo(
+    () => ['', ...Array.from(new Set([...providerOptions, ...(urlState.provider ? [urlState.provider] : [])])).sort()],
+    [providerOptions, urlState.provider],
+  );
+  const providerSkillsQuery = useGetSkillUsageQuery({ groupBy: 'skill', provider: urlState.provider }, { skip: !urlState.provider });
+  const providerSlugs = React.useMemo(
+    () => (providerSkillsQuery.data ? slugsWithLoads(providerSkillsQuery.data) : undefined),
+    [providerSkillsQuery.data],
+  );
+  const visible = React.useMemo(() => filterSkills(rows, installs, urlState, providerSlugs), [rows, installs, urlState, providerSlugs]);
   const nameOf = React.useMemo(() => scopeNamerFor(catalog), [catalog]);
 
   const filterCount = activeSkillFilterCount(urlState);
-  const clearFilters = () => applyUrlState({ ...urlState, source: '', project: '', template: '', agent: '' });
+  const clearFilters = () => applyUrlState({ ...urlState, source: '', project: '', template: '', agent: '', provider: '' });
   const searching = Boolean(urlState.q.trim());
 
   const scopeFilters = ([
@@ -161,6 +196,26 @@ export default function SkillListPage() {
       </CollectionFilterGroup>
       <CollectionFilterGroup label="Reaches" hint="Skills installed for this target or for all agents. Memory skills follow their memory.">
         <div className="flex w-full flex-col gap-2">{scopeFilters}</div>
+      </CollectionFilterGroup>
+      <CollectionFilterGroup label="Used on provider" hint="Skills that agents on this provider have loaded.">
+        {providersQuery.isError ? (
+          <Text as="div" role="caption" tone="muted" data-debug-id="skill-filter-provider-error">Couldn&apos;t load providers.</Text>
+        ) : providerOptions.length === 0 && !urlState.provider ? (
+          <Text as="div" role="caption" tone="muted" data-debug-id="skill-filter-provider-empty">
+            {providersQuery.isLoading ? 'Loading providers…' : 'No usage recorded yet.'}
+          </Text>
+        ) : (
+          providerChoices.map((provider) => (
+              <CollectionFilterOption
+                key={provider || 'any'}
+                selected={urlState.provider === provider}
+                onSelect={() => applyUrlState({ ...urlState, provider })}
+                data-debug-id={`skill-filter-provider-${provider || 'any'}`}
+              >
+                {provider || 'Any provider'}
+              </CollectionFilterOption>
+            ))
+        )}
       </CollectionFilterGroup>
     </>
   );

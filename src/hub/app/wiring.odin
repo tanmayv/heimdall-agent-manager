@@ -813,6 +813,10 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	// Live sync of skill changes to running instances (§4.2).
 	graph.skills.bridges = &graph.repos.bridges
 	graph.skills.bridge_command_sink = bridge_command_sink
+	// Memory conversion (§2.6): one unit of work; the memory is archived by the
+	// content service so its events and card cleanup join that transaction.
+	graph.skills.uow_factory = &graph.uow_factory
+	graph.skills.memory_archive = skill_service.Skill_Memory_Archive_Hook{ctx = rawptr(&graph.content), archive = skill_convert_archive_memory}
 	graph.agents.skills = &graph.skills
 	graph.skills_handlers = http.Skills_Handlers{auth = &graph.auth, skills = &graph.skills}
 	graph.push_handlers = http.Push_Handlers{auth = &graph.auth, push = &graph.push, vapid_public_key = config.vapid_public_key}
@@ -1144,6 +1148,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/skills/*/revisions", rawptr(&graph.skills_handlers), http.list_skill_revisions_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/skills/*/archive", rawptr(&graph.skills_handlers), http.archive_skill_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/skills/*/restore", rawptr(&graph.skills_handlers), http.restore_skill_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/skills/*/convert", rawptr(&graph.skills_handlers), http.convert_skill_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/skill-installs", rawptr(&graph.skills_handlers), http.list_skill_installs_handler)
 	http.router_add(&graph.router, "PUT", "/api/v1/skill-installs", rawptr(&graph.skills_handlers), http.put_skill_install_handler)
 	http.router_add(&graph.router, "DELETE", "/api/v1/skill-installs/*", rawptr(&graph.skills_handlers), http.delete_skill_install_handler)
@@ -2053,4 +2058,13 @@ app_stream_send_binary :: proc(ctx: rawptr, bridge_id: string, frame: []byte) ->
 // (its Profile and Entry cooldowns are dropped).
 provider_group_discovery_healthy :: proc(ctx: rawptr, bridge_id, provider, profile: string) {
 	providergroup.health_clear_auth((^providergroup.Service)(ctx), bridge_id, provider, profile)
+}
+
+// skill_convert_archive_memory archives the converted memory through the content
+// service. It runs inside the conversion's unit of work, so save_memory opens a
+// nested savepoint and its memory.state event and card cleanup commit with it.
+skill_convert_archive_memory :: proc(ctx: rawptr, auth: contracts.Auth_Context, memory_id: string) -> domain.Domain_Error {
+	_, ok, err := content_service.archive_memory((^content_service.Content_Service)(ctx), auth, memory_id)
+	if !ok do return err
+	return {}
 }

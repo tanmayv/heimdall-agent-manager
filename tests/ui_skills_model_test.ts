@@ -82,13 +82,13 @@ const names: ScopeNamer = (kind, id) => ({ 'project:p1': 'heimdall', 'template:t
 test('list URL state round-trips and omits defaults', () => {
   assert.deepEqual(parseSkillListUrl(''), EMPTY_SKILL_LIST_STATE);
   assert.equal(skillListSearch(EMPTY_SKILL_LIST_STATE), '');
-  const state = { tab: 'installed', q: 'pdf tools', source: 'imported', project: 'p1', template: 't1', agent: 'a1' } as const;
+  const state = { tab: 'installed', q: 'pdf tools', source: 'imported', project: 'p1', template: 't1', agent: 'a1', provider: 'claude' } as const;
   const search = skillListSearch(state);
-  assert.equal(search, '?tab=installed&q=pdf+tools&source=imported&project=p1&template=t1&agent=a1');
+  assert.equal(search, '?tab=installed&q=pdf+tools&source=imported&project=p1&template=t1&agent=a1&provider=claude');
   assert.deepEqual(parseSkillListUrl(search), state);
   // Unknown values fall back to defaults instead of producing an impossible state.
   assert.deepEqual(parseSkillListUrl('?tab=nope&source=bogus'), EMPTY_SKILL_LIST_STATE);
-  assert.equal(activeSkillFilterCount(state), 4);
+  assert.equal(activeSkillFilterCount(state), 5);
   assert.equal(activeSkillFilterCount(EMPTY_SKILL_LIST_STATE), 0);
 });
 
