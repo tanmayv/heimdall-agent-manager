@@ -26,7 +26,8 @@ new_skill_repository :: proc(impl: ^Skill_Repo_SQLite, conn: ^Conn) -> iface.Ski
 		set_status     = skill_set_status_sqlite,
 		get_revision   = skill_get_revision_sqlite,
 		list_revisions = skill_list_revisions_sqlite,
-		install_upsert     = skill_install_upsert_sqlite,
+		revision_by_blob_hash = skill_revision_by_blob_hash_sqlite,
+		install_upsert    = skill_install_upsert_sqlite,
 		install_list       = skill_install_list_sqlite,
 		install_delete     = skill_install_delete_sqlite,
 		install_candidates = skill_install_candidates_sqlite,
@@ -348,6 +349,31 @@ skill_get_revision_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID, sk
 		return {}, false, domain.domain_error(.Not_Found, "skill revision not found")
 	}
 	return {}, false, domain.domain_error(.Internal_Error, "failed to read skill revision")
+}
+
+// skill_revision_by_blob_hash_sqlite finds the owner's revision whose rendered
+// Catalog_Skill_Blob has blob_hash (idx_skill_revisions_blob), with its slug.
+// The join keeps it owner-scoped, like skill_get_revision_sqlite.
+skill_revision_by_blob_hash_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID, blob_hash: string) -> (string, domain.Skill_Revision, bool, domain.Domain_Error) {
+	impl, open_err := skill_repo_open(ctx)
+	if open_err.code != .None do return "", {}, false, open_err
+	query := `SELECT r.skill_id, r.revision, r.title, r.description, r.body, r.files, r.blob_hash, r.created_at, s.slug
+		FROM skill_revisions r JOIN skills s ON s.skill_id = r.skill_id
+		WHERE r.blob_hash = ? AND s.owner_user_id = ? LIMIT 1;`
+	stmt: sqlite3_stmt = nil
+	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
+		return "", {}, false, domain.domain_error(.Internal_Error, "failed to prepare skill revision lookup")
+	}
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, blob_hash)
+	bind_text(stmt, 2, string(owner_user_id))
+	switch sqlite3_step(stmt) {
+	case SQLITE_ROW:
+		return column_text(stmt, 8), skill_revision_from_stmt(stmt), true, {}
+	case SQLITE_DONE:
+		return "", {}, false, domain.domain_error(.Not_Found, "skill revision not found")
+	}
+	return "", {}, false, domain.domain_error(.Internal_Error, "failed to read skill revision")
 }
 
 skill_list_revisions_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID, skill_id: string) -> ([]domain.Skill_Revision, domain.Domain_Error) {

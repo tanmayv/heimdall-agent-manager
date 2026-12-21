@@ -798,6 +798,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.skills = skill_service.new_skill_service(&graph.repos.skills, &graph.repos.content, &graph.vault_directory_repo, &graph.clock, &graph.ids)
 	graph.skills.agents = &graph.repos.agents
 	graph.skills.projects = &graph.repos.projects
+	graph.agents.skills = &graph.skills
 	graph.skills_handlers = http.Skills_Handlers{auth = &graph.auth, skills = &graph.skills}
 	graph.push_handlers = http.Push_Handlers{auth = &graph.auth, push = &graph.push, vapid_public_key = config.vapid_public_key}
 	graph.device_auth_handlers = http.Device_Auth_Handlers{service = &graph.device_auth, auth = &graph.auth, push = &graph.push, public_app_origin = config.public_app_origin, ui_origin = config.ui_origin, vault = &graph.vault_directory, event_bus = &graph.event_bus, pairing_hub_origins = config.pairing_hub_origin_list, bridges = &graph.bridges}

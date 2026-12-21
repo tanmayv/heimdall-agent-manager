@@ -157,6 +157,25 @@ catalog_blob_hash :: proc(skill_id, slug: string, rev: domain.Skill_Revision, al
 	return contracts.agent_scaffold_hash(render_catalog_blob(skill_id, slug, rev, context.temp_allocator), allocator)
 }
 
+// catalog_blob_by_hash serves a catalog blob from the database (§4.1): the
+// owner's revision with this blob_hash is rendered again and returned only
+// when the render hashes to the requested hash. Catalog blobs never enter the
+// fragment cache. The body is allocated with allocator.
+catalog_blob_by_hash :: proc(s: ^Skill_Service, owner: domain.User_ID, hash: string, allocator := context.allocator) -> (string, bool) {
+	if s == nil || s.skills == nil || owner == "" || !strings.has_prefix(hash, "sha256:") do return "", false
+	// The row is scratch: only the rendered body (on allocator) outlives this call.
+	context.allocator = context.temp_allocator
+	slug, rev, found, _ := iface.skill_revision_by_blob_hash(s.skills, owner, hash)
+	if !found do return "", false
+	body := render_catalog_blob(rev.skill_id, slug, rev, allocator)
+	if body == "" do return "", false
+	if contracts.agent_scaffold_hash(body, context.temp_allocator) != hash {
+		delete(body, allocator)
+		return "", false
+	}
+	return body, true
+}
+
 // ── Commands ────────────────────────────────────────────────────────────────
 
 @(private = "file")

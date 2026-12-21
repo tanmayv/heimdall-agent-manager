@@ -3309,12 +3309,14 @@ bridge_blobs_handler :: proc(ctx: rawptr, req: Request) -> Response {
 bridge_blob_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Bridge_Handlers)(ctx)
 	if rejected, resp := reject_query_or_body_token(req); rejected do return resp
-	_, bridge_ok, refusal := require_bridge_bearer(h, req)
+	bridge_auth, bridge_ok, refusal := require_bridge_bearer(h, req)
 	if !bridge_ok do return refusal
 	// /api/v1/bridge/blobs/{hash} -> hash at index 5. Hashes are url-encoded
 	// ("sha256%3A..") since they contain a colon; decode before lookup.
 	hash := query_component_decode(path_part(req.path, 5))
-	body, found := agent_service.resolve_single_blob(h.agents, hash)
+	// Catalog skill blobs come from the database, only among the skills of the
+	// calling bridge's owner.
+	body, found := agent_service.resolve_single_blob(h.agents, hash, domain.User_ID(bridge_auth.user_id))
 	if !found {
 		fmt.println("bootstrap-blob MISS (404)", "hash=", hash)
 		return respond_error(domain.domain_error(.Not_Found, "blob not found"), req.request_id)

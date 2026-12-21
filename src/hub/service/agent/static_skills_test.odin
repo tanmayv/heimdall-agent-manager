@@ -1,6 +1,7 @@
 package agent
 
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import contracts "odin_test:contracts"
 import "odin_test:hub/bootcache"
@@ -117,6 +118,9 @@ test_ninjy_skills_include_channel_and_operation_recipes :: proc(t: ^testing.T) {
 
 @(test)
 test_ninjy_bootstrap_selection_and_warm_manifest :: proc(t: ^testing.T) {
+	// Reads fragment-cache entries; the catalog eviction test overfills the cache.
+	sync.rw_mutex_shared_lock(&fragment_cache_test_lock)
+	defer sync.rw_mutex_shared_unlock(&fragment_cache_test_lock)
 	identity := domain.Agent{
 		agent_id = "agt_ninjy_bootstrap_test", name = "Ninjy fixture",
 		owner_user_id = "user_ninjy_bootstrap_test", template_id = domain.TEMPLATE_BOT_ID,

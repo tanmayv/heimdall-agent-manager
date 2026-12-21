@@ -11,6 +11,7 @@
 // installed either (skill_read_only).
 package skill
 
+import "base:runtime"
 import "core:slice"
 import "core:strings"
 import contracts "odin_test:contracts"
@@ -267,6 +268,47 @@ effective_catalog_skills :: proc(s: ^Skill_Service, scopes: domain.Skill_Install
 	candidates, err := iface.skill_install_candidates(s.skills, scopes)
 	if err.code != .None do return nil, err
 	return resolve_installs(candidates, allocator), {}
+}
+
+// Catalog_Manifest_Skill is one catalog skills[] entry of a bootstrap manifest.
+Catalog_Manifest_Skill :: struct {
+	slug:      string,
+	blob_hash: string,
+}
+
+// manifest_catalog_skills is the catalog part of an agent's bootstrap manifest
+// (§4.1): the delivered entries of the effective set in slug order, at most
+// limit of them, so the per-agent cap (§2.5) keeps the same skills on every
+// render. The resolver runs on a scratch temp arena; only the returned slice
+// and its strings are allocated with allocator, which must not be the temp
+// allocator. Free the result with manifest_catalog_skills_destroy.
+manifest_catalog_skills :: proc(s: ^Skill_Service, scopes: domain.Skill_Install_Scope_Set, limit: int, allocator := context.allocator) -> ([]Catalog_Manifest_Skill, domain.Domain_Error) {
+	if limit <= 0 do return nil, {}
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	scratch := context
+	scratch.allocator = context.temp_allocator
+	entries: []contracts.Skill_Effective_Entry
+	err: domain.Domain_Error
+	{
+		context = scratch
+		entries, err = effective_catalog_skills(s, scopes, context.temp_allocator)
+	}
+	if err.code != .None do return nil, err
+	out := make([dynamic]Catalog_Manifest_Skill, 0, min(len(entries), limit), allocator)
+	for e in entries {
+		if len(out) >= limit do break
+		if !e.delivered || e.blob_hash == "" do continue
+		append(&out, Catalog_Manifest_Skill{slug = strings.clone(e.slug, allocator), blob_hash = strings.clone(e.blob_hash, allocator)})
+	}
+	return out[:], {}
+}
+
+manifest_catalog_skills_destroy :: proc(items: []Catalog_Manifest_Skill, allocator := context.allocator) {
+	for item in items {
+		delete(item.slug, allocator)
+		delete(item.blob_hash, allocator)
+	}
+	delete(items, allocator)
 }
 
 // get_skill_effective is GET /api/v1/skill-effective: built-ins (always

@@ -18,6 +18,9 @@ Skill_Add_Revision_Proc :: proc(ctx: rawptr, write: domain.Skill_Revision_Write)
 Skill_Set_Status_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, skill_id, status, updated_at: string) -> (domain.Skill, bool, domain.Domain_Error)
 Skill_Get_Revision_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, skill_id: string, revision: i64) -> (domain.Skill_Revision, bool, domain.Domain_Error)
 Skill_List_Revisions_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, skill_id: string) -> ([]domain.Skill_Revision, domain.Domain_Error)
+// The owner's revision whose blob_hash matches, with its skill's slug (§4.1:
+// the Hub serves catalog blobs from the database). Not_Found otherwise.
+Skill_Revision_By_Blob_Hash_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, blob_hash: string) -> (slug: string, rev: domain.Skill_Revision, found: bool, err: domain.Domain_Error)
 
 // Installs (plan §2.3, §2.4). Every write bumps the content epoch.
 // Upsert by (owner, skill_id, scope_kind, scope_id): an existing row keeps its
@@ -40,7 +43,8 @@ Skill_Repository :: struct {
 	set_status:         Skill_Set_Status_Proc,
 	get_revision:       Skill_Get_Revision_Proc,
 	list_revisions:     Skill_List_Revisions_Proc,
-	install_upsert:     Skill_Install_Upsert_Proc,
+	revision_by_blob_hash: Skill_Revision_By_Blob_Hash_Proc,
+	install_upsert:    Skill_Install_Upsert_Proc,
 	install_list:       Skill_Install_List_Proc,
 	install_delete:     Skill_Install_Delete_Proc,
 	install_candidates: Skill_Install_Candidates_Proc,
@@ -99,6 +103,11 @@ skill_set_status :: proc(repo: ^Skill_Repository, owner_user_id: domain.User_ID,
 skill_get_revision :: proc(repo: ^Skill_Repository, owner_user_id: domain.User_ID, skill_id: string, revision: i64) -> (domain.Skill_Revision, bool, domain.Domain_Error) {
 	if repo == nil || repo.get_revision == nil do return {}, false, skill_repo_missing()
 	return repo.get_revision(repo.ctx, owner_user_id, skill_id, revision)
+}
+
+skill_revision_by_blob_hash :: proc(repo: ^Skill_Repository, owner_user_id: domain.User_ID, blob_hash: string) -> (string, domain.Skill_Revision, bool, domain.Domain_Error) {
+	if repo == nil || repo.revision_by_blob_hash == nil do return "", {}, false, skill_repo_missing()
+	return repo.revision_by_blob_hash(repo.ctx, owner_user_id, blob_hash)
 }
 
 skill_list_revisions :: proc(repo: ^Skill_Repository, owner_user_id: domain.User_ID, skill_id: string) -> ([]domain.Skill_Revision, domain.Domain_Error) {
