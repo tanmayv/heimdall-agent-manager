@@ -103,6 +103,9 @@ SKILL_ERROR_NOT_SEALED :: "skill_not_sealed"
 SKILL_ERROR_LIMIT :: "skill_limit_reached"
 SKILL_ERROR_REVISION_CONFLICT :: "revision_conflict"
 SKILL_ERROR_TOO_LARGE :: "skill_too_large"
+// A memory skill whose targeting the catalog cannot express (an AND across
+// dimensions, or a bridge limit) was converted with keep_targeting (§2.6).
+SKILL_ERROR_TARGETING_NOT_CONVERTIBLE :: "targeting_not_convertible"
 
 // skill_error builds a domain error whose details carry the stable skill code.
 skill_error :: proc(code: Error_Code, detail_code, message: string) -> Domain_Error {

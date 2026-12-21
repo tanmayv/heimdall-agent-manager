@@ -129,8 +129,11 @@ skill_insert_revision_on :: proc(conn: ^Conn, rev: domain.Skill_Revision) -> dom
 
 // skill_begin_write opens a write transaction on the shared connection, the
 // same way the bot repository does: the repository write gate, then the
-// connection mutex, then BEGIN IMMEDIATE. The returned guard and mutex must be
-// released with skill_end_write.
+// connection mutex, then BEGIN IMMEDIATE. Inside this thread's unit of work
+// (the memory conversion, T9) it opens a SAVEPOINT instead, so the write joins
+// the enclosing transaction and rolls back with it; the UoW already holds the
+// gate, and no connection mutex is held across it (tx.odin). The returned
+// guard and mutex must be released with skill_end_write.
 @(private = "file")
 Skill_Write_Scope :: struct {
 	guard:     Repository_Tx_Guard,
@@ -138,12 +141,19 @@ Skill_Write_Scope :: struct {
 	conn:      ^Conn,
 	began:     bool,
 	committed: bool,
+	nested:    bool,
 }
 
 @(private = "file")
 skill_begin_write :: proc(conn: ^Conn) -> (scope: Skill_Write_Scope, err: domain.Domain_Error) {
-	scope.guard = tx_repository_enter(.Write)
 	scope.conn = conn
+	if tx_thread_owns_uow() {
+		scope.nested = true
+		if !exec(conn, "SAVEPOINT skill_write;") do return scope, domain.domain_error(.Internal_Error, "failed to begin skill write")
+		scope.began = true
+		return scope, {}
+	}
+	scope.guard = tx_repository_enter(.Write)
 	scope.mutex = sqlite3_db_mutex(conn.db)
 	sqlite3_mutex_enter(scope.mutex)
 	if !exec(conn, "BEGIN IMMEDIATE;") do return scope, domain.domain_error(.Internal_Error, "failed to begin skill write")
@@ -153,14 +163,16 @@ skill_begin_write :: proc(conn: ^Conn) -> (scope: Skill_Write_Scope, err: domain
 
 @(private = "file")
 skill_commit :: proc(scope: ^Skill_Write_Scope) -> domain.Domain_Error {
-	if !exec(scope.conn, "COMMIT;") do return domain.domain_error(.Internal_Error, "failed to commit skill write")
+	if !exec(scope.conn, "RELEASE skill_write;" if scope.nested else "COMMIT;") do return domain.domain_error(.Internal_Error, "failed to commit skill write")
 	scope.committed = true
 	return {}
 }
 
 @(private = "file")
 skill_end_write :: proc(scope: ^Skill_Write_Scope) {
-	if scope.began && !scope.committed do _ = exec(scope.conn, "ROLLBACK;")
+	if scope.began && !scope.committed {
+		_ = exec(scope.conn, "ROLLBACK TO skill_write; RELEASE skill_write;" if scope.nested else "ROLLBACK;")
+	}
 	if scope.mutex != nil do sqlite3_mutex_leave(scope.mutex)
 	tx_repository_leave(scope.guard)
 }
