@@ -85,24 +85,25 @@ bridge_bootstrap_render_hub_skill :: proc(name, payload: string, identity_only :
 		if json.unmarshal_string(payload, &blob, allocator = vm.arena_allocator(&arena)) != nil ||
 		   (blob.format != contracts.DYNAMIC_SKILL_FORMAT && blob.format != contracts.CATALOG_SKILL_FORMAT) {
 			fmt.eprintln("bridge bootstrap skill:", bridge_pty_notice_text(name, PTY_NOTICE_NAME_MAX, context.temp_allocator), "invalid dynamic skill payload")
-			r.ref = strings.clone(name)
+			r.ref = bridge_bootstrap_skill_plain_ref(name)
 			r.reason = .Invalid
 			return
 		}
 		if blob.format == contracts.CATALOG_SKILL_FORMAT {
 			r.kind = .Catalog
-			r.ref = strings.clone(blob.skill_id if blob.skill_id != "" else name)
+			r.ref = bridge_bootstrap_skill_plain_ref(blob.skill_id if blob.skill_id != "" else name)
 			r.revision = blob.revision
 			if identity_only { r.reason = .Limit; return }
 			ok = bridge_bootstrap_render_catalog_skill(&blob, &r)
 			return
 		}
-		r.ref = strings.clone(blob.memory_id if blob.memory_id != "" else name)
+		r.ref = bridge_bootstrap_skill_plain_ref(blob.memory_id if blob.memory_id != "" else name)
 		if identity_only { r.reason = .Limit; return }
 		ok = bridge_bootstrap_render_memory_skill(&blob, &r)
 		return
 	}
-	r.ref = strings.clone(name)
+	// A legacy name may itself be sealed: until it is decrypted, never echo it.
+	r.ref = bridge_bootstrap_skill_plain_ref(name)
 	if identity_only { r.reason = .Limit; return }
 	// Literal Markdown comes from pre-structural Hubs. Built-in skills never reach
 	// here (the bridge writes its compiled copies, F11); anything else is user
@@ -123,8 +124,16 @@ bridge_bootstrap_render_hub_skill :: proc(name, payload: string, identity_only :
 	normalized := strings.clone(strings.trim_left_space(content))
 	delete(content)
 	bridge_bootstrap_skill_explicit_diagnostic(name, normalized)
+	delete(r.ref)
+	r.ref = strings.clone(plain_name)
 	r.name, r.content = plain_name, normalized
 	return r, true
+}
+
+// The skill table must not carry ciphertext: a manifest name holding a vault
+// token is recorded as "" until it is decrypted.
+bridge_bootstrap_skill_plain_ref :: proc(name: string) -> string {
+	return "" if bridge_has_vault_token(name) else strings.clone(name)
 }
 
 @(private = "file")

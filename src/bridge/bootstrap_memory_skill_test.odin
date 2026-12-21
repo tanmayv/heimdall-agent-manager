@@ -493,6 +493,18 @@ test_catalog_skill_sealing_rules :: proc(t: ^testing.T) {
 	testing.expect(t, strings.has_suffix(r.content, "# T\n\nB") && len(r.files) == 1 && r.files[0].content == "A")
 	bridge_bootstrap_rendered_skill_destroy(&r)
 
+	// A legacy literal skill whose manifest name is sealed: the identity never
+	// carries the ciphertext, skipped (vault) or delivered (no vault).
+	sealed_name := catalog_seal("Secret Skill")
+	bridge_sealed_vault_override = true
+	r, ok = bridge_bootstrap_render_hub_skill(sealed_name, "# body\n")
+	testing.expect(t, !ok && r.reason == .Not_Sealed && r.ref == "")
+	bridge_bootstrap_rendered_skill_destroy(&r)
+	bridge_sealed_vault_override = false
+	r, ok = bridge_bootstrap_render_hub_skill(sealed_name, "# body\n")
+	testing.expect(t, ok && r.ref == "Secret Skill" && r.name == "Secret Skill", r.ref)
+	bridge_bootstrap_rendered_skill_destroy(&r)
+
 	// Sealed under an epoch this keyring does not hold: the vault is locked for it.
 	bridge_sealed_vault_override = true
 	locked := catalog_blob("locked-skill", "skl_locked", 2, "T", "D", "B", epoch = 999)
