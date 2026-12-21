@@ -796,6 +796,8 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 			private_key = config.github_private_key}}
 	graph.search_handlers = http.Search_Handlers{auth = &graph.auth, search = &graph.search}
 	graph.skills = skill_service.new_skill_service(&graph.repos.skills, &graph.repos.content, &graph.vault_directory_repo, &graph.clock, &graph.ids)
+	graph.skills.agents = &graph.repos.agents
+	graph.skills.projects = &graph.repos.projects
 	graph.skills_handlers = http.Skills_Handlers{auth = &graph.auth, skills = &graph.skills}
 	graph.push_handlers = http.Push_Handlers{auth = &graph.auth, push = &graph.push, vapid_public_key = config.vapid_public_key}
 	graph.device_auth_handlers = http.Device_Auth_Handlers{service = &graph.device_auth, auth = &graph.auth, push = &graph.push, public_app_origin = config.public_app_origin, ui_origin = config.ui_origin, vault = &graph.vault_directory, event_bus = &graph.event_bus, pairing_hub_origins = config.pairing_hub_origin_list, bridges = &graph.bridges}
@@ -1126,6 +1128,10 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/skills/*/revisions", rawptr(&graph.skills_handlers), http.list_skill_revisions_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/skills/*/archive", rawptr(&graph.skills_handlers), http.archive_skill_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/skills/*/restore", rawptr(&graph.skills_handlers), http.restore_skill_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/skill-installs", rawptr(&graph.skills_handlers), http.list_skill_installs_handler)
+	http.router_add(&graph.router, "PUT", "/api/v1/skill-installs", rawptr(&graph.skills_handlers), http.put_skill_install_handler)
+	http.router_add(&graph.router, "DELETE", "/api/v1/skill-installs/*", rawptr(&graph.skills_handlers), http.delete_skill_install_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/skill-effective", rawptr(&graph.skills_handlers), http.skill_effective_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/knowledge-topics", rawptr(&graph.agent_action_handlers), http.knowledge_topics_read_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/knowledge-topics", rawptr(&graph.agent_action_handlers), http.knowledge_topics_write_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/knowledge-topics/batch", rawptr(&graph.agent_action_handlers), http.knowledge_topics_batch_handler)

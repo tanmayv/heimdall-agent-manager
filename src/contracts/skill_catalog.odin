@@ -122,6 +122,31 @@ Skill_Install_Write :: struct {
 	pinned_revision: i64    `json:"pinned_revision"`,
 }
 
+// One entry of GET /api/v1/skill-effective (§2.4). Built-ins are always
+// delivered and carry no install. A catalog entry carries the most specific
+// install that decided it; delivered is false when that install is disabled
+// (an exclusion), and revision/blob_hash name the revision that would be
+// delivered (the pin, or the current revision when the pin is 0).
+Skill_Effective_Entry :: struct {
+	slug:      string        `json:"slug"`,
+	skill_id:  string        `json:"skill_id"`,
+	source:    string        `json:"source"`,
+	revision:  i64           `json:"revision"`,
+	blob_hash: string        `json:"blob_hash"`,
+	delivered: bool          `json:"delivered"`,
+	install:   Skill_Install `json:"install"`, // zero for built-ins
+}
+
+// GET /api/v1/skill-effective?agent_id=&project_id= response. template_id is
+// the agent's role template. Memory skills are not listed: their targeting
+// also depends on the launching bridge, which this query does not name.
+Skill_Effective :: struct {
+	agent_id:    string                  `json:"agent_id"`,
+	template_id: string                  `json:"template_id"`,
+	project_id:  string                  `json:"project_id"`,
+	skills:      []Skill_Effective_Entry `json:"skills"`,
+}
+
 // One row of GET /api/v1/skills. skill_id is "" for builtin and memory rows;
 // source_ref carries the memory_id of memory skills and converted skills.
 Skill_Summary :: struct {

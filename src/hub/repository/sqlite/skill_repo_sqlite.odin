@@ -26,6 +26,10 @@ new_skill_repository :: proc(impl: ^Skill_Repo_SQLite, conn: ^Conn) -> iface.Ski
 		set_status     = skill_set_status_sqlite,
 		get_revision   = skill_get_revision_sqlite,
 		list_revisions = skill_list_revisions_sqlite,
+		install_upsert     = skill_install_upsert_sqlite,
+		install_list       = skill_install_list_sqlite,
+		install_delete     = skill_install_delete_sqlite,
+		install_candidates = skill_install_candidates_sqlite,
 	}
 }
 
@@ -366,6 +370,227 @@ skill_list_revisions_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID, 
 		if rc == SQLITE_DONE do break
 		if rc != SQLITE_ROW do return nil, domain.domain_error(.Internal_Error, "failed to list skill revisions")
 		append(&out, skill_revision_from_stmt(stmt))
+	}
+	return out[:], {}
+}
+
+// ── Installs (§2.3, §2.4) ───────────────────────────────────────────────────
+// Every successful write to skill_installs bumps the content epoch, for the
+// same reason as the catalog writes above: an install, disable, pin change or
+// uninstall changes the effective set and so the manifest.
+
+@(private = "file")
+SKILL_INSTALL_COLUMNS :: `i.install_id, i.owner_user_id, i.skill_id, s.slug, i.scope_kind, i.scope_id,
+	i.enabled, i.pinned_revision, i.created_at, i.updated_at`
+
+@(private = "file")
+skill_install_from_stmt :: proc(stmt: sqlite3_stmt) -> domain.Skill_Install {
+	return domain.Skill_Install{
+		install_id      = column_text(stmt, 0),
+		owner_user_id   = domain.User_ID(column_text(stmt, 1)),
+		skill_id        = column_text(stmt, 2),
+		slug            = column_text(stmt, 3),
+		scope_kind      = column_text(stmt, 4),
+		scope_id        = column_text(stmt, 5),
+		enabled         = sqlite3_column_int64(stmt, 6) != 0,
+		pinned_revision = sqlite3_column_int64(stmt, 7),
+		created_at      = column_text(stmt, 8),
+		updated_at      = column_text(stmt, 9),
+	}
+}
+
+// skill_install_select_on reads one install by a single-column predicate.
+@(private = "file")
+skill_install_select_on :: proc(conn: ^Conn, owner: domain.User_ID, column, value: string) -> (domain.Skill_Install, bool, domain.Domain_Error) {
+	query := strings.clone_to_cstring(fmt.tprintf("SELECT %s FROM skill_installs i JOIN skills s ON s.skill_id = i.skill_id WHERE i.owner_user_id = ? AND i.%s = ?;", SKILL_INSTALL_COLUMNS, column), context.temp_allocator)
+	stmt: sqlite3_stmt = nil
+	if sqlite3_prepare_v2(conn.db, query, -1, &stmt, nil) != SQLITE_OK {
+		return {}, false, domain.domain_error(.Internal_Error, "failed to prepare skill install get")
+	}
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(owner))
+	bind_text(stmt, 2, value)
+	switch sqlite3_step(stmt) {
+	case SQLITE_ROW:
+		return skill_install_from_stmt(stmt), true, {}
+	case SQLITE_DONE:
+		return {}, false, domain.domain_error(.Not_Found, "skill install not found")
+	}
+	return {}, false, domain.domain_error(.Internal_Error, "failed to read skill install")
+}
+
+skill_install_upsert_sqlite :: proc(ctx: rawptr, install: domain.Skill_Install) -> (domain.Skill_Install, bool, domain.Domain_Error) {
+	impl, open_err := skill_repo_open(ctx)
+	if open_err.code != .None do return {}, false, open_err
+	scope, begin_err := skill_begin_write(impl.conn)
+	defer skill_end_write(&scope)
+	if begin_err.code != .None do return {}, false, begin_err
+
+	// The skill must belong to the install's owner. The service checks this too;
+	// repeating it inside the write transaction keeps the repository safe alone.
+	if _, owned, _ := skill_select_on(impl.conn, install.owner_user_id, "skill_id", install.skill_id); !owned {
+		return {}, false, domain.domain_error(.Not_Found, "skill not found")
+	}
+
+	existing_id := ""
+	{
+		find := `SELECT install_id FROM skill_installs
+			WHERE owner_user_id = ? AND skill_id = ? AND scope_kind = ? AND scope_id = ?;`
+		fs: sqlite3_stmt = nil
+		if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(find)), -1, &fs, nil) != SQLITE_OK {
+			return {}, false, domain.domain_error(.Internal_Error, "failed to prepare skill install lookup")
+		}
+		bind_text(fs, 1, string(install.owner_user_id))
+		bind_text(fs, 2, install.skill_id)
+		bind_text(fs, 3, install.scope_kind)
+		bind_text(fs, 4, install.scope_id)
+		rc := sqlite3_step(fs)
+		if rc == SQLITE_ROW do existing_id = column_text(fs, 0)
+		sqlite3_finalize(fs)
+		if rc != SQLITE_ROW && rc != SQLITE_DONE do return {}, false, domain.domain_error(.Internal_Error, "failed to look up skill install")
+	}
+
+	stmt: sqlite3_stmt = nil
+	if existing_id != "" {
+		query := `UPDATE skill_installs SET enabled = ?, pinned_revision = ?, updated_at = ?
+			WHERE install_id = ? AND owner_user_id = ?;`
+		if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
+			return {}, false, domain.domain_error(.Internal_Error, "failed to prepare skill install update")
+		}
+		sqlite3_bind_int64(stmt, 1, 1 if install.enabled else 0)
+		sqlite3_bind_int64(stmt, 2, install.pinned_revision)
+		bind_text(stmt, 3, install.updated_at)
+		bind_text(stmt, 4, existing_id)
+		bind_text(stmt, 5, string(install.owner_user_id))
+	} else {
+		query := `INSERT INTO skill_installs (install_id, owner_user_id, skill_id, scope_kind, scope_id,
+			enabled, pinned_revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);`
+		if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
+			return {}, false, domain.domain_error(.Internal_Error, "failed to prepare skill install insert")
+		}
+		bind_text(stmt, 1, install.install_id)
+		bind_text(stmt, 2, string(install.owner_user_id))
+		bind_text(stmt, 3, install.skill_id)
+		bind_text(stmt, 4, install.scope_kind)
+		bind_text(stmt, 5, install.scope_id)
+		sqlite3_bind_int64(stmt, 6, 1 if install.enabled else 0)
+		sqlite3_bind_int64(stmt, 7, install.pinned_revision)
+		bind_text(stmt, 8, install.created_at)
+		bind_text(stmt, 9, install.updated_at)
+	}
+	rc := sqlite3_step(stmt)
+	sqlite3_finalize(stmt)
+	if rc != SQLITE_DONE {
+		if rc & 0xff == SQLITE_CONSTRAINT do return {}, false, domain.domain_error(.Validation_Failed, "invalid skill install")
+		return {}, false, domain.domain_error(.Internal_Error, "failed to write skill install")
+	}
+	id := existing_id if existing_id != "" else install.install_id
+	saved, found, get_err := skill_install_select_on(impl.conn, install.owner_user_id, "install_id", id)
+	if !found do return {}, false, get_err
+	if err := skill_commit(&scope); err.code != .None do return {}, false, err
+	bootcache.bump_content_epoch()
+	return saved, existing_id == "", {}
+}
+
+skill_install_list_sqlite :: proc(ctx: rawptr, filter: domain.Skill_Install_Filter) -> ([]domain.Skill_Install, domain.Domain_Error) {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	impl, open_err := skill_repo_open(ctx)
+	if open_err.code != .None do return nil, open_err
+	b := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&b, "SELECT %s FROM skill_installs i JOIN skills s ON s.skill_id = i.skill_id WHERE i.owner_user_id = ?", SKILL_INSTALL_COLUMNS)
+	if filter.skill_id != "" do strings.write_string(&b, " AND i.skill_id = ?")
+	if filter.scope_kind != "" do strings.write_string(&b, " AND i.scope_kind = ? AND i.scope_id = ?")
+	// Bounded: at most 500 skills per owner, one row per skill and scope target.
+	strings.write_string(&b, " ORDER BY s.slug ASC, i.scope_kind ASC, i.scope_id ASC;")
+	query := strings.clone_to_cstring(strings.to_string(b), context.temp_allocator)
+	stmt: sqlite3_stmt = nil
+	if sqlite3_prepare_v2(impl.conn.db, query, -1, &stmt, nil) != SQLITE_OK {
+		return nil, domain.domain_error(.Internal_Error, "failed to prepare skill install list")
+	}
+	defer sqlite3_finalize(stmt)
+	idx := 1
+	bind_text(stmt, idx, string(filter.owner_user_id)); idx += 1
+	if filter.skill_id != "" { bind_text(stmt, idx, filter.skill_id); idx += 1 }
+	if filter.scope_kind != "" {
+		bind_text(stmt, idx, filter.scope_kind); idx += 1
+		bind_text(stmt, idx, filter.scope_id); idx += 1
+	}
+	out := make([dynamic]domain.Skill_Install)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return nil, domain.domain_error(.Internal_Error, "failed to list skill installs")
+		append(&out, skill_install_from_stmt(stmt))
+	}
+	return out[:], {}
+}
+
+skill_install_delete_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID, install_id: string) -> (domain.Skill_Install, bool, domain.Domain_Error) {
+	impl, open_err := skill_repo_open(ctx)
+	if open_err.code != .None do return {}, false, open_err
+	scope, begin_err := skill_begin_write(impl.conn)
+	defer skill_end_write(&scope)
+	if begin_err.code != .None do return {}, false, begin_err
+	existing, found, get_err := skill_install_select_on(impl.conn, owner_user_id, "install_id", install_id)
+	if !found do return {}, false, get_err
+	query := "DELETE FROM skill_installs WHERE install_id = ? AND owner_user_id = ?;"
+	stmt: sqlite3_stmt = nil
+	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
+		return {}, false, domain.domain_error(.Internal_Error, "failed to prepare skill install delete")
+	}
+	bind_text(stmt, 1, install_id)
+	bind_text(stmt, 2, string(owner_user_id))
+	rc := sqlite3_step(stmt)
+	sqlite3_finalize(stmt)
+	if rc != SQLITE_DONE do return {}, false, domain.domain_error(.Internal_Error, "failed to delete skill install")
+	if err := skill_commit(&scope); err.code != .None do return {}, false, err
+	bootcache.bump_content_epoch()
+	return existing, true, {}
+}
+
+skill_install_candidates_sqlite :: proc(ctx: rawptr, scopes: domain.Skill_Install_Scope_Set) -> ([]domain.Skill_Install_Candidate, domain.Domain_Error) {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	impl, open_err := skill_repo_open(ctx)
+	if open_err.code != .None do return nil, open_err
+	// Archived skills never resolve (§3.2 archive). An empty scope id matches
+	// nothing because non-global installs always carry a non-empty scope_id.
+	query := `SELECT i.install_id, i.owner_user_id, i.skill_id, s.slug, i.scope_kind, i.scope_id,
+			i.enabled, i.pinned_revision, i.created_at, i.updated_at,
+			s.current_revision,
+			CASE WHEN i.pinned_revision > 0 THEN i.pinned_revision ELSE s.current_revision END,
+			COALESCE((SELECT r.blob_hash FROM skill_revisions r WHERE r.skill_id = i.skill_id
+				AND r.revision = CASE WHEN i.pinned_revision > 0 THEN i.pinned_revision ELSE s.current_revision END), ''),
+			s.source
+		FROM skill_installs i JOIN skills s ON s.skill_id = i.skill_id AND s.owner_user_id = i.owner_user_id
+		WHERE i.owner_user_id = ? AND s.status = 'active' AND (
+			i.scope_kind = 'global'
+			OR (i.scope_kind = 'project' AND i.scope_id <> '' AND i.scope_id = ?)
+			OR (i.scope_kind = 'template' AND i.scope_id <> '' AND i.scope_id = ?)
+			OR (i.scope_kind = 'agent' AND i.scope_id <> '' AND i.scope_id = ?))
+		ORDER BY s.slug ASC, i.scope_kind ASC;`
+	stmt: sqlite3_stmt = nil
+	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
+		return nil, domain.domain_error(.Internal_Error, "failed to prepare skill install candidates")
+	}
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(scopes.owner_user_id))
+	bind_text(stmt, 2, scopes.project_id)
+	bind_text(stmt, 3, scopes.template_id)
+	bind_text(stmt, 4, scopes.agent_id)
+	out := make([dynamic]domain.Skill_Install_Candidate)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return nil, domain.domain_error(.Internal_Error, "failed to list skill install candidates")
+		append(&out, domain.Skill_Install_Candidate{
+			install          = skill_install_from_stmt(stmt),
+			current_revision = sqlite3_column_int64(stmt, 10),
+			revision         = sqlite3_column_int64(stmt, 11),
+			blob_hash        = column_text(stmt, 12),
+			source           = column_text(stmt, 13),
+		})
 	}
 	return out[:], {}
 }

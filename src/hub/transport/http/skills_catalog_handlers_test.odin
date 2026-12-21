@@ -32,6 +32,10 @@ Skills_Fixture :: struct {
 	skills_repo:    iface.Skill_Repository,
 	content_impl:   sqlite.Content_Repo_SQLite,
 	content_repo:   iface.Content_Repository,
+	agents_impl:    sqlite.Agent_Repo_SQLite,
+	agents_repo:    iface.Agent_Repository,
+	projects_impl:  sqlite.Project_Repo_SQLite,
+	projects_repo:  iface.Project_Repository,
 	sealed_owner:   string,
 	vault_repo:     iface.Vault_Directory_Repository,
 	svc:            skill_service.Skill_Service,
@@ -64,6 +68,10 @@ setup_skills_fixture :: proc(t: ^testing.T) -> ^Skills_Fixture {
 	f.content_repo = sqlite.new_content_repository(&f.content_impl, &f.conn)
 	f.vault_repo = iface.Vault_Directory_Repository{ctx = rawptr(f), get_directory = skills_fixture_vault_get}
 	f.svc = skill_service.new_skill_service(&f.skills_repo, &f.content_repo, &f.vault_repo, &f.clock, &f.ids)
+	f.agents_repo = sqlite.new_agent_repository(&f.agents_impl, &f.conn)
+	f.projects_repo = sqlite.new_project_repository(&f.projects_impl, &f.conn)
+	f.svc.agents = &f.agents_repo
+	f.svc.projects = &f.projects_repo
 	f.h = Skills_Handlers{auth = &f.auth_svc, skills = &f.svc}
 	return f
 }
@@ -125,6 +133,10 @@ test_skills_rest_require_user_auth :: proc(t: ^testing.T) {
 		{"archive", archive_skill_handler, "POST", "/api/v1/skills/x/archive", ""},
 		{"restore", restore_skill_handler, "POST", "/api/v1/skills/x/restore", ""},
 		{"revisions", list_skill_revisions_handler, "GET", "/api/v1/skills/x/revisions", ""},
+		{"list installs", list_skill_installs_handler, "GET", "/api/v1/skill-installs", ""},
+		{"put install", put_skill_install_handler, "PUT", "/api/v1/skill-installs", `{"slug":"x","scope_kind":"global"}`},
+		{"delete install", delete_skill_install_handler, "DELETE", "/api/v1/skill-installs/ski_x", ""},
+		{"effective", skill_effective_handler, "GET", "/api/v1/skill-effective", ""},
 	}
 	for r in routes {
 		resp := skills_call(f, r.handler, r.method, r.path, "", r.body, "")
@@ -154,8 +166,8 @@ test_skills_rest_lifecycle :: proc(t: ^testing.T) {
 	expect_status(t, resp, 409, "reserved built-in slug")
 	testing.expect(t, strings.contains(resp.body, domain.SKILL_ERROR_SLUG_TAKEN), resp.body)
 
-	resp = skills_call(f, create_skill_handler, "POST", "/api/v1/skills", "", `{"slug":"x","body":"b","install":{"scope_kind":"global"}}`, me)
-	expect_status(t, resp, 501, "install on create is deferred to T2b")
+	resp = skills_call(f, create_skill_handler, "POST", "/api/v1/skills", "", `{"slug":"x","body":"b","install":"global"}`, me)
+	expect_status(t, resp, 400, "install must be an object")
 
 	resp = skills_call(f, create_skill_handler, "POST", "/api/v1/skills", "", skills_create_body("deploy", true), me)
 	expect_status(t, resp, 201, "sealed create")
@@ -261,4 +273,155 @@ test_skills_rest_cross_owner_denied :: proc(t: ^testing.T) {
 	// The intruder may create its own skill with the same name.
 	resp = skills_call(f, create_skill_handler, "POST", "/api/v1/skills", "", skills_create_body("private", false), intruder)
 	expect_status(t, resp, 201, "same slug, other owner")
+}
+
+// ── Installs and the effective set (ticket T2b) ─────────────────────────────
+
+// skills_seed_targets gives `username` an agent (worker template) and a project.
+@(private = "file")
+skills_seed_targets :: proc(t: ^testing.T, f: ^Skills_Fixture, username, agent_id, project_id: string) {
+	owner := domain.User_ID(skills_user_id(t, f, username))
+	_, a_ok, a_err := iface.agent_save(&f.agents_repo, domain.Agent{agent_id = agent_id, owner_user_id = owner, name = agent_id, slug = agent_id, template_id = domain.TEMPLATE_WORKER_ID, state = .Active})
+	testing.expectf(t, a_ok, "agent save: %v", a_err)
+	_, p_ok, p_err := iface.project_save(&f.projects_repo, domain.Project{project_id = domain.Project_ID(project_id), owner_user_id = owner, name = project_id, slug = project_id})
+	testing.expectf(t, p_ok, "project save: %v", p_err)
+}
+
+// skills_install_id extracts the first install_id from a response body.
+@(private = "file")
+skills_install_id :: proc(body: string) -> string {
+	key :: `"install_id":"`
+	at := strings.index(body, key)
+	if at < 0 do return ""
+	rest := body[at + len(key):]
+	end := strings.index_byte(rest, '"')
+	return rest[:end] if end >= 0 else ""
+}
+
+@(test)
+test_skill_installs_rest_routes :: proc(t: ^testing.T) {
+	f := setup_skills_fixture(t)
+	defer teardown_skills_fixture(f)
+	me :: "skills_installer"
+	skills_seed_targets(t, f, me, "agt_inst_me", "proj_inst_me")
+	resp := skills_call(f, create_skill_handler, "POST", "/api/v1/skills", "", skills_create_body("tool", false), me)
+	expect_status(t, resp, 201, "create")
+
+	// PUT creates (201), then updates the same row (200).
+	resp = skills_call(f, put_skill_install_handler, "PUT", "/api/v1/skill-installs", "", `{"slug":"tool","scope_kind":"global"}`, me)
+	expect_status(t, resp, 201, "install globally")
+	testing.expect(t, strings.contains(resp.body, `"enabled":true`) && strings.contains(resp.body, `"scope_kind":"global"`), resp.body)
+	global_id := strings.clone(skills_install_id(resp.body), context.temp_allocator)
+	resp = skills_call(f, put_skill_install_handler, "PUT", "/api/v1/skill-installs", "", `{"slug":"tool","scope_kind":"global","pinned_revision":1}`, me)
+	expect_status(t, resp, 200, "update the global install")
+	testing.expect(t, skills_install_id(resp.body) == global_id && strings.contains(resp.body, `"pinned_revision":1`), resp.body)
+
+	// An agent exclusion and a project install.
+	resp = skills_call(f, put_skill_install_handler, "PUT", "/api/v1/skill-installs", "", `{"slug":"tool","scope_kind":"agent","scope_id":"agt_inst_me","enabled":false}`, me)
+	expect_status(t, resp, 201, "agent exclusion")
+	resp = skills_call(f, put_skill_install_handler, "PUT", "/api/v1/skill-installs", "", `{"slug":"tool","scope_kind":"project","scope_id":"proj_inst_me"}`, me)
+	expect_status(t, resp, 201, "project install")
+
+	resp = skills_call(f, list_skill_installs_handler, "GET", "/api/v1/skill-installs", "skill=tool", "", me)
+	expect_status(t, resp, 200, "list by skill")
+	testing.expect(t, strings.count(resp.body, `"install_id":`) == 3, resp.body)
+	resp = skills_call(f, list_skill_installs_handler, "GET", "/api/v1/skill-installs", "scope_kind=agent&scope_id=agt_inst_me", "", me)
+	expect_status(t, resp, 200, "list by scope")
+	testing.expect(t, strings.count(resp.body, `"install_id":`) == 1 && strings.contains(resp.body, `"enabled":false`), resp.body)
+	resp = skills_call(f, list_skill_installs_handler, "GET", "/api/v1/skill-installs", "scope_kind=bridge", "", me)
+	expect_status(t, resp, 400, "unknown scope kind")
+	resp = skills_call(f, list_skill_installs_handler, "GET", "/api/v1/skill-installs", "skill=missing", "", me)
+	expect_status(t, resp, 404, "unknown skill")
+
+	// The detail view carries the installs.
+	resp = skills_call(f, skill_detail_handler, "GET", "/api/v1/skills/tool", "", "", me)
+	expect_status(t, resp, 200, "detail")
+	testing.expect(t, strings.count(resp.body, `"install_id":`) == 3, resp.body)
+
+	// The effective set: built-ins delivered; "tool" excluded by the agent install.
+	resp = skills_call(f, skill_effective_handler, "GET", "/api/v1/skill-effective", "agent_id=agt_inst_me&project_id=proj_inst_me", "", me)
+	expect_status(t, resp, 200, "effective")
+	builtin := contracts.AGENT_SCAFFOLD_SKILLS[0].slug
+	testing.expect(t, strings.contains(resp.body, fmt.tprintf(`"slug":"%s","skill_id":"","source":"builtin"`, builtin)), resp.body)
+	testing.expect(t, strings.contains(resp.body, `"slug":"tool"`) && strings.contains(resp.body, `"delivered":false`), resp.body)
+	testing.expect(t, strings.contains(resp.body, fmt.tprintf(`"template_id":"%s"`, domain.TEMPLATE_WORKER_ID)), resp.body)
+	resp = skills_call(f, skill_effective_handler, "GET", "/api/v1/skill-effective", "", "", me)
+	expect_status(t, resp, 400, "agent_id required")
+
+	// Read-only sources and malformed bodies.
+	resp = skills_call(f, put_skill_install_handler, "PUT", "/api/v1/skill-installs", "", fmt.tprintf(`{{"slug":"%s","scope_kind":"global"}}`, builtin), me)
+	expect_status(t, resp, 403, "built-in install")
+	testing.expect(t, strings.contains(resp.body, domain.SKILL_ERROR_READ_ONLY), resp.body)
+	resp = skills_call(f, put_skill_install_handler, "PUT", "/api/v1/skill-installs", "", `{"slug":"mem-abc","scope_kind":"global"}`, me)
+	expect_status(t, resp, 403, "memory install")
+	testing.expect(t, strings.contains(resp.body, domain.SKILL_ERROR_READ_ONLY), resp.body)
+	resp = skills_call(f, put_skill_install_handler, "PUT", "/api/v1/skill-installs", "", `{"slug":"tool","scope_kind":"global","enabled":"yes"}`, me)
+	expect_status(t, resp, 400, "non-boolean enabled")
+	resp = skills_call(f, put_skill_install_handler, "PUT", "/api/v1/skill-installs", "", `{"slug":"tool","scope_kind":"global","pinned_revision":-1}`, me)
+	expect_status(t, resp, 400, "negative pin")
+	resp = skills_call(f, put_skill_install_handler, "PUT", "/api/v1/skill-installs", "", `{"slug":"tool","scope_kind":"global","pinned_revision":9}`, me)
+	expect_status(t, resp, 400, "pin past the current revision")
+	resp = skills_call(f, put_skill_install_handler, "PUT", "/api/v1/skill-installs", "", `{"slug":"tool"}`, me)
+	expect_status(t, resp, 400, "scope_kind required")
+
+	// Create and install in one call; a bad install creates nothing.
+	resp = skills_call(f, create_skill_handler, "POST", "/api/v1/skills", "", `{"slug":"bundled","body":"b","install":{"scope_kind":"agent","scope_id":"agt_missing"}}`, me)
+	expect_status(t, resp, 404, "create with a bad install target")
+	resp = skills_call(f, skill_detail_handler, "GET", "/api/v1/skills/bundled", "", "", me)
+	expect_status(t, resp, 404, "nothing was created")
+	resp = skills_call(f, create_skill_handler, "POST", "/api/v1/skills", "", `{"slug":"bundled","body":"b","install":{"scope_kind":"agent","scope_id":"agt_inst_me"}}`, me)
+	expect_status(t, resp, 201, "create with install")
+	testing.expect(t, strings.contains(resp.body, `"scope_id":"agt_inst_me"`) && strings.contains(resp.body, `"slug":"bundled"`), resp.body)
+	resp = skills_call(f, skill_effective_handler, "GET", "/api/v1/skill-effective", "agent_id=agt_inst_me", "", me)
+	testing.expect(t, strings.contains(resp.body, `"slug":"bundled","skill_id":"skl_`), resp.body)
+
+	// Uninstall, then a second delete is 404.
+	path := fmt.tprintf("/api/v1/skill-installs/%s", global_id)
+	resp = skills_call(f, delete_skill_install_handler, "DELETE", path, "", "", me)
+	expect_status(t, resp, 200, "uninstall")
+	testing.expect(t, skills_install_id(resp.body) == global_id, resp.body)
+	resp = skills_call(f, delete_skill_install_handler, "DELETE", path, "", "", me)
+	expect_status(t, resp, 404, "uninstall twice")
+}
+
+@(test)
+test_skill_installs_rest_cross_owner_denied :: proc(t: ^testing.T) {
+	f := setup_skills_fixture(t)
+	defer teardown_skills_fixture(f)
+	owner :: "skills_inst_owner"
+	intruder :: "skills_inst_intruder"
+	skills_seed_targets(t, f, owner, "agt_inst_owner", "proj_inst_owner")
+	skills_seed_targets(t, f, intruder, "agt_inst_intruder", "proj_inst_intruder")
+	resp := skills_call(f, create_skill_handler, "POST", "/api/v1/skills", "", skills_create_body("owned", false), owner)
+	expect_status(t, resp, 201, "owner create")
+	resp = skills_call(f, put_skill_install_handler, "PUT", "/api/v1/skill-installs", "", `{"slug":"owned","scope_kind":"agent","scope_id":"agt_inst_owner"}`, owner)
+	expect_status(t, resp, 201, "owner install")
+	owner_install := strings.clone(skills_install_id(resp.body), context.temp_allocator)
+	resp = skills_call(f, create_skill_handler, "POST", "/api/v1/skills", "", skills_create_body("mine", false), intruder)
+	expect_status(t, resp, 201, "intruder create")
+
+	// The owner's skill, agent, project and install are invisible to the intruder.
+	resp = skills_call(f, put_skill_install_handler, "PUT", "/api/v1/skill-installs", "", `{"slug":"owned","scope_kind":"global"}`, intruder)
+	expect_status(t, resp, 404, "install another owner's skill")
+	resp = skills_call(f, put_skill_install_handler, "PUT", "/api/v1/skill-installs", "", `{"slug":"mine","scope_kind":"agent","scope_id":"agt_inst_owner"}`, intruder)
+	expect_status(t, resp, 404, "target another owner's agent")
+	resp = skills_call(f, put_skill_install_handler, "PUT", "/api/v1/skill-installs", "", `{"slug":"mine","scope_kind":"project","scope_id":"proj_inst_owner"}`, intruder)
+	expect_status(t, resp, 404, "target another owner's project")
+	resp = skills_call(f, create_skill_handler, "POST", "/api/v1/skills", "", `{"slug":"sneaky","body":"b","install":{"scope_kind":"agent","scope_id":"agt_inst_owner"}}`, intruder)
+	expect_status(t, resp, 404, "create with an install on another owner's agent")
+	resp = skills_call(f, delete_skill_install_handler, "DELETE", fmt.tprintf("/api/v1/skill-installs/%s", owner_install), "", "", intruder)
+	expect_status(t, resp, 404, "delete another owner's install")
+	resp = skills_call(f, list_skill_installs_handler, "GET", "/api/v1/skill-installs", "", "", intruder)
+	expect_status(t, resp, 200, "intruder list")
+	testing.expect(t, !strings.contains(resp.body, owner_install), resp.body)
+	resp = skills_call(f, list_skill_installs_handler, "GET", "/api/v1/skill-installs", "skill=owned", "", intruder)
+	expect_status(t, resp, 404, "list another owner's skill")
+	resp = skills_call(f, skill_effective_handler, "GET", "/api/v1/skill-effective", "agent_id=agt_inst_owner", "", intruder)
+	expect_status(t, resp, 404, "effective set of another owner's agent")
+	resp = skills_call(f, skill_effective_handler, "GET", "/api/v1/skill-effective", "agent_id=agt_inst_intruder&project_id=proj_inst_owner", "", intruder)
+	expect_status(t, resp, 404, "effective set in another owner's project")
+
+	// The owner's install survived every attempt.
+	resp = skills_call(f, list_skill_installs_handler, "GET", "/api/v1/skill-installs", "skill=owned", "", owner)
+	testing.expect(t, strings.contains(resp.body, owner_install), resp.body)
 }

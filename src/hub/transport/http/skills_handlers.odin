@@ -69,14 +69,22 @@ create_skill_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if !ok do return auth_resp
 	obj, parse_err := skill_request_object(req.body)
 	if parse_err.code != .None do return respond_error(parse_err, req.request_id)
-	if _, has_install := obj["install"]; has_install {
-		// Install-on-create lands with the install routes (plan T2b); refuse rather
-		// than create a skill the caller believes is installed.
-		return respond_error(domain.domain_error(.Not_Implemented, "install on create is not available yet; create, then install"), req.request_id)
-	}
 	input, input_err := skill_write_input(obj)
 	if input_err.code != .None do return respond_error(input_err, req.request_id)
-	detail, created, err := skill_service.create_skill(h.skills, auth, input)
+	// Optional `install` object: create and install in one call (§3.2). The
+	// install is validated before anything is created.
+	detail: contracts.Skill_Detail
+	created: bool
+	err: domain.Domain_Error
+	if raw, has_install := obj["install"]; has_install && !json_is_null(raw) {
+		install_obj, is_obj := raw.(json.Object)
+		if !is_obj do return respond_error(domain.domain_error(.Validation_Failed, "install must be an object"), req.request_id)
+		install, install_err := skill_install_input(install_obj)
+		if install_err.code != .None do return respond_error(install_err, req.request_id)
+		detail, created, err = skill_service.create_skill_with_install(h.skills, auth, input, install)
+	} else {
+		detail, created, err = skill_service.create_skill(h.skills, auth, input)
+	}
 	if !created do return respond_error(err, req.request_id)
 	return respond_success_typed(detail, req.request_id, auth_ctx_server_time(req), 201)
 }
@@ -132,7 +140,6 @@ list_skill_revisions_handler :: proc(ctx: rawptr, req: Request) -> Response {
 
 // skill_request_object parses a request body as one JSON object, with integers
 // kept as json.Integer so expected_revision is validated exactly.
-@(private = "file")
 skill_request_object :: proc(body: string) -> (json.Object, domain.Domain_Error) {
 	parsed, perr := json.parse_string(body, allocator = context.temp_allocator, parse_integers = true)
 	if perr != nil do return nil, domain.domain_error(.Validation_Failed, "request body must be a JSON object")

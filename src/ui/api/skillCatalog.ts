@@ -75,6 +75,32 @@ export interface SkillInstallWrite {
   pinned_revision: number;
 }
 
+/**
+ * One entry of GET /api/v1/skill-effective. Built-ins are always delivered and
+ * carry a zero install. A catalog entry carries the most specific install that
+ * decided it; `delivered` is false when that install is disabled (exclusion).
+ */
+export interface SkillEffectiveEntry {
+  slug: string;
+  skill_id: string;
+  source: SkillSource;
+  revision: number;
+  blob_hash: string;
+  delivered: boolean;
+  install: SkillInstall;
+}
+
+/**
+ * GET /api/v1/skill-effective?agent_id=&project_id= response. Memory skills are
+ * not listed: their targeting also depends on the launching bridge.
+ */
+export interface SkillEffective {
+  agent_id: string;
+  template_id: string;
+  project_id: string;
+  skills: SkillEffectiveEntry[];
+}
+
 /** One row of GET /api/v1/skills. `skill_id` is '' for builtin and memory rows. */
 export interface SkillSummary {
   slug: string;

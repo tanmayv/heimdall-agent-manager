@@ -123,3 +123,67 @@ test_skill_repo_conflicts_cap_and_owner_scope :: proc(t: ^testing.T) {
 	list_a, _ := iface.skill_list(&repo, domain.Skill_Filter{owner_user_id = "owner_a"})
 	testing.expect_value(t, len(list_a), 2)
 }
+
+// T2b: every write to skill_installs bumps the epoch (install, enable/disable,
+// pin change, uninstall); refused writes and reads are owner-scoped, and the
+// candidate query skips archived skills and installs outside the scope set.
+@(test)
+test_skill_install_writes_bump_content_epoch :: proc(t: ^testing.T) {
+	conn, repo, impl := skill_repo_fixture(t)
+	defer skill_repo_fixture_close(conn, impl)
+	row, rev := skill_fixture_row("skl_inst_1", "owner_inst", "inst")
+	_, created, create_err := iface.skill_create(&repo, row, rev, 500)
+	testing.expectf(t, created, "create: %v", create_err)
+
+	install := domain.Skill_Install{
+		install_id = "ski_1", owner_user_id = row.owner_user_id, skill_id = row.skill_id, scope_kind = "project",
+		scope_id = "proj_1", enabled = true, created_at = row.created_at, updated_at = row.created_at,
+	}
+	before := bootcache.content_epoch()
+	saved, inserted, ins_err := iface.skill_install_upsert(&repo, install)
+	testing.expectf(t, inserted && ins_err.code == .None, "insert: %v", ins_err)
+	testing.expect(t, bootcache.content_epoch() > before, "install bumps the epoch")
+	testing.expect(t, saved.slug == "inst" && saved.enabled, "saved row joins the slug")
+
+	install.install_id = "ski_ignored"
+	install.enabled = false
+	install.pinned_revision = 1
+	before = bootcache.content_epoch()
+	updated, inserted_again, upd_err := iface.skill_install_upsert(&repo, install)
+	testing.expectf(t, !inserted_again && upd_err.code == .None, "update: %v", upd_err)
+	testing.expect(t, bootcache.content_epoch() > before, "disable/pin bumps the epoch")
+	testing.expect(t, updated.install_id == "ski_1" && !updated.enabled && updated.pinned_revision == 1, "upsert keeps the id and applies the change")
+
+	// Candidates: a project install applies only in its project.
+	cands, _ := iface.skill_install_candidates(&repo, domain.Skill_Install_Scope_Set{owner_user_id = row.owner_user_id, project_id = "proj_1"})
+	testing.expect_value(t, len(cands), 1)
+	if len(cands) == 1 {
+		testing.expect_value(t, cands[0].revision, i64(1))
+		testing.expect_value(t, cands[0].blob_hash, "sha256:r1")
+		testing.expect_value(t, cands[0].source, "user")
+	}
+	cands, _ = iface.skill_install_candidates(&repo, domain.Skill_Install_Scope_Set{owner_user_id = row.owner_user_id, project_id = "proj_2"})
+	testing.expect_value(t, len(cands), 0)
+	cands, _ = iface.skill_install_candidates(&repo, domain.Skill_Install_Scope_Set{owner_user_id = "owner_x", project_id = "proj_1"})
+	testing.expect_value(t, len(cands), 0)
+	_, _, _ = iface.skill_set_status(&repo, row.owner_user_id, row.skill_id, "archived", row.updated_at)
+	cands, _ = iface.skill_install_candidates(&repo, domain.Skill_Install_Scope_Set{owner_user_id = row.owner_user_id, project_id = "proj_1"})
+	testing.expect_value(t, len(cands), 0)
+
+	// Refused writes: another owner's skill; another owner's delete.
+	cross := install
+	cross.owner_user_id = "owner_x"
+	_, ok, err := iface.skill_install_upsert(&repo, cross)
+	testing.expect(t, !ok && err.code == .Not_Found, "cannot install another owner's skill")
+	_, ok, err = iface.skill_install_delete(&repo, "owner_x", "ski_1")
+	testing.expect(t, !ok && err.code == .Not_Found, "cannot delete another owner's install")
+	listed, _ := iface.skill_install_list(&repo, domain.Skill_Install_Filter{owner_user_id = "owner_x"})
+	testing.expect_value(t, len(listed), 0)
+
+	before = bootcache.content_epoch()
+	deleted, del_ok, _ := iface.skill_install_delete(&repo, row.owner_user_id, "ski_1")
+	testing.expect(t, del_ok && deleted.install_id == "ski_1", "delete")
+	testing.expect(t, bootcache.content_epoch() > before, "uninstall bumps the epoch")
+	listed, _ = iface.skill_install_list(&repo, domain.Skill_Install_Filter{owner_user_id = row.owner_user_id})
+	testing.expect_value(t, len(listed), 0)
+}

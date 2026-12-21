@@ -29,6 +29,10 @@ Skill_Service :: struct {
 	vault_directory: ^iface.Vault_Directory_Repository,
 	clock:           ^platform.Clock,
 	ids:             ^platform.ID_Generator,
+	// Install target ownership checks (skill_installs.odin). nil = no agent or
+	// project target can be verified, so such installs answer Not_Found.
+	agents:          ^iface.Agent_Repository,
+	projects:        ^iface.Project_Repository,
 }
 
 new_skill_service :: proc(
@@ -342,7 +346,11 @@ get_skill :: proc(s: ^Skill_Service, auth: contracts.Auth_Context, slug: string,
 	want := revision if revision > 0 else row.current_revision
 	rev, rev_found, rev_err := iface.skill_get_revision(s.skills, owner, row.skill_id, want)
 	if !rev_found do return {}, false, rev_err
-	return catalog_detail(row, rev), true, {}
+	detail := catalog_detail(row, rev)
+	installs, inst_err := skill_installs_for(s, owner, row.skill_id)
+	if inst_err.code != .None do return {}, false, inst_err
+	detail.installs = installs
+	return detail, true, {}
 }
 
 list_skill_revisions :: proc(s: ^Skill_Service, auth: contracts.Auth_Context, slug: string) -> ([]contracts.Skill_Revision_Summary, domain.Domain_Error) {

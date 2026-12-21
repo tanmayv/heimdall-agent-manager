@@ -54,6 +54,47 @@ Skill_Filter :: struct {
 	source:        string, // "" = any
 }
 
+// Skill_Install is one skill_installs row (§2.3): a catalog skill made
+// available at one scope. slug is joined from skills for display.
+Skill_Install :: struct {
+	install_id:      string,
+	owner_user_id:   User_ID,
+	skill_id:        string,
+	slug:            string,
+	scope_kind:      string, // "global" | "project" | "template" | "agent"
+	scope_id:        string, // "" for global
+	enabled:         bool,
+	pinned_revision: i64, // 0 follows the skill's current_revision
+	created_at:      string,
+	updated_at:      string,
+}
+
+Skill_Install_Filter :: struct {
+	owner_user_id: User_ID,
+	skill_id:      string, // "" = any
+	scope_kind:    string, // "" = any
+	scope_id:      string, // matched only when scope_kind is set
+}
+
+// Skill_Install_Scope_Set names the four scopes an agent launch sits in (§2.4).
+// An empty id matches no install of that scope kind.
+Skill_Install_Scope_Set :: struct {
+	owner_user_id: User_ID,
+	agent_id:      string,
+	template_id:   string,
+	project_id:    string,
+}
+
+// Skill_Install_Candidate is an install that applies to a scope set, on an
+// active skill, with the revision it would deliver and that revision's hash.
+Skill_Install_Candidate :: struct {
+	install:          Skill_Install,
+	source:           string, // the skill's source ("user" | "imported" | "memory")
+	current_revision: i64,
+	revision:         i64, // pinned_revision, or current_revision when the pin is 0
+	blob_hash:        string,
+}
+
 // Stable `details.code` values of skill errors (§3.2).
 SKILL_ERROR_SLUG_INVALID :: "slug_invalid"
 SKILL_ERROR_SLUG_TAKEN :: "slug_taken"
