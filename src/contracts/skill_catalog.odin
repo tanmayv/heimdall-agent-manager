@@ -282,8 +282,18 @@ Skill_Usage_Quality_Entry :: struct {
 // a recorded session (ticket T6 records them and edits this table). Any
 // provider/transport pair not listed is Not_Tracked (e.g. pi, and providers on
 // PTY without an extension).
+//
+// T6 spike (2026-12-21, isolated pair, Claude Code 2.1.332, claude-agent-acp
+// 0.108.0):
+//   claude/pty  Exact: R1 (Skill tool), R2 (Read) and R3 (Bash) each recorded
+//               one event in a real session.
+//   claude/acp  Best_Effort: the ACP tool.start carries an empty rawInput (the
+//               adapter streams input), so loads are recorded only by the
+//               heimdall plugin hooks the ACP child also runs (follow-up T6b).
+//   codex/*     unverified: no codex binary on the test bridge.
+//   others      no session yet; Best_Effort where a rule can fire.
 skill_usage_quality_table := [?]Skill_Usage_Quality_Entry {
-	{"claude", "pty", .Best_Effort},
+	{"claude", "pty", .Exact},
 	{"claude", "acp", .Best_Effort},
 	{"codex", "pty", .Best_Effort},
 	{"codex", "acp", .Best_Effort},

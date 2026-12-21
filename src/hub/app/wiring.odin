@@ -198,6 +198,12 @@ App_Graph :: struct {
 	// Shared retention worker (one policy per data type); started by run().
 	retention: retention_service.Worker,
 	telemetry_last_prune_ms: i64,
+	// Skill usage ingest and retention (docs/plans/skills-catalog-and-usage.md §5).
+	sqlite_skill_usage: sqlite.Skill_Usage_Repo_SQLite,
+	skill_usage_repo: iface.Skill_Usage_Repository,
+	skill_usage: skill_service.Skill_Usage_Service,
+	skill_usage_handlers: http.Skill_Usage_Handlers,
+	skill_usage_last_prune_ms: i64,
 	shell_session_repo: iface.Shell_Session_Repository,
 	experiment_repo: iface.Experiment_Repository,
 	agent_write_repo: iface.Agent_Write_Repository,
@@ -767,6 +773,9 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		vault = &graph.vault_directory,
 		experiments = &graph.experiment_repo,
 	}
+	graph.skill_usage_repo = sqlite.new_skill_usage_repository(&graph.sqlite_skill_usage, &graph.db)
+	graph.skill_usage = skill_service.new_skill_usage_service(&graph.skill_usage_repo, &graph.repos.agents)
+	graph.skill_usage_handlers = http.Skill_Usage_Handlers{bridge = &graph.bridge_handlers, usage = &graph.skill_usage}
 	graph.task_engine.vcs_show_file = http.bridge_vcs_show_file_callback
 	graph.task_engine.vcs_show_file_ctx = rawptr(&graph.bridge_handlers)
 	bridge_log_service.start(&graph.bridge_logs)
@@ -1497,6 +1506,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/bridge/agents/*/bootstrap-manifest", rawptr(&graph.bridge_handlers), http.bridge_agent_manifest_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bridge/blobs/*", rawptr(&graph.bridge_handlers), http.bridge_blob_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridge/blobs", rawptr(&graph.bridge_handlers), http.bridge_blobs_handler)
+	http.router_add(&graph.router, "POST", contracts.SKILL_USAGE_PATH, rawptr(&graph.skill_usage_handlers), http.skill_usage_ingest_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bridges", rawptr(&graph.bridge_handlers), http.list_bridges_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/shells/*/input", rawptr(&graph.bridge_handlers), http.bridge_shell_input_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/shells/*/resize", rawptr(&graph.bridge_handlers), http.bridge_shell_resize_handler)

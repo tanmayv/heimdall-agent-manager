@@ -1,0 +1,10 @@
+{
+  "sessionUpdate": "tool_call",
+  "toolCallId": "acp-skill-unnamed-01",
+  "title": "Skill",
+  "kind": "other",
+  "status": "pending",
+  "rawInput": {
+    "skill": "deploy-notes"
+  }
+}

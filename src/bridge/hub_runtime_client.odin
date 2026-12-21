@@ -939,6 +939,7 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		// a retry is due; bridge_acp_features_drain (above) re-advertises a change.
 		bridge_acp_runtime_probe_tick(now)
 		bridge_memory_archive_tick(now)
+		bridge_skill_usage_tick(bridge_runtime_now_ms())
 		// Give all drains a turn between bounded app-stream bursts. Readiness wakes
 		// an idle turn immediately, while the timeout still services other producers
 		// and timers that do not signal this wait.

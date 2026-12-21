@@ -323,6 +323,32 @@ acp_events_config :: proc(r:^ACP_Runtime,update:json.Object) {
     }
 }
 
+// acp_events_native_tool is the ham.ext.v1 tool object of an ACP tool call
+// (temp-allocated): the name falls back to the kind, then the title. Skill
+// usage (skill_usage.odin) matches the ACP form of its rules on the kind,
+// title and the update's file locations as well, so those ride along.
+acp_events_native_tool :: proc(id,name,kind,title,input_json: string,update: json.Object) -> json.Object {
+    native:=make(json.Object,allocator=context.temp_allocator)
+    shown:=name; if shown=="" do shown=kind; if shown=="" do shown=title
+    native["name"]=json.String(shown);native["use_id"]=json.String(id)
+    if kind!="" do native["kind"]=json.String(kind)
+    if title!="" do native["title"]=json.String(title)
+    if locations,present:=update["locations"].(json.Array);present && len(locations)>0 {
+        paths:=make(json.Array,0,min(len(locations),16),context.temp_allocator)
+        for loc in locations {
+            if len(paths)>=16 do break
+            entry,_:=loc.(json.Object)
+            path:=acp_event_string(entry,"path")
+            if path!="" && len(path)<=4096 do append(&paths,json.Value(json.String(path)))
+        }
+        if len(paths)>0 do native["locations"]=paths
+    }
+    input:=acp_event_object(input_json)
+    if input==nil do input=make(json.Object,allocator=context.temp_allocator)
+    native["input"]=input
+    return native
+}
+
 acp_events_tool :: proc(r: ^ACP_Runtime,update: json.Object) {
     id:=acp_event_string(update,"toolCallId")
     if id=="" || len(id)>1024 do return
@@ -370,12 +396,7 @@ acp_events_tool :: proc(r: ^ACP_Runtime,update: json.Object) {
             }
         }
     }
-    native:=make(json.Object,allocator=context.temp_allocator)
-    name:=tool.name; if name=="" do name=tool.kind; if name=="" do name=tool.title
-    native["name"]=json.String(name);native["use_id"]=json.String(id)
-    input:=acp_event_object(tool.input)
-    if input==nil do input=make(json.Object,allocator=context.temp_allocator)
-    native["input"]=input
+    native:=acp_events_native_tool(id,tool.name,tool.kind,tool.title,tool.input,update)
     payload:=make(json.Object,allocator=context.temp_allocator)
     terminal:=tool.status=="completed" || tool.status=="failed"
     if !tool.started && !tool.ended && (terminal || tool.status=="pending" || tool.status=="in_progress") {
