@@ -1,0 +1,16 @@
+# run run_18ef88801525dbe1_3c51deae645a
+# start 2026-12-21T12:42:33Z status exited exit 0 ms 88035
+$ podman machine start >/dev/null 2>&1; time podman build --platform linux/amd64 -t ham-c0-bridge:local . 2>&1 | tail -8; podman image ls ham-c0-bridge:local --format "{{.Size}}"
+
+STEP 7/12: COPY config.toml bridge-config.mjs /opt/remote/
+--> 5545f7af6fc8
+STEP 8/12: COPY remote-bridge.sh /opt/remote/remote-bridge.sh
+--> 216f4924b254
+STEP 9/12: RUN chmod +x /opt/remote/remote-bridge.sh && useradd -m -u 1000 box
+useradd: UID 1000 is not unique
+Error: building at STEP "RUN chmod +x /opt/remote/remote-bridge.sh && useradd -m -u 1000 box": while running runtime: exit status 4
+
+
+real	1m18.792s
+user	0m0.016s
+sys	0m0.015s

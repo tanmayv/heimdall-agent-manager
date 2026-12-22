@@ -1,0 +1,6 @@
+# run run_18ef88801525dbe1_4aa1c44a95e1
+# start 2026-12-21T13:34:20Z status exited exit 0 ms 91822
+$ ./deploy-image.sh ../image-bridge 2>&1 | tail -1 && bash $HOME/c0-bin/wait-rollout.sh
+
+IMAGE=registry.cloudflare.com/<account-id>/ham-c0-spike-remotebridge:f4b5ef6b
+new image live on attempt 1

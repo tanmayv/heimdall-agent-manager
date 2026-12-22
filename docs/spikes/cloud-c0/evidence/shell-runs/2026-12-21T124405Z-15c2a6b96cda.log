@@ -1,0 +1,23 @@
+# run run_18ef88801525dbe1_15c2a6b96cda
+# start 2026-12-21T12:44:05Z status exited exit 0 ms 13978
+$ podman machine start >/dev/null 2>&1; time podman build --platform linux/amd64 -t ham-c0-bridge:local . 2>&1 | tail -4; podman image ls ham-c0-bridge:local --format "{{.Size}}"; podman run --rm --platform linux/amd64 --entrypoint /bin/sh ham-c0-bridge:local -c "ham-bridge --version; claude --version; ls /opt/heimdall/bin"
+
+COMMIT ham-c0-bridge:local
+--> e3cc709690c7
+Successfully tagged localhost/ham-c0-bridge:local
+e3cc709690c71ca9e0fb5b708bf508e7bf4c188d72f0e56b8caacf6a16acb263
+
+real	0m2.324s
+user	0m0.009s
+sys	0m0.006s
+877 MB
+ham-bridge 0.5.163 protocol 1 bridge 1 ws 2
+2.1.353 (Claude Code)
+ham-bridge
+ham-ctl
+ham-embedding
+ham-embedding-avx2
+ham-embedding-baseline
+ham-launcher
+ham-pty-host
+ham-supervisor

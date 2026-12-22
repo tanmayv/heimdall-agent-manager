@@ -1,0 +1,7 @@
+{
+  "name": "ham-c0-spike",
+  "private": true,
+  "type": "module",
+  "devDependencies": { "wrangler": "4.176.1", "@cloudflare/workers-types": "^4" },
+  "dependencies": { "@cloudflare/containers": "0.3.7" }
+}

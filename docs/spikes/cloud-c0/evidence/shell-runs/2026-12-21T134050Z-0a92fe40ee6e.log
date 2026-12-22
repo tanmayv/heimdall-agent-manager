@@ -1,0 +1,104 @@
+# run run_18ef88801525dbe1_0a92fe40ee6e
+# start 2026-12-21T13:40:50Z status killed exit 1 ms 530524
+$ ./deploy-image.sh ../image-bridge 2>&1 | tail -1 && WANT=8 bash $HOME/c0-bin/wait-rollout.sh && bash $HOME/c0-bin/p4.sh
+
+attempt 2: old image
+Traceback (most recent call last):
+  File "<string>", line 2, in <module>
+  File "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/json/__init__.py", line 293, in load
+    return loads(fp.read(),
+  File "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+  File "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/json/decoder.py", line 337, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+  File "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/json/decoder.py", line 355, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 4, in <listcomp>
+AttributeError: 'str' object has no attribute 'get'

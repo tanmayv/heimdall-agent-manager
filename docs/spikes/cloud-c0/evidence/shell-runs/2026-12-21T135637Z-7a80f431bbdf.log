@@ -1,0 +1,19 @@
+# run run_18ef88801525dbe1_7a80f431bbdf
+# start 2026-12-21T13:56:37Z status exited exit 0 ms 179479
+$ bash $HOME/c0-bin/p4.sh
+
+bridge ready after restart: 25752ms
+vault_status: locked
+public-key 200 {"data":{"bridge_id":"brg_18f346b72e3c2160","public_key":"0407ce637da61eaad8771fbe1c9ebdc16745041e322eef0017fe13a44c35ea6aeb65a2be98f2b7077dd2b9441067b212defa882045cf6c1ec10bdf275e5ef9a306","bridge_pu
+unseal 200 {"data":{"type":"bridge_unseal_result","command_id":"cmd_unseal_1797861437989","ok":true,"status":"unlocked"},"meta":{"request_id":"req_local","server_time":"2026-07-22T10:00:00Z"}}
+delivered in 383 ms {"type":"bridge_unseal_result","command_id":"cmd_unseal_1797861437989","ok":true,"status":"unlocked"}
+vault_status after unseal: unlocked
+POST /api/v1/agent-instances 201 {"data":{"agent_instance_id":"inst_18f34975fb8226e0","agent_id":"agt_18f345407dababd0","bridge_id":"brg_18f346b72e3c2160","display_name":"coordinator #5","provider":"claude","provider_profile":"claude","runtime_transport":"pty","runtime_transport_override":"","launch_epoch":"","model":"claude-sonnet-5-5","provider_group_id":"","provider_group_strategy":"","project_id":"","project_path":"","chain_i
+instance inst_18f34975fb8226e0
+3043 {"runtime_status":"starting","startup_status":"starting","activity_status":"idle","status_message":"lifecycle","stop_reason":"","provider_session_id":""}
+6056 {"runtime_status":"running","startup_status":"ready","activity_status":"idle","status_message":"lifecycle","stop_reason":"","provider_session_id":""}
+PTY instance final: running|ready|idle|lifecycle|
+409 {"error":{"code":"acp_unavailable","message":"ACP adapter is not ready","class":"recoverable","details":{"provider":"claude","state":"missing"}},"meta":{"request_id":"req_local"}}
+26 pty|running|ready|idle|lifecycle|
+3096 pty|running|ready|active|lifecycle|
+15511 pty|running|ready|idle|lifecycle|
