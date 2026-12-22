@@ -221,4 +221,7 @@ test_remote_bridge_enrolment_seeds_image_catalogue_http :: proc(t: ^testing.T) {
 	testing.expect(t, len(statuses) == 1 && statuses[0].provider == "claude" && statuses[0].state == "present", "claude seeded as present")
 	none, _ := iface.bridge_provider_status_list(&graph.provider_repo, local.bridge_id)
 	testing.expect_value(t, len(none), 0)
+	// The app wires lifecycle transitions to re-run placement (C1.4).
+	testing.expect(t, graph.remote_bridges.on_changed != nil && graph.remote_bridges.on_changed_ctx == rawptr(&graph), "on_changed wired")
+	testing.expect(t, graph.task_engine.remote_bridges == &graph.remote_bridge_repo, "placement reads the lifecycle records")
 }

@@ -60,7 +60,11 @@ placement_problem :: proc(svc: ^Service, ctx: ^Match_Context, placement: Placeme
 	// only by liveness: sleeping/starting is placeable with its stored catalogue.
 	remote_sleeping := false
 	if svc.remote_bridges != nil {
-		if rec, named, _ := iface.remote_bridge_find_by_bridge(svc.remote_bridges, placement.bridge_id); named {
+		rec, named, rerr := iface.remote_bridge_find_by_bridge(svc.remote_bridges, placement.bridge_id)
+		// Fail closed: an unreadable lifecycle must not let a disabled or
+		// needs-re-enrolment bridge be judged by its stored status alone.
+		if rerr.code != .None do return "bridge_ineligible", "the remote bridge state could not be read"
+		if named {
 			#partial switch rec.state {
 			case .Disabled:       return REASON_REMOTE_DISABLED, "the remote bridge is turned off"
 			case .Needs_Reenroll: return REASON_REMOTE_REENROLL, "the remote bridge must be set up again"

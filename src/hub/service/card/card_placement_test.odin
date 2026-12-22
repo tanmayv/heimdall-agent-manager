@@ -88,3 +88,27 @@ test_placement_card_reconciliation_discovers_ready_worker :: proc(t: ^testing.T)
 	_, question_found, _ := iface.card_get(&h.cards, attention_task_card_id(task.task_id))
 	testing.expect(t, !question_found, "placement does not invent a question")
 }
+
+// C1.4: a task on a remote bridge that must be set up again (or is turned off) gets a
+// placement card that says so.
+@(test)
+test_placement_card_for_a_remote_bridge_that_needs_setting_up_again :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	ph_open(t, &h, "placement_card_remote")
+	defer ph_close(&h)
+	cases := [][2]string{
+		{"remote_needs_reenroll", "Its cloud bridge must be set up again."},
+		{"remote_bridge_disabled", "Its cloud bridge is turned off."},
+	}
+	for c, i in cases {
+		task := ph_task("task_remote_reenroll" if i == 0 else "task_remote_disabled", .In_Progress, "2026-12-22T09:00:00Z")
+		ph_save_task(t, &h, task)
+		body := strings.concatenate({`{"schema_version":1,"failures":[{"phase":"work","agent_id":"agt_w","role":"assignee","bridge_id":"br_r","source":"task","reason":"`, c[0], `","message":"m","configuration":"cfg","fingerprint":"fp_r"}]}`}, context.temp_allocator)
+		_, _ = taskv2.save_facet_verbatim(&h.engine, task, task.attempt_no, taskv2.FACET_PLACEMENT, body, taskv2.FACET_WRITER_HUB)
+		projected, err := project_task_card(&h.svc, PH_OWNER, task.task_id)
+		if !testing.expect(t, projected, err.message) do continue
+		card, found, _ := iface.card_get(&h.cards, attention_placement_card_id(task))
+		if !testing.expectf(t, found, "%s: placement card", c[0]) do continue
+		testing.expectf(t, card.rationale == c[1] || strings.contains(card.details_json, c[1]), "%s: %s / %s", c[0], card.rationale, card.details_json)
+	}
+}
