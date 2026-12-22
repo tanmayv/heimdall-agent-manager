@@ -1,118 +1,149 @@
 # C6 delivery plan: Settings › Remote bridge and browser-only onboarding
 
-*Chain `chain_18f24b0d15a4b5c8` · 2026-12-22 · plan task `task_18f38e1dd052d5c9` · C6 `task_18f344717cdb32a0` · REQ-CLD-5/9/10/13 · P-cloud3 §3 G9/G10/G12, §4.1–§4.3, §5 · D1 = GitHub App only (user decision) · reviewed increments, each verified by Spec Reviewer (Fable).*
+*Chain `chain_18f24b0d15a4b5c8` · 2026-12-22 · **rev 2** · plan task `task_18f38e1dd052d5c9` · C6 `task_18f344717cdb32a0` · REQ-CLD-5/9/10/13 · P-cloud3 §3 G9/G10/G12, §4.1–§4.3, §5 · D1 = GitHub App only (user decision) · **shared rules: `docs/plans/cloud-shared-rules.md`** (tables, `drain` and holds, admission, the Claude login contract) · reviewed increments, each verified by Spec Reviewer (Fable).*
+
+**Rev 2** answers round 1:
+- re-enable and Set up again attach to the record's `bridge_id` (§3.2);
+- the ceremony destroys any container first, can be cancelled, maps the Worker's answers, and resolves two tabs (§3.2);
+- disable's signed revoke is resumable and visible (§3.3);
+- REQ-CLD-13 is held for the whole life of the bridge, not just at Enable (§3.1);
+- Stop now goes through `drain` with a `user_stop` hold (§3.3);
+- the login contract is the shared one (§3.4);
+- C6 owns no table (§4);
+- New Project follows the bridge kind (§3.6);
+- the minor points.
 
 ## 1. What C6 delivers
 - **Settings › Remote bridge:**
   - status;
-  - **Enable** through the C11 browser-drawn pairing (no code typed);
-  - **Disable** (revoke, delete state and credentials);
-  - **Stop now**;
+  - **Enable** (the C11 browser-drawn pairing, attached to the same bridge when one exists);
+  - **Disable** (destroy, revoke, delete the credential), resumable;
+  - **Stop now** (held down until you start it);
   - **Set up again** for `needs_reenroll`;
-  - limits, idle stop and alerts (values stored here, enforced by C5), and usage (from C5);
+  - limits, idle stop and alert settings (stored in C5's table, enforced by C5), and usage (C5);
   - copy stating the Cloudflare exposure (P-cloud3 §4.2).
 
   The MCP toggle stays hidden until C7.
-- **The hub refuses Enable** unless the signed directory has an approved Recovery device with a wrap at the current epoch (REQ-CLD-13).
-- **Claude only on remote bridges:**
-  - login by subscription (the in-bridge `setup-token` flow from C3.3), or by an API key sealed in the browser;
-  - status, replace and remove;
-  - the hub refuses other providers on a remote bridge.
-- **Git:** the GitHub App connection (C12, D1 = GitHub App only), shown in the Remote bridge section. **There is no pasted-token form** (the user chose the App only).
+- **REQ-CLD-13:** the hub refuses Enable, and refuses the remote device's approval commit, unless the signed directory has an approved Recovery device with a wrap at the current epoch. While a remote bridge is enabled, it refuses to revoke the last such device.
+- **Claude only** on remote bridges, with login by subscription (the shared contract with C3.3) or by an API key sealed in the browser; status, replace and remove.
+- **Git:** the GitHub App connection (C12; D1 = App only, so no pasted-token form).
 - **Onboarding:**
   - Getting Started offers "Use a cloud bridge";
   - "No bridge online" offers **Start remote bridge**;
-  - New Project accepts a repo URL with no folder when no bridge is online.
+  - New Project uses repo-URL mode for a remote bridge.
 
-  Launch and Create Chain listing the remote bridge are C4.4; C6 links to them and does not redo them.
+  Launch and Create Chain are C4.4.
 
 ## 2. Facts from the code
-- **Settings:**
-  - Sections are `SETTINGS_CATEGORIES` (`SettingsModal.tsx:34-110`), rendered by `renderTabContent` (:260-301) and routed by `resolveSettingsTab` (`settingsRouting.ts:14-20`).
-  - Models to follow: `BotsPanel.tsx` (status pill, empty state, sub-cards, delete confirmation, 10 s polling) and `GitHubConnection.tsx`.
-- **Pairing (C11.5):** built but not called by any UI.
-  - `drawRemoteBridgePairing(hubOrigin)` and `approveRemoteBridgeEnrollment(pairing, label, onProgress, waitSignal)` are in `components/devices/remoteBridgeApproval.ts:15-17`. The comment there says "(C6)".
-  - The approval steps are verify → key_mac check → standing wrap → approve → wait for the bridge → `pair_mac` → deliver (`remoteBridgePairing.ts:63-77`).
-- **Enrol ticket:**
-  - The Worker side exists: `POST /v1/enrol {ticket, code, pair_salt}` → `{accepted:true}`, with CORS for pinned UI origins (`deploy/cloudflare/src/core/enrol.ts:40-54`).
-  - The ticket is ECDSA P-256 over `heimdall-enrol-ticket-v1.<b64url payload>`, where the payload is `{v:1, aud, owner, bridge_slot, exp ≤ 10 min, nonce}` (`ticket.ts:1-16`). The fixture is `deploy/cloudflare/test/fixtures/enrol_ticket.json`.
-  - **The hub cannot mint tickets yet, and the UI never asks for one.**
-- **Hub remote-bridge routes:** only `GET /api/v1/bridge/self/vault-wrap` exists. There is no enable, disable, status or stop route. `remote_bridge_disable` (`app/remote_bridge_lifecycle.odin:36-42`) is called only from a test. Service API: `get`, `transition`, `disable`, `ensure_started` (C7a); Worker client operations `start`, `stop`, `status`, `destroy`.
-- **Recovery:**
-  - Device kinds are browser, bridge, recovery and remote_bridge (`statement.odin:50-68`); recovery can approve and receives a wrap (:91-99).
-  - The UI check `hasRecoveryKey` is only "a chain-trusted recovery device exists" (`deviceVault.ts:236`). It does not check the wrap or the epoch.
-  - Wraps are in `vault_wrapped_keyrings(user_id, device_id, directory_version, current_epoch, …)` (`vault_get_wrap`, `service.odin:483`). **No hub helper answers "an approved recovery device has a wrap at the current epoch".**
-- **Credentials:**
-  - Provider profiles live on the bridge; the hub keeps metadata only (migration 169), with sealed relays via `PUT /bridges/*/provider-profiles/*`.
-  - **There is no hub table of sealed provider credentials**; C3 rev 2 §3.5 defines `provider_credentials` (migration 398) and its envelope fixture, shared with C6.
-  - Browser seal helpers exist: `encryptVaultText`, `sealVaultEnvelope` (`vaultCrypto.ts:391-453`).
-- **GitHub:** only the App connection exists (`/api/v1/forge/github*`, `GitHubConnection.tsx`). C12.1 adds per-repo token minting.
-- **Provider restriction:** the remote image catalogue is `["claude"]` (`bridge_handlers.odin:2118-2137`). **No hub code refuses other providers on a remote bridge**, and the first discovery replaces the seed.
-- **Onboarding:**
-  - `GettingStarted.tsx:41-68` has three steps; the bridge step links to Settings › Bridges and "Download the desktop app".
-  - `NoBridgeOnline.tsx` has first-run and offline screens with download and setup buttons only. Its comment says there is no bridge start command anywhere.
-  - `NewProjectModal.tsx:112-160` requires a folder on a bridge, while `/projects/new` already has a repos mode.
-- **Browser terminal:** `POST /bridges/:id/shells` plus `/shells/*/stream`. C3.3 deliberately does **not** run `setup-token` there (no relay of the token).
+- **Settings:** sections are `SETTINGS_CATEGORIES` (`SettingsModal.tsx:34-110`) with `renderTabContent` (:260-301). Models to follow: `BotsPanel.tsx`, `GitHubConnection.tsx`.
+- **Pairing (C11.5), not called by any UI:**
+  - `drawRemoteBridgePairing(hubOrigin)` and `approveRemoteBridgeEnrollment(pairing, label, onProgress, waitSignal)` (`components/devices/remoteBridgeApproval.ts:15-17`; steps in `utils/remoteBridgePairing.ts:63-77`).
+  - **Neither takes a target bridge.** The device-grant approval already supports attaching to an existing bridge with `target_bridge_id` (`service/device_auth/page.odin:120-208`).
+- **C1 rules:**
+  - Re-enrolment is an attach to the same `bridge_id` through that path.
+  - Disable keeps the bridges row, so re-enable is the same attach. C6 drives it (C1 plan rev 3 §3).
+  - `on_enrolled` refuses an active record for another bridge (`lifecycle.odin:34-51`).
+- **Worker enrol** (`deploy/cloudflare/src/core/enrol.ts`):
+  - starts a container and answers `{accepted:true}`;
+  - answers **409 `container_active`** while one is running, starting or draining, and **401 `invalid_ticket`** for a bad, expired or used ticket;
+  - per the C2 plan, for re-enrolment the hub stops the container first.
+
+  `destroy` hard-stops the container and keeps used nonces.
+- **Revoke:** `retire_bridge_identities` is only a hint. An identity stays approved in the signed log until an approved browser signs a real revoke (`vault_directory/service.odin:1052-1056`).
+- **Recovery:** device kind `recovery` can approve and receives a wrap (`statement.odin:91-99`). The UI's `hasRecoveryKey` ignores wraps and epochs (`deviceVault.ts:236`). No hub helper checks "an approved recovery device with a wrap at the current epoch".
+- **Claude only:** `placement.launchable` is the single check that taskv2 also reaches (through `validate_provider_model_intersection`).
+- **Tables:** per the shared rules, C3.3 owns `provider_credentials` (398) and its envelope fixture; C5.1 owns `remote_bridge_settings` and `remote_bridges.hold_reason` (400). C6 creates none.
 
 ## 3. Design
 
-### 3.1 Hub API (`/api/v1/remote-bridge`, user session, owner-bound)
+### 3.1 Hub API (`/api/v1/remote-bridge`, owner session, owner-bound)
 | Route | Does | Refuses |
 |---|---|---|
-| `GET /remote-bridge` | `{state, failure_kind, bridge_id, label, worker_configured, settings, credential: {kind, updated_at} \| null, recovery_ok}` | — |
-| `POST /remote-bridge/enable` | mints a one-time enrol ticket (below); answers `{ticket, bridge_slot}` | `recovery_required`, `not_configured`, `already_enabled` (record active), `rate_limited` (5 per hour) |
-| `POST /remote-bridge/start` | `ensure_started` (C7a); answers the status | — |
-| `POST /remote-bridge/stop` | Stop now: `worker_stop`, then `connected → draining` (actor user) | not connected |
-| `POST /remote-bridge/disable` | `remote_bridge_disable` (destroy, disabled, revoke, retire), then deletes the sealed provider credential | — |
-| `GET`/`PUT /remote-bridge/settings` | idle stop minutes, monthly hour limit, concurrency cap, alert threshold (validated ranges; enforcement is C5) | out of range |
-| `PUT`/`DELETE /remote-bridge/provider-credential` | stores or deletes the sealed envelope (C3's table and AAD; ciphertext only; audited) | wrong AAD owner or provider, `provider != claude` |
+| `GET /remote-bridge` | `{state, failure_kind, hold, bridge_id, label, worker_configured, settings, credential: {kind, updated_at} \| null, recovery_ok, revoke_pending, enrolment: {pending, expires_at} \| null}` | — |
+| `POST /remote-bridge/enable` | (1) `worker_destroy` for the owner (idempotent; clears a container from an earlier or cancelled attempt, or a needs_reenroll one); (2) mints a one-time enrol ticket; (3) records an enrolment marker `{nonce, expires_at}` on the record. Answers `{ticket, bridge_slot, attach_bridge_id}`, where `attach_bridge_id` is the record's `bridge_id` or null | `recovery_required`, `not_configured`, `already_enabled` (record sleeping, starting, connected or draining), `revoke_pending` (finish the revoke first), `enrolment_in_progress` (an unexpired marker, unless `{takeover: true}`), `rate_limited` (5 per hour) |
+| `POST /remote-bridge/enable/cancel` | `worker_destroy`, cancels the pending device grant (existing `/bridges/*/enrollment/cancel`), clears the marker | — |
+| `POST /remote-bridge/start` | `clear_hold(.User_Stop)`, then `ensure_started(retry = .Now)` (admission applies) | `Refused(reason)` is passed through |
+| `POST /remote-bridge/stop` | **Stop now:** `remote_bridge.drain(owner, .User_Stop)`. That is `connected → draining` first, then `worker_stop`, with hold `user_stop`, all in C5's `drain` (shared rules §2) | not connected |
+| `POST /remote-bridge/disable` | `remote_bridge_disable` (destroy, disabled, revoke tokens, retire hint, hub half deleted), then deletes the sealed provider credential. The answer carries `revoke_pending: true` until the browser's signed revoke lands | — |
+| `GET`/`PUT /remote-bridge/settings` | C5's `remote_bridge_settings` (idle stop, monthly limit, concurrency cap, alert percent), validated | out of range |
+| `PUT`/`DELETE /remote-bridge/provider-credential` | C3.3's table and AAD; ciphertext only; audited | AAD owner or provider mismatch, provider ≠ `claude` |
+| Claude login routes | per shared rules §4 | per §3.4 |
 
-- **Enrol ticket:**
-  - Signed with a hub P-256 key from `HEIMDALL_REMOTE_TICKET_KEY_FILE` (PKCS#8). The hub refuses to start with a malformed key, and an unset key means Enable answers `not_configured`.
-  - Payload `{v:1, aud: <configured Worker origin>, owner, bridge_slot: "default", exp: now + 10 min, nonce: 16 random bytes}`.
-  - It is checked against the Worker's fixture so the two sides cannot drift.
-  - The hub never sees S.
-- **Recovery check (REQ-CLD-13):** a new `vault_directory.has_current_recovery_wrap(owner)`. It is true when the **signed** directory lists an approved `recovery` device that has a wrap at the directory's current epoch. Enable calls it; the UI shows the result.
-- **Claude only:** `placement.launchable` refuses a provider other than `claude` on a bridge with `kind = remote` (reason `remote_claude_only`). The provider-profile relay `PUT /bridges/*/provider-profiles/*` refuses one for a remote bridge.
+**Enrol ticket:**
+- Signed with the hub's P-256 key from `HEIMDALL_REMOTE_TICKET_KEY_FILE` (PKCS#8). The hub refuses to start with a malformed key; an unset key means Enable answers `not_configured`.
+- Payload `{v:1, aud, owner, bridge_slot: "default", exp: now + 10 min, nonce}`, checked against the Worker's fixture.
+- **Rotation** is documented in 6.1's scope (`deploy/cloudflare/README.md`). It is one key: put the new public key on the Worker, then restart the hub with the new private key. A ticket in flight fails with 401, and the UI starts again.
 
-### 3.2 Enable ceremony (browser)
-1. `POST /remote-bridge/enable` → ticket.
-2. `drawRemoteBridgePairing(hubOrigin)` → S, salt, armed keys.
-3. `POST <Worker origin>/v1/enrol {ticket, code: S, pair_salt}`. The **Worker origin is pinned in the UI build config** (`VITE_REMOTE_WORKER_ORIGIN`), never taken from the hub (§4.1 item 4). Without it, the Enable button is hidden with "Cloud bridges are not available".
-4. `approveRemoteBridgeEnrollment(pairing, label, onProgress, waitSignal)`: progress through each C11.5 step, cancelable while waiting.
-5. Done: the record is sleeping (C1.3). The UI offers the Claude login next.
+**REQ-CLD-13 for the whole life of the bridge:**
+- `vault_directory.has_current_recovery_wrap(owner)`: the signed directory lists an approved `recovery` device with a wrap at the current epoch.
+- Checked at Enable (ticket minting), **and again in the approval commit for a `remote_bridge` device**, so a recovery device revoked after the ticket was minted fails the approval.
+- **While a remote bridge is active**, the hub refuses a signed revoke of the last current recovery device (`recovery_required_for_remote_bridge`; the user turns the bridge off first or adds another recovery key).
+- 6.1 tests that the existing wrap-coverage check refuses a rotation that omits the recovery device's wrap; if it does not, 6.1 adds that refusal.
 
-S lives only in that tab's memory and is dropped on completion, cancel or error. A refresh mid-ceremony starts again from a new ticket.
+**Remote approval binding:** the hub refuses a `remote_bridge` device approval whose target is not the record's `bridge_id` when the record names one (new or attached alike). A second, parallel approval for the same owner is refused while one is pending (`enrolment_in_progress`).
 
-### 3.3 Disable, Stop now, Set up again
-- **Disable:** a confirmation names what is deleted (the bridge, its saved state and the Claude login). Then `POST /disable`, and the browser revokes the remote bridge device from the vault directory, which rotates the epoch (the C11 rotation covers it).
-- **Set up again** (`needs_reenroll`, P-cloud3 §4.3): revoke the old device (rotation), then run the Enable ceremony. Blocked tasks resume from their WIP branches (C3.6).
-- **Stop now:** shown when connected. Tasks on the bridge wait and restart on the next start (C4).
+**Claude only:** `placement.launchable` refuses a provider other than `claude` on a `kind = remote` bridge (`remote_claude_only`). The provider-profile relay `PUT /bridges/*/provider-profiles/*` refuses non-`claude` profiles for a remote bridge, and allows `claude` ones.
+
+### 3.2 Enable, re-enable and Set up again (browser)
+1. If `revoke_pending`, finish the revoke first (§3.3).
+2. `POST /remote-bridge/enable` → `{ticket, attach_bridge_id}`. The hub has already destroyed any container for the owner.
+3. `drawRemoteBridgePairing(hubOrigin)` → S, salt, armed keys.
+4. `POST <Worker origin>/v1/enrol {ticket, code: S, pair_salt}`. The Worker origin comes from the UI build (`VITE_REMOTE_WORKER_ORIGIN`), never from the hub.
+
+   | Worker answer | UI |
+   |---|---|
+   | 200 | continue |
+   | 409 `container_active` | "A previous attempt is still stopping"; the UI calls `/enable` again once (which destroys) and retries |
+   | 401 `invalid_ticket` | "This attempt expired; start again" |
+   | network error | "Could not reach your cloud bridge service"; Retry |
+
+5. `approveRemoteBridgeEnrollment(pairing, label, onProgress, waitSignal, { targetBridgeId: attach_bridge_id })`. C6.2 extends the C11.5 helper (`remoteBridgeApproval.ts` and `remoteBridgePairing.ts` in scope) to pass `target_bridge_id`, so **re-enable and Set up again attach to the same `bridge_id`**. Fleet rows and task pins stay valid, and tasks blocked on `needs_reenroll` resume.
+6. **Cancel**, a closed tab, or an error → `POST /enable/cancel` (or the marker expiry) destroys the container and cancels the grant. S lives only in that tab's memory and is dropped.
+
+**Two tabs:** the second gets `enrolment_in_progress` and offers **Take over**, which calls `/enable {takeover: true}`: destroy, new ticket, the old grant cancelled. Only one device approval can commit (the binding in §3.1).
+
+**Set up again** (`needs_reenroll`):
+1. Revoke the old device (signed, with a rotation), resumable as in §3.3.
+2. Run steps 2–6 with `attach_bridge_id`.
+
+### 3.3 Disable, Stop now
+**Disable:**
+1. A confirmation names what is deleted.
+2. `POST /remote-bridge/disable` (hub part).
+3. The browser signs the revoke of the remote device (a rotation).
+
+If step 3 does not happen (tab closed, vault locked, or this browser is not an approver), `GET /remote-bridge` reports `revoke_pending`: the record is disabled or `needs_reenroll` while the signed directory still lists an approved `remote_bridge` device for that bridge. The panel prompts "Finish turning off: approve on an unlocked device", and Enable completes it first. Until then the device cannot unlock (its hub half is deleted and its tokens are revoked), but rotations must still wrap to it; the prompt says so.
+
+**Stop now:** `POST /remote-bridge/stop` → C5's `drain(owner, .User_Stop)`, which sets hold `user_stop`. New placements are refused through admission (`remote_user_stop`), and nothing restarts the bridge until the owner starts it:
+- **Start** in the panel;
+- **Retry** or **Start** on a card;
+- a launch the owner makes in the UI.
+
+Tasks wait with that reason and its card ("Your cloud bridge is stopped. **Start**").
 
 ### 3.4 Claude login
-- **API key:** typed into a password field, sealed in the browser with `sealVaultEnvelope` and the C3 AAD, then `PUT /provider-credential`. The key is never sent in clear and never shown again. Replace and remove are the same route plus `DELETE`.
-- **Subscription (C3.3's flow):** "Log in with your Claude subscription":
-  1. `POST /remote-bridge/claude-login` starts it. The hub relays it to the connected bridge, starting the bridge if needed (`ensure_started`, with a spinner until it connects).
-  2. The UI shows only the authorisation URL and fixed status words relayed from the bridge.
-  3. The user pastes the code. The browser seals it to the bridge as a device message (like unseal) and sends `POST /remote-bridge/claude-login/code`.
-  4. The bridge seals the token and PUTs the envelope (C3.3). The UI shows "Connected (subscription)".
-
-  If C3.3 hits its headless blocker, this option is hidden and the copy says subscriptions need Claude Code on a computer (the P-cloud3 fallback, back to the user).
-- **Status:** `kind` (`oauth_token` | `api_key`) and `updated_at`, never the value.
+- **API key:** typed into a password field, sealed in the browser with `sealVaultEnvelope` and C3.3's AAD, then `PUT /provider-credential`. Replace is the same route; remove is `DELETE`.
+- **Subscription:** the **shared rules §4 contract** (frames, statuses, routes; C3.3 owns the fixture `docs/fixtures/claude_login_frames.json`). C6.3 adds:
+  - **Callers:** the owner's session only. One login at a time (a second `POST` answers `login_in_progress` with its `login_id`).
+  - **Sealed code binding:** the browser seals the code to the bridge's device key with AAD `heimdall-claude-login-code-v1|<owner>|<bridge_id>|<login_id>|<expires_at>`. The bridge refuses a code for another login, bridge or owner, or past `expires_at`.
+  - **Relay:** the hub relays only a `url` matching the contract's pattern, and fixed statuses.
+  - **Ending:** a 10-minute timeout, cancel, or the bridge draining mid-login ends the login. The bridge kills its private PTY and deletes the setup home (C3.3); no credential is written.
+  - **Starting:** the login starts the bridge if needed (`ensure_started(.Now)`, an owner action).
+  - **Fallback:** if C3.3 hits its headless blocker, the option is hidden and the fallback copy shown.
+- **Status** shows `kind` and `updated_at`, never the value.
 
 ### 3.5 Limits, usage and alerts
-- Settings are stored in C6's `remote_bridge_settings (owner_user_id PK, idle_stop_minutes, monthly_hour_limit, concurrency_cap, alert_percent, updated_at)` (migration: next free number).
-- C5 reads and enforces them, meters usage, and serves `GET /remote-bridge/usage` (this month's hours, running count, alerts). C6 shows usage once C5's route exists and the settings form from 6.1 on.
-- **Size** is shown read-only (`standard-1`, fixed by the Worker deploy); per-user sizes are not in this milestone.
+- The form edits C5's `remote_bridge_settings`. **No limit exists only in the UI:** every limit is enforced by C5 through admission.
+- Usage and alerts come from C5's `GET /remote-bridge/usage`. "Limit reached" comes from C5 and shows C4's `remote_limit_reached` card with C5's **Raise limit** / **Wait**.
+- **Size** is shown read-only (`standard-1`). This is a decision for the user to confirm (asked); a per-user size is not in this milestone.
 
 ### 3.6 Onboarding
-- **Getting Started:** the bridge step gets a second option, "Use a cloud bridge" → Settings › Remote bridge, shown when the build has a Worker origin. When the cloud bridge is enabled, it marks the bridge step done.
-- **No bridge online:** with an enabled remote bridge, the primary action is **Start remote bridge** (`POST /remote-bridge/start`, then wait for connected). With none, "Use a cloud bridge" links to Settings. This replaces the "no bridge start command" comment.
-- **New Project:** with no bridge online, the modal switches to repo-URL mode (the existing `/projects/new` repos mode) instead of a disabled folder picker.
-- **Recovery key first:** Enable is disabled with the `RecoveryKeyRequiredAlert` until the hub says `recovery_ok`.
+- **Getting Started:** the bridge step offers "Use a cloud bridge" → Settings (when the build has a Worker origin), and is done once enabled.
+- **No bridge online:** with an enabled remote bridge, the primary action is **Start remote bridge** (`POST /remote-bridge/start`, then wait for connected). With none, the action is "Use a cloud bridge".
+- **New Project:** **repo-URL mode whenever the user has no local bridge, or the chosen bridge is remote** (connected or not). The folder picker is hidden for a remote bridge, because its disk is not kept. With a local bridge chosen, the folder picker stays as today.
 
 ### 3.7 Copy (P-cloud3 §4.2)
-The Remote bridge section states, in plain words:
+Plain words:
 - The bridge runs in our Cloudflare account and unlocks without your browser.
 - A dump of Cloudflare storage alone, or of the hub database alone, cannot open your vault.
 - Code we run inside our Cloudflare account could; the same is true of the web app's code today.
@@ -121,13 +152,13 @@ The Remote bridge section states, in plain words:
 ## 4. Increments
 | # | Task | Scope | Tests (named) | Depends · stop |
 |---|---|---|---|---|
-| **6.1** | **Hub API, enrol ticket, recovery check, Claude only** | routes in §3.1 (except `claude-login`); ticket signer + config; `has_current_recovery_wrap`; `remote_bridge_settings` migration; `remote_claude_only` in `launchable` and the profile relay; disable deletes the credential | `enable refused without an approved recovery device at the current epoch` · `a recovery device with a wrap at an older epoch does not count` · `ticket verifies against the Worker's verifier fixture (aud, exp ≤ 10 min, owner, nonce)` · `enable refused when already enabled, not configured or over the rate limit` · `disable destroys, revokes, retires and deletes the sealed credential` · `stop now drains a connected bridge` · `settings out of range refused` · `credential PUT stores ciphertext only; wrong owner/provider in AAD or a non-claude provider refused` · `non-claude provider refused on a remote bridge (launch and profile relay); local bridges unchanged` · `all routes refuse another owner` | C1.3, C7a, C3.2 (migration 397 and the credential table from 3.3; if 3.3 is not merged, 6.1 creates the table from the shared fixture and 3.3 reuses it). Stop and ask if the hub has no safe place for a signing key outside the database. |
-| **6.2** | **Settings › Remote bridge: status, Enable, Disable, Stop now, Set up again, copy** | `RemoteBridgePanel.tsx` (model: `BotsPanel`), `SETTINGS_CATEGORIES` entry, API slice, `VITE_REMOTE_WORKER_ORIGIN`, the ceremony with progress and cancel, revoke on disable and set-up-again, §3.7 copy | `enable ceremony: ticket, Worker enrol, approval, delivered (against a test hub and the local harness)` · `S is never sent to the hub (request log check)` · `Worker origin comes from the build, not from the hub` · `cancel mid-ceremony leaves the record disabled and no wrap written` · `disable asks for confirmation and revokes the device` · `needs_reenroll shows Set up again and completes it` · `enable disabled until recovery_ok` · screenshots of each state and of the copy | 6.1, C3.2 (a bridge that can enrol), C3.5 harness for the end-to-end case. Stop and ask if the local harness cannot run the Worker enrol path. |
-| **6.3** | **Claude login: API key and subscription** | API-key form (seal, PUT, replace, remove); hub `claude-login` start/code relay to the bridge; subscription panel (URL, sealed code, status) | `API key sealed in the browser; the hub stores only the envelope; remove deletes it` · `subscription login: URL shown, code sealed to the bridge, credential stored as an envelope, token never on screen or in hub logs` · `login starts a sleeping bridge first` · `with the C3.3 blocker the subscription option is hidden and the fallback copy shown` | 6.2, C3.3. Stop if C3.3's headless check fails (user decision). |
-| **6.4** | **Onboarding and the recorded run** | Getting Started option; No bridge online "Start remote bridge"; New Project repo-URL mode; GitHub App connection shown in the Remote bridge section (C12); recorded run of a fresh browser-only account | `Getting Started offers Use a cloud bridge and marks the step done once enabled` · `No bridge online starts the remote bridge and continues when it connects` · `New Project with no bridge online creates a repo-URL project` · **recorded run:** a fresh account, browser only, from sign-up to an enabled remote bridge with a Claude login and GitHub connected, against a test hub and the local harness, with no installer step | 6.3, C4.4, C12.2. Stop and ask before any run against real Cloudflare (that is C7.2/C10, with you). |
-| **6.5** | **Limits, usage and alerts UI** | settings form (from 6.1's routes), usage and alert display from C5's `GET /remote-bridge/usage` | `settings saved and shown` · `usage and the 80% alert shown from C5` · `limit reached shows Raise limit / Wait` | 6.2, C5. |
+| **6.1** | **Hub API, enrol ticket, REQ-CLD-13, Claude only** | routes in §3.1 except the login routes; ticket signer, config, README rotation; enrolment marker, takeover and cancel; `has_current_recovery_wrap` at Enable and in the remote approval commit; last-recovery revoke guard; remote approval binding to the record's `bridge_id`; `remote_claude_only` in `launchable` and the profile relay; `revoke_pending` detection | `enable refused without an approved recovery device at the current epoch` · `a recovery device wrapped at an older epoch does not count` · `remote approval refused when the recovery device was revoked after the ticket was minted` · `revoking the last current recovery device is refused while a remote bridge is active` · `a rotation that omits the recovery wrap is refused` · `ticket verifies against the Worker fixture` · `enable destroys any running container first` · `enable after a cancelled attempt succeeds` · `a second enable while one is pending answers enrolment_in_progress; takeover destroys and re-mints` · `a remote approval for a bridge other than the record's is refused` · `disable destroys, revokes, retires and deletes the credential; GET shows revoke_pending until the signed revoke` · `stop now calls drain (draining before worker_stop) and sets user_stop` · `no new placement is accepted after stop now` · `start clears user_stop` · `credential PUT stores ciphertext only; wrong AAD or non-claude refused` · `non-claude refused on a remote bridge in launch and the profile relay; claude allowed; local bridges unchanged` · `all routes refuse another owner` | C1.3, C7a, C3.3 (table 398), C5.1 (settings, hold), C5.2 (`drain`). Stop and ask if the hub has no safe place for a signing key outside the database. |
+| **6.2** | **Settings panel: status, Enable / re-enable / Set up again, Disable, Stop now, copy** | `RemoteBridgePanel.tsx`, `SETTINGS_CATEGORIES`, API slice, `VITE_REMOTE_WORKER_ORIGIN`; the C11.5 helper extended with the target bridge (`remoteBridgeApproval.ts`, `remoteBridgePairing.ts`); Worker answer mapping; takeover; resumable revoke prompts; §3.7 copy | `enable ceremony end to end (test hub + C3.5 harness)` · `re-enable gives sleeping with the same bridge_id` · `set up again keeps the bridge_id and the blocked tasks resume` · `set up again stops the old container first` · `a cancelled ceremony leaves no container running` · `S is never sent to the hub (request log)` · `Worker origin comes from the build` · `409 container_active and 401 invalid_ticket map to their states` · `two tabs: the second takes over and only one device is approved` · `disable interrupted after the hub call shows revoke pending and finishes on return` · `enable with a stale approved remote device revokes it first` · `stop now with a waiting task does not restart by itself; Start does` · screenshots of each state and the copy | 6.1, C3.2 (a bridge that can enrol), C3.5 (harness). Stop and ask if the harness cannot run the Worker enrol path. |
+| **6.3** | **Claude login: API key and subscription** | API-key form; hub login routes and relay per shared rules §4; sealed-code binding; subscription panel | `API key sealed in the browser; the hub stores only the envelope; remove deletes it` · `the hub relays only a URL that matches the fixed pattern` · `a code sealed for another attempt or bridge is refused` · `login abandoned or timed out leaves no PTY and no credential` · `a second login answers login_in_progress` · `a bridge draining mid-login ends it cleanly` · `subscription login stores an envelope; the token is never on screen or in hub logs` · `with the C3.3 blocker the option is hidden` | 6.2, C3.3. Stop if C3.3's headless check fails (user decision). |
+| **6.4** | **Onboarding and the recorded run** | Getting Started option; No bridge online Start; New Project repo-URL rule; GitHub App connection in the panel; recorded run | `Getting Started offers Use a cloud bridge and marks the step done once enabled` · `No bridge online starts the remote bridge and continues when it connects` · `New Project with only a connected remote bridge creates a repo-URL project` · `New Project with a local bridge chosen keeps the folder picker` · **recorded run:** a fresh account, browser only, from sign-up to an enabled remote bridge with a Claude login and GitHub connected, then a chain launched on it, against a test hub and the C3.5 harness. **If C4.4 or C12.2 is late,** the run is recorded up to the Claude login, and the chain and GitHub steps are recorded when they land (C10 repeats the whole flow) | 6.3, C4.4, C12.2. Stop and ask before any run against real Cloudflare (C7.2/C10, with the user). |
+| **6.5** | **Limits, usage and alerts UI** | settings form (6.1 routes); usage and alerts from C5 | `settings saved and shown` · `usage and the 80% alert shown from C5` · `limit reached shows C4's card with Raise limit / Wait` | 6.2, C5.3. |
 
-**Dependencies:** 6.1 → 6.2 → 6.3 → 6.4, and 6.2 + C5 → 6.5.
+**Dependencies:** 6.1 → 6.2 → 6.3 → 6.4, and 6.2 + C5.3 → 6.5. C6 creates no migration (shared rules §1). 6.1 does not need C3.2 (removed); it needs C3.3's table and C5's settings, hold and `drain`.
 
 **C6's acceptance mapping:**
 
@@ -142,6 +173,10 @@ The Remote bridge section states, in plain words:
 | Cloudflare exposure copy (screenshot) | 6.2 |
 
 ## 5. Risks
-- **The end-to-end runs need C3's harness** (3.5) to emulate the Worker's enrol and start. 6.2 and 6.4 have stop conditions; real Cloudflare stays with the user (C7.2/C10).
-- **Subscription login depends on C3.3's headless check**; it has a fallback path.
-- **Ticket key handling** is new hub config; 6.1 stops if no safe key storage exists.
+- **End-to-end runs need C3.5's harness;** there are stop conditions, and real Cloudflare stays with the user.
+- **Subscription login depends on C3.3's headless check;** there is a fallback.
+- **Revoke needs an approving browser:** until it happens the device is inert (no hub half, tokens revoked), but still wrapped on rotations. The panel keeps prompting.
+
+## 6. For the user (via the coordinator)
+- Container size is read-only (`standard-1`) in this milestone (asked).
+- Removing the last recovery key is refused while the cloud bridge is on.
