@@ -14,6 +14,7 @@ import eventinbox "odin_test:hub/service/eventinbox"
 import eventrelay "odin_test:hub/service/eventrelay"
 import delivery "odin_test:hub/service/delivery"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -200,6 +201,8 @@ App_Graph :: struct {
 	taskchain_handlers: http.Taskchain_Handlers,
 	delivery_records_handlers: http.Delivery_Records_Handlers,
 	forge_handlers: http.Forge_Handlers,
+	// C12.2: POST /api/v1/bridge/git-token (cloud bridges' repo-scoped GitHub tokens).
+	bridge_git_token_handlers: http.Bridge_Git_Token_Handlers,
 	task_prose_handlers: http.Task_Prose_Handlers,
 	search_handlers: http.Search_Handlers,
 	skills_handlers: http.Skills_Handlers,
@@ -1564,6 +1567,8 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "POST", "/api/v1/bridge/self/revoke", rawptr(&graph.bridge_handlers), http.bridge_self_revoke_handler)
 	// C11.4: a remote bridge's standing wrap + hub half of its split wrap key (bridge token).
 	http.router_add(&graph.router, "GET", "/api/v1/bridge/self/vault-wrap", rawptr(&graph.bridge_handlers), http.bridge_vault_unlock_handler)
+	graph.bridge_git_token_handlers = http.Bridge_Git_Token_Handlers{bridges = &graph.bridge_handlers, forge = &graph.forge_handlers, rate_per_hour = remote_git_token_rate()}
+	http.router_add(&graph.router, "POST", "/api/v1/bridge/git-token", rawptr(&graph.bridge_git_token_handlers), http.bridge_git_token_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/update", rawptr(&graph.bridge_handlers), http.bridge_update_handler)
 	// Cross-bridge agent runs: stateless relay to the target bridge (agent_run_handlers.odin).
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/agent-runs", rawptr(&graph.bridge_handlers), http.agent_run_start_handler)
@@ -2056,4 +2061,14 @@ app_stream_send_binary :: proc(ctx: rawptr, bridge_id: string, frame: []byte) ->
 // (its Profile and Entry cooldowns are dropped).
 provider_group_discovery_healthy :: proc(ctx: rawptr, bridge_id, provider, profile: string) {
 	providergroup.health_clear_auth((^providergroup.Service)(ctx), bridge_id, provider, profile)
+}
+
+// remote_git_token_rate: HEIMDALL_REMOTE_GIT_TOKEN_RATE, git-token requests per cloud
+// bridge per hour (C12.2; default 60, refusals counted). Invalid or <= 0: the default.
+remote_git_token_rate :: proc() -> int {
+	raw := os.get_env("HEIMDALL_REMOTE_GIT_TOKEN_RATE", context.temp_allocator)
+	if raw == "" do return http.BRIDGE_GIT_TOKEN_RATE_DEFAULT
+	n, ok := strconv.parse_int(raw)
+	if !ok || n <= 0 || n > 100_000 do return http.BRIDGE_GIT_TOKEN_RATE_DEFAULT
+	return n
 }

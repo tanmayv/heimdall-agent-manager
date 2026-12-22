@@ -37,6 +37,7 @@ Forge_Repo_Token_Refusal :: enum u8 {
 	App_Permission_Missing, // the App lacks Contents: Read & write (GitHub 422)
 	Unavailable,            // GitHub could not be reached or answered unexpectedly
 	Audit_Failed,           // the audit row could not be written: the token is discarded
+	No_Active_Work,         // C12.2: no live lease or pending merge for this repo on this bridge
 }
 
 @(rodata)
@@ -53,6 +54,7 @@ FORGE_REPO_TOKEN_REASON := [Forge_Repo_Token_Refusal]string {
 	.App_Permission_Missing = "app_permission_missing",
 	.Unavailable            = "github_unavailable",
 	.Audit_Failed           = "audit_failed",
+	.No_Active_Work         = "no_active_work",
 }
 
 Forge_Repo_Token :: struct {
@@ -94,7 +96,9 @@ refuse :: proc(h: ^Forge_Handlers, owner, bridge_id, repo_id: string, installati
 }
 
 // forge_github_repo_token mints a contents:write token for one of the owner's repos.
-forge_github_repo_token :: proc(h: ^Forge_Handlers, owner, bridge_id, repo_id: string) -> (Forge_Repo_Token, Forge_Repo_Token_Refusal) {
+// scoped (C12.2's route): the repo must also be in the bridge's authorised set
+// (iface.Forge_Repository.git_token_scope), checked after the owner-scoped repo lookup.
+forge_github_repo_token :: proc(h: ^Forge_Handlers, owner, bridge_id, repo_id: string, scoped := false) -> (Forge_Repo_Token, Forge_Repo_Token_Refusal) {
 	if !forge_github_configured(h.config) || h.config.private_key == "" || h.api.repo_installation == nil || h.api.repo_token == nil || h.api.repo_permission == nil ||
 	   h.forge == nil || h.forge.list_github == nil || h.forge.github_user == nil || h.forge.record_token_mint == nil {
 		return refuse(h, owner, bridge_id, repo_id, 0, .Not_Configured)
@@ -109,6 +113,12 @@ forge_github_repo_token :: proc(h: ^Forge_Handlers, owner, bridge_id, repo_id: s
 		break
 	}
 	if !found do return refuse(h, owner, bridge_id, repo_id, 0, .Repo_Not_Found)
+	if scoped {
+		if h.forge.git_token_scope == nil do return refuse(h, owner, bridge_id, repo_id, 0, .Not_Configured)
+		in_scope, serr := h.forge.git_token_scope(h.forge.ctx, owner, bridge_id, repo_id)
+		if serr.code != .None do return refuse(h, owner, bridge_id, repo_id, 0, .Unavailable)
+		if !in_scope do return refuse(h, owner, bridge_id, repo_id, 0, .No_Active_Work)
+	}
 	gh_owner, gh_name, gh_ok := forge_github_repo_parts(remote)
 	if !gh_ok do return refuse(h, owner, bridge_id, repo_id, 0, .Not_GitHub)
 	now := forge_now_ms(h)

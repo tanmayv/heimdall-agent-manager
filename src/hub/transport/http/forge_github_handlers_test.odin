@@ -1,5 +1,6 @@
 package http
 
+import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:testing"
@@ -46,7 +47,7 @@ fg_setup :: proc(t: ^testing.T) -> ^Forge_Fixture {
 }
 
 fg_close :: proc(f: ^Forge_Fixture) {
-	for _, v in f.h.tokens.tokens do delete(v.token)
+	for _, v in f.h.tokens.tokens do delete(v.token, runtime.heap_allocator())
 	delete(f.h.tokens.tokens)
 	wire_teardown(f.wire)
 	free(f)
