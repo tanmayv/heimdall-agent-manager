@@ -142,7 +142,7 @@ valid_worker_owner :: proc(owner: string) -> bool {
 	return true
 }
 
-@(private = "file")
+@(private)
 loopback_host :: proc(rest: string) -> bool {
 	host := rest
 	if i := strings.index_any(host, ":/"); i >= 0 do host = host[:i]

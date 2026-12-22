@@ -846,3 +846,33 @@ test_plan_reread_failure_refuses_launch :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, len(track.allocation_map), 0)
 }
+
+// C6.1: non-claude refused on a remote bridge in launch; claude allowed; local bridges
+// unchanged.
+test_launchable_remote_claude_only_scenario :: proc(t: ^testing.T) {
+	f := placement_fixture(); defer placement_fixture_destroy(f)
+	f.provider_ids = {"claude", "alpha"}
+	for kind in ([]string{"remote", "local", ""}) {
+		f.bridges[0].kind = kind
+		for p in ([]string{"claude", "alpha"}) {
+			resolved, e := launchable(&f.service, "agent", "b", p, "m1", "")
+			delete(resolved.provider); delete(resolved.model)
+			if kind == "remote" && p != "claude" {
+				testing.expect_value(t, e.code, domain.Error_Code.Unprocessable_Entity)
+				testing.expect_value(t, e.cause, REASON_REMOTE_CLAUDE_ONLY)
+			} else {
+				testing.expect_value(t, e.code, domain.Error_Code.None)
+			}
+		}
+	}
+}
+
+@(test)
+test_launchable_remote_claude_only :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	context.allocator = mem.tracking_allocator(&track)
+	test_launchable_remote_claude_only_scenario(t)
+	testing.expect_value(t, len(track.allocation_map), 0)
+}

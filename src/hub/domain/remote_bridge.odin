@@ -57,6 +57,11 @@ Remote_Bridge :: struct {
 	// disabled or needs_reenroll.
 	start_id:      string,
 	boot_verifier: string,
+	// The Enable ceremony's enrolment marker (migration 402, C6.1): the nonce of the
+	// enrol ticket minted last and when it expires (RFC 3339). '' when none is
+	// pending; every transition clears both.
+	enrol_nonce:      string,
+	enrol_expires_at: string,
 }
 
 // Remote_Bridge_Transition is one audit row (written by a trigger with the change).

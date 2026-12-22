@@ -10,6 +10,8 @@ import "core:strings"
 import "core:sync"
 import contracts "odin_test:contracts"
 import app "odin_test:hub/app"
+import domain "odin_test:hub/domain"
+import iface "odin_test:hub/repository/iface"
 import api_http "odin_test:hub/transport/http"
 import vd "odin_test:hub/service/vault_directory"
 import vault "odin_test:lib/vault"
@@ -188,4 +190,38 @@ vt_remote_bridge_approval :: proc(graph: ^app.App_Graph, user_id: string, versio
 // vt_lookup stands in for a 64-hex pairing value a device derives from its code.
 vt_lookup :: proc(tag: string) -> string {
 	return vault.log_entry_hash(strings.concatenate({"vt-pair|", tag}, context.temp_allocator), context.temp_allocator)
+}
+
+VT_RECOVERY_BLOB :: `{"v":1,"alg":"bip39-hkdf-sha256-aes256gcm","iv":"bc20a2fb46127e3a719bdb68","ciphertext":"00112233445566778899aabbccddeeff00112233"}`
+
+// vt_recovery_dev is the account's recovery key in these tests (distinct per root).
+vt_recovery_dev :: proc(root_seed: u16 = VT_ROOT_SEED) -> Vt_Dev {
+	return vt_make_dev(root_seed + 0x2000, "recovery")
+}
+
+// vt_ensure_recovery gives the account (root vt_make_dev(root_seed)) an approved
+// recovery key wrapped at the current epoch, which a remote bridge's approval commit and
+// Enable require (C6.1, REQ-CLD-13). Idempotent; returns the directory version after it.
+vt_ensure_recovery :: proc(graph: ^app.App_Graph, user_id: string, root_seed: u16 = VT_ROOT_SEED) -> (version: i64, ok: bool) {
+	rk := vt_recovery_dev(root_seed)
+	root := vt_make_dev(root_seed)
+	view, err := vd.get_directory(&graph.vault_directory, user_id)
+	if err.code != .None do return 0, false
+	devices, derr := iface.vault_list_devices(graph.vault_directory.repo, user_id)
+	if derr.code != .None do return 0, false
+	signer: domain.Vault_Device
+	for d in devices {
+		if d.device_id == rk.id && d.status == .Approved do return view.directory.version, true
+		if d.device_id == root.id do signer = d
+	}
+	version = view.directory.version
+	epoch := u64(view.directory.current_epoch)
+	w := vt_wrap(&root, &rk, u64(version + 1), epoch)
+	wstmt, _ := vault.wrap_statement(&w, user_id)
+	st := vt_statement("approve", user_id, &root, &rk, fmt.tprintf("%d", version + 1), fmt.tprintf("%d", epoch), wrap_sha = vt_wrap_sha(&root, &rk, u64(version + 1), epoch), prev = view.directory.head_hash)
+	v, _, aerr := vd.add_recovery(&graph.vault_directory, vd.Recovery_Input{
+		user_id = user_id, expected_version = version, statement = st, signature = vt_sign(&root, st),
+		wrap = vd.Wrap_Input{wrap = w, signature = vt_sign(&root, wstmt)}, recovery_blob = VT_RECOVERY_BLOB, signer = signer,
+	})
+	return v, aerr.code == .None
 }

@@ -529,6 +529,10 @@ bridge_enroll_commit :: proc(h: ^Bridge_Handlers, bridge: domain.Bridge) -> (dom
 	hello, found := bridge_enroll_hello_get(bridge.bridge_id)
 	if !found do return domain.Domain_Error{code = .Conflict, cause = "enrollment_not_connected", message = "the enrolling bridge disconnected before its enrollment could be committed"}, false
 	defer bridge_enroll_hello_destroy(&hello)
+	if refusal := remote_enroll_commit_guard(h, bridge); refusal.code != .None {
+		fmt.eprintfln("hub: bridge %s remote enrollment commit refused: %s", bridge.bridge_id, refusal.cause)
+		return refusal, false
+	}
 	fingerprint, _ := device_auth_service.bridge_key_fingerprint_for(hello.public_key, context.temp_allocator)
 	committed, ok, err := bridge_service.commit_pending_enrollment(h.bridges, bridge_service.Pending_Commit_Input{
 		bridge_id = bridge.bridge_id,
@@ -572,6 +576,32 @@ bridge_enroll_commit :: proc(h: ^Bridge_Handlers, bridge: domain.Bridge) -> (dom
 	}
 	publish_bridge_enrollment_changed(h, string(committed.owner_user_id), committed.bridge_id)
 	return domain.Domain_Error{}, true
+}
+
+// remote_enroll_commit_guard decides, BEFORE anything is committed, whether a REMOTE
+// bridge's enrolment or attach may commit (C6.1; plan §3.1). For any other bridge it
+// answers no refusal. A remote_bridge identity commits only when:
+//   - REQ-CLD-13: the owner's signed directory still lists an approved recovery device
+//     with a wrap at the current epoch (re-checked here, so a recovery device revoked
+//     after the ticket was minted fails the approval);
+//   - the record names no bridge yet, or names exactly this one (re-enable and Set up
+//     again are attaches to the record's bridge_id; a new bridge is refused).
+// A refused commit is rolled back by the enrolment sweep, as any uncommitted one.
+remote_enroll_commit_guard :: proc(h: ^Bridge_Handlers, bridge: domain.Bridge) -> domain.Domain_Error {
+	if h.vault == nil || h.remote_bridges == nil do return {}
+	owner := string(bridge.owner_user_id)
+	kind, kerr := vd.bridge_identity_kind(h.vault, owner, bridge.bridge_id)
+	if kerr.code != .None do return kerr
+	if kind != "remote_bridge" do return {}
+	recovery, rerr := vd.has_current_recovery_wrap(h.vault, owner)
+	if rerr.code != .None do return rerr
+	if !recovery do return rb.enable_refusal(.Conflict, rb.ENABLE_RECOVERY_REQUIRED, "add a recovery key before approving a cloud bridge")
+	rec, found, gerr := iface.remote_bridge_get(h.remote_bridges.repo, bridge.owner_user_id)
+	if gerr.code != .None do return gerr
+	if found && rec.bridge_id != "" && rec.bridge_id != bridge.bridge_id {
+		return rb.enable_refusal(.Conflict, "remote_bridge_mismatch", "this account's cloud bridge is another bridge; set it up again on that bridge")
+	}
+	return {}
 }
 
 // Hub-blind, single-target task-chain search relay. The Hub authorizes only the

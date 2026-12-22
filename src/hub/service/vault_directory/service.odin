@@ -1005,6 +1005,26 @@ release_remote_unlock :: proc(svc: ^Service, owner_user_id, bridge_id: string) -
 	return Remote_Unlock{device_id = me.device_id, directory_version = dir.version, current_epoch = dir.current_epoch, wrap = w, hub_half = half.hub_half}, domain.Domain_Error{}
 }
 
+// has_current_recovery_wrap (REQ-CLD-13, C6.1): the signed directory lists an approved,
+// unrevoked `recovery` device whose keyring wrap is at the directory's CURRENT epoch.
+// A recovery key wrapped at an older epoch (a rotation that skipped it) does not count:
+// it could not open the current keyring. No directory: false.
+has_current_recovery_wrap :: proc(svc: ^Service, user_id: string) -> (bool, domain.Domain_Error) {
+	if svc == nil || user_id == "" do return false, {}
+	dir, found, err := iface.vault_get_directory(svc.repo, user_id)
+	if err.code != .None do return false, err
+	if !found do return false, {}
+	devices, derr := iface.vault_list_devices(svc.repo, user_id)
+	if derr.code != .None do return false, derr
+	for d in devices {
+		if d.kind != "recovery" || d.status != .Approved || d.revoked_at != "" do continue
+		w, has_wrap, werr := iface.vault_get_wrap(svc.repo, user_id, d.device_id)
+		if werr.code != .None do return false, werr
+		if has_wrap && w.current_epoch == dir.current_epoch do return true, {}
+	}
+	return false, {}
+}
+
 // bridge_identity_live reports whether d is a live (approved, not retired) directory
 // identity of bridge_id.
 @(private = "file")

@@ -232,7 +232,7 @@ start_preview :: proc(svc: ^Service, owner: domain.User_ID, worker: ^Worker_Clie
 
 // start_failure_of maps a stored last_error to a fixed failure kind (anything else,
 // e.g. text from an older hub, reads as unavailable).
-@(private = "file")
+@(private)
 start_failure_of :: proc(last_error: string) -> string {
 	switch last_error {
 	case START_FAILURE_REFUSED, START_FAILURE_REJECTED, START_FAILURE_TIMEOUT:

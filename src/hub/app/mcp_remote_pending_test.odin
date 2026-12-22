@@ -14,6 +14,7 @@ import contracts "odin_test:contracts"
 import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
 import domain "odin_test:hub/domain"
+import platform "odin_test:hub/platform"
 import mcp "odin_test:hub/service/mcp"
 import agent "odin_test:hub/service/agent"
 import provider "odin_test:hub/service/provider"
@@ -58,10 +59,16 @@ mcp_remote_pending_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	g.agents.remote_bridges=&g.remote_bridges;g.agents.remote_worker=&g.remote_worker
 	testing.expect(t,sqlite.exec(&g.db,"UPDATE bridges SET kind = 'remote' WHERE bridge_id = 'brg_placement_offline';"))
 	testing.expect(t,sqlite.exec(&g.db,fmt.tprintf("INSERT INTO remote_bridges (owner_user_id, bridge_id, state, last_reason, created_at, updated_at) VALUES ('%s', 'brg_placement_offline', 'sleeping', 't', 't', 't');",view.owner)))
-	entry,_,_:=iface.provider_catalog_get(&g.provider_repo,"codex");model:=entry.models[0].model_id
+	// A remote bridge runs Claude only (C6.1 remote_claude_only), so the launches here use claude.
+	pnow:=platform.clock_now(&g.clock)
+	cst,_:=iface.bridge_provider_status_upsert(&g.provider_repo,{bridge_id="brg_placement_offline",provider="claude",state="present",checked_at=pnow})
+	cse,_:=iface.bridge_provider_setting_upsert(&g.provider_repo,{bridge_id="brg_placement_offline",provider="claude",enabled=true,updated_at=pnow})
+	testing.expect(t,cst && cse)
+	entry,_,_:=iface.provider_catalog_get(&g.provider_repo,"claude");model:string
+	for candidate in entry.models do if candidate.state=="active" {model=candidate.model_id;break}
 	// chains.create names the sleeping remote bridge: the chain and its coordinator
 	// exist, the bridge is started once, and the coordinator waits (pending_start).
-	args:=json.Object{"title"=json.String("Remote coordinator"),"description"=json.String("Waits for the cloud bridge"),"coordinator_agent_id"=json.String("agt_placement"),"bridge_id"=json.String("brg_placement_offline"),"provider"=json.String("codex"),"provider_profile"=json.String("codex"),"model"=json.String(model)}
+	args:=json.Object{"title"=json.String("Remote coordinator"),"description"=json.String("Waits for the cloud bridge"),"coordinator_agent_id"=json.String("agt_placement"),"bridge_id"=json.String("brg_placement_offline"),"provider"=json.String("claude"),"provider_profile"=json.String("claude"),"model"=json.String(model)}
 	result:=mcp_task_test_output(t,mcp_task_test_call(h,headers,"chains.create",args));if result==nil do return
 	pending,_:=result["pending_start"].(json.String)
 	testing.expectf(t,pending=="remote_start","chains.create pending_start: %v",result)
@@ -72,7 +79,7 @@ mcp_remote_pending_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	testing.expect_value(t,len(sink.commands),0)
 	// instances.create on the same bridge: pending too, no second kick (it is starting).
 	definition:=mcp_task_test_output(t,mcp_runtime_heap_call(h,headers,"agents.create",json.Object{"request_id"=json.String("remote_pending_definition"),"name"=json.String("Remote worker"),"permission_mode"=json.String("ask")}));if definition==nil do return
-	create:=json.Object{"agent_id"=definition["agent_id"],"chain_id"=json.String("chain_placement"),"bridge_id"=json.String("brg_placement_offline"),"project_id"=json.String(""),"provider"=json.String("codex"),"provider_profile"=json.String("codex"),"model"=json.String(model),"request_id"=json.String("remote_pending_create"),"expected_revision"=definition["revision"]}
+	create:=json.Object{"agent_id"=definition["agent_id"],"chain_id"=json.String("chain_placement"),"bridge_id"=json.String("brg_placement_offline"),"project_id"=json.String(""),"provider"=json.String("claude"),"provider_profile"=json.String("claude"),"model"=json.String(model),"request_id"=json.String("remote_pending_create"),"expected_revision"=definition["revision"]}
 	created:=mcp_task_test_output(t,mcp_runtime_heap_call(h,headers,"instances.create",create));if created==nil do return
 	cp,_:=created["pending_start"].(json.String)
 	status,_:=created["status"].(json.String)
@@ -87,7 +94,7 @@ mcp_remote_pending_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	pp,_:=polled["pending_start"].(json.String)
 	testing.expectf(t,pp=="remote_start","poll: %v",polled)
 	// instances.start of a stopped instance on the sleeping bridge: pending as well.
-	stopped,made,merr:=agent.create_instance_stopped(&g.agents,mcp.delegated_auth(view.owner,view.grant),{agent_id=string(definition["agent_id"].(json.String)),bridge_id="brg_placement_offline",chain_id="chain_placement",provider="codex",provider_profile="codex",model=model})
+	stopped,made,merr:=agent.create_instance_stopped(&g.agents,mcp.delegated_auth(view.owner,view.grant),{agent_id=string(definition["agent_id"].(json.String)),bridge_id="brg_placement_offline",chain_id="chain_placement",provider="claude",provider_profile="claude",model=model})
 	if !testing.expectf(t,made,"stopped instance: %s",merr.message) do return
 	start:=json.Object{"agent_instance_id"=json.String(stopped.agent_instance_id),"request_id"=json.String("remote_pending_start"),"expected_revision"=mcp_runtime_test_revision(g,stopped.agent_instance_id)}
 	started:=mcp_task_test_output(t,mcp_runtime_heap_call(h,headers,"instances.start",start));if started==nil do return

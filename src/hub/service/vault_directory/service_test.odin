@@ -894,3 +894,43 @@ test_vault_remote_bridge_unlock_release :: proc(t: ^testing.T) {
 	_, after_revoke := release_remote_unlock(&f.svc, USER, "brg_remote2")
 	testing.expect(t, !has2_after && after_revoke.code == .Forbidden, "a revoked remote bridge loses its half")
 }
+
+// C6.1 REQ-CLD-13: Enable and the remote approval commit need an approved recovery
+// device whose wrap is at the CURRENT epoch. A browser alone does not count, a
+// recovery key wrapped at an older epoch does not count, a revoked one does not count.
+@(test)
+test_vault_has_current_recovery_wrap :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f := fixture(t)
+	defer fixture_close(f)
+	none, nerr := has_current_recovery_wrap(&f.svc, USER)
+	testing.expect(t, nerr.code == .None && !none, "no directory: false")
+	a, b, r := make_dev(1), make_dev(2), make_dev(3, "recovery")
+	do_genesis(t, f, &a)
+	only_browser, _ := has_current_recovery_wrap(&f.svc, USER)
+	testing.expect(t, !only_browser, "a browser is not a recovery device")
+	do_register(t, f, &b)
+	_, aerr := approve_b(t, f, &a, &b, 1)
+	testing.expect_value(t, aerr.code, domain.Error_Code.None)
+	_, rerr := add_recovery_by(f, &a, &r, 2, 1)
+	testing.expect_value(t, rerr.code, domain.Error_Code.None)
+	ok, oerr := has_current_recovery_wrap(&f.svc, USER)
+	testing.expect(t, oerr.code == .None && ok, "an approved recovery device wrapped at the current epoch counts")
+	other, _ := has_current_recovery_wrap(&f.svc, OTHER)
+	testing.expect(t, !other, "another account's recovery device does not count")
+
+	// a recovery device wrapped at an older epoch does not count. No signed op can
+	// produce it (revoke/rotate must wrap every approved device: the missing-wrap
+	// refusal in test_vault_genesis_register_approve_revoke_flow), so age the row.
+	testing.expect(t, sqlite.exec(&f.conn, strings.concatenate({"UPDATE vault_wrapped_keyrings SET current_epoch = current_epoch - 1 WHERE device_id = '", r.id, "';"})))
+	stale, _ := has_current_recovery_wrap(&f.svc, USER)
+	testing.expect(t, !stale, "a recovery wrap at an older epoch does not count")
+	testing.expect(t, sqlite.exec(&f.conn, strings.concatenate({"UPDATE vault_wrapped_keyrings SET current_epoch = current_epoch + 1 WHERE device_id = '", r.id, "';"})))
+
+	// Revoked (B signs, rotating to epoch 2 for the remaining devices): no longer counts.
+	rs := statement("revoke", &b, &r, "4", "2", prev = head(f))
+	_, rev_err := revoke(&f.svc, Revoke_Input{user_id = USER, device_id = r.id, expected_version = 3, revoke_statement = rs, signature = sign(&b, rs), wraps = {wrap_for(&b, &a, 4, 2), wrap_for(&b, &b, 4, 2)}, signer = dev_row(f, b.id)})
+	testing.expect_value(t, rev_err.code, domain.Error_Code.None)
+	revoked, _ := has_current_recovery_wrap(&f.svc, USER)
+	testing.expect(t, !revoked, "a revoked recovery device does not count")
+}

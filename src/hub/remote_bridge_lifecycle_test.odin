@@ -172,11 +172,13 @@ test_remote_bridge_unnamed_remote_bridge_gets_no_wrap_http :: proc(t: ^testing.T
 	second, second_ok := attach_enroll(&graph, alice[:], "cloud-two", remote = true)
 	testing.expect(t, second_ok && second.approve_status == 200, second.approve_body)
 	if !first_ok || !second_ok do return
-	testing.expect(t, attach_commit(&graph, second.bridge_id), "the second enrolment commits (the lifecycle update fails after it)")
+	// C6.1: a remote approval for a bridge other than the record's is refused at the
+	// commit (before C6.1 it committed and only the lifecycle update failed after it).
+	testing.expect(t, !attach_commit(&graph, second.bridge_id), "the second enrolment's commit is refused")
 	r := record(&graph, user_id)
 	testing.expect(t, r.bridge_id == first.bridge_id, "the record still names the first bridge")
 	testing.expect_value(t, kind_of(&graph, second.bridge_id), "local") // kind not set for the refused one
-	testing.expectf(t, unlock_status(&graph, second.access_token, "req_rb_unnamed") == 403, "an unnamed remote bridge gets no wrap")
+	testing.expectf(t, unlock_status(&graph, second.access_token, "req_rb_unnamed") != 200, "an unnamed (uncommitted) remote bridge gets no wrap")
 	testing.expectf(t, unlock_status(&graph, first.access_token, "req_rb_named") == 200, "the named one still does")
 }
 

@@ -19,6 +19,9 @@ REASON_REMOTE_DISABLED :: "remote_bridge_disabled"
 REASON_REMOTE_REENROLL :: "remote_needs_reenroll"
 REASON_REMOTE_DRAINING :: "remote_bridge_draining"
 REASON_REMOTE_UNREADABLE :: "remote_state_unreadable"
+// C6.1: a remote (cloud) bridge runs Claude only; launchable refuses anything else.
+REASON_REMOTE_CLAUDE_ONLY :: "remote_claude_only"
+REMOTE_PROVIDER :: "claude"
 // Not a refusal: bridge_eligible answers (true, REASON_WAITS_FOR_START) for an offline
 // remote bridge with an active record when the caller passed allow_remote_waiting.
 REASON_WAITS_FOR_START :: "waits_for_start"
@@ -122,6 +125,21 @@ agent_bridge_support_check :: proc(s: ^Service, agent_id, bridge_id: string) -> 
 	return {}
 }
 
+// remote_claude_only refuses a provider other than claude on a kind = remote bridge
+// (C6.1; plan §3.1 "Claude only"). Local bridges are unchanged. Without a bridge
+// repository (unit callers) there is nothing to judge.
+remote_claude_only :: proc(s: ^Service, bridge_id, provider: string) -> domain.Domain_Error {
+	if s == nil || s.bridges == nil || bridge_id == "" do return {}
+	b, found, err := iface.bridge_get_bridge(s.bridges, bridge_id)
+	defer domain.bridge_destroy(&b)
+	if err.code != .None && err.code != .Not_Found do return err
+	if !found || b.kind != "remote" || provider == REMOTE_PROVIDER do return {}
+	e := domain.domain_error(.Unprocessable_Entity, "only Claude runs on a cloud bridge")
+	e.details_json = detail_error(REASON_REMOTE_CLAUDE_ONLY).details_json
+	e.cause = REASON_REMOTE_CLAUDE_ONLY
+	return e
+}
+
 launchable :: proc(
 	s: ^Service,
 	agent_id, bridge_id, provider, model, profile: string,
@@ -131,6 +149,7 @@ launchable :: proc(
 ) {
 	if strings.trim_space(provider) == "" || strings.trim_space(model) == "" do return {}, domain.domain_error(.Unprocessable_Entity, "provider and model are required")
 	if s == nil || s.providers == nil || s.providers.repo == nil do return {}, domain.domain_error(.Internal_Error, "provider repository is not configured")
+	if e := remote_claude_only(s, bridge_id, provider); e.code != .None do return {}, e
 	if e := agent_bridge_support_check(s, agent_id, bridge_id); e.code != .None do return {}, e
 	if e := provider_service.validate_profile(s.providers.repo, bridge_id, provider, profile); e.code != .None do return {}, e
 	entry, found, entry_err := iface.provider_catalog_get(s.providers.repo, provider)

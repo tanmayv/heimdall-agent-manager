@@ -58,9 +58,15 @@ Attach_Enrollment :: struct {
 // attach_enroll authorizes a bridge grant (optionally carrying a previous_bridge_id
 // hint), resolves it on /device/verify as the approver, approves it (optionally onto
 // target_bridge_id) and, if approved, polls its credential. Nothing is committed.
-attach_enroll :: proc(graph: ^app.App_Graph, headers: []contracts.HTTP_Header, label: string, target_bridge_id := "", previous_bridge_id := "", root_seed: u16 = VT_ROOT_SEED, remote := false) -> (out: Attach_Enrollment, ok: bool) {
+// A remote enrolment first gives the account a current recovery key (C6.1: the approval
+// commit requires one) unless recovery = false.
+attach_enroll :: proc(graph: ^app.App_Graph, headers: []contracts.HTTP_Header, label: string, target_bridge_id := "", previous_bridge_id := "", root_seed: u16 = VT_ROOT_SEED, remote := false, recovery := true) -> (out: Attach_Enrollment, ok: bool) {
 	user_id, version, vault_ok := vt_ensure_vault(graph, headers, root_seed)
 	if !vault_ok do return out, false
+	if remote && recovery {
+		version, vault_ok = vt_ensure_recovery(graph, user_id, root_seed)
+		if !vault_ok do return out, false
+	}
 	br: Vt_Dev
 	approval: string
 	if remote {

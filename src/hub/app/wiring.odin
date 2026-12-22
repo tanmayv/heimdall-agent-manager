@@ -211,6 +211,9 @@ App_Graph :: struct {
 	// C3.3: GET/PUT /api/v1/bridge/self/provider-credential.
 	bridge_provider_credential_handlers: http.Bridge_Provider_Credential_Handlers,
 	remote_bridge_report_handlers: http.Remote_Bridge_Report_Handlers,
+	// C6.1: /api/v1/remote-bridge (owner session) and the enrol-ticket signer.
+	remote_bridge_handlers: http.Remote_Bridge_Handlers,
+	remote_ticket_signer: remote_bridge_service.Ticket_Signer,
 	task_prose_handlers: http.Task_Prose_Handlers,
 	search_handlers: http.Search_Handlers,
 	skills_handlers: http.Skills_Handlers,
@@ -355,6 +358,9 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		terminal_retention = time.Duration(config.runtime_terminal_retention_seconds) * time.Second,
 	}
 	if oidc_ok, oidc_err := validate_oidc_config(config); !oidc_ok do return false, oidc_err
+	// C6.1: the enrol-ticket signer, before anything is opened: a malformed key refuses
+	// the start (the message names the setting, never the key).
+	if ok, msg := remote_bridge_service.ticket_signer_init(&graph.remote_ticket_signer, config.remote_ticket_key, config.remote_worker_url); !ok do return false, msg
 	if config.mcp_oauth_spike || config.mcp_oauth_key_file != "" {
 		if config.mcp_oauth_spike && config.mcp_oauth_key_file != "" do return false, "choose synthetic MCP probe or delegated OAuth, not both"
 		// Reuse the strict HTTPS origin parser, without imposing a distinct host.
@@ -1022,6 +1028,8 @@ stop_graph_db_workers :: proc(graph: ^App_Graph) {
 }
 
 shutdown_graph :: proc(graph: ^App_Graph) {
+	remote_bridge_service.ticket_signer_destroy(&graph.remote_ticket_signer)
+	remote_bridge_service.enable_state_destroy(&graph.remote_bridges)
 	provider_service.acp_redetector_destroy(&graph.acp_redetector) // the handlers die with the graph
 	stop_graph_db_workers(graph)
 	delete(graph.actions.target_kinds,runtime.heap_allocator())
@@ -1593,6 +1601,18 @@ register_routes :: proc(graph: ^App_Graph) {
 	// C3.2: undecryptable-state report from a cloud container (unauthenticated; the boot token is checked).
 	graph.remote_bridge_report_handlers = http.Remote_Bridge_Report_Handlers{remote_bridges = &graph.remote_bridges, worker = &graph.remote_worker}
 	http.router_add(&graph.router, "POST", "/api/v1/remote-bridge/report", rawptr(&graph.remote_bridge_report_handlers), http.remote_bridge_report_handler)
+	// C6.1: Settings > Remote bridge (owner session, owner-bound).
+	graph.remote_bridge_handlers = http.Remote_Bridge_Handlers{
+		auth = &graph.auth, bridges = &graph.bridge_handlers, remote_bridges = &graph.remote_bridges, worker = &graph.remote_worker,
+		signer = &graph.remote_ticket_signer, vault = &graph.vault_directory, credentials = &graph.provider_credentials,
+		disable = remote_bridge_disable_seam, disable_ctx = graph,
+	}
+	http.router_add(&graph.router, "GET", "/api/v1/remote-bridge", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_status_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/remote-bridge/enable", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_enable_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/remote-bridge/start", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_start_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/remote-bridge/disable", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_disable_handler)
+	http.router_add(&graph.router, "PUT", "/api/v1/remote-bridge/provider-credential", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_credential_put_handler)
+	http.router_add(&graph.router, "DELETE", "/api/v1/remote-bridge/provider-credential", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_credential_delete_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/update", rawptr(&graph.bridge_handlers), http.bridge_update_handler)
 	// Cross-bridge agent runs: stateless relay to the target bridge (agent_run_handlers.odin).
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/agent-runs", rawptr(&graph.bridge_handlers), http.agent_run_start_handler)

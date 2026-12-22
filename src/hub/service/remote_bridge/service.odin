@@ -69,6 +69,10 @@ Service :: struct {
 	// status_mu.
 	status_mu:    sync.Mutex,
 	status_reads: map[string][dynamic]i64,
+	// Enable's rate limit (enable.odin): owner -> the times (unix ms) of its Enable
+	// calls in the last hour. Heap-owned, guarded by enable_mu.
+	enable_mu:    sync.Mutex,
+	enable_calls: map[string][dynamic]i64,
 }
 
 with_on_changed :: proc(svc: ^Service, hook: proc(ctx: rawptr), ctx: rawptr) {

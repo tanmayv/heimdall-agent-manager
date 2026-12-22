@@ -179,6 +179,10 @@ Hub_Config :: struct {
 	// Worker's HUB_KEY secret; never logged.
 	remote_worker_url: string,
 	remote_worker_key: string, // secret; never logged
+	// The enrol-ticket signing key (C6.1): a P-256 PKCS#8 PEM read from the file named
+	// by HEIMDALL_REMOTE_TICKET_KEY_FILE (never the database). Empty: Enable answers
+	// not_configured. Malformed: the hub refuses to start. Secret; never logged.
+	remote_ticket_key: string,
 	// Optional operator Grafana base URL (http/https, e.g. https://grafana.example).
 	// When set, the Home Recall widget offers "Open in Grafana" on the
 	// "Heimdall / Recall" dashboard (tools/telemetry/hub). Empty hides the link.
@@ -424,6 +428,7 @@ default_config :: proc() -> Hub_Config {
 		log_push_url = "",
 		remote_worker_url = "",
 		remote_worker_key = "",
+		remote_ticket_key = "",
 		grafana_url = "",
 		db_telemetry = "",
 		db_slow_ms = -1,

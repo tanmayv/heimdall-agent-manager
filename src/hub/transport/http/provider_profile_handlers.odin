@@ -45,6 +45,9 @@ bridge_provider_profiles_handler :: proc(ctx: rawptr, req: Request) -> Response 
 		}
 	}
 	if op == "" do return respond_error(domain.domain_error(.Validation_Failed, "invalid profile operation"), req.request_id)
+	if op == "upsert" && bridge.kind == "remote" {
+		if refusal := remote_profile_claude_only(h, bridge.bridge_id, id); refusal.code != .None do return respond_error(refusal, req.request_id)
+	}
 	// A profile operation carries only opaque ciphertext, never private config.
 	body: struct {
 		sealed: string,
@@ -114,6 +117,28 @@ bridge_provider_profiles_handler :: proc(ctx: rawptr, req: Request) -> Response 
 	}
 	if json.unmarshal_string(reply, &result, allocator = context.temp_allocator) != nil || result.type != "provider_profile_op_result" || result.command_id != request_id do return respond_error(domain.domain_error(.Internal_Error, "uncorrelated profile operation result"), req.request_id)
 	return respond_success(reply, req.request_id, auth_ctx_server_time(req))
+}
+
+// remote_profile_claude_only (C6.1; plan §3.1 "Claude only"): a remote (cloud) bridge
+// runs Claude only, so the profile relay writes only Claude profiles to it. The body is
+// sealed to the bridge, so the hub decides from what it can see: the provider of the
+// profile with this id that the bridge last reported, or, for an id it never reported,
+// the id itself (a Claude default profile is "claude"). Anything else is refused,
+// failing closed. Launch refuses a non-Claude provider on a remote bridge in any case
+// (placement.launchable). Local bridges never reach this.
+@(private = "file")
+remote_profile_claude_only :: proc(h: ^Provider_Handlers, bridge_id, profile_id: string) -> domain.Domain_Error {
+	refusal :: proc() -> domain.Domain_Error {
+		e := domain.domain_error(.Unprocessable_Entity, "only Claude profiles can be written to a cloud bridge")
+		e.details_json = `{"code":"remote_claude_only"}`
+		e.cause = "remote_claude_only"
+		return e
+	}
+	profiles, err := provider_service.list_profiles(h.providers.repo, bridge_id)
+	if err.code != .None do return err
+	defer domain.bridge_provider_profiles_destroy(profiles)
+	for p in profiles do if p.profile_id == profile_id do return {} if p.provider == "claude" else refusal()
+	return {} if profile_id == "claude" else refusal()
 }
 
 bridge_provider_profiles_frame :: proc(

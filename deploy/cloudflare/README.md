@@ -49,6 +49,13 @@ Keep the key files **outside the repository** (for example `umask 077; mkdir -p 
 ### Hub side
 - `HEIMDALL_REMOTE_WORKER_URL` (or `--remote-worker-url`) is this Worker's origin.
 - `HEIMDALL_REMOTE_WORKER_KEY` or `HEIMDALL_REMOTE_WORKER_KEY_FILE` is the `HUB_KEY` value.
+- `HEIMDALL_REMOTE_TICKET_KEY_FILE` names the hub's enrol-ticket signing key: a P-256 private key in PKCS#8 PEM (`-----BEGIN PRIVATE KEY-----`), kept outside the repository and the database. The hub refuses to start with a malformed key; without one, Enable answers `not_configured`. The ticket audience is the origin of `HEIMDALL_REMOTE_WORKER_URL`, so it must equal `WORKER_ORIGIN`. Make the key pair and the Worker's `HUB_TICKET_PUBLIC_KEY`:
+
+  ```sh
+  umask 077
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out ~/heimdall-secrets/ticket.key
+  openssl pkey -in ~/heimdall-secrets/ticket.key -pubout -outform DER | tail -c 65 | base64 | tr '+/' '-_' | tr -d '=\n'
+  ```
 
 ## The image
 
@@ -90,6 +97,7 @@ This deletes the Worker, which takes its Durable Objects with it: **every user's
 
 ## Rotating secrets
 - **`HUB_KEY`:** put the new value on the Worker (`npx wrangler secret put HUB_KEY`), then restart the hub with the same value. Control calls fail between the two steps, and the hub retries 5xx only.
+- **Enrol-ticket key:** one key pair. Put the new public key on the Worker (`--ticket-public-key`, re-run `deploy.sh`), then restart the hub with the new private key file. A ticket minted in between fails with 401 `invalid_ticket`, and the browser starts the ceremony again.
 - **`STATE_KEY`:** **do not rotate casually.** Every stored state becomes undecryptable: status reports `state_lost`, and each user must set up their remote bridge again. Treat it as a reset.
 
 ## Checks (no Cloudflare account needed)

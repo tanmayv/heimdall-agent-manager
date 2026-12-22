@@ -4,10 +4,12 @@
 package app
 
 import "core:fmt"
+import "core:strings"
 import domain "odin_test:hub/domain"
 import agent_service "odin_test:hub/service/agent"
 import bridge_service "odin_test:hub/service/bridge"
 import project_service "odin_test:hub/service/project"
+import provider_credential_service "odin_test:hub/service/provider_credential"
 import remote_bridge_service "odin_test:hub/service/remote_bridge"
 import taskv2 "odin_test:hub/service/taskv2"
 import vault_directory_service "odin_test:hub/service/vault_directory"
@@ -37,10 +39,20 @@ rb_retire_identity :: proc(ctx: rawptr, owner: domain.User_ID, bridge_id: string
 
 // remote_bridge_disable switches the owner's remote bridge off (C1.3): Worker destroy
 // (best effort, audited), record -> disabled, token families revoked, vault identity
-// retired (hub half deleted). The bridges row is kept. The Settings route is C6.
+// retired (hub half deleted). The bridges row is kept. Then (C6.1) the sealed Claude
+// credential is deleted (audited with the actor): turning the bridge off removes it.
+// The Settings route is POST /api/v1/remote-bridge/disable.
 remote_bridge_disable :: proc(graph: ^App_Graph, owner: domain.User_ID, actor_id: string) -> domain.Domain_Error {
 	deps := remote_bridge_service.Disable_Deps{ctx = graph, revoke_tokens = rb_revoke_tokens, retire_identity = rb_retire_identity}
-	return remote_bridge_service.disable(&graph.remote_bridges, owner, &graph.remote_worker, deps, actor_id)
+	if err := remote_bridge_service.disable(&graph.remote_bridges, owner, &graph.remote_worker, deps, actor_id); err.code != .None do return err
+	_, derr := provider_credential_service.delete_credential(&graph.provider_credentials, owner, provider_credential_service.PROVIDER_CLAUDE, strings.concatenate({"user:", actor_id}, context.temp_allocator))
+	return derr
+}
+
+// remote_bridge_disable_seam is remote_bridge_disable for the HTTP handlers, which
+// must not import the app.
+remote_bridge_disable_seam :: proc(ctx: rawptr, owner: domain.User_ID, actor_id: string) -> domain.Domain_Error {
+	return remote_bridge_disable((^App_Graph)(ctx), owner, actor_id)
 }
 
 // reaper_reconcile_remote_bridges converges every active remote-bridge record with

@@ -65,3 +65,12 @@ get :: proc(svc: ^Service, owner: domain.User_ID, provider: string) -> (domain.P
 	if owner == "" do return {}, false, domain.domain_error(.Unauthenticated, "no owner")
 	return iface.provider_credential_get(svc.repo, owner, provider)
 }
+
+// delete removes the owner's credential for provider (C6: the owner's DELETE, and
+// Disable). false when none was stored; the store audits a delete with actor and the
+// time it happened.
+delete_credential :: proc(svc: ^Service, owner: domain.User_ID, provider: string, actor: string) -> (bool, domain.Domain_Error) {
+	if owner == "" do return false, domain.domain_error(.Unauthenticated, "no owner")
+	if actor == "" do return false, domain.domain_error(.Validation_Failed, "the deleter is required for the audit")
+	return iface.provider_credential_delete(svc.repo, owner, provider, actor, platform.clock_now(svc.clock))
+}

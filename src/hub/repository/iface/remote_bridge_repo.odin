@@ -38,6 +38,11 @@ Remote_Bridge_Kind_Proc :: proc(ctx: rawptr, bridge_id: string) -> (string, bool
 // a move to disabled or needs_reenroll clears both columns in the same statement.
 Remote_Bridge_Set_Start_Proc :: proc(ctx: rawptr, answer: domain.Remote_Bridge_Start_Answer) -> (bool, domain.Domain_Error)
 
+// set_enrol_marker records the Enable ceremony's marker (migration 402, C6.1) when the
+// record is still disabled or needs_reenroll at expected_version; false (no error)
+// when it moved. Never bumps state_version or updated_at. Every transition clears it.
+Remote_Bridge_Set_Enrol_Marker_Proc :: proc(ctx: rawptr, owner: domain.User_ID, nonce, expires_at: string, expected_version: i64) -> (bool, domain.Domain_Error)
+
 Remote_Bridge_Repository :: struct {
 	ctx:              rawptr,
 	get:              Remote_Bridge_Get_Proc,
@@ -51,6 +56,7 @@ Remote_Bridge_Repository :: struct {
 	other_live_family: Remote_Bridge_Other_Live_Family_Proc,
 	bridge_kind:       Remote_Bridge_Kind_Proc,
 	set_start:         Remote_Bridge_Set_Start_Proc,
+	set_enrol_marker:  Remote_Bridge_Set_Enrol_Marker_Proc,
 }
 
 remote_bridge_bridge_kind :: proc(repo: ^Remote_Bridge_Repository, bridge_id: string) -> (string, bool, domain.Domain_Error) {
@@ -111,4 +117,9 @@ remote_bridge_other_live_family :: proc(repo: ^Remote_Bridge_Repository, bridge_
 remote_bridge_set_start :: proc(repo: ^Remote_Bridge_Repository, answer: domain.Remote_Bridge_Start_Answer) -> (bool, domain.Domain_Error) {
 	if repo == nil || repo.set_start == nil do return false, remote_bridge_unconfigured()
 	return repo.set_start(repo.ctx, answer)
+}
+
+remote_bridge_set_enrol_marker :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID, nonce, expires_at: string, expected_version: i64) -> (bool, domain.Domain_Error) {
+	if repo == nil || repo.set_enrol_marker == nil do return false, remote_bridge_unconfigured()
+	return repo.set_enrol_marker(repo.ctx, owner, nonce, expires_at, expected_version)
 }
