@@ -567,13 +567,15 @@ acp_chat_fetch_inputs :: proc(chat:^ACP_Chat) -> bool {
             save_streamed_reply: bool
             text,opened:=acp_chat_input_text(row,&kr,&save_streamed_reply)
             if !opened || id=="" { accepted=false;break }
+            // Schedule the hint before the input reaches the inbox, so the
+            // dispatcher can hold the message for it (acp_inbox_hint_hold).
+            if own && recall_chat_message(row) {
+                bridge_hint_enqueue(chat.r.instance,audience.conversation_id,id,acp_event_string(row,"created_at"),awaiting=true)
+            }
             queued:=acp_chat_queue_input(chat,id,text,save_streamed_reply)
             crypto.zero_explicit(raw_data(text),len(text))
             if !queued { accepted=false;break }
             append(&ids,id)
-            if own && recall_chat_message(row) {
-                bridge_hint_enqueue(chat.r.instance,audience.conversation_id,id,acp_event_string(row,"created_at"))
-            }
         }
         vault.keyring_wipe(&kr)
         // A partially queued batch is retried from the durable inbox; its queued

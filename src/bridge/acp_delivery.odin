@@ -316,6 +316,9 @@ acp_delivery_steer_rejected :: proc(r: ^ACP_Runtime, input: Bridge_Inbox_Input) 
     }
     inject_at(&r.inbox.queue, 0, input)
     members := acp_delivery_members(r, input.id)
+    // Unseen again: its hints stay queued for the prompt that carries it.
+    acp_inbox_steering_hints_done(r, false)
+    for id in members do bridge_hint_note_dispatched(r.instance, id, dispatched = false)
     if r.inbox.send_now.batch_id != "" && input.id == acp_send_now_input_id(r) do acp_send_now_set_state(r, "waiting")
     acp_delivery_report(r, acp_delivery_entries(r, members if input.kind != BRIDGE_INBOX_SEND_NOW_KIND else []string{input.id}, "queued"))
 }
@@ -326,6 +329,8 @@ acp_delivery_steer_injected :: proc(r: ^ACP_Runtime, input: Bridge_Inbox_Input) 
     batch_state := ""
     if r.inbox.send_now.batch_id != "" && input.id == acp_send_now_input_id(r) { acp_send_now_set_state(r, "delivered"); batch_state = "delivered" }
     for id in members do bridge_inbox_remember(r.inbox, id)
+    for id in members do bridge_hint_note_dispatched(r.instance, id)
+    acp_inbox_steering_hints_done(r, true)
     if r.chat != nil do acp_chat_set_next_inputs(r, members)
     acp_delivery_report(r, acp_delivery_entries(r, members, "delivered", mode="steer", turn_id=turn), batch_state)
 }

@@ -107,6 +107,15 @@ ACP_Runtime :: struct {
     notice_interval_ms: i64,
     inbox_started: bool, // dispatcher enables ticks only after begin/restore
     hint_dispatch_pending: []string, // borrowed within one synchronous prompt call
+    // Bounded join (acp_inbox_hint_hold): the front user input held for its
+    // own recall hint, and since when (dispatcher clock). In memory only.
+    hint_hold_id: string,
+    hint_hold_since_ms: i64,
+    // Hint notices riding the steer in flight. They stay queued (armored)
+    // until the steer resolves: injected removes them, rejected keeps them
+    // for the prompt that then carries their message.
+    steering_hints: [dynamic]string,
+    steering_text: string, // borrowed within one synchronous steer call (acp_inbox_steering_text)
     // Usage (acp_runtime_usage_emit). usage_model: the concrete model the
     // protocol named for this session (Codex thread/start|resume `model`,
     // generic ACP usage_update _meta[usage_meta_model_key]), "" = unknown;
@@ -629,6 +638,8 @@ acp_runtime_destroy :: proc(r: ^ACP_Runtime) {
     acp_turn_outcome_destroy(&r.turn_outcome)
     bridge_inbox_input_delete(r.d.steering_input)
     for id in r.d.dispatched do delete(id); delete(r.d.dispatched)
+    delete(r.hint_hold_id)
+    for id in r.steering_hints do delete(id); delete(r.steering_hints)
     acp_runtime_durable_free_driver_state(acp_runtime_driver(r), &r.d)
     bridge_inbox_release(r.inbox)
     free(r)

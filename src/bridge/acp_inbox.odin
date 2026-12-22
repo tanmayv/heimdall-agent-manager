@@ -7,6 +7,7 @@ import "core:fmt"
 import "core:os"
 import "core:strconv"
 import "core:strings"
+import "core:time"
 
 // The ACP adapter's side of the bridge inbox (bridge_inbox.odin): admission
 // checks that need ACP state (the turn and steer in flight, chat queue ids,
@@ -99,6 +100,9 @@ acp_inbox_tick :: proc(data: rawptr) {
 acp_inbox_interrupt_pending :: proc(r: ^ACP_Runtime) {
     // Child-loss recovery explicitly fails the owning turn. Do not replay an
     // ambiguous injected message, or leave its pending flag wedging the inbox.
+    // Its hints are not replayed either (dropped, never marked seen).
+    for id in r.steering_hints do bridge_inbox_remove(r.inbox, id)
+    acp_inbox_steering_hints_done(r, false)
     if r.d.steering_input.id != "" do bridge_inbox_remember(r.inbox, r.d.steering_input.id)
     bridge_inbox_input_delete(r.d.steering_input)
     r.d.steering_input = {}; r.d.steering_pending = false
@@ -132,6 +136,7 @@ acp_runtime_drain :: proc(r: ^ACP_Runtime) {
             if batch do acp_send_now_hold_or_cancel(r, front)
             return
         }
+        if !batch && acp_inbox_hint_hold(r, front) do return
         acp_inbox_dispatched_clear(r)
         if front.kind == BRIDGE_INBOX_SEND_NOW_KIND {
             r.d.steering_input = acp_send_now_collect(r)
@@ -141,7 +146,15 @@ acp_runtime_drain :: proc(r: ^ACP_Runtime) {
         }
         r.d.steering_pending = true
         acp_delivery_steer_started(r)
-        if !acp_runtime_driver(r).steer(r) do acp_runtime_error(r, "acp_pipe_write_failed")
+        b := strings.builder_make(context.temp_allocator)
+        defer if len(b.buf) > 0 do crypto.zero_explicit(raw_data(b.buf), len(b.buf))
+        if acp_inbox_steer_hints(r, &b) do r.steering_text = strings.to_string(b)
+        sent := acp_runtime_driver(r).steer(r)
+        r.steering_text = ""
+        if !sent {
+            acp_inbox_steering_hints_done(r, false)
+            acp_runtime_error(r, "acp_pipe_write_failed")
+        }
         return
     }
     now := acp_rpc_now(r.client)
@@ -157,6 +170,15 @@ acp_runtime_drain :: proc(r: ^ACP_Runtime) {
         case .Wait:
             waiting = true
         case .Deliver:
+            if input.kind == RECALL_HINT_NOTICE {
+                // A hint that missed its message's turn is not FYI to be
+                // throttled into the digest until it expires: it goes with
+                // the next turn unless the agent already replied to it.
+                if !bridge_hint_notice_current(r.instance, input.id) {
+                    bridge_inbox_remove(r.inbox, input.id); pruned = true; continue
+                }
+                wake = true
+            }
             if input.lane == .Batch do batch = true
             if input.lane == .Wake do wake = true
         }
@@ -164,6 +186,8 @@ acp_runtime_drain :: proc(r: ^ACP_Runtime) {
     }
     steer = -1 // pruning may have moved entries
     for input, i in r.inbox.queue do if input.lane == .Steer { steer = i; break }
+    // Bounded join: the user message waits briefly for its own hint.
+    if steer >= 0 && acp_inbox_hint_hold(r, r.inbox.queue[steer]) { acp_inbox_commit_pruned(r, pruned); return }
     if steer < 0 {
         // FYI is context only, even after its budget refills. A wake (task
         // or lease notice) always gets its turn and leaves the budget alone.
@@ -202,7 +226,13 @@ acp_runtime_drain :: proc(r: ^ACP_Runtime) {
             r.inbox.queue[i].lane = .Digest; i += 1; continue
         }
         is_hint := input.kind == RECALL_HINT_NOTICE
-        text := bridge_decrypt_embedded_vault_tokens(input.text) if is_hint else input.text
+        // A hint whose own message is still queued goes with that message,
+        // never ahead of it with an earlier one.
+        if is_hint {
+            message := bridge_hint_notice_message(r.instance, input.id)
+            if message != "" && bridge_inbox_index(r.inbox, message) >= 0 { i += 1; continue }
+        }
+        text :=bridge_decrypt_embedded_vault_tokens(input.text) if is_hint else input.text
         // Keep the opened hint alive until the prompt builder has copied
         // it. A defer inside a narrower branch would wipe it before use.
         defer if is_hint { crypto.zero_explicit(raw_data(text),len(text)); delete(text) }
@@ -223,11 +253,94 @@ acp_runtime_drain :: proc(r: ^ACP_Runtime) {
     if has_notices do strings.write_string(&b, "</heimdall_notice_digest>")
     bridge_inbox_window_reset(r.inbox)
     r.hint_dispatch_pending = hints[:]
+    // The agent sees these messages now; a later reply can be to them.
+    for id in acp_delivery_members(r, primary.id) do bridge_hint_note_dispatched(r.instance, id)
     acp_runtime_prompt(r, {id = primary.id, text = strings.to_string(b), voice_input_id = primary.voice_input_id})
     // A successful provider request resolves and clears this list. Anything
     // left never reached the outbound dispatcher and must be rediscoverable.
     for id in r.hint_dispatch_pending do bridge_hint_notice_resolved(r.instance,id,false)
     r.hint_dispatch_pending = nil
+}
+
+// Bounded join (REQ-HINT-1): hold a hint-eligible user message at the inbox
+// front while its own recall hint is still being looked up, for at most
+// RECALL_HINT_JOIN_BUDGET, so a hit rides the same prompt or steer. The hint
+// worker nudges the dispatcher when it finishes (bridge_hint_worker), so a
+// miss, locked vault or cold index releases the message at once. Send now,
+// voice and bot inputs never wait. Nothing durable changes while holding.
+acp_inbox_hint_hold :: proc(r: ^ACP_Runtime, front: Bridge_Inbox_Input) -> bool {
+    if !bridge_config.recall_message_context_enabled || !strings.has_prefix(front.id, "msg_") ||
+       front.voice_input_id != "" || acp_send_now_is_input(r, front) { return false }
+    now := acp_rpc_now(r.client)
+    if r.hint_hold_id != front.id {
+        heap := runtime.heap_allocator()
+        delete(r.hint_hold_id, heap)
+        r.hint_hold_id = strings.clone(front.id, heap)
+        r.hint_hold_since_ms = now
+    }
+    if now - r.hint_hold_since_ms >= i64(RECALL_HINT_JOIN_BUDGET / time.Millisecond) do return false
+    pending, known := bridge_hint_join_pending(r.instance, front.id)
+    // A busy hint queue is retried on the next tick, still within budget.
+    return pending || !known
+}
+
+// The steer text the driver sends: the input, plus the recall hints of its
+// own messages when acp_inbox_steer_hints attached any.
+acp_inbox_steering_text :: proc(r: ^ACP_Runtime) -> string {
+    return r.steering_text if r.steering_text != "" else r.d.steering_input.text
+}
+
+// Compose the steering input with the queued, current hints of the messages
+// it carries (same <heimdall_notice_digest> block as a prompt). The notices
+// stay queued and armored; their tickets are marked dispatching until the
+// steer resolves (acp_inbox_steering_hints_done). b receives plaintext and is
+// wiped by the caller.
+acp_inbox_steer_hints :: proc(r: ^ACP_Runtime, b: ^strings.Builder) -> bool {
+    members := acp_delivery_members(r, r.d.steering_input.id)
+    if len(members) == 0 do return false
+    heap := runtime.heap_allocator()
+    if r.steering_hints.allocator.procedure == nil do r.steering_hints = make([dynamic]string, heap)
+    digest_bytes := len(r.d.steering_input.text)
+    for input in r.inbox.queue {
+        if input.kind != RECALL_HINT_NOTICE || input.lane == .Steer do continue
+        message := bridge_hint_notice_message(r.instance, input.id)
+        own := false
+        for id in members do if id == message { own = true; break }
+        if message == "" || !own do continue
+        text := bridge_decrypt_embedded_vault_tokens(input.text)
+        defer { crypto.zero_explicit(raw_data(text), len(text)); delete(text) }
+        // An unusable or stale hint stays queued; the next prompt drops it.
+        if text == "" || !prompt_recall_plain(text) || digest_bytes+len(text) > BRIDGE_INBOX_DIGEST_BYTES do continue
+        if !bridge_hint_notice_current(r.instance, input.id, dispatch = true) do continue
+        digest_bytes += len(text)
+        if len(r.steering_hints) == 0 {
+            strings.write_string(b, r.d.steering_input.text)
+            strings.write_string(b, "\n\n<heimdall_notice_digest>\n")
+        }
+        strings.write_string(b, text); strings.write_string(b, "\n")
+        append(&r.steering_hints, strings.clone(input.id, heap))
+    }
+    if len(r.steering_hints) == 0 do return false
+    strings.write_string(b, "</heimdall_notice_digest>")
+    return true
+}
+
+// The steer that carried r.steering_hints resolved. Injected: the hints were
+// delivered with their message (receipts and seen set as for a prompt).
+// Otherwise their tickets are released and they stay queued for the prompt
+// that will carry the returned message.
+acp_inbox_steering_hints_done :: proc(r: ^ACP_Runtime, injected: bool) {
+    heap := runtime.heap_allocator()
+    for id in r.steering_hints {
+        if injected {
+            bridge_hint_notice_resolved(r.instance, id, true)
+            bridge_inbox_remove(r.inbox, id)
+        } else {
+            bridge_hint_notice_retry(r.instance, id)
+        }
+        delete(id, heap)
+    }
+    clear(&r.steering_hints)
 }
 
 // Stale notices were dropped without a prompt: commit their removal.
