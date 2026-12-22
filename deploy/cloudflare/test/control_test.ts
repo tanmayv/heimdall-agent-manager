@@ -6,21 +6,11 @@ import assert from 'node:assert/strict';
 import { handleControl, routeControl } from '../src/core/router.ts';
 import { constantTimeEqual, isHub, sha256Hex } from '../src/core/auth.ts';
 import { CONTROL_KEYS, OWNER_KEY, RemoteBridgeCore, resolveOwner } from '../src/core/bridge.ts';
-import type { ContainerControl, Storage, WorkerConfig } from '../src/core/types.ts';
+import type { ContainerControl, WorkerConfig } from '../src/core/types.ts';
+import { memStorage, TEST_STATE_KEY } from './helpers.ts';
 
 const HUB_KEY = 'k'.repeat(48);
 const AUTH = `Bearer ${HUB_KEY}`;
-
-function memStorage() {
-  const m = new Map<string, unknown>();
-  const s: Storage & { map: Map<string, unknown> } = {
-    map: m,
-    async get<T>(k: string) { return m.get(k) as T | undefined; },
-    async put(k: string, v: unknown) { m.set(k, v); },
-    async delete(k: string) { return m.delete(k); },
-  };
-  return s;
-}
 
 /** Models @cloudflare/containers 0.3.7: a start on a running container is ignored. */
 function fakeContainer(opts: { failStart?: boolean; failDestroy?: boolean; failSignal?: boolean } = {}) {
@@ -56,6 +46,7 @@ const config: WorkerConfig = {
   workerOrigin: 'https://rb.example.workers.dev',
   drainDeadlineMs: 30_000,
   hubSilenceLimitMs: 6 * 3600_000,
+  stateKey: TEST_STATE_KEY,
 };
 
 function setup(opts: Parameters<typeof fakeContainer>[0] = {}) {
@@ -348,7 +339,7 @@ test('env holds only HEIMDALL_ names and nothing from the request body', async (
   await core.start();
   const env = fc.env!;
   assert.deepEqual(Object.keys(env).sort(), [
-    'HEIMDALL_BOOT_TOKEN', 'HEIMDALL_HUB_URL', 'HEIMDALL_REMOTE_OWNER', 'HEIMDALL_START_ID', 'HEIMDALL_STATE_TOKEN', 'HEIMDALL_STATE_URL',
+    'HEIMDALL_BOOT_TOKEN', 'HEIMDALL_HUB_URL', 'HEIMDALL_REMOTE_OWNER', 'HEIMDALL_START_ID', 'HEIMDALL_STATE_SECRET', 'HEIMDALL_STATE_TOKEN', 'HEIMDALL_STATE_URL',
   ]);
   assert.equal(env.HEIMDALL_HUB_URL, 'https://hub.example.test');
   assert.equal(env.HEIMDALL_STATE_URL, 'https://rb.example.workers.dev/v1/c/usr_a/state');
@@ -420,8 +411,8 @@ test('keys and tokens never appear in responses or logs', async () => {
       const { fc, core } = setup(opts);
       const call = async (owner: string, op: 'start' | 'stop' | 'destroy' | 'status') => {
         const r = await (core as unknown as Record<string, () => Promise<{ status: number; body: Record<string, unknown> }>>)[op]();
-        if (fc.env) secrets.push(fc.env.HEIMDALL_STATE_TOKEN, fc.env.HEIMDALL_BOOT_TOKEN);
-        for (const c of fc.calls) if (c.env) secrets.push(c.env.HEIMDALL_STATE_TOKEN, c.env.HEIMDALL_BOOT_TOKEN);
+        if (fc.env) secrets.push(fc.env.HEIMDALL_STATE_TOKEN, fc.env.HEIMDALL_BOOT_TOKEN, fc.env.HEIMDALL_STATE_SECRET);
+        for (const c of fc.calls) if (c.env) secrets.push(c.env.HEIMDALL_STATE_TOKEN, c.env.HEIMDALL_BOOT_TOKEN, c.env.HEIMDALL_STATE_SECRET);
         void owner;
         return r;
       };

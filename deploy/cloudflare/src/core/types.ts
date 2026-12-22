@@ -8,6 +8,10 @@ export interface Storage {
   get<T>(key: string): Promise<T | undefined>;
   put(key: string, value: unknown): Promise<void>;
   delete(key: string): Promise<boolean>;
+  /** Keys with this prefix, sorted. */
+  list(prefix: string): Promise<string[]>;
+  /** Run fn atomically: every write in it commits, or none does. */
+  transaction<T>(fn: (txn: Storage) => Promise<T>): Promise<T>;
 }
 
 /** The user's container. */
@@ -40,6 +44,8 @@ export interface WorkerConfig {
   drainDeadlineMs: number;
   /** Activity expiry stops the container when the hub has been silent this long (ms). */
   hubSilenceLimitMs: number;
+  /** STATE_KEY Worker secret: 32 bytes (64 hex). Null = state routes refuse (500). */
+  stateKey: Uint8Array | null;
 }
 
 export interface Random {

@@ -8,7 +8,9 @@
 
 import { Container, getContainer } from '@cloudflare/containers';
 import { OWNER_KEY, RemoteBridgeCore, resolveOwner, type OpResult } from './core/bridge.ts';
-import { handleControl, type ControlOp } from './core/router.ts';
+import { parseStateKey } from './core/crypto.ts';
+import { handleRequest, type ControlOp, type StateOp } from './core/router.ts';
+import type { StateResult } from './core/state.ts';
 import {
   cryptoRandom,
   DEFAULT_DRAIN_DEADLINE_MS,
@@ -21,6 +23,7 @@ import {
 export interface Env {
   REMOTE_BRIDGE: DurableObjectNamespace<RemoteBridge>;
   HUB_KEY: string;            // secret: the hub's bearer key for control routes
+  STATE_KEY: string;          // secret: 64 hex chars; per-owner state keys derive from it
   HUB_URL: string;            // var: the hub the bridge dials
   WORKER_ORIGIN: string;      // var: this Worker's public origin
   HUB_SILENCE_LIMIT_MS?: string; // var: activity-expiry backstop (default 6 h)
@@ -39,6 +42,7 @@ function config(env: Env): WorkerConfig {
     workerOrigin: env.WORKER_ORIGIN,
     drainDeadlineMs: positive(env.DRAIN_DEADLINE_MS, DEFAULT_DRAIN_DEADLINE_MS),
     hubSilenceLimitMs: positive(env.HUB_SILENCE_LIMIT_MS, DEFAULT_HUB_SILENCE_LIMIT_MS),
+    stateKey: parseStateKey(env.STATE_KEY),
   };
 }
 
@@ -55,6 +59,14 @@ export class RemoteBridge extends Container<Env> {
       get: (k) => this.ctx.storage.get(k),
       put: (k, v) => this.ctx.storage.put(k, v),
       delete: (k) => this.ctx.storage.delete(k),
+      list: async (prefix) => Array.from((await this.ctx.storage.list({ prefix })).keys()),
+      transaction: (fn) => this.ctx.storage.transaction(async (txn) => fn({
+        get: (k) => txn.get(k),
+        put: (k, v) => txn.put(k, v),
+        delete: (k) => txn.delete(k),
+        list: async (prefix) => Array.from((await txn.list({ prefix })).keys()),
+        transaction: () => Promise.reject(new Error('nested transaction')),
+      })),
     };
     const container: ContainerControl = {
       running: async () => Boolean(this.ctx.container?.running),
@@ -119,14 +131,31 @@ export class RemoteBridge extends Container<Env> {
       case 'status': return c.status();
     }
   }
+
+  async state(owner: string, op: StateOp, token: string, gen: number, body: Uint8Array): Promise<StateResult> {
+    const c = this.core(owner);
+    return op === 'get' ? c.stateGet(token) : c.statePut(token, gen, body);
+  }
+}
+
+/** Read at most cap bytes of the body; null when it is larger (checked before and while reading). */
+async function readCapped(req: Request, cap: number): Promise<Uint8Array | null> {
+  const declared = Number(req.headers.get('content-length') ?? '0');
+  if (Number.isFinite(declared) && declared > cap) return null;
+  const buf = new Uint8Array(await req.arrayBuffer());
+  return buf.length > cap ? null : buf;
 }
 
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
-    const r = await handleControl(req.method, url.pathname, req.headers.get('authorization'), env.HUB_KEY, (owner, op) =>
-      getContainer(env.REMOTE_BRIDGE, owner).control(owner, op),
+    const r = await handleRequest(
+      req.method, url.pathname, req.headers.get('authorization'), env.HUB_KEY,
+      (cap) => readCapped(req, cap),
+      (owner, op) => getContainer(env.REMOTE_BRIDGE, owner).control(owner, op),
+      (owner, op, token, gen, body) => getContainer(env.REMOTE_BRIDGE, owner).state(owner, op, token, gen, body),
     );
-    return Response.json(r.body, { status: r.status });
+    if (r.bytes) return new Response(r.bytes, { status: r.status, headers: { ...r.headers, 'content-type': 'application/octet-stream' } });
+    return Response.json(r.body, { status: r.status, headers: r.headers });
   },
 };

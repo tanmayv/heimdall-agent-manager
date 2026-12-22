@@ -22,6 +22,8 @@
 // environments (C0 change 7). Nothing from a request reaches the container.
 
 import { constantTimeEqual, sha256Hex, toHex } from './auth.ts';
+import { deriveOwnerKeys } from './crypto.ts';
+import { StateStore, type StateResult } from './state.ts';
 import type { ContainerControl, Random, Storage, WorkerConfig } from './types.ts';
 
 export type Phase = 'stopped' | 'running' | 'draining';
@@ -56,6 +58,7 @@ export class RemoteBridgeCore {
   readonly random: Random;
   readonly now: () => number;
   private queue: Promise<unknown> = Promise.resolve();
+  private store: StateStore | null = null;
 
   constructor(owner: string, storage: Storage, container: ContainerControl, config: WorkerConfig, random: Random, now: () => number = Date.now) {
     this.owner = owner;
@@ -66,6 +69,14 @@ export class RemoteBridgeCore {
     this.now = now;
   }
 
+  /** The state store, built on first use from STATE_KEY (null when it is not set). */
+  private async state(): Promise<StateStore | null> {
+    if (this.store) return this.store;
+    if (!this.config.stateKey) return null;
+    this.store = new StateStore(this.owner, this.storage, await deriveOwnerKeys(this.config.stateKey, this.owner), this.random);
+    return this.store;
+  }
+
   /** Run operations one at a time (a DO may interleave requests across awaits). */
   private serial<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.queue.then(fn, fn);
@@ -74,7 +85,7 @@ export class RemoteBridgeCore {
   }
 
   /** The container environment. Fixed names and sources; all HEIMDALL_*. */
-  containerEnv(stateToken: string, bootToken: string, startId: string): Record<string, string> {
+  containerEnv(stateToken: string, bootToken: string, startId: string, stateSecret: string): Record<string, string> {
     return {
       HEIMDALL_REMOTE_OWNER: this.owner,
       HEIMDALL_HUB_URL: this.config.hubUrl,
@@ -82,6 +93,7 @@ export class RemoteBridgeCore {
       HEIMDALL_STATE_TOKEN: stateToken,
       HEIMDALL_BOOT_TOKEN: bootToken,
       HEIMDALL_START_ID: startId,
+      HEIMDALL_STATE_SECRET: stateSecret,
     };
   }
 
@@ -160,7 +172,9 @@ export class RemoteBridgeCore {
       await this.storage.put('started_at', this.now());
       await this.storage.put('phase', 'running');
       try {
-        await this.container.start(this.containerEnv(stateToken, bootToken, startId));
+        const store = await this.state();
+        if (!store) throw new Error('STATE_KEY is not configured');
+        await this.container.start(this.containerEnv(stateToken, bootToken, startId, toHex(await store.secret())));
       } catch (e) {
         // It may have come up before failing: never leave it running untracked.
         try {
@@ -200,6 +214,7 @@ export class RemoteBridgeCore {
         await this.container.destroy();
       } finally {
         for (const k of CONTROL_KEYS) await this.storage.delete(k);
+        await (await this.state())?.destroy();
       }
       return { status: 200, body: { state: 'stopped' } };
     });
@@ -209,6 +224,7 @@ export class RemoteBridgeCore {
     return this.serial(async () => {
       await this.touchHub();
       const p = await this.phase();
+      await (await this.state())?.checkLost();
       return {
         status: 200,
         body: {
@@ -252,14 +268,36 @@ export class RemoteBridgeCore {
     return this.serial(() => this.phase());
   }
 
-  /** The state-token check for the container's state routes (C2.2 uses it). */
+  /** The state-token check for the container's state routes. */
   stateTokenOk(presented: string | null): Promise<boolean> {
+    return this.serial(() => this.tokenOkLocked(presented));
+  }
+
+  private async tokenOkLocked(presented: string | null): Promise<boolean> {
+    if (presented === null) return false;
+    const p = await this.phase();
+    if (p === 'stopped') return false;
+    const live = await this.storage.get<string>('state_token_sha256');
+    return typeof live === 'string' && constantTimeEqual(await sha256Hex(presented), live);
+  }
+
+  /** GET /v1/c/<owner>/state, with the state token. */
+  stateGet(token: string | null): Promise<StateResult> {
     return this.serial(async () => {
-      if (presented === null) return false;
-      const p = await this.phase();
-      if (p === 'stopped') return false;
-      const live = await this.storage.get<string>('state_token_sha256');
-      return typeof live === 'string' && constantTimeEqual(await sha256Hex(presented), live);
+      if (!(await this.tokenOkLocked(token))) return { status: 401, body: { error: 'unauthorized' } };
+      const store = await this.state();
+      if (!store) return { status: 500, body: { error: 'internal' } };
+      return store.get();
+    });
+  }
+
+  /** PUT /v1/c/<owner>/state/<gen>, with the state token (valid while draining too). */
+  statePut(token: string | null, gen: number, body: Uint8Array): Promise<StateResult> {
+    return this.serial(async () => {
+      if (!(await this.tokenOkLocked(token))) return { status: 401, body: { error: 'unauthorized' } };
+      const store = await this.state();
+      if (!store) return { status: 500, body: { error: 'internal' } };
+      return store.put(gen, body);
     });
   }
 
