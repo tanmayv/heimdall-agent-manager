@@ -890,5 +890,9 @@ bridge_vault_install_keyring :: proc(local_bridge_id, our_identity: string, kr: 
 
 	// The new keyring also re-salts every PTY stream.
 	bridge_pty_stream_resalt_all()
+	// A remote bridge saves after every accepted unseal or unlock (plan §3.2): the next
+	// boot's unattended unlock verifies the stored chain proof and floor written above.
+	// The state_ready gate keeps the first boot out (it saves once, after the pin).
+	bridge_remote_state_changed()
 	return true, ""
 }

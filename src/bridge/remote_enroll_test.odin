@@ -146,6 +146,8 @@ RE_Hub :: struct {
 	vault_wraps:     int,
 	saves:           int,
 	blob:            []byte, // heap
+	wrap_fail_first: int,    // the first N vault-wrap answers are wrap_fail_status
+	wrap_fail_status: int,
 }
 
 @(private = "file")
@@ -191,6 +193,10 @@ re_deps :: proc(h: ^RE_Hub) -> Remote_Enrol_Deps {
 		vault_wrap = proc(ctx: rawptr, api_base, access_token: string) -> (int, string, bool) {
 			h := (^RE_Hub)(ctx)
 			h.vault_wraps += 1
+			if h.wrap_fail_first > 0 {
+				h.wrap_fail_first -= 1
+				return h.wrap_fail_status, "{}", true
+			}
 			if h.wrap_body == "" do return 403, "{}", true
 			return 200, h.wrap_body, true
 		},
@@ -772,4 +778,127 @@ test_remote_410_and_404_without_pair_are_reported :: proc(t: ^testing.T) {
 	sync.atomic_store(&bridge_remote_state_ready, false)
 	testing.expect_value(t, outcome, Remote_Boot_Outcome.First_Boot)
 	testing.expect_value(t, len(re_reports), 0)
+}
+
+// Review round 1, finding 1: only a refusal that is definitive for this identity
+// (403 "forbidden": revoked, record not active, no standing wrap; or 404) is reported.
+// Rate, budget, timeout and plan refusals exit without a report (retryable).
+@(test)
+test_remote_vault_wrap_429_and_other_non_definitive_refusals_exit_without_a_report :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	sync.mutex_lock(&keystore_test_mutex); defer sync.mutex_unlock(&keystore_test_mutex)
+	f, ok := re_open(t, "c32-nondef"); if !ok do return
+	defer re_close(&f)
+	h := re_hub(&f); defer re_hub_free(&h)
+	if !re_enrol(t, &f, &h) do return
+	Case :: struct {status: int, body: string, calls: int}
+	exits := []Case{
+		{429, `{"error":{"code":"rate_limited"}}`, REMOTE_UNLOCK_ATTEMPTS},
+		{408, `{}`, REMOTE_UNLOCK_ATTEMPTS},
+		{409, `{"error":{"code":"conflict","message":"limit reached"}}`, 1},
+		{403, `{"error":{"code":"plan_limit_reached"}}`, 1},
+		{403, `not json`, 1},
+		{400, `{"error":{"code":"forbidden"}}`, 1},
+	}
+	for c in exits {
+		re_restart(&f)
+		clear(&re_reports)
+		re_exit_code = -1
+		re_fetch_body, re_fetch_status, re_fetch_calls = c.body, c.status, 0
+		bridge_remote_unlock_or_exit(re_fetch, proc(ms: int) {})
+		testing.expectf(t, re_exit_code == 5, "%d %s: exit 5 without a report (got %d)", c.status, c.body, re_exit_code)
+		testing.expectf(t, len(re_reports) == 0, "%d %s: no report", c.status, c.body)
+		testing.expectf(t, re_fetch_calls == c.calls, "%d: %d calls (want %d)", c.status, re_fetch_calls, c.calls)
+		testing.expectf(t, !re_has_keyring(f.id), "%d: nothing installed", c.status)
+	}
+	reports := []Case{{403, `{"error":{"code":"forbidden","message":"this remote bridge is not active"}}`, 1}, {404, `{}`, 1}}
+	for c in reports {
+		re_restart(&f)
+		clear(&re_reports)
+		re_exit_code = -1
+		re_fetch_body, re_fetch_status, re_fetch_calls = c.body, c.status, 0
+		bridge_remote_unlock_or_exit(re_fetch, proc(ms: int) {})
+		testing.expectf(t, re_exit_code == 7, "%d: definitive refusal exits 7 (got %d)", c.status, re_exit_code)
+		if testing.expectf(t, len(re_reports) == 1, "%d: one report", c.status) do testing.expect_value(t, re_reports[0].reason, "unlock_failed")
+	}
+}
+
+// Review round 1, finding 2: a browser unseal accepted in the normal runtime (after a
+// restore) writes the chain proof and floor, so it must trigger a save.
+@(test)
+test_remote_accepted_unseal_after_restore_marks_the_saver_dirty :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	sync.mutex_lock(&keystore_test_mutex); defer sync.mutex_unlock(&keystore_test_mutex)
+	f, ok := re_open(t, "c32-unseal-save"); if !ok do return
+	defer re_close(&f)
+	h := re_hub(&f); defer re_hub_free(&h)
+	if !re_enrol(t, &f, &h) do return
+	re_restart(&f)
+	outcome, msg := re_unlock(h.wrap_body)
+	if !testing.expectf(t, outcome == .Unlocked, "unlocked: %s", msg) do return
+	saved_ready := sync.atomic_load(&bridge_remote_state_ready)
+	saved_dirty, saved_saved := bridge_remote_saver.dirty_seq, bridge_remote_saver.saved_seq
+	defer {
+		sync.atomic_store(&bridge_remote_state_ready, saved_ready)
+		bridge_remote_saver.dirty_seq, bridge_remote_saver.saved_seq = saved_dirty, saved_saved
+	}
+	// The restored runtime: state is ready, nothing pending.
+	sync.atomic_store(&bridge_remote_state_ready, true)
+	bridge_remote_saver.saved_seq = bridge_remote_saver.dirty_seq
+	testing.expect(t, !remote_state_saver_dirty(&bridge_remote_saver), "clean before the unseal")
+	ok2, umsg := re_browser_unseal(&h)
+	if !testing.expectf(t, ok2, "runtime unseal accepted: %s", umsg) do return
+	testing.expect(t, remote_state_saver_dirty(&bridge_remote_saver), "an accepted unseal marks the state dirty")
+	// A refused unseal does not.
+	bridge_remote_saver.saved_seq = bridge_remote_saver.dirty_seq
+	h.mode = .Substituted_Root
+	bad, _ := re_browser_unseal(&h)
+	testing.expect(t, !bad, "a substituted root is refused")
+	testing.expect(t, !remote_state_saver_dirty(&bridge_remote_saver), "a refused unseal leaves the state clean")
+}
+
+// Review round 1, minor: first boot retries a transient vault-wrap failure.
+@(test)
+test_remote_first_boot_retries_a_transient_vault_wrap_failure :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	sync.mutex_lock(&keystore_test_mutex); defer sync.mutex_unlock(&keystore_test_mutex)
+	f, ok := re_open(t, "c32-first-retry"); if !ok do return
+	defer re_close(&f)
+	h := re_hub(&f); defer re_hub_free(&h)
+	h.wrap_fail_first, h.wrap_fail_status = 2, 503
+	if !re_enrol(t, &f, &h) do return
+	testing.expect_value(t, h.vault_wraps, 3)
+	testing.expect_value(t, h.saves, 1)
+}
+
+@(test)
+test_remote_first_boot_does_not_retry_a_definitive_vault_wrap_refusal :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	sync.mutex_lock(&keystore_test_mutex); defer sync.mutex_unlock(&keystore_test_mutex)
+	f2, ok2 := re_open(t, "c32-first-noretry"); if !ok2 do return
+	defer re_close(&f2)
+	h2 := re_hub(&f2); defer re_hub_free(&h2)
+	h2.wrap_fail_first, h2.wrap_fail_status = 10, 403
+	r := bridge_remote_enrol_first_boot(re_deps(&h2))
+	testing.expect_value(t, r.outcome, Remote_First_Boot_Outcome.Failed)
+	testing.expect_value(t, h2.vault_wraps, 1)
+	testing.expect_value(t, h2.saves, 0)
+}
+
+// Review round 1, minor: before the re-exec every descriptor above the boot fd is
+// close-on-exec (the enroll-only runtime's socket must not reach the new image).
+@(test)
+test_remote_reexec_marks_every_descriptor_above_the_boot_fd_close_on_exec :: proc(t: ^testing.T) {
+	fds: [2]posix.FD
+	if !testing.expect(t, posix.pipe(&fds) == .OK, "pipe") do return
+	defer {posix.close(fds[0]); posix.close(fds[1])}
+	for fd in fds {
+		flags := posix.fcntl(fd, .GETFD)
+		posix.fcntl(fd, .SETFD, flags & ~i32(posix.FD_CLOEXEC))
+	}
+	_ = remote_reexec_cloexec_above(REMOTE_BOOT_FD)
+	for fd in fds {
+		if fd <= REMOTE_BOOT_FD do continue
+		testing.expectf(t, posix.fcntl(fd, .GETFD) & i32(posix.FD_CLOEXEC) != 0, "fd %d is close-on-exec", fd)
+	}
 }

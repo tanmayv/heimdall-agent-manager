@@ -244,7 +244,19 @@ bridge_remote_enrol_first_boot :: proc(deps: Remote_Enrol_Deps) -> (r: Remote_Fi
 
 	// Step 5: vault-wrap. The hub half is written in the approval's commit, which
 	// precedes the pin, so it is readable now.
-	vw_status, vw_body, vw_sent := deps.vault_wrap(deps.ctx, api_base, cred.access_token)
+	// Bounded retry like every later boot, within the first boot's deadline: the user
+	// has approved and the hub has committed, so one transient failure must not strand
+	// the record.
+	vw_status: int
+	vw_body: string
+	vw_sent := false
+	for attempt in 0 ..< REMOTE_UNLOCK_ATTEMPTS {
+		vw_status, vw_body, vw_sent = deps.vault_wrap(deps.ctx, api_base, cred.access_token)
+		if vw_sent && !remote_vault_wrap_retryable(vw_status) do break
+		wait := 1000 << uint(attempt)
+		if attempt + 1 >= REMOTE_UNLOCK_ATTEMPTS || deps.now_ms(deps.ctx) + i64(wait) >= deadline_ms do break
+		deps.sleep_ms(deps.ctx, wait)
+	}
 	if !vw_sent || vw_status != 200 do return fail(.Failed, fmt.tprintf("vault-wrap was not released after the approval commit (HTTP %d)", vw_status))
 	vw, vw_ok := remote_vault_wrap_decode(vw_body)
 	if !vw_ok do return fail(.Failed, "vault-wrap answer is malformed")
@@ -372,6 +384,10 @@ bridge_remote_reexec :: proc(args: []string) -> int {
 		if posix.dup2(fds[0], REMOTE_BOOT_FD) == -1 {posix.close(fds[0]); return 9}
 		posix.close(fds[0])
 	}
+	// The enroll-only runtime is still running: its socket, the keystore and curl
+	// handles must not reach the new image. Mark every descriptor above the boot fd
+	// close-on-exec (not close: the runtime's threads still hold them until execve).
+	remote_reexec_cloexec_above(REMOTE_BOOT_FD)
 	posix.execve(p.exe, raw_data(p.argv), raw_data(p.env))
 	fmt.eprintln("bridge remote first boot: could not start the bridge again")
 	return 9
@@ -398,23 +414,63 @@ bridge_remote_unlock_at_start :: proc(fetch: proc(ctx: rawptr, api_base, access_
 		// A fresh snapshot each time: a 401 for an expired access token asks the
 		// credential owner for one renewal (hub_http.odin), and the retry presents it.
 		status, body, sent = fetch(nil, api_base, bridge_credential_snapshot(context.temp_allocator))
-		if sent && status < 500 && status != 401 do break
+		if sent && !remote_vault_wrap_retryable(status) do break
 		if attempt + 1 < REMOTE_UNLOCK_ATTEMPTS {
 			wait := 1000 << uint(attempt)
 			if sleep_ms != nil do sleep_ms(wait)
 			else do time.sleep(time.Duration(wait) * time.Millisecond)
 		}
 	}
-	// Unreachable, 5xx or a credential the renewal did not fix: not undecryptable state.
-	// A refresh token the hub rejects for good ends in bridge_remote_on_final_rejection.
-	if !sent || status >= 500 || status == 401 do return .Exit, fmt.tprintf("vault-wrap not available now (HTTP %d)", status)
-	if status != 200 do return .Report_And_Exit, fmt.tprintf("the hub refused vault-wrap (HTTP %d)", status)
+	if !sent || status != 200 {
+		// Only a refusal that is definitive for this identity means the state cannot be
+		// unlocked. Unreachable, 5xx, 401, 408/429, the owner's request budget and a
+		// plan-disabled bridge are not: exit without a report (retryable); a refresh
+		// token the hub rejects for good ends in bridge_remote_on_final_rejection.
+		if sent && remote_vault_wrap_refusal_definitive(status, body) do return .Report_And_Exit, fmt.tprintf("the hub refused vault-wrap (HTTP %d)", status)
+		return .Exit, fmt.tprintf("vault-wrap not available now (HTTP %d)", status)
+	}
 	vw, ok := remote_vault_wrap_decode(body)
 	if !ok do return .Report_And_Exit, "vault-wrap answer is malformed"
 	unlocked, msg := bridge_remote_unlock_with(bridge_id, bridge_remote.state_secret, &vw)
 	if !unlocked do return .Report_And_Exit, msg
 	bridge_remote_state_changed() // a save trigger: after each unlock
 	return .Unlocked, ""
+}
+
+REMOTE_REEXEC_FD_LIMIT :: 4096
+
+// remote_reexec_cloexec_above sets FD_CLOEXEC on every open descriptor above keep.
+// Returns how many it marked (a test seam).
+remote_reexec_cloexec_above :: proc(keep: posix.FD) -> int {
+	n := 0
+	for fd in int(keep) + 1 ..< REMOTE_REEXEC_FD_LIMIT {
+		flags := posix.fcntl(posix.FD(fd), .GETFD)
+		if flags < 0 do continue
+		if flags & i32(posix.FD_CLOEXEC) == 0 {
+			posix.fcntl(posix.FD(fd), .SETFD, flags | i32(posix.FD_CLOEXEC))
+			n += 1
+		}
+	}
+	return n
+}
+
+// remote_vault_wrap_retryable:an answer worth asking again for (server side, timeout,
+// rate or budget refusal, or a 401 the credential renewal may fix).
+remote_vault_wrap_retryable :: proc(status: int) -> bool {
+	return status >= 500 || status == 401 || status == 408 || status == 429
+}
+
+// remote_vault_wrap_refusal_definitive: the hub's vault-wrap handler refuses this
+// identity for good only with 403 "forbidden" (revoked, the remote record is not
+// active, no standing wrap) or 404 (the bridge is unknown). Every other refusal,
+// including the budget's 409/429 and plan_limit_reached, says nothing about the state.
+remote_vault_wrap_refusal_definitive :: proc(status: int, body: string) -> bool {
+	if status == 404 do return true
+	if status != 403 do return false
+	Wire :: struct {error: struct {code: string `json:"code"`} `json:"error"`}
+	w: Wire
+	if json.unmarshal(transmute([]u8)body, &w, json.Specification.JSON, context.temp_allocator) != nil do return false
+	return w.error.code == "forbidden"
 }
 
 // bridge_remote_unlock_or_exit is main's call: unlock, or report and exit.
