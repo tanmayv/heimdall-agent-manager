@@ -5,12 +5,16 @@
 // - the STATE token (HEIMDALL_STATE_TOKEN) gates the container's state routes. It
 //   never leaves the DO except into the container env; storage keeps only its SHA-256.
 // - the BOOT token (HEIMDALL_BOOT_TOKEN) is for C3's report to the hub. The hub gets
-//   only boot_verifier = SHA-256(boot token) from the start that minted it. The DO
-//   keeps neither the token nor the verifier.
+//   only boot_verifier = SHA-256(boot token). The DO never keeps the boot token; it
+//   keeps the verifier for the life of the start and returns it on every start and in
+//   status, so a lost first response or an enrol-started container still yields it.
 // Start is idempotent: a start while a container runs keeps its tokens (the library
 // ignores a second start, so rotating would lock the running bridge out).
 // Stop only signals SIGTERM. The state token stays valid while the bridge drains and
-// saves (C0 change 3), until the exit is observed or the drain deadline passes.
+// saves (C0 change 3), until the exit is observed or the drain deadline passes; at
+// the deadline a container that has not exited is hard-stopped, then the tokens go.
+// A container that runs while our phase says 'stopped' (hung drain, failed start,
+// lost storage) is always hard-stopped before anything else happens.
 // Destroy hard-stops and deletes OUR keys only, never storage.deleteAll() (C0 change 5).
 // Activity expiry renews while the hub is active; after HUB_SILENCE_LIMIT of hub
 // silence it stops the container (a backstop; C5 owns the idle policy).
@@ -23,7 +27,20 @@ import type { ContainerControl, Random, Storage, WorkerConfig } from './types.ts
 export type Phase = 'stopped' | 'running' | 'draining';
 
 /** Storage keys of the control plane; destroy deletes exactly these. */
-export const CONTROL_KEYS = ['phase', 'state_token_sha256', 'start_id', 'started_at', 'drain_deadline', 'hub_seen_at'] as const;
+export const CONTROL_KEYS = ['phase', 'state_token_sha256', 'boot_verifier', 'start_id', 'started_at', 'drain_deadline', 'hub_seen_at'] as const;
+
+/** Where the owner id is kept so lifecycle hooks work after a DO restart. Not a secret. */
+export const OWNER_KEY = 'owner';
+
+/**
+ * The owner of this DO for lifecycle hooks (exit, error, activity expiry), which run
+ * without a hub request: the DO name when the runtime provides it, else the owner
+ * recorded by the first control call.
+ */
+export async function resolveOwner(idName: string | undefined | null, storage: Storage): Promise<string | null> {
+  if (idName) return idName;
+  return (await storage.get<string>(OWNER_KEY)) ?? null;
+}
 
 /** Result of a control operation: an HTTP status and a JSON body with no secret. */
 export interface OpResult {
@@ -69,26 +86,47 @@ export class RemoteBridgeCore {
   }
 
   private async clearStart(): Promise<void> {
-    for (const k of ['state_token_sha256', 'start_id', 'started_at', 'drain_deadline'] as const) await this.storage.delete(k);
+    for (const k of ['state_token_sha256', 'boot_verifier', 'start_id', 'started_at', 'drain_deadline'] as const) await this.storage.delete(k);
     await this.storage.put('phase', 'stopped');
   }
 
-  /** The phase after settling a passed drain deadline or a container that is gone. */
+  /** Hard-stop a container that is still running although its start is over. */
+  private async killIfRunning(): Promise<void> {
+    if (await this.container.running()) await this.container.destroy();
+  }
+
+  /**
+   * The phase after settling: a passed drain deadline hard-stops the container, then
+   * clears the tokens; a container that is gone loses its tokens; a container running
+   * while we say 'stopped' is hard-stopped. Afterwards 'stopped' means no container.
+   */
   private async phase(): Promise<Phase> {
     const p = ((await this.storage.get<Phase>('phase')) ?? 'stopped') as Phase;
     if (p === 'draining') {
       const deadline = (await this.storage.get<number>('drain_deadline')) ?? 0;
-      if (this.now() >= deadline || !(await this.container.running())) {
+      if (!(await this.container.running())) {
         await this.clearStart();
         return 'stopped';
       }
+      if (this.now() >= deadline) {
+        // Kill first, then clear: ops are serialized, so a save either landed before
+        // this point or is refused afterwards; it is never half-accepted.
+        await this.container.destroy();
+        await this.clearStart();
+        return 'stopped';
+      }
+      return 'draining';
     }
-    if (p === 'running' && !(await this.container.running())) {
-      // It exited without the exit hook reaching us: its token dies with it.
-      await this.clearStart();
-      return 'stopped';
+    if (p === 'running') {
+      if (!(await this.container.running())) {
+        // It exited without the exit hook reaching us: its token dies with it.
+        await this.clearStart();
+        return 'stopped';
+      }
+      return 'running';
     }
-    return p;
+    await this.killIfRunning();
+    return 'stopped';
   }
 
   private async touchHub(): Promise<void> {
@@ -99,26 +137,40 @@ export class RemoteBridgeCore {
     return this.serial(async () => {
       await this.touchHub();
       const p = await this.phase();
-      // Still draining, or past the deadline but not yet exited: a start now would be
-      // ignored by the library, so the hub retries (C1.2 retries 5xx).
-      if (p === 'draining' || (p === 'stopped' && (await this.container.running()))) return { status: 503, body: { error: 'draining' } };
+      // Still draining: a start now would be ignored by the library, so the hub
+      // retries (C1.2 retries 5xx). After the deadline phase() has hard-stopped it.
+      if (p === 'draining') return { status: 503, body: { error: 'draining' } };
       if (p === 'running') {
-        return { status: 200, body: { state: 'running', start_id: (await this.storage.get<string>('start_id')) ?? null, boot_verifier: null } };
+        return {
+          status: 200,
+          body: {
+            state: 'running',
+            start_id: (await this.storage.get<string>('start_id')) ?? null,
+            boot_verifier: (await this.storage.get<string>('boot_verifier')) ?? null,
+          },
+        };
       }
       const stateToken = toHex(this.random.bytes(32));
       const bootToken = toHex(this.random.bytes(32));
       const startId = toHex(this.random.bytes(16));
+      const verifier = await sha256Hex(bootToken);
       await this.storage.put('state_token_sha256', await sha256Hex(stateToken));
+      await this.storage.put('boot_verifier', verifier);
       await this.storage.put('start_id', startId);
       await this.storage.put('started_at', this.now());
       await this.storage.put('phase', 'running');
       try {
         await this.container.start(this.containerEnv(stateToken, bootToken, startId));
       } catch (e) {
-        await this.clearStart();
+        // It may have come up before failing: never leave it running untracked.
+        try {
+          await this.killIfRunning();
+        } finally {
+          await this.clearStart();
+        }
         throw e;
       }
-      return { status: 200, body: { state: 'running', start_id: startId, boot_verifier: await sha256Hex(bootToken) } };
+      return { status: 200, body: { state: 'running', start_id: startId, boot_verifier: verifier } };
     });
   }
 
@@ -160,6 +212,7 @@ export class RemoteBridgeCore {
         body: {
           state: p,
           start_id: p === 'stopped' ? null : ((await this.storage.get<string>('start_id')) ?? null),
+          boot_verifier: p === 'stopped' ? null : ((await this.storage.get<string>('boot_verifier')) ?? null),
           // Filled by C2.2 (state store) and C2.3 (enrolment).
           enrolled: (await this.storage.get<boolean>('enrolled')) ?? false,
           state_lost: (await this.storage.get<boolean>('state_lost')) ?? false,
@@ -173,6 +226,16 @@ export class RemoteBridgeCore {
   /** The container exited (exit hook, crash or rollout): its tokens die now. */
   onContainerExit(): Promise<void> {
     return this.serial(() => this.clearStart());
+  }
+
+  /**
+   * A container error was reported. Tokens are cleared only if the container is no
+   * longer running; an error while it is up must not strand it with a dead token.
+   */
+  onContainerError(): Promise<void> {
+    return this.serial(async () => {
+      if (!(await this.container.running())) await this.clearStart();
+    });
   }
 
   /** The state-token check for the container's state routes (C2.2 uses it). */

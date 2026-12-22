@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { handleControl, routeControl } from '../src/core/router.ts';
 import { constantTimeEqual, isHub, sha256Hex } from '../src/core/auth.ts';
-import { CONTROL_KEYS, RemoteBridgeCore } from '../src/core/bridge.ts';
+import { CONTROL_KEYS, OWNER_KEY, RemoteBridgeCore, resolveOwner } from '../src/core/bridge.ts';
 import type { ContainerControl, Storage, WorkerConfig } from '../src/core/types.ts';
 
 const HUB_KEY = 'k'.repeat(48);
@@ -145,7 +145,7 @@ test('start mints both tokens and rotates them on the next start', async () => {
   assert.equal(r1.body.boot_verifier, await sha256Hex(e1.HEIMDALL_BOOT_TOKEN));
   assert.equal(s.map.get('state_token_sha256'), await sha256Hex(e1.HEIMDALL_STATE_TOKEN), 'storage keeps only the hash');
   assert.ok(![...s.map.values()].some((v) => String(v).includes(e1.HEIMDALL_STATE_TOKEN) || String(v).includes(e1.HEIMDALL_BOOT_TOKEN)), 'no token in storage');
-  assert.ok(![...s.map.values()].includes(r1.body.boot_verifier), 'the verifier is not stored');
+  assert.equal(s.map.get('boot_verifier'), r1.body.boot_verifier, 'the verifier is kept for the life of the start');
   assert.ok(await core.stateTokenOk(e1.HEIMDALL_STATE_TOKEN));
   // Stop, exit, start again: new tokens and start id; the old state token is dead.
   await core.stop();
@@ -161,12 +161,12 @@ test('start mints both tokens and rotates them on the next start', async () => {
   assert.equal(fc.starts(), 2);
 });
 
-test('start while running is idempotent and re-sends no verifier', async () => {
+test('start while running returns the same start_id and verifier', async () => {
   const { fc, core } = setup();
   const r1 = await core.start();
   const env = fc.env!;
   const r2 = await core.start();
-  assert.deepEqual(r2, { status: 200, body: { state: 'running', start_id: r1.body.start_id, boot_verifier: null } });
+  assert.deepEqual(r2, { status: 200, body: { state: 'running', start_id: r1.body.start_id, boot_verifier: r1.body.boot_verifier } });
   assert.equal(fc.starts(), 1, 'one container start');
   assert.equal(fc.calls.filter((c) => c.op === 'start').length, 1, 'the library is not even asked again');
   assert.equal(fc.env, env, 'same env');
@@ -176,7 +176,8 @@ test('start while running is idempotent and re-sends no verifier', async () => {
   const [a, b] = await Promise.all([core2.start(), core2.start()]);
   assert.equal(fc2.starts(), 1);
   assert.equal(a.body.start_id, b.body.start_id);
-  assert.ok((a.body.boot_verifier === null) !== (b.body.boot_verifier === null), 'exactly one response carries the verifier');
+  assert.equal(a.body.boot_verifier, b.body.boot_verifier, 'both responses carry the same verifier');
+  assert.equal(typeof a.body.boot_verifier, 'string');
 });
 
 test('start while draining returns 503', async () => {
@@ -184,12 +185,20 @@ test('start while draining returns 503', async () => {
   await core.start();
   await core.stop();
   assert.deepEqual(await core.start(), { status: 503, body: { error: 'draining' } });
-  // Past the deadline but the container has not exited yet: still 503.
-  clock.t += 31_000;
-  assert.deepEqual(await core.start(), { status: 503, body: { error: 'draining' } });
   fc.exit();
   const r = await core.start();
   assert.equal(r.status, 200);
+  assert.equal(fc.starts(), 2);
+});
+
+test('start after a hung drain succeeds once the deadline has passed', async () => {
+  const { fc, clock, core } = setup();
+  await core.start();
+  await core.stop();
+  clock.t += 31_000; // the container ignored SIGTERM
+  const r = await core.start();
+  assert.equal(r.status, 200);
+  assert.deepEqual(fc.calls.map((c) => c.op), ['start', 'signal', 'destroy', 'start'], 'hard-stopped, then started fresh');
   assert.equal(fc.starts(), 2);
 });
 
@@ -230,15 +239,83 @@ test('stop keeps the state token until exit, then clears it', async () => {
   assert.deepEqual(await core.stop(), { status: 200, body: { state: 'stopped' } }, 'stop when stopped is a no-op');
 });
 
-test('drain deadline clears the token', async () => {
-  const { fc, clock, core } = setup();
+test('at the drain deadline the container is hard-stopped, then the token is cleared', async () => {
+  const { s, fc, clock, core } = setup();
   await core.start();
   const tok = fc.env!.HEIMDALL_STATE_TOKEN;
   await core.stop();
   clock.t += 29_999;
   assert.ok(await core.stateTokenOk(tok));
+  assert.equal(fc.isRunning, true);
   clock.t += 1;
   assert.equal(await core.stateTokenOk(tok), false);
+  assert.equal(fc.calls.at(-1)!.op, 'destroy', 'drain deadline hard-stops a container that did not exit');
+  assert.equal(fc.isRunning, false);
+  assert.equal(s.map.has('state_token_sha256'), false);
+  assert.equal((await core.status()).body.state, 'stopped');
+});
+
+test('stop on a stopped-but-running container kills it', async () => {
+  const { s, fc, core } = setup();
+  await core.start();
+  await s.put('phase', 'stopped'); // e.g. storage lost track of it
+  assert.deepEqual(await core.stop(), { status: 200, body: { state: 'stopped' } });
+  assert.equal(fc.calls.at(-1)!.op, 'destroy');
+  assert.equal(fc.isRunning, false);
+});
+
+test('a start that fails after the container came up hard-stops it', async () => {
+  const s = memStorage();
+  const fc = fakeContainer();
+  let failures = 1;
+  const failing = { ...fc.c, async start(env: Record<string, string>) { await fc.c.start(env); if (failures-- > 0) throw new Error('port check failed'); } };
+  const core = new RemoteBridgeCore('usr_a', s, failing, config, random, () => 1);
+  await assert.rejects(core.start());
+  assert.equal(fc.isRunning, false);
+  assert.equal(fc.calls.at(-1)!.op, 'destroy');
+  assert.equal(s.map.has('state_token_sha256'), false);
+  assert.equal((await core.start()).status, 200, 'a retry can start it');
+});
+
+test('status carries the verifier until the start ends', async () => {
+  const { fc, core } = setup();
+  const r = await core.start();
+  assert.equal((await core.status()).body.boot_verifier, r.body.boot_verifier);
+  await core.stop();
+  assert.equal((await core.status()).body.boot_verifier, r.body.boot_verifier, 'still during drain');
+  fc.exit();
+  await core.onContainerExit();
+  assert.equal((await core.status()).body.boot_verifier, null);
+});
+
+test('an error while the container is up keeps its token; after exit it is cleared', async () => {
+  const { fc, core } = setup();
+  await core.start();
+  const tok = fc.env!.HEIMDALL_STATE_TOKEN;
+  await core.onContainerError();
+  assert.ok(await core.stateTokenOk(tok));
+  fc.exit();
+  await core.onContainerError();
+  assert.equal(await core.stateTokenOk(tok), false);
+});
+
+test('hooks work on a fresh core over existing storage, with no hub call', async () => {
+  // A DO restart: memory is gone, storage and the container remain.
+  const { s, fc, clock, core } = setup();
+  await s.put(OWNER_KEY, 'usr_a');
+  await core.start();
+  assert.equal(await resolveOwner(undefined, s), 'usr_a', 'owner from storage');
+  assert.equal(await resolveOwner('usr_b', s), 'usr_b', 'the DO name wins when present');
+  assert.equal(await resolveOwner(undefined, memStorage()), null);
+  const fresh = () => new RemoteBridgeCore('usr_a', s, fc.c, config, random, () => clock.t);
+  clock.t += config.hubSilenceLimitMs + 1;
+  assert.equal(await fresh().onActivityExpired(), 'stop', 'the backstop runs while the hub is silent');
+  assert.equal(fc.calls.at(-1)!.op, 'signal');
+  const tok = fc.env!.HEIMDALL_STATE_TOKEN;
+  fc.exit();
+  await fresh().onContainerExit();
+  assert.equal(s.map.has('state_token_sha256'), false);
+  assert.equal(await fresh().stateTokenOk(tok), false);
 });
 
 test('a container that exits on its own loses its token', async () => {
@@ -319,10 +396,10 @@ test('activity expiry renews while the hub is active and stops after HUB_SILENCE
 
 test('status returns the full schema and no secret', async () => {
   const { fc, core } = setup();
-  assert.deepEqual((await core.status()).body, { state: 'stopped', start_id: null, enrolled: false, state_lost: false, last_restore: 'none', generation: 0 });
+  assert.deepEqual((await core.status()).body, { state: 'stopped', start_id: null, boot_verifier: null, enrolled: false, state_lost: false, last_restore: 'none', generation: 0 });
   const r = await core.start();
   const st = await core.status();
-  assert.deepEqual(Object.keys(st.body).sort(), ['enrolled', 'generation', 'last_restore', 'start_id', 'state', 'state_lost']);
+  assert.deepEqual(Object.keys(st.body).sort(), ['boot_verifier', 'enrolled', 'generation', 'last_restore', 'start_id', 'state', 'state_lost']);
   assert.equal(st.body.start_id, r.body.start_id);
   const text = JSON.stringify(st);
   assert.ok(!text.includes(fc.env!.HEIMDALL_STATE_TOKEN) && !text.includes(fc.env!.HEIMDALL_BOOT_TOKEN));

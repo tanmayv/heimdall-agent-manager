@@ -7,7 +7,7 @@
 // Logging: never log request bodies, headers, keys or tokens.
 
 import { Container, getContainer } from '@cloudflare/containers';
-import { RemoteBridgeCore, type OpResult } from './core/bridge.ts';
+import { OWNER_KEY, RemoteBridgeCore, resolveOwner, type OpResult } from './core/bridge.ts';
 import { handleControl, type ControlOp } from './core/router.ts';
 import {
   cryptoRandom,
@@ -24,16 +24,21 @@ export interface Env {
   HUB_URL: string;            // var: the hub the bridge dials
   WORKER_ORIGIN: string;      // var: this Worker's public origin
   HUB_SILENCE_LIMIT_MS?: string; // var: activity-expiry backstop (default 6 h)
+  DRAIN_DEADLINE_MS?: string;    // var: drain deadline before a hard stop (default 30 s)
+}
+
+function positive(v: string | undefined, fallback: number): number {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
 function config(env: Env): WorkerConfig {
-  const silence = Number(env.HUB_SILENCE_LIMIT_MS);
   return {
     hubKey: env.HUB_KEY,
     hubUrl: env.HUB_URL,
     workerOrigin: env.WORKER_ORIGIN,
-    drainDeadlineMs: DEFAULT_DRAIN_DEADLINE_MS,
-    hubSilenceLimitMs: Number.isFinite(silence) && silence > 0 ? silence : DEFAULT_HUB_SILENCE_LIMIT_MS,
+    drainDeadlineMs: positive(env.DRAIN_DEADLINE_MS, DEFAULT_DRAIN_DEADLINE_MS),
+    hubSilenceLimitMs: positive(env.HUB_SILENCE_LIMIT_MS, DEFAULT_HUB_SILENCE_LIMIT_MS),
   };
 }
 
@@ -42,7 +47,6 @@ export class RemoteBridge extends Container<Env> {
   sleepAfter = '30m';
   enableInternet = true;
   private cores = new Map<string, RemoteBridgeCore>();
-  private ownerName: string | null = null;
 
   private core(owner: string): RemoteBridgeCore {
     let c = this.cores.get(owner);
@@ -61,26 +65,38 @@ export class RemoteBridge extends Container<Env> {
     };
     c = new RemoteBridgeCore(owner, storage, container, config(this.env), cryptoRandom);
     this.cores.set(owner, c);
-    this.ownerName = owner;
     return c;
   }
 
+  /** The core for lifecycle hooks, which run with no hub request (also after a DO restart). */
+  private async hookCore(): Promise<RemoteBridgeCore | null> {
+    const owner = await resolveOwner(this.ctx.id.name, { get: (k) => this.ctx.storage.get(k), put: async () => {}, delete: async () => false });
+    return owner === null ? null : this.core(owner);
+  }
+
+  // Without a known owner nothing of ours was ever started here; the library default
+  // (stop) is the safe answer.
   override async onActivityExpired() {
-    if (this.ownerName === null) return;
-    if ((await this.core(this.ownerName).onActivityExpired()) === 'renew') this.renewActivityTimeout();
+    const c = await this.hookCore();
+    if (c === null) {
+      if (this.ctx.container?.running) await this.stop('SIGTERM');
+      return;
+    }
+    if ((await c.onActivityExpired()) === 'renew') this.renewActivityTimeout();
   }
 
   // Exit, crash or rollout restart: the tokens of that start die with it.
   override async onStop() {
-    if (this.ownerName !== null) await this.core(this.ownerName).onContainerExit();
+    await (await this.hookCore())?.onContainerExit();
   }
 
-  override onError(_error: unknown) {
+  override async onError(_error: unknown) {
     console.error('remote-bridge: container error');
-    if (this.ownerName !== null) return this.core(this.ownerName).onContainerExit();
+    await (await this.hookCore())?.onContainerError();
   }
 
   async control(owner: string, op: ControlOp): Promise<OpResult> {
+    await this.ctx.storage.put(OWNER_KEY, owner);
     const c = this.core(owner);
     switch (op) {
       case 'start': return c.start();
