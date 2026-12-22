@@ -544,7 +544,7 @@ test_start_admission_refusal_answers_refused_with_no_side_effect :: proc(t: ^tes
 }
 
 @(test)
-test_clear_hold_is_a_no_op_until_c5_1 :: proc(t: ^testing.T) {
+test_clear_hold_is_a_no_op_until_c5_2 :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	e := start_env(t)
 	defer start_env_destroy(e)

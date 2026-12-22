@@ -26,8 +26,6 @@ Placement :: struct {
 	// Set when nothing resolved and choose_bridge refused (C4.1): placement_problem
 	// reports this reason and sentence instead of placement_missing.
 	choose_reason, choose_message: string,
-	// The bridge came from choose_bridge, not from the chain (C4.1).
-	chosen: bool,
 	provider_profile:string,
 	bridge_id:    string,
 	directory_id: string,

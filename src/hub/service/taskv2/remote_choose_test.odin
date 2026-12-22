@@ -337,6 +337,42 @@ test_c41_a_named_sleeping_remote_bridge_is_accepted_bridge_and_instance_tokens_u
 		_, made, terr := agent.create_instance_stopped(&log.service, auth, {agent_id = "agt_w", bridge_id = "br_r", provider = "claude", model = "claude-opus-5-5"})
 		testing.expectf(t, !made && strings.contains(terr.message, "offline"), "%v: %s", kind, terr.message)
 	}
+	// A hub-internal launch (Internal_User with no MCP grant: the matcher's JIT launch,
+	// bots, automations) keeps the live-connection rule and never uses choose_bridge.
+	internal := contracts.Auth_Context{kind = .Internal_User, user_id = "u1", bridge_id = "br_r"}
+	_, made, ierr := agent.create_instance_stopped(&log.service, internal, {agent_id = "agt_w", bridge_id = "br_r", provider = "claude", model = "claude-opus-5-5"})
+	testing.expect(t, !made && strings.contains(ierr.message, "offline"), ierr.message)
+	_, made, ierr = agent.create_instance_stopped(&log.service, contracts.Auth_Context{kind = .Internal_User, user_id = "u1"}, {agent_id = "agt_w", provider = "claude", model = "claude-opus-5-5"})
+	testing.expect(t, !made && strings.contains(ierr.message, "bridge_id is required"), ierr.message)
+	// An MCP call through the user's grant is the user's request.
+	mcp := contracts.Auth_Context{kind = .Internal_User, user_id = "u1", mcp_grant_id = "grant_1"}
+	_, made, ierr = agent.create_instance_stopped(&log.service, mcp, {agent_id = "agt_w", bridge_id = "br_r", provider = "claude", model = "claude-opus-5-5"})
+	testing.expect(t, made, ierr.message)
+}
+
+// The matcher's JIT launch on a remote bridge whose row still says Online but has no
+// live connection (record connected) is refused as before: no instance, no lease.
+@(test)
+test_c41_matcher_jit_launch_keeps_the_live_connection_rule_on_a_remote_bridge :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "c41_jit")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	r := choose_attach(fx, log); defer choose_detach(fx, log, r)
+	chain := unplaced_chain(t, fx, "chain_c41_jit")
+	seed_bridge(fx, "br_r", false) // no live WS
+	testing.expect(t, exec_ok(t, fx, "UPDATE bridges SET status = 'online' WHERE bridge_id = 'br_r';"), "row still says online")
+	for state in ([]string{"connected", "sleeping", "starting"}) {
+		remote_record(fx, "br_r", state)
+		seed_fleet(fx, chain, "agt_w", bridge_id = "br_r")
+		task := publish_task(t, fx, chain, fmt.tprintf("task_c41_jit_%s", state))
+		for pass in 0 ..< 2 {
+			fixture_advance(fx, 30)
+			_, _, _ = task_recheck(&fx.svc, get_task(fx, string(task.task_id)), actor_from_auth(user_auth()))
+		}
+		rows, _ := iface.agent_list_instances_by_bridge(&fx.agents, "br_r")
+		testing.expectf(t, len(rows) == 0, "%s: no instance on a bridge that is not connected (%d)", state, len(rows))
+		testing.expectf(t, attempts_count(fx, get_task(fx, string(task.task_id))) == 0, "%s: no lease", state)
+	}
 }
 
 @(test)

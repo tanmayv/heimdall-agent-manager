@@ -381,9 +381,7 @@ choose_placement :: proc(ctx: ^Match_Context, fleet: domain.Task_Chain_Fleet) ->
 	choice, err := placement_service.choose_bridge(&ps, string(ctx.chain.owner_user_id), fleet.agent_id, "", "")
 	if err.code != .None do return Placement{}, false
 	if !placement_service.choice_ok(choice) do return Placement{choose_reason = choice.reason, choose_message = choice.message}, false
-	p := placement_on_bridge(ctx, fleet, choice.bridge_id)
-	p.chosen = true
-	return p, true
+	return placement_on_bridge(ctx, fleet, choice.bridge_id), true
 }
 
 // placement_on_bridge: the fleet row's runtime selection and the chain
@@ -1001,6 +999,11 @@ dispatch_blockers :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.
 	}
 	placement, pok := resolve_placement(&ctx, task, fleet, true)
 	if !pok {
+		// choose_bridge's refusal (C4.1) when it gave one, so this agrees with the card.
+		if placement.choose_message != "" {
+			append(&out, fmt.tprintf("%s: %s (%s; no task pin, fleet bridge, chain directory or coordinator bridge)", fleet.agent_id, placement.choose_message, placement.choose_reason))
+			return out[:]
+		}
 		append(&out, fmt.tprintf("%s: no bridge placement can be resolved (no task pin, fleet bridge, chain directory or coordinator bridge)", fleet.agent_id))
 		return out[:]
 	}

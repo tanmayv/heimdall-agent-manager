@@ -436,7 +436,11 @@ prepare_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	if bridge_id == "" && auth.bridge_id != "" {
 		bridge_id = auth.bridge_id
 	}
-	user_caller := contracts.is_user_auth(auth)
+	// A request a user made: their browser session or OIDC token, or an MCP call
+	// through their grant. Hub-internal launches (.Internal_User without an MCP grant:
+	// the matcher's JIT launch, the bots supervisor, automations) are NOT user callers:
+	// they keep the live-connection rule and never use choose_bridge (plan rev 3 §3.3).
+	user_caller := contracts.is_user_auth(auth) && (auth.kind != .Internal_User || auth.mcp_grant_id != "")
 	ps:=agent_placement(service)
 	if bridge_id == "" {
 		// C4.1: nothing names a bridge. A user (UI, MCP) gets choose_bridge: an own

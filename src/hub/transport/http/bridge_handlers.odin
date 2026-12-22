@@ -223,7 +223,7 @@ rename_bridge_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if !patch_ok do return respond_error(err, req.request_id)
 	publish_bridge_changed(h.event_bus, bridge, "updated")
 	b := strings.builder_make()
-	write_bridge_json(&b, bridge, h.agents, h.bridges.catalog)
+	write_bridge_json(&b, bridge, h.agents, h.bridges.catalog, remote_state = bridge_remote_state(h, bridge))
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req))
 }
 
@@ -3444,7 +3444,7 @@ bridge_revoke_respond :: proc(h: ^Bridge_Handlers, auth_ctx: contracts.Auth_Cont
 	// A revoked bridge's error ring goes with it (plan §4.3).
 	if h.bridge_logs != nil do _, _ = bridge_log_service.purge_bridge(h.bridge_logs, bridge.bridge_id)
 	b := strings.builder_make()
-	write_bridge_json(&b, bridge, h.agents, h.bridges.catalog)
+	write_bridge_json(&b, bridge, h.agents, h.bridges.catalog, remote_state = bridge_remote_state(h, bridge))
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req))
 }
 

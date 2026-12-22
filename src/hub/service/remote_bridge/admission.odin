@@ -5,7 +5,7 @@
 // work is never affected: stopping it is a drain (C5.2), not a refusal.
 //
 // C4.1 ships the hook allowing everything and clear_hold as a no-op. C5.1 adds
-// remote_bridges.hold_reason and makes both real; C5.3 adds the usage limit and C5.4
+// remote_bridges.hold_reason; C5.2 makes clear_hold and the hold check real; C5.3 adds the usage limit and C5.4
 // the operator pause. Callers are written against this contract now, so C5 changes
 // only this file.
 package remote_bridge
@@ -31,7 +31,7 @@ Hold_Kind :: enum u8 {
 }
 
 // Admission_Check replaces the default answer. Tests use it to drive a refusal before
-// C5 exists; production leaves it nil until C5.1 replaces admission's body.
+// C5 exists; production leaves it nil until C5.2 and C5.3 fill admission's body.
 Admission_Check :: proc(ctx: rawptr, owner: domain.User_ID) -> Admission
 
 with_admission_check :: proc(svc: ^Service, check: Admission_Check, ctx: rawptr) {
@@ -49,7 +49,7 @@ admission :: proc(svc: ^Service, owner: domain.User_ID) -> (Admission, domain.Do
 // clear_hold clears the owner's hold of kind, answering whether one was cleared.
 // Order for an owner UI action is clear-then-admit: the route calls this first, then
 // choose_bridge / start_begin / ensure_started(.Now), which call admission.
-// C4.1: a no-op (no hold exists before C5.1), so it never clears anything and never
+// C4.1: a no-op (holds are real from C5.2), so it never clears anything and never
 // writes.
 clear_hold :: proc(svc: ^Service, owner: domain.User_ID, kind: Hold_Kind) -> (bool, domain.Domain_Error) {
 	return false, {}
