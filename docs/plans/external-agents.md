@@ -357,18 +357,88 @@ on main, what PR 66 adds, and what is still missing. Tool names come from
 - Device mode needs an unlocked device online; with none, sealed reads and writes fail with
   `decryption_unavailable`.
 
-### 10.4 Plan for the gaps, in order
+### 10.4 Superseded
 
-1. Merge PR 66 (attach, inbox, UI).
-2. Claims (phase 2): `claims.next/get/heartbeat/report_push/submit/handoff/block` with an external
-   holder bound to the calling connection, reusing the lease engine's `grant_in_uow`,
-   `heartbeat_in_uow` and `release_in_uow`.
-3. Push verification and PR tools (phase 3).
-4. `automations.*` MCP tools under new appended scopes `mcp:automations:read/write`, wrapping the
-   Actions service as the owner; webhook secrets stay owner-only.
-5. Conversation tools: `chats.list` and `chats.read` for any owned conversation, and
-   `chats.send` to any owned agent, under new appended scopes; the sealed body goes through the
-   same `seal_message` job.
-6. Takeover (phases 4 and 5), including a cloud coordinator.
-7. A "Connect a cloud agent" page that prefills the full scope set and shows whether a decrypting
-   device is online.
+The build order that stood here assumed a Bridge stays online and that cloud agents add MCP-only
+tools for claims. Section 11 replaces it.
+
+## 11. Bridge-less agents: one runtime path for cloud and Bridge agents (plan, 2026-12-22)
+
+Requirement (Tanmay, 2026-12-22): Ninjy must be usable with no agent running on a local machine,
+coordinators included. Claude project threads and subagents each play a Ninjy role (coordinator,
+worker, reviewer). Each runs a command in its own environment with a token, which polls its
+messages and notifications. The design reuses the existing tooling and shares the Bridge agents'
+path wherever it can.
+
+### 11.1 What a Bridge agent uses today, and what replaces the Bridge
+
+| Piece | Bridge agent today | Bridge-less agent |
+| --- | --- | --- |
+| Identity | `agent_instances` row with a `bridge_id` | the same row, external (`bridge_id=''`, `runtime_status='external'`, PR 66) |
+| CLI | `./bin/ham-ctl` in agent mode, talking JSONL to the local Bridge | the same `ham-ctl` binary in **direct mode**, talking HTTPS to the Hub |
+| Routing | `bridge_agent_route` (`src/bridge/agent_api.odin`): one pure table, method to Hub route | the same table, moved to a shared package (e.g. `src/lib/agentroute`) and used by both |
+| Hub auth | bridge token + `X-Heimdall-Instance-Token` (`hit_...`) resolve to `Auth_Context{kind=.Instance_Token}` | a **seat credential** bound to the external instance resolves to the same `.Instance_Token` context with `bridge_id=''` |
+| Hub handlers | `/api/v1/agent-actions/*` (chat, lease, task, memory, artifact, topic, automations, ...) | unchanged: the same handlers, the same ownership checks |
+| Bridge-local ops | `.Local` routes (`lease.next` adds the git `vcs_base`, `task.branch.register_path`, `bridge.list`) | done by `ham-ctl` itself in the agent's own checkout |
+| Vault | delegated keyring: the Bridge seals and opens for the agent | delegated keyring served by the Hub's hosted keyring (owner consent, as MCP hosted mode), or a device relay job |
+| Wake notices | the Bridge types a one-line notice into the PTY | the same payload-free notice is queued as an event in the instance's existing event inbox; `ham-ctl events next --wait 30s` returns it |
+| Bootstrap | the Bridge fetches the content-addressed manifest and writes AGENTS.md/CLAUDE.md, skills, memories | `ham-ctl bootstrap --dir <dir>` fetches the same manifest through an instance-authorized route and writes the same files |
+| Work and review | `lease next/heartbeat/submit/handoff/block`, `review post` | the same commands, held by the external instance |
+| Merge-back | the directory's Bridge merges the task branch | the forge (pull request merge) for Bridge-less chains; a Bridge if the chain has one |
+
+### 11.2 How a thread joins
+
+1. The owner (UI) or the cloud coordinator (MCP or `ham-ctl`) creates a seat: an external instance
+   of a durable agent in a chain, with a role. This is `instances.attach_external` from PR 66,
+   extended to return a one-time **join code** (shown once, short-lived, hashed at rest).
+2. In the thread's environment: install `ham-ctl` (release binary from GitHub), then
+   `ham-ctl join --hub https://<hub> --code <join code>`. This exchanges the code for a seat credential
+   (stored in the sandbox, refreshable, revoked on detach or takeover) and runs `ham-ctl bootstrap`.
+3. The thread works with the commands Bridge agents already use: `ham-ctl chat read|send`,
+   `ham-ctl lease next`, `ham-ctl task ...`, `ham-ctl review post`, `ham-ctl memory propose`, and
+   waits with `ham-ctl events next --wait 30s` (or `ham-ctl watch`, a loop that prints one line per
+   notice). Notices still carry no payload: on a notice it runs `chat read` or `lease next`.
+
+A coordinator thread is the same with role `coordinator`: `chains.create` gains a Bridge-less
+coordinator option that creates the coordinator seat instead of launching on a Bridge.
+
+### 11.3 What changes in PR 66
+
+Keep: the external instance model, the side table and link history, the refusal guards, attach,
+link edit, detach, the REST routes and the chat UI. Keep `inbox.read`/`inbox.send` as the MCP-only
+path for clients that cannot run a command.
+
+Change, in later PRs (PR 66 can merge as is):
+- Binding: today an external instance is bound to the MCP connection that attached it. Add the seat
+  credential as a second binding, so an instance attached by the owner or a coordinator can be held
+  by a thread that has no MCP connection.
+- Drop the MCP-only `claims.*` tools from the earlier plan: claims use `ham-ctl lease` through
+  direct mode, the same code Bridge agents run.
+
+### 11.4 Build order
+
+1. Merge PR 66.
+2. Seat credentials and direct-mode auth: join code, seat credential, the Hub resolving it to an
+   `.Instance_Token` context for external instances only, revocation on detach.
+3. `ham-ctl` direct mode: share the route table, implement the `.Local` ops in `ham-ctl`, and the
+   Hub-delegated keyring.
+4. Notices into the event inbox for external instances, and `ham-ctl watch`.
+5. Bootstrap over direct mode (`ham-ctl join` runs it).
+6. Leases for external holders: `lease next/claim/heartbeat/submit/handoff/block` and reviews,
+   without stop or relaunch effects (Bridge-only side effects are skipped).
+7. Bridge-less coordinator in `chains.create` and in solo mode.
+8. Bridge-less merge-back and push verification through the forge (phase 3 of section 9).
+9. MCP gaps for MCP-only clients: `automations.*`, conversation read and send.
+10. Takeover between Bridge and Bridge-less holders (phases 4 and 5).
+
+### 11.5 Limits
+
+- The thread's environment must reach the Hub over HTTPS (its network allowlist must include the
+  Hub host) and fetch `ham-ctl` from GitHub releases.
+- Sealed text needs a party that can open it. Fully Bridge-less use means the owner consents to
+  hosted decryption; otherwise an online device must serve relay jobs.
+- Threads are never woken: they poll with `events next --wait`, at most one long-poll per call.
+- Running and testing code happens in the thread's own sandbox. Heimdall does not see it until a
+  push, which phase 3 verifies.
+- Human gates stay human: required approvals, memory approval, permission escalation, app secrets,
+  deletes, vault and device approval.
