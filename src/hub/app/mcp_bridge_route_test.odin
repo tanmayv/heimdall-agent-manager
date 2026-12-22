@@ -1,0 +1,225 @@
+package app
+
+// C7b (plan docs/plans/c7-mcp-remote-increments.md rev 2 §3.2-§3.3): the real
+// mcp_bridge_transform routes a device job to the owner's own bridge first and to the
+// remote bridge last, tries one candidate, starts a sleeping remote bridge on demand
+// without waiting, and gives a fixed hint when nothing can serve the job. Only the
+// send-and-wait step is replaced (mcp_bridge_dispatch_hook) to record the choice.
+
+import "core:fmt"
+import "core:strings"
+import "core:testing"
+import domain "odin_test:hub/domain"
+import iface "odin_test:hub/repository/iface"
+import sqlite "odin_test:hub/repository/sqlite"
+import platform "odin_test:hub/platform"
+import bridge_service "odin_test:hub/service/bridge"
+import project "odin_test:hub/service/project"
+import rb "odin_test:hub/service/remote_bridge"
+import vault "odin_test:lib/vault"
+
+@(private = "file")
+ROUTE_OWNER :: "usr_route"
+@(private = "file")
+KEY_L :: "04c3aff4d1055303dcc6b8910adc29b50a1980ad204cf9ef237027eaa6388a1aae40b2c948e711469eb35acffd04d185d7aa5f6d3b4ec1ccf59cdc83424df1ed8a"
+@(private = "file")
+KEY_R :: "0463854e30b4a82efff37a75264474262abebd420276d83920ac9b1dce39ee4e77c7e127edf6bdd9021f37af716006bfffcd438b1ccbe2df58371c777bf73dc1c0"
+
+@(private = "file")
+Route_Env :: struct {
+	g:       ^App_Graph,
+	kicks:   int,
+	devices: [2]vault.Directory_Device_Item,
+}
+
+@(private = "file")
+route_dispatched: string
+@(private = "file")
+route_dispatches: int
+
+@(private = "file")
+route_env :: proc(t: ^testing.T) -> ^Route_Env {
+	e := new(Route_Env)
+	e.g = new(App_Graph)
+	g := e.g
+	db, opened, _ := sqlite.open(":memory:")
+	testing.expect(t, opened)
+	g.db = db
+	mig, _ := sqlite.run_migrations(&g.db)
+	testing.expect(t, mig)
+	_ = sqlite.exec(&g.db, "DROP TRIGGER IF EXISTS remote_bridges_transition_guard;")
+	g.clock = platform.real_clock()
+	g.repos.bridges = sqlite.new_bridge_repository(&g.sqlite_bridges, &g.db)
+	g.bridges = bridge_service.new_bridge_service(&g.repos.bridges, &g.clock, &g.ids)
+	g.remote_bridge_repo = sqlite.new_remote_bridge_repository(&g.sqlite_remote_bridge, &g.db)
+	g.remote_bridges = rb.new_service(&g.remote_bridge_repo, &g.clock)
+	g.remote_worker = rb.new_worker_client("https://rb.example.test", "hubkey-0123456789abcdef0123456789abcdef")
+	rb.with_start_spawn(&g.remote_bridges, proc(ctx: rawptr, job: ^rb.Start_Job) {(^Route_Env)(ctx).kicks += 1}, e)
+	dl, _ := vault.device_id_from_sign_pub(KEY_L)
+	dr, _ := vault.device_id_from_sign_pub(KEY_R)
+	e.devices = {{id = dl, kind = "bridge", approved = true}, {id = dr, kind = "remote_bridge", approved = true}}
+	route_dispatched, route_dispatches = "", 0
+	mcp_bridge_dispatch_hook = proc(g: ^App_Graph, job: vault.Control_Job, b: domain.Bridge) -> (string, bool) {
+		route_dispatches += 1
+		route_dispatched = strings.clone(b.bridge_id, context.temp_allocator)
+		return "result", true
+	}
+	return e
+}
+
+@(private = "file")
+route_env_destroy :: proc(e: ^Route_Env) {
+	mcp_bridge_dispatch_hook = nil
+	rb.start_state_destroy(&e.g.remote_bridges)
+	rb.worker_client_destroy(&e.g.remote_worker)
+	project.bridge_runtime_registry_destroy(&e.g.bridge_runtime_registry)
+	sqlite.close(&e.g.db)
+	free(e.g)
+	free(e)
+}
+
+// route_bridge saves a bridge row; live gives it a runtime connection and identity.
+@(private = "file")
+route_bridge :: proc(e: ^Route_Env, id, key: string, online, live: bool, feature := true) {
+	now := platform.clock_now(&e.g.clock)
+	caps := `{"features":["mcp_transform_v1"]}` if feature else `{"features":[]}`
+	_, _, _ = iface.bridge_save_bridge(&e.g.repos.bridges, domain.Bridge{bridge_id = id, owner_user_id = ROUTE_OWNER, label = id, status = .Online if online else .Offline, capabilities_json = caps, created_at = now, updated_at = now})
+	if live {
+		_, _, _ = project.bridge_runtime_registry_accept_live(&e.g.bridge_runtime_registry, id, false, "", ROUTE_OWNER)
+		project.bridge_runtime_registry_set_unseal_identity(&e.g.bridge_runtime_registry, id, {identity_public_key = key})
+	}
+}
+
+@(private = "file")
+route_remote :: proc(e: ^Route_Env, bridge_id, state: string, last_error := "") {
+	now := platform.clock_now(&e.g.clock)
+	_ = sqlite.exec(&e.g.db, fmt.tprintf("INSERT INTO remote_bridges (owner_user_id, bridge_id, state, last_error, last_reason, created_at, updated_at) VALUES ('%s', '%s', '%s', '%s', 't', '%s', '%s') ON CONFLICT(owner_user_id) DO UPDATE SET bridge_id = excluded.bridge_id, state = excluded.state, last_error = excluded.last_error, updated_at = excluded.updated_at;", ROUTE_OWNER, bridge_id, state, last_error, now, now))
+}
+
+@(private = "file")
+route_job :: proc(e: ^Route_Env) -> vault.Control_Job {
+	return vault.Control_Job{owner = ROUTE_OWNER, request_id = "req_route", generation = "g1", directory = {devices = e.devices[:]}}
+}
+
+@(private = "file")
+route :: proc(e: ^Route_Env) -> (string, bool, string) {
+	return mcp_bridge_transform(e.g, route_job(e))
+}
+
+@(test)
+test_c7b_own_bridge_online_is_used_even_if_the_remote_is_connected :: proc(t: ^testing.T) {
+	e := route_env(t); defer route_env_destroy(e)
+	route_bridge(e, "brg_l", KEY_L, true, true)
+	route_bridge(e, "brg_r", KEY_R, true, true)
+	route_remote(e, "brg_r", "connected")
+	// list_bridges orders by updated_at (newest first): make the remote bridge list first,
+	// so only the local-first rule picks the own bridge.
+	_ = sqlite.exec(&e.g.db, "UPDATE bridges SET updated_at = '2099-01-01T00:00:00Z' WHERE bridge_id = 'brg_r';")
+	result, ok, hint := route(e)
+	testing.expect(t, ok && result == "result" && hint == "", hint)
+	testing.expect_value(t, route_dispatched, "brg_l")
+	testing.expect_value(t, route_dispatches, 1)
+}
+
+@(test)
+test_c7b_own_offline_remote_eligible_uses_the_remote :: proc(t: ^testing.T) {
+	e := route_env(t); defer route_env_destroy(e)
+	route_bridge(e, "brg_l", KEY_L, false, false)
+	route_bridge(e, "brg_r", KEY_R, true, true)
+	route_remote(e, "brg_r", "connected")
+	_, ok, _ := route(e)
+	testing.expect(t, ok, "served")
+	testing.expect_value(t, route_dispatched, "brg_r")
+	testing.expect_value(t, e.kicks, 0)
+}
+
+@(test)
+test_c7b_remote_sleeping_is_started_once_and_the_transform_does_not_wait :: proc(t: ^testing.T) {
+	e := route_env(t); defer route_env_destroy(e)
+	route_bridge(e, "brg_r", KEY_R, false, false)
+	route_remote(e, "brg_r", "sleeping")
+	_, ok, hint := route(e)
+	testing.expect(t, !ok && hint == MCP_HINT_STARTING, hint)
+	testing.expect_value(t, e.kicks, 1)
+	testing.expect_value(t, route_dispatches, 0)
+	// A second job while it starts: the same hint, no second kick.
+	_, ok, hint = route(e)
+	testing.expect(t, !ok && hint == MCP_HINT_STARTING, hint)
+	testing.expect_value(t, e.kicks, 1)
+	// Once it connects and is eligible, the next job goes to it.
+	route_bridge(e, "brg_r", KEY_R, true, true)
+	route_remote(e, "brg_r", "connected")
+	_, ok, _ = route(e)
+	testing.expect(t, ok && route_dispatched == "brg_r", "dispatched after it connected")
+}
+
+@(test)
+test_c7b_remote_connected_but_not_eligible_gives_not_ready :: proc(t: ^testing.T) {
+	e := route_env(t); defer route_env_destroy(e)
+	route_bridge(e, "brg_r", KEY_R, true, true, feature = false)
+	route_remote(e, "brg_r", "connected")
+	_, ok, hint := route(e)
+	testing.expect(t, !ok && hint == MCP_HINT_NOT_READY, hint)
+	testing.expect_value(t, route_dispatches, 0)
+}
+
+@(test)
+test_c7b_off_reenroll_not_configured_draining_start_failed_give_their_fixed_phrase :: proc(t: ^testing.T) {
+	e := route_env(t); defer route_env_destroy(e)
+	route_bridge(e, "brg_r", KEY_R, false, false)
+	cases := []struct{state, last_error, want: string}{
+		{"disabled", "", MCP_HINT_OFF},
+		{"needs_reenroll", "", MCP_HINT_REENROLL},
+		{"draining", "", MCP_HINT_DRAINING},
+		{"sleeping", "unavailable", MCP_HINT_START_FAILED}, // a failure inside the 60 s backoff
+	}
+	for c in cases {
+		route_remote(e, "brg_r", c.state, c.last_error)
+		_, ok, hint := route(e)
+		testing.expectf(t, !ok && hint == c.want, "%s: %s", c.state, hint)
+	}
+	testing.expect_value(t, e.kicks, 0)
+	// No Worker configured on this hub.
+	rb.worker_client_destroy(&e.g.remote_worker)
+	e.g.remote_worker = rb.new_worker_client("", "")
+	route_remote(e, "brg_r", "sleeping")
+	_, _, hint := route(e)
+	testing.expect_value(t, hint, MCP_HINT_NOT_CONFIGURED)
+	// No phrase mentions pairing or internal text.
+	for h in ([]string{MCP_HINT_STARTING, MCP_HINT_NOT_READY, MCP_HINT_DRAINING, MCP_HINT_OFF, MCP_HINT_REENROLL, MCP_HINT_NOT_CONFIGURED, MCP_HINT_START_FAILED}) {
+		testing.expectf(t, !strings.contains(strings.to_lower(h, context.temp_allocator), "pair") && !strings.contains(h, "unavailable") && !strings.contains(h, "error"), "phrase %q", h)
+	}
+}
+
+@(test)
+test_c7b_no_remote_and_no_local_gives_no_hint :: proc(t: ^testing.T) {
+	e := route_env(t); defer route_env_destroy(e)
+	result, ok, hint := route(e)
+	testing.expect(t, !ok && result == "" && hint == "", hint)
+	// A local bridge that is offline, and no remote record: still no hint.
+	route_bridge(e, "brg_l", KEY_L, false, false)
+	_, ok, hint = route(e)
+	testing.expect(t, !ok && hint == "", hint)
+	testing.expect_value(t, e.kicks, 0)
+}
+
+@(test)
+test_c7b_one_candidate_only_and_unapproved_bridges_are_skipped :: proc(t: ^testing.T) {
+	e := route_env(t); defer route_env_destroy(e)
+	route_bridge(e, "brg_l", KEY_L, true, true)
+	route_bridge(e, "brg_r", KEY_R, true, true)
+	route_remote(e, "brg_r", "connected")
+	// The local bridge is not approved in the job's directory: the remote one is tried.
+	e.devices[0].approved = false
+	_, ok, _ := route(e)
+	testing.expect(t, ok && route_dispatched == "brg_r", route_dispatched)
+	// A failed dispatch is not retried on another bridge.
+	e.devices[0].approved = true
+	route_dispatches = 0
+	mcp_bridge_dispatch_hook = proc(g: ^App_Graph, job: vault.Control_Job, b: domain.Bridge) -> (string, bool) {
+		route_dispatches += 1
+		return "", false
+	}
+	_, served, hint := route(e)
+	testing.expect(t, !served && hint == "" && route_dispatches == 1, "one candidate only")
+}

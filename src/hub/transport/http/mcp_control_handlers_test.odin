@@ -244,7 +244,12 @@ test_mcp_control_rpc_grammar_and_device_reply_binding :: proc(t:^testing.T) {
 }
 
 MCP_Device_Test :: struct {keyring:vault.Vault_Keyring,device_id:string,calls:int,revoke:^mcp.Delegation_Service,tamper:bool}
-mcp_device_test_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool) {
+// The bridge_transform seam returns a hint too (C7b); these fakes give none.
+mcp_device_test_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,string) {
+	r,ok:=mcp_device_test_transform_inner(ctx,job)
+	return r,ok,""
+}
+mcp_device_test_transform_inner :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool) {
 	op:=(^MCP_Device_Test)(ctx);op.calls+=1
 	if !vault.control_job_verify(job,"usr_mcp_worker_fixture","https://hub.example/api/v1/mcp",op.device_id,&op.keyring,1793430000000) do return "",false
 	result,ok:=vault.control_job_transform(job,&op.keyring)
@@ -430,4 +435,30 @@ test_mcp_events_wait_replays_disconnected_catalog :: proc(t: ^testing.T) {
 mcp_catalog_tracked_request :: proc(t:^testing.T,h:^MCP_Control_Handlers,token,body:string)->Response {
 	headers:=[]contracts.HTTP_Header{{"Authorization",mcp_join("Bearer ",token)},{"Content-Type","application/json"}}
 	return tracked_catalog_handler_request(t,mcp_control_handler,h,{method="POST",path=MCP_PATH,body=body,headers=headers})
+}
+
+// C7b: a bridge hint is shown only after the device fallback also failed; it never
+// replaces the 401 answer; with no hint the bare decryption_unavailable is unchanged.
+MCP_Hint_Test :: struct {revoke:^mcp.Delegation_Service,calls:int}
+mcp_hint_test_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,string) {
+	p:=(^MCP_Hint_Test)(ctx);p.calls+=1
+	if p.revoke!=nil do _=mcp.delegation_revoke(p.revoke,job.owner,job.grant)
+	return "",false,"your cloud bridge is starting; retry in about 30 seconds"
+}
+@(test)
+test_mcp_control_bridge_hint_after_the_device_fallback_and_401_unchanged :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	f:=mcp_control_fixture(t,true);defer mcp_control_close(f)
+	p:=MCP_Hint_Test{}
+	f.h.bridge_ctx=&p;f.h.bridge_transform=mcp_hint_test_transform
+	body:=`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"chains.get","arguments":{"chain_id":"chain_fixture"}}}`
+	started:=time.tick_now()
+	resp:=mcp_control_request(&f.h,f.token,body)
+	testing.expectf(t,p.calls==1 && strings.contains(resp.body,"decryption_unavailable: your cloud bridge is starting; retry in about 30 seconds"),"hinted: %s",resp.body)
+	testing.expect(t,time.tick_since(started)>=3*time.Second,"after the full device window, not instead of it")
+	testing.expect(t,!strings.contains(resp.body,"pairing"))
+	// The 401 path wins over a pending hint.
+	p.revoke=&f.service
+	revoked:=mcp_control_request(&f.h,f.token,body)
+	testing.expect(t,revoked.status==401 && !strings.contains(revoked.body,"cloud bridge"),revoked.body)
 }

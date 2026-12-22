@@ -2,6 +2,7 @@ package http
 
 import "core:crypto"
 import "core:encoding/json"
+import "core:strings"
 import "core:time"
 import domain "odin_test:hub/domain"
 import auth "odin_test:hub/service/auth"
@@ -98,8 +99,10 @@ mcp_device_transform :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View,op:^mc
 	job.payload=string(encoded);job.digest=vault.control_job_digest(job)
 	if !mcp.worker_begin(&h.workers,job) do return {error="decryption_unavailable"}
 	defer mcp.worker_end(&h.workers,job.request_id,job.generation)
+	hint:=""
 	if h.bridge_transform!=nil && !mcp.request_cancelled(&h.requests,handle) {
-		result,ok:=h.bridge_transform(h.bridge_ctx,job)
+		result,ok,bridge_hint:=h.bridge_transform(h.bridge_ctx,job)
+		hint=bridge_hint
 		if ok {
 			device,registration:=mcp.worker_receiver(&h.workers,job.request_id,job.generation)
 			if registration!="" && !mcp.worker_registered(&h.registrations,view.owner,device,registration,now) {if result!="" do crypto.zero_explicit(raw_data(result),len(result));return {error="decryption_unavailable"}}
@@ -113,7 +116,11 @@ mcp_device_transform :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View,op:^mc
 	for {
 		if mcp.request_cancelled(&h.requests,handle) do return {error="cancelled"}
 		now,clock_ok=auth.now_unix_ms(h.delegation.auth)
-		if !clock_ok || now>=job.deadline_ms || time.tick_since(device_started)>=time.Duration(window)*time.Millisecond || time.tick_since(started)>=29*time.Second do return {error="decryption_unavailable"}
+		if !clock_ok || now>=job.deadline_ms || time.tick_since(device_started)>=time.Duration(window)*time.Millisecond || time.tick_since(started)>=29*time.Second {
+			// The cloud bridge's hint (C7b), only once the device fallback also failed.
+			if hint!="" do return {error=strings.concatenate({"decryption_unavailable: ",hint},context.temp_allocator)}
+			return {error="decryption_unavailable"}
+		}
 		result,ok:=mcp.worker_result(&h.workers,job.request_id,job.generation)
 		if ok {
 			device,registration:=mcp.worker_receiver(&h.workers,job.request_id,job.generation)

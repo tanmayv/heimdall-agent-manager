@@ -39,7 +39,8 @@ MCP_Control_Handlers :: struct {
 	mutate_apps:mcp.Apps_Write_Proc,
 	// Optional approved enrolled-bridge transport. It receives no client token.
 	bridge_ctx:rawptr,
-	bridge_transform:proc(ctx:rawptr,job:vault.Control_Job)->(string,bool),
+	// result, ok, and a fixed hint phrase (C7b) shown after the device fallback fails.
+	bridge_transform:proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,string),
 }
 // 64KiB agent instructions may expand sixfold when JSON-escaped; typed tool
 // field limits remain stricter than this bounded transport envelope.

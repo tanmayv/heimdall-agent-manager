@@ -35,7 +35,12 @@ mcp_message_test_race :: proc(ctx:rawptr) {
 	p.ok=err=="" && json.unmarshal_string(result,&output,.JSON,context.temp_allocator)==nil && output.message_id!="" && len(output.message_id)<=len(p.id)
 	if p.ok do copy(p.id[:],output.message_id)
 }
-mcp_message_test_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool) {
+// The bridge_transform seam returns a hint too (C7b); these fakes give none.
+mcp_message_test_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,string) {
+	r,ok:=mcp_message_test_transform_inner(ctx,job)
+	return r,ok,""
+}
+mcp_message_test_transform_inner :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool) {
 	p:=(^MCP_Message_Test_Worker)(ctx)
 	if !vault.control_job_verify(job,p.owner,p.resource,p.device,&p.kr,p.now) do return "",false
 	p.verified+=1
