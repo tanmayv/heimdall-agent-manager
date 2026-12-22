@@ -77,6 +77,11 @@ main :: proc() {
 		_ = posix.signal(.SIGPIPE, auto_cast posix.SIG_IGN)
 		crashlog.install("ham-bridge")
 	}
+	// Remote mode PID 1 (C3.1): fork the bridge with a clean environment and the
+	// bootstrap values on fd 3. Nothing else of the bridge starts in this process.
+	if len(os.args) > 1 && os.args[1] == "remote-entry" {
+		os.exit(bridge_remote_entry_command(os.args))
+	}
 	bridge_strip_parent_session_env()
 	if !bridge_capture_keyring_env_override() {
 		fmt.eprintln("ERROR: could not remove HEIMDALL_VAULT_KEYRING from the environment; refusing to start so no child inherits it")
@@ -86,6 +91,17 @@ main :: proc() {
 	if ok, message := httpc.init(); !ok {
 		fmt.eprintln("ham-bridge:", message)
 		os.exit(1)
+	}
+	// Remote mode (C3.1): restore the saved state into $HOME before anything reads
+	// config (the first thing after the HTTP client exists). A missing or lost state is reported by C3.2 and ends this start.
+	if bridge_remote_boot_load() {
+		switch bridge_remote_restore_at_start(os.get_env("HOME", context.temp_allocator)) {
+		case .Restored, .First_Boot:
+		case .Report_And_Exit:
+			os.exit(4)
+		case .Exit:
+			os.exit(5)
+		}
 	}
 	if bridge_wants_global_version(os.args) {
 		fmt.println("ham-bridge", contracts.APP_VERSION, "protocol", contracts.PROTOCOL_VERSION, "bridge", contracts.BRIDGE_LOOPBACK_CONTRACT_VERSION, "ws", contracts.BRIDGE_WS_FRAME_VERSION)
@@ -321,6 +337,7 @@ main :: proc() {
 	// for a non-expiring legacy credential.
 	bridge_credential_refresh_start(bridge_config.credential_file)
 	bridge_hub_runtime_start()
+	bridge_remote_drain_install()
 	bridge_task_chain_search_start()
 	// Agents reach the shared browser through the CDP proxy on their port.
 	browser_proxy_start()
@@ -333,6 +350,7 @@ main :: proc() {
 
 print_usage :: proc() {
 	fmt.println("ham-bridge", contracts.APP_VERSION, "protocol", contracts.PROTOCOL_VERSION)
+	fmt.println("  ham-bridge remote-entry [args]   container entrypoint for a remote (cloud) bridge: runs the bridge with a clean environment")
 	fmt.println("usage: ham-bridge [--config <path>] [--bind-host 127.0.0.1] [--port 49323] [--daemon-url URL|--hub URL] [--daemon-id ID] [--bridge-token TOKEN|--bridge-token-file PATH] [--chunk-bytes N] [--local-endpoint-port PORT] [--local-run-dir DIR] [--no-local-proxy] [--agent-command CMD]")
 	fmt.println("bridge runtime: ham-wrapper bridge-runtime --bridge-endpoint unix:/run/heimdall/bridge.sock --agent-token hlat_... --agent-instance-id inst_... --provider codex --model gpt-6.1-sol --run-dir <dir> -- <agent-command>")
 	fmt.println("enroll: ham-bridge enroll --hub https://hub.example.com [--bridge-token-file PATH] [--headless] [--json-progress] [--approval-base-url URL] [--reuse-bridge BRIDGE_ID | --new-bridge] [--replace-other-account]")
