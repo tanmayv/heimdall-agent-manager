@@ -559,3 +559,67 @@ test_clear_hold_is_a_no_op_until_c5_2 :: proc(t: ^testing.T) {
 	a, _ := admission(&e.f.svc, OWNER)
 	testing.expect(t, a.ok, "C4.1 admits everything")
 }
+
+// C4.2a: start_preview answers what ensure_started would (by retry mode) and never
+// moves the record or kicks a start; start_begin decides a refusal with it.
+@(private = "file")
+preview_refuse :: proc(ctx: rawptr, owner: domain.User_ID) -> Admission {return {ok = false, reason = ADMISSION_USER_STOP}}
+
+@(test)
+test_start_preview_answers_like_ensure_started_with_no_side_effect :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := start_env(t)
+	defer start_env_destroy(e)
+	preview :: proc(t: ^testing.T, e: ^Start_Env, retry: Start_Retry, loc := #caller_location) -> Start_Status {
+		before := record(e)
+		st, err := start_preview(&e.f.svc, OWNER, &e.w, retry)
+		testing.expect_value(t, err.code, domain.Error_Code.None, loc = loc)
+		after := record(e)
+		testing.expect(t, after.state == before.state && after.state_version == before.state_version, "the record is untouched", loc = loc)
+		testing.expect_value(t, len(e.cap.jobs), 0, loc = loc)
+		return st
+	}
+	for retry in Start_Retry do testing.expect_value(t, preview(t, e, retry).kind, Start_Status_Kind.Starting)
+	// A failed start: sleeping with last_error.
+	_, terr := transition(&e.f.svc, Transition_Request{owner = OWNER, to = .Starting, reason = "t", actor_kind = .Hub})
+	testing.expect_value(t, terr.code, domain.Error_Code.None)
+	_, terr = transition(&e.f.svc, Transition_Request{owner = OWNER, to = .Sleeping, reason = "t", actor_kind = .Hub, last_error = START_FAILURE_UNAVAILABLE})
+	testing.expect_value(t, terr.code, domain.Error_Code.None)
+	testing.expect_value(t, preview(t, e, .Never_After_Failure).kind, Start_Status_Kind.Start_Failed)
+	testing.expect_value(t, preview(t, e, .After_Backoff).kind, Start_Status_Kind.Start_Failed)
+	testing.expect_value(t, preview(t, e, .Now).kind, Start_Status_Kind.Starting)
+	// Admission first; no Worker: not configured.
+	with_admission_check(&e.f.svc, preview_refuse, nil)
+	st := preview(t, e, .Now)
+	testing.expect(t, st.kind == .Refused && st.failure == ADMISSION_USER_STOP, st.failure)
+	with_admission_check(&e.f.svc, nil, nil)
+	testing.expect_value(t, preview(t, e, .Now).kind, Start_Status_Kind.Starting)
+	st2, _ := start_preview(&e.f.svc, OWNER, nil, .Now)
+	testing.expect_value(t, st2.kind, Start_Status_Kind.Not_Configured)
+	testing.expect_value(t, e.fake.calls[.Start], 0)
+}
+
+// The clear_hold seam (tests stand in for C5.2's holds with it); nil stays a no-op.
+@(private = "file")
+Hold_Probe :: struct {calls: int}
+
+@(private = "file")
+hold_probe_clear :: proc(ctx: rawptr, owner: domain.User_ID, kind: Hold_Kind) -> bool {
+	(^Hold_Probe)(ctx).calls += 1
+	return kind == .User_Stop
+}
+
+@(test)
+test_clear_hold_seam_replaces_the_no_op :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := start_env(t)
+	defer start_env_destroy(e)
+	probe: Hold_Probe
+	with_hold_clear(&e.f.svc, hold_probe_clear, &probe)
+	cleared, _ := clear_hold(&e.f.svc, OWNER, .User_Stop)
+	other, _ := clear_hold(&e.f.svc, OWNER, .Limit)
+	testing.expect(t, cleared && !other && probe.calls == 2, "the seam answers")
+	with_hold_clear(&e.f.svc, nil, nil)
+	none, _ := clear_hold(&e.f.svc, OWNER, .User_Stop)
+	testing.expect(t, !none && probe.calls == 2, "nil: the C4.1 no-op")
+}

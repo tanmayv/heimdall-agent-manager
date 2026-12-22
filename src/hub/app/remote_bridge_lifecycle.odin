@@ -5,11 +5,13 @@ package app
 
 import "core:fmt"
 import domain "odin_test:hub/domain"
+import agent_service "odin_test:hub/service/agent"
 import bridge_service "odin_test:hub/service/bridge"
 import project_service "odin_test:hub/service/project"
 import remote_bridge_service "odin_test:hub/service/remote_bridge"
 import taskv2 "odin_test:hub/service/taskv2"
 import vault_directory_service "odin_test:hub/service/vault_directory"
+import http "odin_test:hub/transport/http"
 
 // remote_bridge_family_revoked is the bridge service's family-revoked hook.
 remote_bridge_family_revoked :: proc(ctx: rawptr, bridge_id, family_id: string) {
@@ -64,7 +66,27 @@ remote_bridge_live :: proc(ctx: rawptr, bridge_id: string) -> bool {
 // that came back to sleeping lets its tasks wait for it again.
 remote_bridge_placement_changed :: proc(ctx: rawptr) {
 	graph := (^App_Graph)(ctx)
-	if graph != nil do taskv2.on_bridge_placement_changed(&graph.task_engine)
+	if graph == nil do return
+	taskv2.on_bridge_placement_changed(&graph.task_engine)
+	// C4.2a: a record back to sleeping with no last_error and no hold (the end of a
+	// drain) restarts the bridge for its pending starts (shared rules §2).
+	agent_service.pending_start_restart_sleeping(&graph.agents)
+}
+
+// remote_bridge_catalogue_request asks a live, unreported remote connection for its
+// catalogue again once its last request is past the bound (C4.2a; the agent
+// service's seam, since it must not import the transport).
+remote_bridge_catalogue_request :: proc(ctx: rawptr, bridge_id: string) -> bool {
+	return http.remote_connect_discover_again((^http.Bridge_Handlers)(ctx), bridge_id)
+}
+
+// reaper_sweep_pending_starts settles pending starts (C4.2a, every reaper pass): it
+// clears the ones that can no longer start (with their card), restarts a bridge back
+// from a drain, and launches on a reported bridge whose report hook was missed.
+reaper_sweep_pending_starts :: proc(graph: ^App_Graph) {
+	if n := agent_service.sweep_pending_starts(&graph.agents); n > 0 {
+		fmt.eprintfln("hub: pending-start sweep: %d cleared", n)
+	}
 }
 
 // remote_bridge_ensure_started is the start-on-demand entry point for MCP routing

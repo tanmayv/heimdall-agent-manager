@@ -17,6 +17,9 @@ Runtime_Result :: struct {
 	operation_id,tool,agent_instance_id,agent_id,status,phase,error_code,revision,created_at:string,
 	native_operation_id:string,
 	operation_revision:int,
+	// C4.2a: "remote_start" while the launch waits for the remote bridge to start
+	// and report its catalogue.
+	pending_start:string `json:"pending_start,omitempty"`,
 }
 Runtime_Proc :: proc(ctx:rawptr,raw:string,view:Access_View,tool:string,args:Runtime_Arguments,cancel_ctx:rawptr,cancel:proc(ctx:rawptr)->bool)->(string,string)
 runtime_tool :: proc(tool:string)->bool {switch tool {case "instances.create","instances.start","instances.stop","instances.reconfigure","instances.operations":return true};return false}

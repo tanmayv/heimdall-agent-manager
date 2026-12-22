@@ -52,5 +52,16 @@ admission :: proc(svc: ^Service, owner: domain.User_ID) -> (Admission, domain.Do
 // C4.1: a no-op (holds are real from C5.2), so it never clears anything and never
 // writes.
 clear_hold :: proc(svc: ^Service, owner: domain.User_ID, kind: Hold_Kind) -> (bool, domain.Domain_Error) {
+	if svc != nil && svc.hold_clear != nil do return svc.hold_clear(svc.hold_clear_ctx, owner, kind), {}
 	return false, {}
+}
+
+// Hold_Clear replaces clear_hold's no-op body. Tests use it with an Admission_Check to
+// stand in for C5.2's holds (an owner UI launch clears user_stop, then is admitted);
+// production leaves it nil until C5.2 makes clear_hold real.
+Hold_Clear :: proc(ctx: rawptr, owner: domain.User_ID, kind: Hold_Kind) -> bool
+
+with_hold_clear :: proc(svc: ^Service, clear: Hold_Clear, ctx: rawptr) {
+	svc.hold_clear = clear
+	svc.hold_clear_ctx = ctx
 }
