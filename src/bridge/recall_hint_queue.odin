@@ -15,6 +15,11 @@ RECALL_HINT_MAX_AGE :: 30*time.Second
 RECALL_HINT_CAPACITY :: 128
 RECALL_HINT_WORKERS :: 4
 RECALL_HINT_NOTICE :: "recall_hint"
+// ACP holds a hint-eligible user message in its inbox for at most this long
+// while the message's own hint query runs, so a hit joins the same prompt or
+// steer (acp_inbox_hint_hold). Covers the Hub freshness fetch plus the
+// RECALL_MESSAGE_BUDGET query; a miss or failure releases the message early.
+RECALL_HINT_JOIN_BUDGET :: 2500*time.Millisecond
 
 Recall_Hint_Request :: struct {
 	instance, conversation, message, created_at: string,
@@ -25,6 +30,9 @@ Recall_Hint_Entry :: struct {
 	req: Recall_Hint_Request,
 	phase: enum { Pending, Running, Finished },
 	replied, deliverable, dispatching, topic_usage_pending: bool,
+	// The ACP inbox holds this message and the agent has not seen it yet:
+	// any agent reply is to an earlier turn, never to this message.
+	awaiting: bool,
 	vault_generation: i64,
 	reset_epoch: u64, // message_recall_resets.epoch when reserved
 	citations: [RECALL_MESSAGE_ITEMS]string,
@@ -81,13 +89,15 @@ bridge_hint_expired :: proc(req: Recall_Hint_Request, at: time.Time, tick: time.
 	return bridge_hint_remaining(req, at, tick) <= 0
 }
 
-bridge_hint_enqueue :: proc(instance, conversation, message, created_at: string) {
+// awaiting: the caller (ACP) queues the message after this call and reports
+// its dispatch with bridge_hint_note_dispatched.
+bridge_hint_enqueue :: proc(instance, conversation, message, created_at: string, awaiting := false) {
 	if !bridge_config.recall_message_context_enabled || instance == "" || conversation == "" || message == "" do return
 	req := Recall_Hint_Request{instance, conversation, message, created_at, time.tick_now(), 0}
-	_, _ = bridge_hint_offer(&bridge_hint_queue, req)
+	_, _ = bridge_hint_offer(&bridge_hint_queue, req, awaiting)
 }
 
-bridge_hint_offer :: proc(q: ^Recall_Hint_Queue, req: Recall_Hint_Request) -> (result: Recall_Hint_Result, accepted: bool) {
+bridge_hint_offer :: proc(q: ^Recall_Hint_Queue, req: Recall_Hint_Request, awaiting := false) -> (result: Recall_Hint_Result, accepted: bool) {
 	defer if !accepted && sync.atomic_load(&q.trace_rejections) do sync.atomic_add(&q.rejected[result], 1)
 	// Best effort: never block ingress behind a worker or vault transition.
 	if !sync.mutex_try_lock(&q.mu) do return .Contended, false
@@ -100,7 +110,7 @@ bridge_hint_offer :: proc(q: ^Recall_Hint_Queue, req: Recall_Hint_Request) -> (r
 	if len(q.entries) >= RECALL_HINT_CAPACITY do return .Full, false
 	copy := bridge_hint_copy(req, runtime.default_allocator())
 	copy.serial = sync.atomic_add(&q.serial, 1)+1
-	append(&q.entries, Recall_Hint_Entry{req=copy})
+	append(&q.entries, Recall_Hint_Entry{req=copy, awaiting=awaiting})
 	return .Sent, true
 }
 
@@ -136,14 +146,69 @@ bridge_hint_take :: proc(q: ^Recall_Hint_Queue, now: time.Time, tick: time.Tick)
 	return {}, false
 }
 
-bridge_hint_finish :: proc(q: ^Recall_Hint_Queue, serial: u64) {
+// Reports whether a runtime still holds the message for this hint (it must
+// be told the join is over).
+bridge_hint_finish :: proc(q: ^Recall_Hint_Queue, serial: u64) -> (awaiting: bool) {
 	sync.mutex_lock(&q.mu)
 	defer sync.mutex_unlock(&q.mu)
 	for &entry in q.entries {
 		if entry.req.serial != serial do continue
 		entry.phase = .Finished
-		break
+		return entry.awaiting
 	}
+	return false
+}
+
+// A held ACP message waits for this join: release it now (a hit is already
+// queued beside it) instead of at RECALL_HINT_JOIN_BUDGET. Never called with
+// the queue lock held; a PTY or departed runtime refuses the command.
+bridge_hint_complete :: proc(q: ^Recall_Hint_Queue, req: Recall_Hint_Request) {
+	if bridge_hint_finish(q, req.serial) do _ = acp_runtime_command(req.instance, "inbox_tick")
+}
+
+// Join state of a held message's hint: pending while its query has not
+// finished within RECALL_HINT_JOIN_BUDGET. known=false: the queue was busy
+// and the caller retries; it never blocks a runtime dispatcher.
+bridge_hint_join_pending :: proc(instance, message: string, queue: ^Recall_Hint_Queue = nil) -> (pending, known: bool) {
+	q := queue if queue != nil else &bridge_hint_queue
+	if !sync.mutex_try_lock(&q.mu) do return false, false
+	defer sync.mutex_unlock(&q.mu)
+	tick := time.tick_now()
+	for entry in q.entries {
+		if entry.req.instance != instance || entry.req.message != message do continue
+		return entry.awaiting && entry.phase != .Finished && !entry.replied &&
+			time.tick_diff(entry.req.queued, tick) < RECALL_HINT_JOIN_BUDGET, true
+	}
+	return false, true
+}
+
+// The runtime handed the message to the agent (dispatched=true) or took it
+// back unseen (a rejected steer). Only a seen message can be replied to.
+bridge_hint_note_dispatched :: proc(instance, message: string, dispatched := true, queue: ^Recall_Hint_Queue = nil) {
+	q := queue if queue != nil else &bridge_hint_queue
+	sync.mutex_lock(&q.mu)
+	defer sync.mutex_unlock(&q.mu)
+	for &entry in q.entries {
+		if entry.req.instance == instance && entry.req.message == message do entry.awaiting = !dispatched
+	}
+}
+
+bridge_hint_awaiting :: proc(q: ^Recall_Hint_Queue, serial: u64) -> bool {
+	sync.mutex_lock(&q.mu)
+	defer sync.mutex_unlock(&q.mu)
+	for entry in q.entries do if entry.req.serial == serial do return entry.awaiting
+	return false
+}
+
+// The message a queued hint notice belongs to ("" when its ticket is gone).
+bridge_hint_notice_message :: proc(instance, notice_id: string, queue: ^Recall_Hint_Queue = nil) -> string {
+	q := queue if queue != nil else &bridge_hint_queue
+	sync.mutex_lock(&q.mu)
+	defer sync.mutex_unlock(&q.mu)
+	for entry in q.entries {
+		if entry.req.instance == instance && bridge_hint_notice_id(entry.req) == notice_id do return strings.clone(entry.req.message, context.temp_allocator)
+	}
+	return ""
 }
 
 bridge_hint_ticket :: proc(q: ^Recall_Hint_Queue, serial: u64) -> bool {
@@ -163,7 +228,8 @@ bridge_hint_note_reply :: proc(instance: string, queue: ^Recall_Hint_Queue = nil
 	sync.mutex_lock(&q.mu)
 	defer sync.mutex_unlock(&q.mu)
 	for &entry in q.entries {
-		if entry.req.instance == instance do entry.replied = true
+		// A reply while the message is still held answers an earlier turn.
+		if entry.req.instance == instance && !entry.awaiting do entry.replied = true
 	}
 }
 
@@ -194,7 +260,9 @@ bridge_hint_wipe :: proc(q: ^Recall_Hint_Queue, accepting: bool) {
 // The exact row must be in a bounded, authoritative recent conversation
 // window. Any outgoing reply after it is grounds to skip. A missing row
 // (e.g. busy conversation paged it out) is never used as proof of no reply.
-bridge_hint_find_message :: proc(data: json.Object, req: Recall_Hint_Request) -> (json.Object, Recall_Hint_Result) {
+// ignore_replies: the message is still held unseen in an ACP inbox, so any
+// outgoing row answers an earlier turn (bridge_hint_note_dispatched).
+bridge_hint_find_message :: proc(data: json.Object, req: Recall_Hint_Request, ignore_replies := false) -> (json.Object, Recall_Hint_Result) {
 	room, _ := data["conversation"].(json.Object)
 	if acp_event_string(room, "conversation_id") != req.conversation ||
 	   acp_event_string(room, "agent_instance_id") != req.instance { return nil, .Missing_Message }
@@ -207,6 +275,7 @@ bridge_hint_find_message :: proc(data: json.Object, req: Recall_Hint_Request) ->
 	if target == nil do return nil, .Missing_Message
 	created := acp_event_string(target, "created_at")
 	if created == "" do return nil, .Missing_Message
+	if ignore_replies do return target, .Sent
 	for value in rows {
 		row, _ := value.(json.Object)
 		// Hub timestamps have second precision. An outgoing at the same
@@ -225,7 +294,7 @@ bridge_hint_fetch :: proc(req: Recall_Hint_Request, rec: Bridge_Local_Agent_Toke
 	if !reply.ok || reply.status != 200 || len(reply.body) > 2*1024*1024 do return nil, .Missing_Message
 	root := acp_event_object(reply.body)
 	data, _ := root["data"].(json.Object)
-	return bridge_hint_find_message(data, req)
+	return bridge_hint_find_message(data, req, ignore_replies = bridge_hint_awaiting(&bridge_hint_queue, req.serial))
 }
 
 // hits_found reports whether the lookup returned relevant hits, so a later miss
@@ -345,7 +414,7 @@ bridge_hint_worker :: proc() {
 		result := bridge_hint_process(req, &query_time, &trace, hits_found = &found)
 		recall_telemetry_hint_outcome(result, found)
 		bridge_hint_log(req, queued, query_time, trace.candidates, result)
-		bridge_hint_finish(q, req.serial)
+		bridge_hint_complete(q, req)
 		free_all(context.temp_allocator)
 	}
 }

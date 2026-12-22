@@ -275,7 +275,7 @@ acp_driver_acp_steer :: proc(r: ^ACP_Runtime) -> bool {
         sessionId: string,
         prompt: [1]struct{type, text: string},
         _meta: struct{steering: struct{idleBehavior: string}},
-    }{sessionId = r.session, prompt = {{"text", r.d.steering_input.text}}, _meta = {steering = {idleBehavior = "promptRequired"}}}, allocator = context.temp_allocator)
+    }{sessionId = r.session, prompt = {{"text", acp_inbox_steering_text(r)}}, _meta = {steering = {idleBehavior = "promptRequired"}}}, allocator = context.temp_allocator)
     id, sent := acp_rpc_request(r.client, "_session/steering", string(raw), 0, {acp_inbox_steering_result, r})
     delete(string(id))
     return sent

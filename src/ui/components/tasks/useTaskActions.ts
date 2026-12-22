@@ -23,6 +23,22 @@ export function actionErrorMessage(err: any): string {
 }
 
 /**
+ * What a verdict must carry to pass the hub's stale-review guard: the
+ * requirements revision and head the in-review attempt was submitted with, and
+ * that attempt. An opened ticket has the full `requirements`; summary-backed
+ * rows (chain side panel, task cards) carry `submitted_revision` and
+ * `submitted_head` instead. The hub still refuses a verdict when the attempt is
+ * no longer the one in review or the requirements changed after it.
+ */
+export function reviewBindingContext(context?: TaskWire) {
+  return {
+    requirementsRevision: context?.requirements?.revision ?? context?.submitted_revision,
+    expectedAttemptNo: context?.attempt_no,
+    expectedHead: context?.requirements?.submitted_head ?? context?.submitted_head,
+  };
+}
+
+/**
  * Every human action on one task, shared by the card row and its expanded
  * details so both show the same busy state and error.
  */
@@ -66,13 +82,13 @@ export function useTaskActions(chainId: string, taskId: string, taskTitle = '', 
       release.isLoading,
     // Titles let a brief_incomplete error name the task instead of its id.
     publish: () => run(() => publishTask({ chainId, taskId, taskTitles: taskTitle ? { [taskId]: taskTitle } : undefined }).unwrap()),
-    approve: () => run(() => userReview({ chainId, taskId, verdict: 'approve', requirementsRevision: context?.requirements?.revision, expectedAttemptNo: context?.attempt_no, expectedHead: context?.requirements?.submitted_head }).unwrap()),
+    approve: () => run(() => userReview({ chainId, taskId, verdict: 'approve', ...reviewBindingContext(context) }).unwrap()),
     // The caller must supply findings; an empty request-changes is not sent.
     requestChanges: (findings: string) =>
       !findings.trim()
         ? Promise.resolve(false)
         : run(() =>
-            userReview({ chainId, taskId, verdict: 'request_changes', findings: [findings.trim()], summary: findings.trim(), requirementsRevision: context?.requirements?.revision, expectedAttemptNo: context?.attempt_no, expectedHead: context?.requirements?.submitted_head }).unwrap(),
+            userReview({ chainId, taskId, verdict: 'request_changes', findings: [findings.trim()], summary: findings.trim(), ...reviewBindingContext(context) }).unwrap(),
           ),
     answer: (note: string) => run(() => answerBlocker({ chainId, taskId, note }).unwrap()),
     reopen: () => run(() => reopenTask({ chainId, taskId }).unwrap()),

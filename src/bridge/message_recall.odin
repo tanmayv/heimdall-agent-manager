@@ -21,6 +21,23 @@ RECALL_MESSAGE_MIN_SCORE :: RECALL_DELIVERY_MIN_SCORE
 // embedding and both SQL arms entirely. A copied citation is always looked up.
 RECALL_MESSAGE_MIN_TERMS :: 3
 RECALL_MESSAGE_MIN_CHARS :: 24
+// Topic sections (scoped to the viewer's project/template) and this
+// conversation's chat.
+RECALL_MESSAGE_KINDS :: "topic-section,message"
+// The owner's task work from any chain of any project (REQ-HINT-2b): tasks,
+// handoffs with their decisions and dead ends, and task comments.
+RECALL_MESSAGE_WORK_KINDS :: "task,handoff,decision,dead_end,comment"
+
+// Task work is owner-scoped only, so it is considered whether or not the
+// viewer has a project. Same-project and same-chain work is preferred in
+// ranking (recall_rank_score closeness), never required.
+recall_message_filter :: proc(owner, omit_id, before_at: string, audience: Recall_Audience) -> Task_Chain_Search_Filter {
+	return Task_Chain_Search_Filter{
+		owner=owner, kinds=RECALL_MESSAGE_KINDS + "," + RECALL_MESSAGE_WORK_KINDS,
+		viewer_project=audience.project_id, viewer_template=audience.template_id,
+		conversation=audience.conversation_id, omit_id=omit_id, before_at=before_at, raw_excerpt=true,
+	}
+}
 
 // O(len(query)) on the first 512 bytes; no lock, model or SQLite.
 recall_message_substantive :: proc(query: string) -> bool {
@@ -203,11 +220,11 @@ recall_message_query :: proc(state: ^Task_Chain_Search_State, owner, input, omit
 	previous := recall_delivery_deadline
 	recall_delivery_deadline = deadline
 	defer recall_delivery_deadline = previous
-	hits, ok := recall_hybrid_query(index, query, {
-		owner=owner, kinds="topic-section,message",
-		viewer_project=audience.project_id, viewer_template=audience.template_id,
-		conversation=audience.conversation_id, omit_id=omit_id, before_at=before_at, raw_excerpt=true,
-	}, RECALL_MESSAGE_CANDIDATES, vector, time.now(), {project=audience.project_id, chain=audience.chain_id},
+	// One fused query: the index confines everything to the owner, messages
+	// to this conversation and topics to the viewer's project/template; task
+	// work spans every project, so no second pass is needed.
+	hits, ok := recall_hybrid_query(index, query, recall_message_filter(owner, omit_id, before_at, audience),
+		RECALL_MESSAGE_CANDIDATES, vector, time.now(), {project=audience.project_id, chain=audience.chain_id},
 		RECALL_MESSAGE_MIN_SCORE, delivery=trace)
 	if !ok || recall_delivery_deadline_passed(deadline) {
 		task_chain_search_hits_destroy(hits)
@@ -252,7 +269,12 @@ recall_message_render :: proc(state: ^Task_Chain_Search_State, conversation: str
 		excerpt := bridge_taskv2_utf8_head(recall_context_line(excerpt_text), 220)
 		if !prompt_recall_plain(title) || !prompt_recall_plain(excerpt) || (title == "" && excerpt == "") do continue
 		if count^ == 0 do strings.write_string(&b, "Context you may need\n")
-		fmt.sbprintf(&b, "- [%s %s] %s%s%s\n", hit.kind, hit.id, title, " — " if title != "" && excerpt != "" else "", excerpt)
+		// The bracket cites the fetchable recall ID: task_<id>, or
+		// task_<id>:<attempt>:handoff|decision|dead_end:<part>, which already
+		// names its task. A comment ID does not, so its task is added.
+		on_task := hit.kind == "comment" && recall_delivery_typed_id(hit.task_id, "task_")
+		fmt.sbprintf(&b, "- [%s %s%s%s] %s%s%s\n", hit.kind, hit.id, " on " if on_task else "", hit.task_id if on_task else "",
+			title, " — " if title != "" && excerpt != "" else "", excerpt)
 		shown^[count^] = hit
 		count^ += 1
 	}
