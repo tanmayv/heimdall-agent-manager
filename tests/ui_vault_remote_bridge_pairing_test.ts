@@ -122,6 +122,24 @@ test('approval: verified keys, standing wrap to the wrap key, pair_mac delivered
   assert.equal(del.expectedPublicKey, k.ecdhPub);
 });
 
+test('C6.2: the approval attaches to the Enable answer bridge and carries its nonce', async () => {
+  const { hub, a, pairing, k } = await setup();
+  const r = deps(hub, a, await grantInfo(pairing, k));
+  await approveRemoteBridge(pairing, 'Cloud bridge', r.d, { targetBridgeId: 'brg_cloud', enrolNonce: 'nonce_abcdefghijklmnop' });
+  const body = r.calls[1].arg as any;
+  assert.equal(body.target_bridge_id, 'brg_cloud', 're-enable / Set up again attach to the same bridge_id');
+  assert.equal(body.enrol_nonce, 'nonce_abcdefghijklmnop');
+  assert.equal(body.new_bridge_label, undefined, 'an attach never also names a new bridge');
+  // A first enrolment (no bridge on the record) registers under the label, still with the nonce.
+  const first = await setup();
+  const r2 = deps(first.hub, first.a, await grantInfo(first.pairing, first.k));
+  await approveRemoteBridge(first.pairing, 'Cloud bridge', r2.d, { targetBridgeId: '', enrolNonce: 'nonce_abcdefghijklmnop' });
+  const b2 = r2.calls[1].arg as any;
+  assert.equal(b2.new_bridge_label, 'Cloud bridge');
+  assert.equal(b2.target_bridge_id, undefined);
+  assert.equal(b2.enrol_nonce, 'nonce_abcdefghijklmnop');
+});
+
 test('a hub-substituted identity or wrap key is refused before anything is signed or sealed', async () => {
   const { hub, a, pairing, k } = await setup();
   const other = await bridgeKeys();

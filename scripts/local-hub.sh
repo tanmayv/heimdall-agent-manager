@@ -215,8 +215,16 @@ start() {
                   "HAM_OIDC_API_AUDIENCE=heimdall-api" "HAM_OIDC_API_SCOPE=heimdall.api" "HAM_OIDC_WEB_CLIENT_ID=heimdall-web"
                   "HAM_AUTO_PROVISION_USERS=true" "HAM_OIDC_CLAIM_EXISTING_USERS=true")
 
+  # A cloud bridge service for this hub (C6.2 harness, scripts/remote-bridge/local-run.sh
+  # ceremony): HEIMDALL_LOCAL_REMOTE_* become the hub's HEIMDALL_REMOTE_* (the session
+  # scrub above drops HEIMDALL_* otherwise). Files only, so no key is in argv or env.
+  local remote_env=()
+  [ -n "${HEIMDALL_LOCAL_REMOTE_WORKER_URL:-}" ] && remote_env+=("HEIMDALL_REMOTE_WORKER_URL=$HEIMDALL_LOCAL_REMOTE_WORKER_URL")
+  [ -n "${HEIMDALL_LOCAL_REMOTE_WORKER_KEY_FILE:-}" ] && remote_env+=("HEIMDALL_REMOTE_WORKER_KEY_FILE=$HEIMDALL_LOCAL_REMOTE_WORKER_KEY_FILE")
+  [ -n "${HEIMDALL_LOCAL_REMOTE_TICKET_KEY_FILE:-}" ] && remote_env+=("HEIMDALL_REMOTE_TICKET_KEY_FILE=$HEIMDALL_LOCAL_REMOTE_TICKET_KEY_FILE")
+
   lr_log "starting hub on 127.0.0.1:$HUB_PORT (db $DIR/hub.db)"
-  lr_spawn "$DIR" hub "$DIR/logs/hub.log" "${iso[@]}" "${oidc_env[@]}" "$hub_bin" \
+  lr_spawn "$DIR" hub "$DIR/logs/hub.log" "${iso[@]}" "${oidc_env[@]}" ${remote_env[@]+"${remote_env[@]}"} "$hub_bin" \
     --nats-url "$nats_url" --listen "127.0.0.1:$HUB_PORT" --db "$DIR/hub.db" --migrations-dir "$migrations" \
     --ui-origin "$csrf_origin" --pairing-hub-origins "$pairing_origins" \
     --billing-enforce-plan-limits "$PLAN_LIMITS"

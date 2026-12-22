@@ -254,6 +254,12 @@ export interface BridgeApprovalBody {
    * `target_bridge_id`.
    */
   sunset_bridge_id?: string;
+  /**
+   * Remote (cloud) bridge only (C6.2): the nonce of the Enable ceremony this approval
+   * belongs to (`POST /remote-bridge/enable` answers it), so the hub can refuse an
+   * approval for a ceremony that was cancelled, taken over or expired.
+   */
+  enrol_nonce?: string;
 }
 
 /** Bridge approvals go through the device-auth flow with the signed vault approval attached. */

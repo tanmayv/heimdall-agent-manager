@@ -11,12 +11,18 @@
 //                                   over 8 MiB: 413 {error: too_large}; bad gen: 400
 //   anything else                   401 without the state token, 403 with it
 //
+// With --hub-key-file (C6.1 made the hub's Enable call the Worker), also the hub's
+// destroy and stop control routes, with the hub key, as no-ops that answer
+// {state: "stopped"}: in this harness local-run.sh owns the container, and Enable
+// (which records the enrolment marker a remote approval needs) runs before the
+// container is started. start and status answer 403 (not part of this double).
+//
 // The token is compared in constant time. No encryption at rest (the real DO seals
 // every chunk with a per-owner key): this is a local test double, the bytes stay in
 // --dir (cur and prev generations only, like the DO). Every PUT and GET is appended to
 // <dir>/events.jsonl with its size and time, which local-run.sh reads for the results.
 //
-//   node fake-worker-state.mjs --port 18391 --owner <user id> --token-file <file> --dir <dir>
+//   node fake-worker-state.mjs --port 18391 --owner <user id> --token-file <file> --dir <dir> [--hub-key-file <file>]
 //
 // The token file holds the state token (the harness writes it 0600); it is re-read
 // on every request so a new start can rotate it as the DO does.
@@ -58,6 +64,15 @@ const server = http.createServer((req, res) => {
   req.on('end', () => {
     const url = new URL(req.url, 'http://x');
     const base = `/v1/c/${args.owner}/state`;
+    if (args['hub-key-file'] && url.pathname.startsWith(`/v1/u/${args.owner}/`)) {
+      const want = Buffer.from(fs.readFileSync(args['hub-key-file'], 'utf8').trim());
+      const got = Buffer.from(((req.headers.authorization || '').match(/^Bearer (.+)$/) || [])[1] || '');
+      if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return send(res, 401, { error: 'unauthorized' });
+      const op = url.pathname.slice(`/v1/u/${args.owner}/`.length);
+      event({ op: `hub_${op}`, status: (op === 'destroy' || op === 'stop') && req.method === 'POST' ? 200 : 403 });
+      if ((op === 'destroy' || op === 'stop') && req.method === 'POST') return send(res, 200, { state: 'stopped' });
+      return send(res, 403, { error: 'forbidden' });
+    }
     if (!authorized(req)) return send(res, 401, { error: 'unauthorized' });
     const m = meta();
     const next = String(m.hi + 1);

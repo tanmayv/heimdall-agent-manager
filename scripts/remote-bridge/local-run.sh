@@ -7,7 +7,8 @@
 #
 #   scripts/remote-bridge/local-run.sh <command>
 #
-#   build      build-bundle.sh, then the image (localhost/heimdall-remote-bridge:c35)
+#   build      build-bundle.sh, then the image (localhost/heimdall-remote-bridge:c35) for the
+#              podman machine's own architecture (C35_PLATFORM=linux/amd64 to override)
 #   up         start the local hub (scripts/local-hub.sh --name c35, seed approver, no UI)
 #              and the fake state server (fake-worker-state.mjs)
 #   enrol      first start: draw S like the browser, start the container with PAIR_*,
@@ -16,7 +17,12 @@
 #   start      a later start (no PAIR_*): restore + vault-wrap unlock, no device online
 #   stop       pm stop (SIGTERM, 30 s like the DO's drain deadline): drain, save, exit
 #   test       the plan 3.5 named tests in order (fresh state); writes .run/results.json
-#   down       stop the container, the state server and the hub
+#   ceremony   C6.2: a fresh hub with a throwaway enrol-ticket key (.run/ticket-key.pem)
+#              and the REAL Worker code under node (local-worker.mjs, podman as the
+#              container), then the Enable ceremony tests (ceremony-e2e.mjs: the panel's
+#              own ceremony code as the browser), then down. Results in
+#              .run/ceremony-results.json, panel states in .run/ceremony-states.json
+#   down       stop the container, the state server, the local Worker and the hub
 #
 # Needs podman (machine started), node, python3, the Odin toolchain for build, and the
 # hub binaries in .run/bin (ham-hub, ham-dev-proxy, built for this host). Everything it
@@ -40,7 +46,8 @@ run=$here/.run
 mkdir -p "$run"
 IMAGE=${C35_IMAGE:-localhost/heimdall-remote-bridge:c35}
 CTR=c35-bridge
-HUB_PORT=18381 PROXY_PORT=18380 OIDC_PORT=18390 STATE_PORT=18391
+HUB_PORT=18381 PROXY_PORT=18380 OIDC_PORT=18390 STATE_PORT=18391 WORKER_PORT=18392
+UI_ORIGIN=http://127.0.0.1:15173
 HOST=host.containers.internal
 export HEIMDALL_LOCAL_STATE_ROOT=$run/local-state
 export PATH=$HOME/.cache/heimdall-ci/nats-server:$HOME/.cache/heimdall-ci/odin:$PATH
@@ -65,20 +72,40 @@ json.dump(d,open(sys.argv[2],"w"))' "$run/seccomp-default.json" "$run/seccomp-ke
 
 cmd_build() {
 	bash "$here/build-bundle.sh"
-	pm build -t "$IMAGE" "$here"
+	local platform; platform=$(c35_platform)
+	log "building $IMAGE for $platform"
+	pm build --platform "$platform" -t "$IMAGE" "$here"
+	local arch; arch=$(pm image inspect "$IMAGE" --format '{{.Os}}/{{.Architecture}}')
+	[[ $arch == "$platform" ]] || die "built $IMAGE as $arch, expected $platform"
+}
+
+# remote_keys: throwaway keys of this local run (gitignored .run, 0600): the hub's
+# enrol-ticket signing key (PKCS#8 PEM), the hub's Worker key, the Worker's STATE_KEY.
+remote_keys() {
+	(umask 077
+	[[ -s $run/ticket-key.pem ]] || openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$run/ticket-key.pem" 2>/dev/null
+	[[ -s $run/worker-key ]] || openssl rand -hex 32 > "$run/worker-key"
+	[[ -s $run/worker-state-key ]] || openssl rand -hex 32 > "$run/worker-state-key")
 }
 
 cmd_up() {
 	[[ -x $run/bin/ham-hub && -x $run/bin/ham-dev-proxy ]] || die "build ham-hub and ham-dev-proxy into $run/bin first"
+	# C6.1: a remote approval commits only inside an Enable (the enrolment marker), and
+	# Enable needs a configured Worker: the fake state server answers its destroy.
+	remote_keys
+	HEIMDALL_LOCAL_REMOTE_WORKER_URL="http://127.0.0.1:$STATE_PORT" HEIMDALL_LOCAL_REMOTE_WORKER_KEY_FILE="$run/worker-key" \
+	HEIMDALL_LOCAL_REMOTE_TICKET_KEY_FILE="$run/ticket-key.pem" \
 	"$root/scripts/local-hub.sh" start --name c35 --bin-dir "$run/bin" --no-ui \
 		--hub-port $HUB_PORT --proxy-port $PROXY_PORT --oidc-port $OIDC_PORT --plan hobbyist
 	owner=$(HEIMDALL_LOCAL_UI_ORIGIN=http://127.0.0.1:15173 node_ts "$here/remote-approver.mjs" owner --api http://127.0.0.1:$PROXY_PORT)
 	echo "$owner" > "$run/owner"
+	# C6.1 (REQ-CLD-13): a cloud bridge is approved only with a current recovery key.
+	HEIMDALL_LOCAL_UI_ORIGIN=$UI_ORIGIN node_ts "$here/remote-approver.mjs" recovery --api http://127.0.0.1:$PROXY_PORT --key "$hubdir/approver/device.json" >&2
 	[[ -s $run/state-secret ]] || (umask 077; openssl rand -hex 32 > "$run/state-secret")
 	(umask 077; openssl rand -hex 32 > "$run/state-token")
 	if ! curl -s -o /dev/null "http://127.0.0.1:$STATE_PORT/"; then
 		nohup node "$here/fake-worker-state.mjs" --port $STATE_PORT --owner "$owner" --token-file "$run/state-token" \
-			--dir "$run/state" > "$run/state-server.log" 2>&1 &
+			--dir "$run/state" --hub-key-file "$run/worker-key" > "$run/state-server.log" 2>&1 &
 		echo $! > "$run/state-server.pid"
 		for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$STATE_PORT/" && break; sleep 0.1; done
 	fi
@@ -129,6 +156,7 @@ wait_ready() {
 
 cmd_enrol() {
 	node_ts "$here/remote-approver.mjs" draw --hub-origin "http://$HOST:$HUB_PORT" --out "$run/pairing.json" >&2
+	HEIMDALL_LOCAL_UI_ORIGIN=$UI_ORIGIN node_ts "$here/remote-approver.mjs" enable --api "http://127.0.0.1:$PROXY_PORT" >&2
 	local t0; t0=$(container_start "$run/pairing.json")
 	HEIMDALL_LOCAL_UI_ORIGIN=http://127.0.0.1:15173 node_ts "$here/remote-approver.mjs" approve \
 		--api "http://127.0.0.1:$PROXY_PORT" --key "$hubdir/approver/device.json" --pairing "$run/pairing.json" --label c35-cloud >&2
@@ -154,10 +182,46 @@ cmd_stop() {
 	echo "$code $ms"
 }
 
+# C6.2: the hub with a cloud bridge service, and the Worker's own code serving it.
+cmd_ceremony_up() {
+	[[ -x $run/bin/ham-hub && -x $run/bin/ham-dev-proxy ]] || die "build ham-hub and ham-dev-proxy into $run/bin first"
+	remote_keys
+	seccomp
+	: > "$run/worker-events.jsonl"
+	nohup node --import "$root/tests/helpers/vaultEndpointHarness.ts" "$here/local-worker.mjs" --port $WORKER_PORT \
+		--worker-origin "http://127.0.0.1:$WORKER_PORT" --container-origin "http://$HOST:$WORKER_PORT" --hub-url "http://$HOST:$HUB_PORT" \
+		--hub-key-file "$run/worker-key" --state-key-file "$run/worker-state-key" --ticket-key-file "$run/ticket-key.pem" \
+		--ui-origins "$UI_ORIGIN" --image "$IMAGE" --name "$CTR" --seccomp "$run/seccomp-keyring.json" --run-dir "$run" \
+		--log "$run/worker-events.jsonl" > "$run/worker.log" 2>&1 &
+	echo $! > "$run/worker.pid"
+	for _ in $(seq 100); do curl -s -o /dev/null "http://127.0.0.1:$WORKER_PORT/" && break; sleep 0.1; done
+	HEIMDALL_LOCAL_REMOTE_WORKER_URL="http://127.0.0.1:$WORKER_PORT" HEIMDALL_LOCAL_REMOTE_WORKER_KEY_FILE="$run/worker-key" \
+	HEIMDALL_LOCAL_REMOTE_TICKET_KEY_FILE="$run/ticket-key.pem" \
+		"$root/scripts/local-hub.sh" start --name c35 --bin-dir "$run/bin" --no-ui \
+		--hub-port $HUB_PORT --proxy-port $PROXY_PORT --oidc-port $OIDC_PORT --plan hobbyist
+	HEIMDALL_LOCAL_UI_ORIGIN=$UI_ORIGIN node_ts "$here/remote-approver.mjs" recovery --api http://127.0.0.1:$PROXY_PORT --key "$hubdir/approver/device.json" >&2
+	log "hub up with the local Worker on :$WORKER_PORT"
+}
+
+cmd_ceremony() {
+	cmd_down >/dev/null 2>&1 || true
+	rm -rf "$run/local-state" "$run/ceremony-states.json" "$run/ceremony-results.json"
+	cmd_ceremony_up
+	local rc=0
+	(cd "$root" && C62_API="http://127.0.0.1:$PROXY_PORT" C62_UI_ORIGIN="$UI_ORIGIN" C62_WORKER="http://127.0.0.1:$WORKER_PORT" \
+		C62_HUB_ORIGIN="http://$HOST:$HUB_PORT" C62_RUN="$run" C62_APPROVER_KEY="$hubdir/approver/device.json" C62_HUB_DIR="$hubdir" \
+		C62_CONTAINER="$CTR" HEIMDALL_LOCAL_UI_ORIGIN="$UI_ORIGIN" \
+		node --import ./tests/helpers/vaultEndpointHarness.ts --test --test-concurrency=1 "$here/ceremony-e2e.mjs") || rc=$?
+	cmd_down >/dev/null 2>&1 || true
+	return $rc
+}
+
 cmd_down() {
 	pm rm -f "$CTR" >/dev/null 2>&1 || true
 	[[ -s $run/state-server.pid ]] && kill "$(cat "$run/state-server.pid")" 2>/dev/null || true
 	rm -f "$run/state-server.pid"
+	[[ -s $run/worker.pid ]] && kill "$(cat "$run/worker.pid")" 2>/dev/null || true
+	rm -f "$run/worker.pid"
 	"$root/scripts/local-hub.sh" stop --name c35 || true
 }
 
@@ -169,5 +233,6 @@ case ${1:-} in
 	stop) cmd_stop ;;
 	down) cmd_down ;;
 	test) bash "$here/local-tests.sh" ;;
-	*) sed -n '2,30p' "${BASH_SOURCE[0]}"; exit 2 ;;
+	ceremony) cmd_ceremony ;;
+	*) sed -n '2,38p' "${BASH_SOURCE[0]}"; exit 2 ;;
 esac

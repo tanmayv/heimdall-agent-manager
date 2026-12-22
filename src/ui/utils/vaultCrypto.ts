@@ -515,6 +515,50 @@ export async function openFsWriteContent(token: string, bridgeId: string, root: 
   }
 }
 
+// ── Sealed provider credential (C3.3 / C6.2) ─────────────────────────────────
+// A cloud bridge's Claude sign-in (an API key, or a `claude setup-token` OAuth token)
+// is sealed HERE, in the browser, as a v2 token under the current epoch with AAD
+//   "heimdall-provider-credential-v1|<owner_user_id>|<provider>|<kind>"
+// and the hub stores only the token (PUT /remote-bridge/provider-credential). Only the
+// cloud bridge opens it, with its keyring. Mirrors lib/vault provider_credential_aad /
+// provider_credential_seal; vectors in docs/fixtures/provider_credential_envelope.json.
+
+export type ProviderCredentialKind = 'api_key' | 'oauth_token';
+
+export function providerCredentialAad(ownerUserId: string, provider: string, kind: ProviderCredentialKind): string {
+  if (!ownerUserId || ownerUserId.length > 256 || !ID_VALUE_RE.test(ownerUserId)) throw new Error('a provider credential needs the owner id');
+  if (!provider || provider.length > 64 || !ID_VALUE_RE.test(provider)) throw new Error('invalid provider');
+  if (kind !== 'api_key' && kind !== 'oauth_token') throw new Error('kind must be api_key or oauth_token');
+  return `heimdall-provider-credential-v1|${ownerUserId}|${provider}|${kind}`;
+}
+
+/** Seal a provider credential for `ownerUserId` (current epoch). `nonce` is for test vectors only. */
+export async function sealProviderCredential(plaintext: string, ownerUserId: string, provider: string, kind: ProviderCredentialKind, keyring?: VaultKeyring | null, nonce?: Uint8Array): Promise<{ aad: string; envelope: string }> {
+  const kr = requireKeyring(keyring);
+  const aad = providerCredentialAad(ownerUserId, provider, kind);
+  const bytes = new TextEncoder().encode(plaintext);
+  try {
+    return { aad, envelope: await sealVaultEnvelope(bytes, currentKey(kr), kr.vaultId, kr.currentEpoch, nonce, new TextEncoder().encode(aad)) };
+  } finally {
+    bytes.fill(0);
+  }
+}
+
+/** Open a provider credential token for (`ownerUserId`, `provider`, `kind`); throws when it does not authenticate. */
+export async function openProviderCredential(token: string, ownerUserId: string, provider: string, kind: ProviderCredentialKind, keyring?: VaultKeyring | null): Promise<string> {
+  const kr = requireKeyring(keyring);
+  const { vaultId, epoch, payload } = parseVaultEnvelope(token);
+  try {
+    if (vaultId !== kr.vaultId) throw new Error('sealed in another vault');
+    const key = keyFor(kr, epoch);
+    if (!key) throw new Error('unknown epoch');
+    const plain = await openVaultPayload(payload, key, vaultId, epoch, new TextEncoder().encode(providerCredentialAad(ownerUserId, provider, kind)));
+    try { return new TextDecoder().decode(plain); } finally { plain.fill(0); }
+  } finally {
+    payload.fill(0);
+  }
+}
+
 /** Open a decoded payload for (`vaultId`, `epoch`) under `key`; throws when it does not authenticate. */
 export async function openVaultPayload(payload: Uint8Array, key: CryptoKey, vaultId: string, epoch: number, aad?: Uint8Array): Promise<Uint8Array> {
   const nonce = payload.subarray(0, AES_GCM_NONCE_BYTES);

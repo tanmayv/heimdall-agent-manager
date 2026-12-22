@@ -15,6 +15,9 @@
 #                    the official rust:<ci/pins.json rust.version>-alpine image.
 #   --from-tarball   use a release tarball's bin/ instead of building.
 #
+# C35_PLATFORM (lib.sh): linux/<arch> of the binaries and the image; default the podman
+# machine's own architecture.
+#
 # bundle/BUNDLE records where the binaries came from: `source=<commit>` (with `+dirty`
 # when the checkout had uncommitted or untracked changes) or `source=<tarball name>`.
 # local-tests.sh copies it into its results.
@@ -50,17 +53,20 @@ rust_version=$(pin "$root/ci/pins.json" 'd["rust"]["version"]')
 defs="-define:HAM_CURL_VERSION=$curl_version -define:HAM_CURL_STATIC=true -define:HAM_LIBC_MUSL=true"
 [[ -n ${HAM_APP_VERSION:-} ]] && defs+=" -define:HAM_APP_VERSION=$HAM_APP_VERSION"
 flags="-static -no-pie -Wl,-z,stack-size=8388608 -L/opt/native-libs/lib"
+# The binaries match the image (lib.sh c35_platform: the podman machine's arch unless
+# C35_PLATFORM says otherwise; the builder image must exist for that platform).
+platform=$(c35_platform)
 
 # Odin: ham-bridge and ham-ctl (the same flags as build-binaries.sh on Linux; the CA
 # bundle fallback is not embedded here: the image has the system trust store).
-pm run --rm -v "$root:/src:ro" -v "$out/bin:/out" -w /src "$image" sh -c "
+pm run --rm --platform "$platform" -v "$root:/src:ro" -v "$out/bin:/out" -w /src "$image" sh -c "
 	set -e
 	odin build /src/src/bridge -collection:odin_test=/src/src $defs -out:/out/ham-bridge '-extra-linker-flags:$flags'
 	odin build /src/src/ctl -collection:odin_test=/src/src $defs -out:/out/ham-ctl '-extra-linker-flags:$flags'
 "
 # ham-pty-host: Rust, the pinned toolchain, static on musl (crt-static is the default
 # for *-linux-musl hosts). The cargo target dir is kept in .build/ for rebuilds.
-pm run --rm -v "$root/tools/pty_host:/pty:ro" -v "$here/.build:/build" -v "$out/bin:/out" \
+pm run --rm --platform "$platform" -v "$root/tools/pty_host:/pty:ro" -v "$here/.build:/build" -v "$out/bin:/out" \
 	"docker.io/library/rust:${rust_version}-alpine" sh -c '
 	set -e
 	CARGO_HOME=/build/cargo-home CARGO_TARGET_DIR=/build/cargo-target cargo build --release --locked --manifest-path /pty/Cargo.toml
