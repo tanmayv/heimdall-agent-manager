@@ -1,0 +1,66 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mcpWorkerFixture } from './helpers/mcpWorkerFixture.ts';
+import { mcpJobDigest, mcpJobScopeAllowed, transformMcpWorkerJob, verifyMcpWorkerJob } from '../src/ui/utils/mcpWorker.ts';
+import { decryptVaultBytes, encryptVaultText } from '../src/ui/utils/vaultContent.ts';
+import { mcpScopeLabels } from '../src/ui/utils/mcpCapabilities.ts';
+
+// External agents (docs/plans/external-agents.md 6.3): the browser worker seals
+// only an external instance's label and conversation link, and only under mcp:claims.
+const scope = 'mcp:chains mcp:instances:read mcp:claims';
+test('external instance label and link are sealed only under mcp:claims', async () => {
+  const f = await mcpWorkerFixture(Date.now(), scope);
+  for (const tool of ['instances.attach_external', 'instances.update_external']) {
+    const fields = { label: 'Cloud session', conversation_url: 'https://claude.ai/code/session_a' };
+    const job = { ...f.job, operation: 'seal_resource' as const, tool, payload: JSON.stringify(fields) };
+    job.digest = await mcpJobDigest(job);
+    await verifyMcpWorkerJob(job, f.identity, f.chain, job.resource, f.now);
+    const result = JSON.parse(await transformMcpWorkerJob(job, f.keyring));
+    for (const [key, text] of Object.entries(fields)) {
+      assert.match(result[key], /^vault:v2:/);
+      const opened = await decryptVaultBytes(result[key], f.keyring);
+      assert.equal(opened.status, 'ok');
+      if (opened.status === 'ok') { assert.equal(new TextDecoder().decode(opened.bytes), text); opened.bytes.fill(0); }
+    }
+    // Only label and conversation_url; nothing empty or oversized.
+    await assert.rejects(transformMcpWorkerJob({ ...job, payload: JSON.stringify({ kind: 'claude_cloud' }) }, f.keyring));
+    await assert.rejects(transformMcpWorkerJob({ ...job, payload: JSON.stringify({ label: '   ' }) }, f.keyring));
+    await assert.rejects(transformMcpWorkerJob({ ...job, payload: JSON.stringify({ label: 'x'.repeat(201) }) }, f.keyring));
+  }
+  assert.equal(mcpJobScopeAllowed(scope, 'instances.attach_external', 'seal_resource'), true);
+  assert.equal(mcpJobScopeAllowed('mcp:chains mcp:instances:read mcp:instances:control', 'instances.attach_external', 'seal_resource'), false);
+  assert.equal(mcpJobScopeAllowed(scope, 'instances.detach_external', 'seal_resource'), false);
+  assert.equal(mcpJobScopeAllowed(scope, 'instances.attach_external', 'seal_task'), false);
+});
+
+test('the consent page names the external agent capability', () => {
+  const labels = mcpScopeLabels('mcp:chains mcp:claims');
+  assert.ok(labels.some(label => /external agent/i.test(label)), labels.join(' | '));
+});
+
+// inbox.read opens only message bodies; inbox.send seals one body; both under mcp:claims.
+test('an external agent inbox is opened and written only under mcp:claims', async () => {
+  const f = await mcpWorkerFixture(Date.now(), scope);
+  const sealed = await encryptVaultText('Please rebase on main', f.keyring);
+  const record = { owner_user_id: f.job.owner, message_id: 'msg_a', conversation_id: 'conv_a', direction: 'user_to_agent', sender_agent_instance_id: 'inst_a', body: sealed, message_type: 'text', created_at: '2026-12-19T00:00:00Z', read_at: '' };
+  const read = { ...f.job, operation: 'read' as const, tool: 'inbox.read', payload: JSON.stringify({ records_kind: 'inbox_message', records: [record] }) };
+  read.digest = await mcpJobDigest(read);
+  await verifyMcpWorkerJob(read, f.identity, f.chain, read.resource, f.now);
+  const out = JSON.parse(await transformMcpWorkerJob(read, f.keyring));
+  assert.equal(out.records_kind, 'inbox_message');
+  assert.equal(out.records[0].body, 'Please rebase on main');
+  assert.equal(out.records[0].owner_user_id, undefined);
+  // Another kind under the inbox tool is refused.
+  await assert.rejects(transformMcpWorkerJob({ ...read, payload: JSON.stringify({ records_kind: 'instance', records: [] }) }, f.keyring));
+
+  const send = { ...f.job, operation: 'seal_message' as const, tool: 'inbox.send', payload: JSON.stringify({ body: 'Rebased' }) };
+  send.digest = await mcpJobDigest(send);
+  const body = JSON.parse(await transformMcpWorkerJob(send, f.keyring)).body;
+  assert.match(body, /^vault:v2:/);
+
+  assert.equal(mcpJobScopeAllowed(scope, 'inbox.read', 'read'), true);
+  assert.equal(mcpJobScopeAllowed(scope, 'inbox.send', 'seal_message'), true);
+  assert.equal(mcpJobScopeAllowed('mcp:chains mcp:chains:message', 'inbox.send', 'seal_message'), false);
+  assert.equal(mcpJobScopeAllowed(scope, 'inbox.send', 'seal_comment'), false);
+  assert.equal(mcpJobScopeAllowed(scope, 'inbox.read', 'seal_message'), false);
+});

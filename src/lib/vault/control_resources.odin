@@ -88,6 +88,9 @@ CONTROL_SEAL_APP := [?]string{"name","description"}
 // description and (skills.get) body; the Hub merges the opened text back.
 CONTROL_FIELDS_SKILL := [?]string{"slug","title","title_error","description","description_error","body","body_error"}
 CONTROL_TEXT_SKILL := [?]string{"title","description","body"}
+// instances.attach_external/update_external seal the label and the provider
+// conversation link; kind, ids and revision stay plain.
+CONTROL_SEAL_EXTERNAL := [?]string{"label","conversation_url"}
 
 control_resource_limits :: proc(tool:string)->(kind:string,keys:[]string) {
 	switch tool {
@@ -99,6 +102,7 @@ control_resource_limits :: proc(tool:string)->(kind:string,keys:[]string) {
 	case "issues.create","issues.update":return "issue",CONTROL_TEXT_ISSUE[:]
 	case "issues.comment":return "issue_comment",CONTROL_SEAL_ISSUE_COMMENT[:]
 	case "apps.create","apps.update":return "app",CONTROL_SEAL_APP[:]
+	case "instances.attach_external","instances.update_external":return "external",CONTROL_SEAL_EXTERNAL[:]
 	}
 	return "",nil
 }
@@ -126,6 +130,10 @@ control_seal_resource_fields :: proc(kr:^Vault_Keyring,tool:string,fields:json.O
 		cap:=20000;if key=="title" || key=="name" do cap=500;if kind=="memory" && key=="body" do cap=65536
 		if kind=="artifact" && key=="content" do cap=65536
 		if key=="change_summary" do cap=CONTROL_ARTIFACT_CHANGE_SUMMARY_MAX
+		if kind=="external" {
+			cap=200 if key=="label" else 2048
+			if strings.trim_space(string(text))=="" do return "",false
+		}
 		if kind=="artifact_comment" do cap=CONTROL_ARTIFACT_COMMENT_BODY_MAX if key=="body" else CONTROL_ARTIFACT_QUOTE_MAX
 		if !utf8.valid_string(string(text)) || strings.contains(string(text),"\x00") || len(text)>cap || (key=="name" || key=="title" || key=="body" || key=="text_quote") && strings.trim_space(string(text))=="" do return "",false
 		token,ok:=seal_string(string(text),kr,context.temp_allocator);if !ok do return "",false

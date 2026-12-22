@@ -19,7 +19,8 @@ export type MessageDeliveryReason =
   | 'placement_unavailable'
   | 'bridge_offline'
   | 'delivery_unavailable'
-  | 'conversation_unavailable';
+  | 'conversation_unavailable'
+  | 'external_pull';
 
 export interface MessageDelivery {
   state: MessageDeliveryState;
@@ -45,6 +46,7 @@ export function pendingMessageDeliveryNotice(response: unknown): string {
     case 'bridge_offline': return 'Message saved. Reconnect the assigned bridge to deliver it.';
     case 'provider_unavailable': return 'Message saved. The selected provider is unavailable.';
     case 'placement_unavailable': return 'Message saved. The selected setup is unavailable.';
+    case 'external_pull': return 'Message saved. This agent runs outside Heimdall and reads it when it next checks its inbox.';
     default: return 'Message saved. Delivery is pending.';
   }
 }

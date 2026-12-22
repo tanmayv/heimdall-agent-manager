@@ -17,18 +17,21 @@ import React from 'react';
 import { Icon, StatusDot } from '../primitives';
 import type { Tone } from '../types';
 
-export type RuntimeState = 'live' | 'starting' | 'stopped';
+// 'external': an agent that works from outside Heimdall (docs/plans/external-agents.md).
+// Heimdall never starts, stops or types to it; it pulls its inbox.
+export type RuntimeState = 'live' | 'starting' | 'stopped' | 'external';
 
 /** Normalize the many instance `runtime_status` strings into three UI states. */
 export function runtimeStateFromStatus(status: string): RuntimeState {
   const s = String(status || '').toLowerCase();
+  if (s === 'external') return 'external';
   if (['idle', 'running', 'busy', 'ready', 'live', 'active'].includes(s)) return 'live';
   if (['starting', 'launching', 'restarting', 'pending', 'booting'].includes(s)) return 'starting';
   return 'stopped';
 }
 
 export function runtimeStateLabel(state: RuntimeState): string {
-  return state === 'live' ? 'Running' : state === 'starting' ? 'Starting' : 'Stopped';
+  return state === 'live' ? 'Running' : state === 'starting' ? 'Starting' : state === 'external' ? 'External' : 'Stopped';
 }
 
 /**
@@ -41,6 +44,7 @@ export const RUNTIME_STATE_TONE: Record<RuntimeState, Tone> = {
   live: 'success',
   starting: 'pending',
   stopped: 'neutral',
+  external: 'info',
 };
 
 /** Raw `runtime_status` string → semantic `Tone`, in one hop. */
@@ -54,6 +58,7 @@ const STATE_TEXT: Record<RuntimeState, string> = {
   live: 'text-success',
   starting: 'text-warning',
   stopped: 'text-muted',
+  external: 'text-info',
 };
 
 export interface RuntimeChipProps {

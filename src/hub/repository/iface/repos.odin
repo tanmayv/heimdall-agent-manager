@@ -17,6 +17,7 @@ Repositories :: struct {
 	chain_lists: Chain_Lists_Repository,
 	delivery_records: Delivery_Records_Repository,
 	forge: Forge_Repository,
+	external_agents: External_Agent_Repository,
 	search: Search_Repository,
 	actions: Action_Repository,
 	push_subscriptions: Push_Repository,

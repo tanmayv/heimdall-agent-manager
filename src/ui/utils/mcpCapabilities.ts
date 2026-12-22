@@ -15,6 +15,7 @@ export const MCP_CAPABILITIES = [
   ['mcp:topics:write', 'Create sealed topics, add sections and propose topic changes'],
   ['mcp:skills:read', 'Read skills and their usage'],
   ['mcp:skills:write', 'Install, disable and pin skills for your agents'],
+  ['mcp:claims', 'Work on chains as an external agent: attach, edit its conversation link, detach'],
 ] as const;
 
 /**
