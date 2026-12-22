@@ -24,7 +24,7 @@
 import { constantTimeEqual, sha256Hex, toHex } from './auth.ts';
 import { deriveOwnerKeys } from './crypto.ts';
 import { StateStore, type StateResult } from './state.ts';
-import type { ContainerControl, Random, Storage, WorkerConfig } from './types.ts';
+import type { Bytes, ContainerControl, Random, Storage, WorkerConfig } from './types.ts';
 
 export type Phase = 'stopped' | 'running' | 'draining';
 
@@ -73,7 +73,7 @@ export class RemoteBridgeCore {
   private async state(): Promise<StateStore | null> {
     if (this.store) return this.store;
     if (!this.config.stateKey) return null;
-    this.store = new StateStore(this.owner, this.storage, await deriveOwnerKeys(this.config.stateKey, this.owner), this.random);
+    this.store = new StateStore(this.owner, this.storage, await deriveOwnerKeys(this.config.stateKey as Bytes, this.owner), this.random);
     return this.store;
   }
 
@@ -345,7 +345,7 @@ export class RemoteBridgeCore {
   }
 
   /** PUT /v1/c/<owner>/state/<gen>, with the state token (valid while draining too). */
-  statePut(token: string | null, gen: number, body: Uint8Array): Promise<StateResult> {
+  statePut(token: string | null, gen: number, body: Bytes): Promise<StateResult> {
     return this.serial(async () => {
       if (!(await this.tokenOkLocked(token))) return { status: 401, body: { error: 'unauthorized' } };
       const store = await this.state();

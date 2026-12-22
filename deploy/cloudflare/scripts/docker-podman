@@ -1,0 +1,19 @@
+#!/bin/sh
+# Wrangler builds container images with `docker buildx build ... --provenance ...
+# --load`; podman rejects those flags (C0 change 11). This shim drops them and runs
+# podman. Use with WRANGLER_DOCKER_BIN=<path to this file>.
+set -eu
+args=""
+for a in "$@"; do
+  case "$a" in
+    --provenance|--provenance=*|--load) ;;
+    *) args="$args $(printf '%s' "$a" | sed "s/'/'\\\\''/g; s/^/'/; s/\$/'/")" ;;
+  esac
+done
+if [ "${1:-}" = "buildx" ]; then
+  # `docker buildx build` -> `podman build`
+  eval "set -- $args"
+  shift
+  exec podman "$@"
+fi
+eval "exec podman $args"

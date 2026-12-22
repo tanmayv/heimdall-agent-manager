@@ -48,8 +48,11 @@ export interface WorkerConfig {
   stateKey: Uint8Array | null;
 }
 
+/** Bytes backed by an ArrayBuffer (what Web Crypto and Response accept). */
+export type Bytes = Uint8Array<ArrayBuffer>;
+
 export interface Random {
-  bytes(n: number): Uint8Array;
+  bytes(n: number): Bytes;
 }
 
 export const cryptoRandom: Random = {

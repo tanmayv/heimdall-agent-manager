@@ -17,15 +17,17 @@ export const TICKET_MAX_AHEAD_S = 10 * 60;
 const OWNER_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const NONCE_RE = /^[A-Za-z0-9_-]{16,64}$/;
 const SLOT_RE = /^[A-Za-z0-9_-]{1,64}$/;
+import type { Bytes } from './types.ts';
+
 const utf8 = new TextEncoder();
 
-export function b64urlDecode(s: string): Uint8Array | null {
+export function b64urlDecode(s: string): Bytes | null {
   if (!/^[A-Za-z0-9_-]*$/.test(s)) return null;
   const pad = s.length % 4 === 2 ? '==' : s.length % 4 === 3 ? '=' : s.length % 4 === 0 ? '' : null;
   if (pad === null) return null;
   try {
     const bin = atob(s.replace(/-/g, '+').replace(/_/g, '/') + pad);
-    return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    return Uint8Array.from(bin, (c) => c.charCodeAt(0)) as Bytes;
   } catch {
     return null;
   }

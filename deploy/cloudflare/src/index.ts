@@ -6,7 +6,7 @@
 //
 // Logging: never log request bodies, headers, keys or tokens.
 
-import { Container, getContainer } from '@cloudflare/containers';
+import { Container } from '@cloudflare/containers';
 import { OWNER_KEY, RemoteBridgeCore, resolveOwner, type OpResult } from './core/bridge.ts';
 import { parseStateKey } from './core/crypto.ts';
 import { handleRequest, type ControlOp, type StateOp } from './core/router.ts';
@@ -20,6 +20,7 @@ import {
   type ContainerControl,
   type Storage,
   type WorkerConfig,
+  type Bytes,
 } from './core/types.ts';
 
 export interface Env {
@@ -93,7 +94,10 @@ export class RemoteBridge extends Container<Env> {
 
   /** The core for lifecycle hooks, which run with no hub request (also after a DO restart). */
   private async hookCore(): Promise<RemoteBridgeCore | null> {
-    const owner = await resolveOwner(this.ctx.id.name, { get: (k) => this.ctx.storage.get(k), put: async () => {}, delete: async () => false });
+    const owner = await resolveOwner(this.ctx.id.name, {
+      get: (k) => this.ctx.storage.get(k), put: async () => {}, delete: async () => false,
+      list: async () => [], transaction: () => Promise.reject(new Error('read-only')),
+    });
     return owner === null ? null : this.core(owner);
   }
 
@@ -141,14 +145,20 @@ export class RemoteBridge extends Container<Env> {
     return this.core(ticket.owner).enrol(ticket.nonce, ticket.exp, code, pairSalt);
   }
 
-  async state(owner: string, op: StateOp, token: string, gen: number, body: Uint8Array): Promise<StateResult> {
+  // Not named `state`: Container keeps a private `state` it relies on internally.
+  async stateOp(owner: string, op: StateOp, token: string, gen: number, body: Bytes): Promise<StateResult> {
     const c = this.core(owner);
     return op === 'get' ? c.stateGet(token) : c.statePut(token, gen, body);
   }
 }
 
+/** The owner's DO (what getContainer does: idFromName, so ctx.id.name is the owner). */
+function stub(env: Env, owner: string): DurableObjectStub<RemoteBridge> {
+  return env.REMOTE_BRIDGE.get(env.REMOTE_BRIDGE.idFromName(owner));
+}
+
 /** Read at most cap bytes of the body; null when it is larger (checked before and while reading). */
-async function readCapped(req: Request, cap: number): Promise<Uint8Array | null> {
+async function readCapped(req: Request, cap: number): Promise<Bytes | null> {
   const declared = Number(req.headers.get('content-length') ?? '0');
   if (Number.isFinite(declared) && declared > cap) return null;
   const buf = new Uint8Array(await req.arrayBuffer());
@@ -161,12 +171,12 @@ export default {
     const r = await handleRequest(
       req.method, url.pathname, req.headers.get('authorization'), env.HUB_KEY,
       (cap) => readCapped(req, cap),
-      (owner, op) => getContainer(env.REMOTE_BRIDGE, owner).control(owner, op),
-      (owner, op, token, gen, body) => getContainer(env.REMOTE_BRIDGE, owner).state(owner, op, token, gen, body),
+      (owner, op) => stub(env, owner).control(owner, op),
+      (owner, op, token, gen, body) => stub(env, owner).stateOp(owner, op, token, gen, body),
       {
         origin: req.headers.get('origin'),
         cfg: { hubKey: env.HUB_KEY, workerOrigin: env.WORKER_ORIGIN, uiOrigins: parseOrigins(env.UI_ORIGINS), ticketKey: await importTicketKey(env.HUB_TICKET_PUBLIC_KEY), now: Date.now },
-        call: (ticket, code, salt) => getContainer(env.REMOTE_BRIDGE, ticket.owner).enrol(ticket, code, salt),
+        call: (ticket, code, salt) => stub(env, ticket.owner).enrol(ticket, code, salt),
       },
     );
     if (r.bytes) return new Response(r.bytes, { status: r.status, headers: { ...r.headers, 'content-type': 'application/octet-stream' } });

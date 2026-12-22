@@ -40,7 +40,7 @@ async function setup(owner = 'usr_a') {
   return { s, f, core, token, store, clock, owner };
 }
 
-function blob(n: number, seed = 1): Uint8Array {
+function blob(n: number, seed = 1): Uint8Array<ArrayBuffer> {
   const b = new Uint8Array(n);
   for (let i = 0; i < n; i++) b[i] = (i * 31 + seed) & 0xff;
   return b;
@@ -285,7 +285,7 @@ test('state secret is drawn once, stable across restarts, stored only sealed, ne
   // Never in a response, and not part of the blob.
   const tok2 = f.env!.HEIMDALL_STATE_TOKEN;
   await core.statePut(tok2, 1, blob(100));
-  const responses = [await core.status(), await core.stateGet(tok2), await core.start(), await core.statePut(tok2, 2, blob(5))];
+  const responses: Array<{ body: Record<string, unknown>; bytes?: Uint8Array }> = [await core.status(), await core.stateGet(tok2), await core.start(), await core.statePut(tok2, 2, blob(5))];
   for (const r of responses) {
     assert.ok(!JSON.stringify(r.body).includes(secret));
     assert.ok(!r.bytes || !contains(r.bytes, secretBytes));

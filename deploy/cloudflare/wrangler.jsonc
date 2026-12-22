@@ -1,0 +1,36 @@
+{
+  // Heimdall remote bridges on Cloudflare: one Worker, one Durable Object per user,
+  // which owns that user's Container (the unchanged ham-bridge). See README.md.
+  // Deploy only with ./deploy.sh (explicit account and a typed confirmation);
+  // tear down with ./teardown.sh. Never `wrangler deploy` this file by hand.
+  "name": "heimdall-remote-bridge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "containers": [
+    {
+      "class_name": "RemoteBridge",
+      // deploy.sh replaces this with the pushed registry tag (C0 change 11: a podman
+      // build's local digest differs from the pushed one, so pin the tag).
+      "image": "registry.cloudflare.com/ACCOUNT_ID/heimdall-remote-bridge:IMAGE_TAG",
+      "instance_type": "standard-1",
+      "max_instances": 50
+    }
+  ],
+  // SQLite-backed DO storage (2 MiB values; state chunks are 512 KiB).
+  "durable_objects": {
+    "bindings": [{ "name": "REMOTE_BRIDGE", "class_name": "RemoteBridge" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RemoteBridge"] }],
+  // Non-secret configuration; deploy.sh sets each from an explicit argument.
+  // Secrets (never here): HUB_KEY and STATE_KEY, set by deploy.sh from files.
+  "vars": {
+    "HUB_URL": "",
+    "WORKER_ORIGIN": "",
+    "UI_ORIGINS": "",
+    "HUB_TICKET_PUBLIC_KEY": "",
+    "HUB_SILENCE_LIMIT_MS": "21600000",
+    "DRAIN_DEADLINE_MS": "30000"
+  }
+}
