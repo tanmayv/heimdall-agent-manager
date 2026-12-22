@@ -303,3 +303,72 @@ and posts a handoff note with the old conversation link and last push to the new
    `taskv2_verify_remote_ref`) and PR tools.
 4. Task, worker and reviewer takeover and reassign.
 5. Coordinator takeover in both directions.
+
+## 10. Running Ninjy entirely from cloud agents (status and plan, 2026-12-22)
+
+The goal: a cloud agent (a Claude cloud session or any MCP client) does everything a person does in
+Ninjy, over the `heimdall-control` MCP server, without a terminal. This section records what exists
+on main, what PR 66 adds, and what is still missing. Tool names come from
+`src/hub/transport/http/mcp_tools.json`; scopes from `vault.CONTROL_SCOPE_CAPABILITIES` and
+`docs/mcp-capabilities.md`.
+
+### 10.1 Status by capability
+
+| Capability | On main today | PR 66 adds | Missing |
+| --- | --- | --- | --- |
+| Task chains | `chains.create/list/get/update/configure`, `events.wait` | an external agent can join a chain as worker or reviewer (`instances.attach_external`) | the external agent cannot take the coordinator role (phase 5) |
+| Tasks | `tasks.create/update/control/list/get/comment` | | an external agent cannot claim, heartbeat, submit or hand off a task (claims, phase 2) |
+| Memories | `memories.list/get/create/update/archive` (new memories are pending until a person approves them) | | |
+| Agents and runtimes | `agents.*`, `instances.create/start/stop/reconfigure/operations`, `fleet.*`, `bridges.list`, `providers.list` | `instances.attach/update/detach/get_external` | |
+| Projects | `projects.list/get/create/update/archive` | | |
+| Knowledge | `topics.list/get/create/append/edit/pin` (scopes `mcp:topics:read/write`) | | none in the code; the tools are hidden from a connection whose grant lacks those scopes |
+| Skills, apps, issues, artifacts | `skills.*`, `apps.*`, `issues.*`, `artifacts.*` | | |
+| Automations | none: Actions (scheduled, event and webhook triggers) exist only in the UI, `ham-ctl automations` and `/api/v1/agent-actions/automations/*` | | `automations.list/get/create/update/runs` and webhook tools |
+| Messages | `chains.message` sends to a chain's coordinator as the user | `inbox.read` / `inbox.send` for an attached external agent's own conversation | reading any other conversation, and messaging an agent other than the coordinator |
+| Claims and push tracking | none | none | phase 2 (claims) and phase 3 (push verification, PR tools) are not started |
+| Takeover | none | none | phases 4 and 5 |
+
+### 10.2 Setup for a cloud agent
+
+1. Keep at least one Bridge enrolled and online. The Hub never runs agents itself: `chains.create`,
+   `instances.*` and every task worker launch on a Bridge.
+2. Pick how sealed text is opened. In device mode (the default), an approved device must be unlocked
+   and online while the cloud agent works: a browser tab or a Bridge serves as the decrypting party.
+   Hosted mode lets the Hub's hosted keyring do it, and needs explicit consent on the consent page.
+3. Add the Hub's MCP endpoint (`https://<hub>/api/v1/mcp`) as a custom connector in the cloud
+   agent's client, sign in, and on the consent page tick every permission the agent needs. For full
+   use: tasks, agents, instances (read and control), chain messaging, memories, projects, issues,
+   artifacts, apps, topics, skills and `mcp:claims`.
+4. A connection never gains permissions later. To add one (for example topics, which an older
+   connection does not list), disconnect it in Settings → Devices → AI connections and connect again.
+5. For an external worker (PR 66): call `instances.attach_external` with the agent, the chain and the
+   session's conversation link, then poll `inbox.read` between steps and reply with `inbox.send`.
+
+### 10.3 Limitations (by design)
+
+- Cloud agents are never woken. They pull: `events.wait` holds a call for at most about 25 s, and
+  `inbox.read` returns what is waiting.
+- No approval authority over MCP: review verdicts on the user's behalf, required user gates,
+  memory approval, permission-mode escalation, app grants and secret values, deletes of apps and
+  volumes, Bridge enrollment and vault/device approval stay with a person in the UI.
+- `chains.message` appears as the user, not as the cloud agent.
+- A cloud agent's own code runs in its own sandbox. Heimdall sees its work only through what it
+  reports, and from phase 3 through pushes it verifies; until then pushes are not tracked.
+- Device mode needs an unlocked device online; with none, sealed reads and writes fail with
+  `decryption_unavailable`.
+
+### 10.4 Plan for the gaps, in order
+
+1. Merge PR 66 (attach, inbox, UI).
+2. Claims (phase 2): `claims.next/get/heartbeat/report_push/submit/handoff/block` with an external
+   holder bound to the calling connection, reusing the lease engine's `grant_in_uow`,
+   `heartbeat_in_uow` and `release_in_uow`.
+3. Push verification and PR tools (phase 3).
+4. `automations.*` MCP tools under new appended scopes `mcp:automations:read/write`, wrapping the
+   Actions service as the owner; webhook secrets stay owner-only.
+5. Conversation tools: `chats.list` and `chats.read` for any owned conversation, and
+   `chats.send` to any owned agent, under new appended scopes; the sealed body goes through the
+   same `seal_message` job.
+6. Takeover (phases 4 and 5), including a cloud coordinator.
+7. A "Connect a cloud agent" page that prefills the full scope set and shows whether a decrypting
+   device is online.
