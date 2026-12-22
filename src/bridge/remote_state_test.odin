@@ -55,7 +55,9 @@ remote_state_restore_unpacks_exactly_the_allowlist :: proc(t: ^testing.T) {
 		".config/heimdall/config.toml.hub-paused-v1",
 		".config/heimdall/bridges/hub-x/x.lock",
 		".local/share/heimdall/bridge/worktrees/task/file.txt",
-		".local/share/heimdall/bridge/cache/blob",
+		".local/share/heimdall/bridge/acp-runtimes/claude/node_modules/x.js",
+		".local/share/heimdall/bridge/usage/today.json",
+		".local/share/heimdall/bridge/provider_models.json.probe-claude",
 		".local/share/heimdall/other/x",       // outside the data prefix
 		".claude/history.jsonl",                // agent history
 		".local/share/heimdall/bridge/run.log",
@@ -145,7 +147,7 @@ Fake_Store :: struct {
 }
 
 @(private = "file")
-fake_put :: proc(ctx: rawptr, gen: i64, body: []byte) -> (int, string, bool, bool) {
+fake_put :: proc(ctx: rawptr, gen: i64, body: []byte, timeout_ms: int, cancel: ^bool) -> (int, string, bool, bool) {
 	f := (^Fake_Store)(ctx)
 	sync.mutex_lock(&f.mu)
 	defer sync.mutex_unlock(&f.mu)

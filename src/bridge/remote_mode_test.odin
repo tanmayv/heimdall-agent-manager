@@ -174,10 +174,14 @@ Drain_Log :: struct {
 @(test)
 remote_sigterm_drain_stops_work_then_agents_then_saves_within_budget :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
+	saved_ready := sync.atomic_load(&bridge_remote_state_ready)
+	defer sync.atomic_store(&bridge_remote_state_ready, saved_ready)
+	sync.atomic_store(&bridge_remote_state_ready, true)
 	log := Drain_Log{save_ok = true}
 	deps := Remote_Drain_Deps{
 		ctx = &log,
 		stop_work = proc(ctx: rawptr) {append(&(^Drain_Log)(ctx).steps, "stop_work")},
+		stop_renewals = proc(ctx: rawptr, wait_ms: int) -> bool {append(&(^Drain_Log)(ctx).steps, "stop_renewals"); return true},
 		stop_agents = proc(ctx: rawptr, grace_ms: int) -> (int, int) {
 			l := (^Drain_Log)(ctx); append(&l.steps, "stop_agents"); l.agent_ms = grace_ms
 			return 2, 0
@@ -188,8 +192,8 @@ remote_sigterm_drain_stops_work_then_agents_then_saves_within_budget :: proc(t: 
 		},
 	}
 	r := remote_drain(deps)
-	testing.expect_value(t, len(log.steps), 3)
-	testing.expect(t, log.steps[0] == "stop_work" && log.steps[1] == "stop_agents" && log.steps[2] == "save", "order")
+	testing.expect_value(t, len(log.steps), 4)
+	testing.expect(t, log.steps[0] == "stop_work" && log.steps[1] == "stop_renewals" && log.steps[2] == "stop_agents" && log.steps[3] == "save", "order")
 	testing.expect(t, r.saved && r.stopped == 2, "saved, agents stopped")
 	// Budget: agents 5 s + save 8 s fit the Worker's 30 s deadline with the WIP steps
 	// (3 s + until t = 18 s) that C3.6 adds.

@@ -773,6 +773,7 @@ bridge_renewal_attempt :: proc(env: ^Bridge_Renewal_Env, now_ms: i64) -> (Bridge
 	if bridge_refresh_error_is_final(err) {
 		bridge_refresh_apply_rejection(env.config_path, env.api_base, env.bridge_id, env.credential_file, env.refresh_path, env.request_path, err)
 		fmt.eprintfln("bridge credential refresh REJECTED by the Hub (invalid_grant); re-enrollment is required")
+		bridge_remote_on_final_rejection() // remote mode: exit once, save nothing (C3.1)
 		return .Final_Rejected, 0
 	}
 	if sync.atomic_load(&bridge_hub_traffic_stopped) do return .Stopped, 0
@@ -852,7 +853,18 @@ bridge_credential_renewal_loop :: proc(env: ^Bridge_Renewal_Env) {
 			bridge_credential_worker_wait(wait)
 			continue
 		}
+		// Remote mode (C3.1): each attempt runs under the rotation lock, and none starts
+		// once a drain began, so the drain's final snapshot follows any rotation.
+		remote := bridge_remote_mode_active()
+		if remote {
+			sync.mutex_lock(&bridge_remote_rotation_mu)
+			if bridge_remote_is_draining() {
+				sync.mutex_unlock(&bridge_remote_rotation_mu)
+				return
+			}
+		}
 		outcome, hold := bridge_renewal_attempt(env, bridge_runtime_now_ms())
+		if remote do sync.mutex_unlock(&bridge_remote_rotation_mu)
 		switch outcome {
 		case .Published:
 			continue

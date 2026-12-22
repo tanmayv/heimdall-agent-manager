@@ -53,6 +53,17 @@ bridge_remote_draining: bool
 // The served generation was older than the newest (fallback restore).
 bridge_remote_fallback_restore: bool
 bridge_remote_first_boot: bool
+// Set once the saved state is restored (or this is a first boot): before that a drain
+// must not save, or it would overwrite the good state with an empty one.
+bridge_remote_state_ready: bool
+// Set after a final credential rejection: nothing more is saved (the blob would hold
+// no credential and a re-enrol marker, so every later start would park).
+bridge_remote_no_save: bool
+// Held by the credential renewal worker around each attempt in remote mode; the drain
+// takes it to stop renewals and wait for a rotation in flight (remote_drain_stop_renewals).
+bridge_remote_rotation_mu: sync.Mutex
+// Process exit (tests replace it).
+bridge_remote_exit: proc(code: int) = proc(code: int) {os.exit(code)}
 
 bridge_remote_mode_active :: proc() -> bool {
 	return sync.atomic_load(&bridge_remote_active)
@@ -158,13 +169,36 @@ remote_entry_wipe_environ :: proc(envp: [^]cstring) {
 	}
 }
 
-@(private = "file")
 remote_entry_child_pid: posix.pid_t
 
-@(private = "file")
+remote_entry_pending_signal: i32
+
 remote_entry_forward :: proc "c" (sig: posix.Signal) {
 	pid := sync.atomic_load(&remote_entry_child_pid)
-	if pid > 0 do posix.kill(pid, sig)
+	if pid > 0 {
+		posix.kill(pid, sig)
+	} else {
+		// Before the fork: remember it and forward once the bridge exists.
+		sync.atomic_store(&remote_entry_pending_signal, i32(sig))
+	}
+}
+
+// remote_entry_install_forwarder: PID 1's SIGTERM/SIGINT handler, installed BEFORE the
+// fork, so a stop in that window is not lost (PID 1 drops unhandled signals).
+remote_entry_install_forwarder :: proc() {
+	sync.atomic_store(&remote_entry_child_pid, 0)
+	sync.atomic_store(&remote_entry_pending_signal, 0)
+	act: posix.sigaction_t
+	act.sa_handler = remote_entry_forward
+	posix.sigemptyset(&act.sa_mask)
+	posix.sigaction(.SIGTERM, &act, nil)
+	posix.sigaction(.SIGINT, &act, nil)
+	// A parent that started us with these blocked would make PID 1 deaf to a stop.
+	stops: posix.sigset_t
+	posix.sigemptyset(&stops)
+	posix.sigaddset(&stops, .SIGTERM)
+	posix.sigaddset(&stops, .SIGINT)
+	posix.sigprocmask(.UNBLOCK, &stops, nil)
 }
 
 // bridge_remote_entry_command: `ham-bridge remote-entry [bridge args...]` (PID 1).
@@ -186,6 +220,7 @@ bridge_remote_entry_command :: proc(args: []string) -> int {
 	argv := make([dynamic]string, context.temp_allocator)
 	append(&argv, exe)
 	for a in args[2:] do append(&argv, a)
+	remote_entry_install_forwarder()
 	pid, spawn_err := remote_entry_spawn(exe, argv[:], child_env, payload)
 	for &b in payload do b = 0
 	if spawn_err != "" {
@@ -195,39 +230,67 @@ bridge_remote_entry_command :: proc(args: []string) -> int {
 	return remote_entry_supervise(pid)
 }
 
-// remote_entry_spawn forks exe with argv and env, the payload readable on fd 3.
-remote_entry_spawn :: proc(exe: string, argv, env: []string, payload: []byte) -> (pid: posix.pid_t, err: string) {
+// Remote_Entry_Spawn: everything the fork needs, prepared (allocated) BEFORE the fork so
+// the child and the fork path allocate nothing.
+Remote_Entry_Spawn :: struct {
+	exe:     cstring,
+	argv:    []cstring, // nil-terminated
+	env:     []cstring, // nil-terminated
+	payload: []byte,
+}
+
+remote_entry_prepare :: proc(exe: string, argv, env: []string, payload: []byte, allocator := context.allocator) -> Remote_Entry_Spawn {
+	p := Remote_Entry_Spawn{exe = strings.clone_to_cstring(exe, allocator), payload = payload}
+	p.argv = make([]cstring, len(argv) + 1, allocator)
+	for a, i in argv do p.argv[i] = strings.clone_to_cstring(a, allocator)
+	p.env = make([]cstring, len(env) + 1, allocator)
+	for e, i in env do p.env[i] = strings.clone_to_cstring(e, allocator)
+	return p
+}
+
+// remote_entry_spawn_prepared forks the prepared command, the payload readable on fd 3.
+// No allocation: safe to call from a freshly forked process.
+remote_entry_spawn_prepared :: proc(p: Remote_Entry_Spawn) -> (pid: posix.pid_t, ok: bool) {
 	fds: [2]posix.FD
-	if posix.pipe(&fds) != .OK do return 0, "pipe failed"
-	c_exe := strings.clone_to_cstring(exe, context.temp_allocator)
-	c_argv := make([]cstring, len(argv) + 1, context.temp_allocator)
-	for a, i in argv do c_argv[i] = strings.clone_to_cstring(a, context.temp_allocator)
-	c_env := make([]cstring, len(env) + 1, context.temp_allocator)
-	for e, i in env do c_env[i] = strings.clone_to_cstring(e, context.temp_allocator)
+	if posix.pipe(&fds) != .OK do return 0, false
+	// Block SIGTERM/SIGINT across the fork: a stop that arrives now stays pending until
+	// the bridge's pid is recorded, then the forwarder sends it on. Without this it
+	// could hit the child before it resets the handler, and be swallowed there.
+	block, old: posix.sigset_t
+	posix.sigemptyset(&block)
+	posix.sigaddset(&block, .SIGTERM)
+	posix.sigaddset(&block, .SIGINT)
+	posix.sigprocmask(.BLOCK, &block, &old)
 	pid = posix.fork()
 	switch pid {
 	case -1:
+		posix.sigprocmask(.SETMASK, &old, nil)
 		posix.close(fds[0]); posix.close(fds[1])
-		return 0, "fork failed"
+		return 0, false
 	case 0:
-		// Child: async-signal-safe calls only.
+		// Child: async-signal-safe calls only. Default handlers, then the old mask.
 		dfl: posix.sigaction_t
 		dfl.sa_handler = auto_cast posix.SIG_DFL
 		posix.sigemptyset(&dfl.sa_mask)
 		posix.sigaction(.SIGTERM, &dfl, nil)
 		posix.sigaction(.SIGINT, &dfl, nil)
+		posix.sigprocmask(.SETMASK, &old, nil)
+		posix.sigprocmask(.UNBLOCK, &block, nil) // the bridge always receives its stop
 		posix.close(fds[1])
 		if fds[0] != REMOTE_BOOT_FD {
 			if posix.dup2(fds[0], REMOTE_BOOT_FD) == -1 do posix._exit(127)
 			posix.close(fds[0])
 		}
-		posix.execve(c_exe, raw_data(c_argv), raw_data(c_env))
+		posix.execve(p.exe, raw_data(p.argv), raw_data(p.env))
 		posix._exit(127)
 	}
+	sync.atomic_store(&remote_entry_child_pid, pid)
+	if sig := sync.atomic_exchange(&remote_entry_pending_signal, 0); sig != 0 do posix.kill(pid, posix.Signal(sig))
+	posix.sigprocmask(.SETMASK, &old, nil) // a signal held during the fork is forwarded now
 	posix.close(fds[0])
 	written := 0
-	for written < len(payload) {
-		n := posix.write(fds[1], raw_data(payload[written:]), uint(len(payload)) - uint(written))
+	for written < len(p.payload) {
+		n := posix.write(fds[1], raw_data(p.payload[written:]), uint(len(p.payload)) - uint(written))
 		if n < 0 {
 			if posix.errno() == .EINTR do continue
 			break
@@ -235,18 +298,22 @@ remote_entry_spawn :: proc(exe: string, argv, env: []string, payload: []byte) ->
 		written += int(n)
 	}
 	posix.close(fds[1])
-	return pid, ""
+	return pid, true
+}
+
+// remote_entry_spawn forks exe with argv and env, the payload readable on fd 3.
+remote_entry_spawn :: proc(exe: string, argv, env: []string, payload: []byte) -> (pid: posix.pid_t, err: string) {
+	p := remote_entry_prepare(exe, argv, env, payload, context.temp_allocator)
+	pid_, ok := remote_entry_spawn_prepared(p)
+	if !ok do return 0, "fork failed"
+	return pid_, ""
 }
 
 // remote_entry_supervise forwards SIGTERM/SIGINT to the bridge, reaps every child
 // (PID 1 inherits orphans), and returns the bridge's exit status.
 remote_entry_supervise :: proc(bridge: posix.pid_t) -> int {
 	sync.atomic_store(&remote_entry_child_pid, bridge)
-	act: posix.sigaction_t
-	act.sa_handler = remote_entry_forward
-	posix.sigemptyset(&act.sa_mask)
-	posix.sigaction(.SIGTERM, &act, nil)
-	posix.sigaction(.SIGINT, &act, nil)
+	if sig := sync.atomic_exchange(&remote_entry_pending_signal, 0); sig != 0 do posix.kill(bridge, posix.Signal(sig))
 	for {
 		status: c.int
 		pid := posix.waitpid(-1, &status, {})
@@ -261,14 +328,23 @@ remote_entry_supervise :: proc(bridge: posix.pid_t) -> int {
 	}
 }
 
+Remote_Boot_Load :: enum u8 {
+	Not_Remote, // no marker: a normal (local) bridge
+	Remote,
+	Invalid,    // a marker but no usable values: the caller must exit, never run as local
+}
+
 // bridge_remote_boot_load: in the bridge, read the boot values from fd 3 once (remote
-// mode), close it and drop the marker. Returns false when not in remote mode.
-bridge_remote_boot_load :: proc() -> bool {
+// mode), close it and drop the marker.
+bridge_remote_boot_load :: proc() -> Remote_Boot_Load {
 	fd_text := os.get_env(REMOTE_BOOT_FD_ENV, context.temp_allocator)
-	if fd_text == "" do return false
+	if fd_text == "" do return .Not_Remote
 	posix.unsetenv(REMOTE_BOOT_FD_ENV)
 	fd_num, ok := strconv.parse_int(fd_text)
-	if !ok || fd_num != REMOTE_BOOT_FD do return false
+	if !ok || fd_num != REMOTE_BOOT_FD {
+		fmt.eprintln("bridge remote mode: HEIMDALL_REMOTE_BOOT_FD must be 3")
+		return .Invalid // the caller exits; fd 3 is never read as a local bridge
+	}
 	buf := make([dynamic]u8, 0, 1024, context.temp_allocator)
 	chunk: [1024]u8
 	for len(buf) <= REMOTE_BOOT_MAX_BYTES {
@@ -285,17 +361,17 @@ bridge_remote_boot_load :: proc() -> bool {
 	for &b in buf do b = 0
 	if !valid {
 		fmt.eprintln("bridge remote mode: boot values missing or malformed")
-		return false
+		return .Invalid
 	}
 	bridge_remote = boot
 	sync.atomic_store(&bridge_remote_active, true)
-	return true
+	return .Remote
 }
 
 // ---- State HTTP (the Worker's container routes) -------------------------------------
 
 @(private = "file")
-remote_state_request :: proc(method: httpc.Method, generation: i64, body: []byte) -> (resp: httpc.Response, err: httpc.Error) {
+remote_state_request :: proc(method: httpc.Method, generation: i64, body: []byte, timeout_ms := 20_000, cancel: ^bool = nil) -> (resp: httpc.Response, err: httpc.Error) {
 	url, perr := httpc.parse_url(bridge_remote.state_url, context.temp_allocator)
 	if perr != .None do return {}, perr
 	path: []string
@@ -305,7 +381,8 @@ remote_state_request :: proc(method: httpc.Method, generation: i64, body: []byte
 		url           = url,
 		path          = path,
 		headers       = []httpc.Header{{name = "Authorization", value = fmt.tprintf("Bearer %s", bridge_remote.state_token)}},
-		timeout_ms    = 20_000,
+		timeout_ms    = timeout_ms,
+		cancel        = cancel,
 		max_redirects = 0,
 		max_response_bytes = REMOTE_STATE_MAX_BYTES + 1024 * 1024,
 	}
@@ -313,16 +390,14 @@ remote_state_request :: proc(method: httpc.Method, generation: i64, body: []byte
 	return httpc.send(req, context.temp_allocator)
 }
 
-@(private = "file")
-remote_state_http_put :: proc(ctx: rawptr, generation: i64, body: []byte) -> (int, string, bool, bool) {
-	resp, err := remote_state_request(.PUT, generation, body)
+remote_state_http_put :: proc(ctx: rawptr, generation: i64, body: []byte, timeout_ms: int, cancel: ^bool) -> (int, string, bool, bool) {
+	resp, err := remote_state_request(.PUT, generation, body, timeout_ms, cancel)
 	if err != .None do return 0, "", resp.may_have_sent, false
 	return resp.status, string(resp.body), true, true
 }
 
-@(private = "file")
 remote_state_snapshot_root :: proc(ctx: rawptr, prune: bool) -> ([]byte, bool) {
-	blob, _, ok := remote_state_pack(bridge_remote_root, runtime.heap_allocator())
+	blob, _, ok := remote_state_pack(bridge_remote_root, runtime.heap_allocator(), prune_first = prune)
 	return blob, ok
 }
 
@@ -350,6 +425,10 @@ Remote_Boot_Outcome :: enum u8 {
 // bridge_remote_restore_at_start: before anything reads config, restore the state
 // blob into root (the container's $HOME). Starts the saver on success.
 bridge_remote_restore_at_start :: proc(root: string) -> Remote_Boot_Outcome {
+	if root == "" || !strings.has_prefix(root, "/") {
+		fmt.eprintln("bridge remote mode: HOME must be an absolute path; refusing to restore state relative to the working directory")
+		return .Exit
+	}
 	bridge_remote_root = strings.clone(root, runtime.heap_allocator())
 	for attempt in 0 ..< 4 {
 		resp, err := remote_state_request(.GET, 0, nil)
@@ -365,12 +444,14 @@ bridge_remote_restore_at_start :: proc(root: string) -> Remote_Boot_Outcome {
 				return .Report_And_Exit
 			}
 			bridge_remote_fallback_restore = remote_restore_is_fallback(served, next)
+			sync.atomic_store(&bridge_remote_state_ready, true)
 			if bridge_remote_fallback_restore do fmt.eprintfln("bridge remote mode: restored generation %d, newest was %d (fallback); the refresh token may be spent", served, next - 1)
 			fmt.printfln("bridge remote mode: restored %d files (generation %d)", files, served)
 			bridge_remote_saver_start(next)
 			return .Restored
 		case .First_Boot:
 			bridge_remote_first_boot = true
+			sync.atomic_store(&bridge_remote_state_ready, true)
 			bridge_remote_saver_start(1)
 			return .First_Boot
 		case .Report_Missing:
@@ -407,37 +488,94 @@ bridge_remote_state_changed :: proc() {
 	remote_state_saver_mark_dirty(&bridge_remote_saver)
 }
 
+// bridge_remote_after_credential_start: a fallback restore may hold a spent refresh
+// token, so ask for one refresh now, before the bridge takes work; a rejection ends in
+// bridge_remote_on_final_rejection.
+bridge_remote_after_credential_start :: proc() {
+	if !bridge_remote_mode_active() || !bridge_remote_fallback_restore do return
+	fmt.eprintln("bridge remote mode: fallback restore; refreshing the credential before taking work")
+	bridge_credential_request_renewal("remote_fallback_restore")
+}
+
+// bridge_remote_on_final_rejection: the hub refused the refresh token for good (for
+// example spent after a fallback restore). The hub revokes the family, which moves the
+// remote bridge to needs_reenroll (C1.3). Save nothing more and exit once: no loop.
+bridge_remote_on_final_rejection :: proc() {
+	if !bridge_remote_mode_active() do return
+	sync.atomic_store(&bridge_remote_no_save, true)
+	fmt.eprintln("bridge remote mode: state_stale: the credential was rejected for good; exiting without saving (the hub marks this bridge for set-up again)")
+	bridge_remote_exit(6)
+}
+
+// bridge_remote_refuses_new_work: drain step 1 (agent launches, lease pulls, shells).
+bridge_remote_refuses_new_work :: proc() -> bool {
+	return bridge_remote_mode_active() && bridge_remote_is_draining()
+}
+
 // ---- Drain on SIGTERM (§3.7; 3.1 does steps 1, 2, 5 and 6) ----------------------------
 
 REMOTE_DRAIN_AGENT_GRACE_MS :: 5_000
 REMOTE_DRAIN_SAVE_BUDGET_MS :: 8_000
 
+REMOTE_DRAIN_ROTATION_WAIT_MS :: 6_000
+
 Remote_Drain_Deps :: struct {
 	ctx:         rawptr,
 	stop_work:   proc(ctx: rawptr),
+	// Stop credential renewals and wait (bounded) for a rotation in flight, so the final
+	// snapshot holds the newest pair or its pending journal.
+	stop_renewals: proc(ctx: rawptr, wait_ms: int) -> bool,
 	stop_agents: proc(ctx: rawptr, grace_ms: int) -> (stopped, survivors: int),
 	save:        proc(ctx: rawptr, budget_ms: int) -> bool,
 }
 
 Remote_Drain_Report :: struct {
 	stopped, survivors: int,
+	renewals_quiet:     bool,
 	saved:              bool,
+	skipped_save:       bool, // state never restored, or a final rejection: nothing to save
 }
 
-// remote_drain runs the drain steps in order: stop taking work, stop agents, save.
+// remote_drain runs the drain steps in order: stop taking work and renewals, stop
+// agents, save.
 remote_drain :: proc(deps: Remote_Drain_Deps) -> (r: Remote_Drain_Report) {
 	deps.stop_work(deps.ctx)
+	r.renewals_quiet = deps.stop_renewals(deps.ctx, REMOTE_DRAIN_ROTATION_WAIT_MS)
 	r.stopped, r.survivors = deps.stop_agents(deps.ctx, REMOTE_DRAIN_AGENT_GRACE_MS)
+	if !sync.atomic_load(&bridge_remote_state_ready) || sync.atomic_load(&bridge_remote_no_save) {
+		r.skipped_save = true
+		return
+	}
 	r.saved = deps.save(deps.ctx, REMOTE_DRAIN_SAVE_BUDGET_MS)
 	return
 }
 
-@(private = "file")
+// remote_drain_exit_code: 0 when the state was saved (or there was none to save).
+remote_drain_exit_code :: proc(r: Remote_Drain_Report) -> int {
+	return 0 if r.saved || r.skipped_save else 1
+}
+
+// remote_drain_stop_renewals: renewals check bridge_remote_draining under the rotation
+// lock; taking the lock waits for an attempt in flight (bounded).
+remote_drain_stop_renewals :: proc(ctx: rawptr, wait_ms: int) -> bool {
+	started := time.tick_now()
+	for time.duration_milliseconds(time.tick_since(started)) < f64(wait_ms) {
+		if sync.mutex_try_lock(&bridge_remote_rotation_mu) {
+			sync.mutex_unlock(&bridge_remote_rotation_mu)
+			return true
+		}
+		time.sleep(20 * time.Millisecond)
+	}
+	// A rotation still in flight: its request journal (.refresh-request-v1, and
+	// .pending-rotation-v1 once the pair arrived) is on disk and in the snapshot, and
+	// the next start finishes it (bridge_credential_recover_at_start).
+	return false
+}
+
 remote_drain_stop_work :: proc(ctx: rawptr) {
 	sync.atomic_store(&bridge_remote_draining, true)
 }
 
-@(private = "file")
 remote_drain_stop_agents :: proc(ctx: rawptr, grace_ms: int) -> (int, int) {
 	targets, _, _ := bridge_gate_end_sessions(allocator = context.temp_allocator)
 	if len(targets) == 0 do return 0, 0
@@ -445,20 +583,13 @@ remote_drain_stop_agents :: proc(ctx: rawptr, grace_ms: int) -> (int, int) {
 	return r.signalled, r.survivors
 }
 
-@(private = "file")
+// remote_drain_save: one forced save bounded by budget_ms, taking over (aborting) any
+// sequence the saver thread has in flight.
 remote_drain_save :: proc(ctx: rawptr, budget_ms: int) -> bool {
-	s := &bridge_remote_saver
+	s := (^Remote_State_Saver)(ctx) if ctx != nil else &bridge_remote_saver
 	remote_state_saver_stop(s)
-	deadline := time.tick_now()
-	for time.duration_milliseconds(time.tick_since(deadline)) < f64(budget_ms) {
-		switch remote_state_save(s, force = true) {
-		case .Saved, .Clean:
-			return true
-		case .Failed, .Snapshot_Failed:
-			time.sleep(500 * time.Millisecond)
-		}
-	}
-	return false
+	r := remote_state_save(s, force = true, budget_ms = budget_ms, takeover = true)
+	return r == .Saved || r == .Clean
 }
 
 @(private = "file")
@@ -471,8 +602,10 @@ remote_on_sigterm :: proc "c" (sig: posix.Signal) {
 	if sync.atomic_exchange(&remote_drain_requested, 1) == 0 do sync.sema_post(&remote_drain_signal)
 }
 
-// bridge_remote_drain_install: remote mode only. SIGTERM/SIGINT start the drain on its
-// own thread, which exits the process with 0 once state is saved (1 if not).
+// bridge_remote_drain_install: remote mode only, installed right after the boot values
+// are read (before the restore), so a stop at any point after that drains instead of
+// killing the bridge. SIGTERM/SIGINT start the drain on its own thread, which exits with
+// 0 once state is saved or there was none to save, 1 if the save failed.
 bridge_remote_drain_install :: proc() {
 	if !bridge_remote_mode_active() do return
 	act: posix.sigaction_t
@@ -483,8 +616,8 @@ bridge_remote_drain_install :: proc() {
 	thread.run(proc() {
 		sync.sema_wait(&remote_drain_signal)
 		started := time.tick_now()
-		r := remote_drain(Remote_Drain_Deps{stop_work = remote_drain_stop_work, stop_agents = remote_drain_stop_agents, save = remote_drain_save})
-		fmt.printfln("bridge remote mode: drained in %.1f s (agents stopped %d, survivors %d, state saved %v)", time.duration_seconds(time.tick_since(started)), r.stopped, r.survivors, r.saved)
-		os.exit(0 if r.saved else 1)
+		r := remote_drain(Remote_Drain_Deps{stop_work = remote_drain_stop_work, stop_renewals = remote_drain_stop_renewals, stop_agents = remote_drain_stop_agents, save = remote_drain_save})
+		fmt.printfln("bridge remote mode: drained in %.1f s (agents stopped %d, survivors %d, renewals quiet %v, state saved %v, save skipped %v)", time.duration_seconds(time.tick_since(started)), r.stopped, r.survivors, r.renewals_quiet, r.saved, r.skipped_save)
+		bridge_remote_exit(remote_drain_exit_code(r))
 	})
 }

@@ -94,7 +94,14 @@ main :: proc() {
 	}
 	// Remote mode (C3.1): restore the saved state into $HOME before anything reads
 	// config (the first thing after the HTTP client exists). A missing or lost state is reported by C3.2 and ends this start.
-	if bridge_remote_boot_load() {
+	switch bridge_remote_boot_load() {
+	case .Not_Remote:
+	case .Invalid:
+		os.exit(2)
+	case .Remote:
+		// The drain handler first: a stop from here on drains (and saves nothing until
+		// the state is restored) instead of killing the bridge.
+		bridge_remote_drain_install()
 		switch bridge_remote_restore_at_start(os.get_env("HOME", context.temp_allocator)) {
 		case .Restored, .First_Boot:
 		case .Report_And_Exit:
@@ -336,8 +343,8 @@ main :: proc() {
 	// a credential whose replacement is already on disk or due. Renewal stays a no-op
 	// for a non-expiring legacy credential.
 	bridge_credential_refresh_start(bridge_config.credential_file)
+	bridge_remote_after_credential_start() // remote mode: refresh at once after a fallback restore
 	bridge_hub_runtime_start()
-	bridge_remote_drain_install()
 	bridge_task_chain_search_start()
 	// Agents reach the shared browser through the CDP proxy on their port.
 	browser_proxy_start()

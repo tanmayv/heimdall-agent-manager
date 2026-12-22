@@ -31,6 +31,7 @@ import "core:path/filepath"
 import "core:slice"
 import "core:strings"
 import "core:sync"
+import "core:time"
 
 REMOTE_STATE_MAGIC :: "HRBS"
 REMOTE_STATE_VERSION :: u8(1)
@@ -46,17 +47,31 @@ REMOTE_STATE_MAX_FILES :: 4096
 @(rodata)
 REMOTE_STATE_PREFIXES := [?]string{".config/heimdall/", ".local/share/heimdall/bridge/"}
 
-// Excluded classes (C0 change 10): logs, caches, runtimes, worktrees, sockets, locks,
-// temporaries, and the hub-traffic pause marker (a drained process must not come back
-// paused).
+// Excluded classes (C0 change 10), by explicit location: ACP runtimes, extension
+// bundles, usage caches, worktrees and probe outputs in the bridge data dir; log
+// directories; runtime status files; and by suffix logs, temporaries, locks, sockets,
+// pids and the hub-traffic pause marker (a drained process must not come back paused).
+// Only these locations are excluded, so a file or namespace that merely has such a
+// name elsewhere is still saved.
 @(rodata)
-REMOTE_STATE_EXCLUDED_DIRS := [?]string{"logs", "log", "cache", "caches", "tmp", "worktrees", "runtime", "acp", "node_modules", "extensions"}
+REMOTE_STATE_EXCLUDED_PREFIXES := [?]string{
+	".local/share/heimdall/bridge/acp/", ".local/share/heimdall/bridge/acp-runtimes/",
+	".local/share/heimdall/bridge/usage/", ".local/share/heimdall/bridge/extensions/",
+	".local/share/heimdall/bridge/worktrees/", ".local/share/heimdall/bridge/provider_models.json.probe-",
+	".local/share/heimdall/bridge/recall-citations.db",
+	".config/heimdall/logs/", ".config/heimdall/runtime-status.json", ".config/heimdall/ports.json",
+}
+// A directory named "logs" is excluded wherever it is (a directory, never a file).
+REMOTE_STATE_EXCLUDED_DIR_NAME :: "logs"
 @(rodata)
 REMOTE_STATE_EXCLUDED_SUFFIXES := [?]string{".log", ".tmp", ".lock", ".sock", ".pid", ".hub-paused-v1"}
-// Prunable classes, dropped only when the blob is over the cap: backups and the retry
-// journal (losing it only loses pending retry receipts, never the credential).
+// Prunable classes, dropped only when the blob is over the cap, and only in the bridge
+// data dir: the retry journal (pending retry receipts) and the provider catalogue
+// (rediscovered at connect). Nothing under .config/heimdall/ is ever pruned: the
+// credential pair, identity key, epoch floor and their .previous copies stay.
+REMOTE_STATE_PRUNE_PREFIX :: ".local/share/heimdall/bridge/"
 @(rodata)
-REMOTE_STATE_PRUNABLE_SUFFIXES := [?]string{".previous", ".bak", ".old", "retry-journal-v1.json", "retry-journal-v1.json.initialized"}
+REMOTE_STATE_PRUNABLE_SUFFIXES := [?]string{"retry-journal-v1.json", "retry-journal-v1.json.initialized", "provider_models.json", "provider_catalog.json"}
 
 Remote_State_Entry :: struct {
 	path:  string,
@@ -72,16 +87,18 @@ remote_state_path_allowed :: proc(rel: string) -> bool {
 	for p in REMOTE_STATE_PREFIXES do if strings.has_prefix(rel, p) && len(rel) > len(p) do under = true
 	if !under do return false
 	parts := strings.split(rel, "/", context.temp_allocator)
-	for part in parts {
+	for part, i in parts {
 		if part == "" || part == "." || part == ".." do return false
-		for d in REMOTE_STATE_EXCLUDED_DIRS do if part == d do return false
+		if i < len(parts) - 1 && part == REMOTE_STATE_EXCLUDED_DIR_NAME do return false
 	}
+	for p in REMOTE_STATE_EXCLUDED_PREFIXES do if strings.has_prefix(rel, p) do return false
 	for s in REMOTE_STATE_EXCLUDED_SUFFIXES do if strings.has_suffix(rel, s) do return false
 	return true
 }
 
 @(private = "file")
 remote_state_prunable :: proc(rel: string) -> bool {
+	if !strings.has_prefix(rel, REMOTE_STATE_PRUNE_PREFIX) do return false
 	for s in REMOTE_STATE_PRUNABLE_SUFFIXES do if strings.has_suffix(rel, s) do return true
 	return false
 }
@@ -200,8 +217,10 @@ remote_state_unpack :: proc(root: string, data: []byte) -> (files: int, err: str
 
 // remote_state_pack builds the blob for root: warn over 6 MiB; over 8 MiB prune the
 // prunable classes and try again; still over: refuse (ok=false, logged).
-remote_state_pack :: proc(root: string, allocator := context.allocator) -> (blob: []byte, info: Remote_State_Pack_Info, ok: bool) {
+remote_state_pack :: proc(root: string, allocator := context.allocator, prune_first := false) -> (blob: []byte, info: Remote_State_Pack_Info, ok: bool) {
+	if root == "" do return nil, {}, false
 	for prune in ([]bool{false, true}) {
+		if prune_first && !prune do continue
 		entries, i, collected := remote_state_collect(root, prune)
 		if !collected do return nil, i, false
 		encoded := remote_state_encode(entries[:], context.temp_allocator)
@@ -256,7 +275,7 @@ remote_restore_is_fallback :: proc(served, next: i64) -> bool {
 
 // Remote_State_Put performs one PUT /v1/c/<owner>/state/<gen> with body. Tests script
 // it; production uses httpc (remote_mode.odin).
-Remote_State_Put :: proc(ctx: rawptr, generation: i64, body: []byte) -> (status: int, resp: string, may_have_sent: bool, transport_ok: bool)
+Remote_State_Put :: proc(ctx: rawptr, generation: i64, body: []byte, timeout_ms: int, cancel: ^bool) -> (status: int, resp: string, may_have_sent: bool, transport_ok: bool)
 // Remote_State_Snapshot builds the blob to save (heap bytes owned by the saver).
 Remote_State_Snapshot :: proc(ctx: rawptr, prune: bool) -> ([]byte, bool)
 Remote_State_Sleep :: proc(ctx: rawptr, ms: int)
@@ -279,6 +298,8 @@ Remote_State_Saver :: struct {
 	wake:         sync.Sema, // posted by triggers and stop
 	stopping:     bool,
 	failures:     int,       // consecutive failed save rounds (timed-retry backoff index)
+	cancel:       bool,      // atomic: abort the in-flight PUT sequence (drain takeover)
+	now_ms:       proc() -> i64, // clock for deadlines (tests); nil = monotonic
 	saves:        int,       // PUT sequences that landed (tests)
 }
 
@@ -317,11 +338,28 @@ remote_put_generation :: proc(resp: string, key: string) -> (i64, bool) {
 	return 0, false
 }
 
+REMOTE_SAVE_ATTEMPT_TIMEOUT_MS :: 20_000
+
+@(private = "file")
+saver_now :: proc(s: ^Remote_State_Saver) -> i64 {
+	if s.now_ms != nil do return s.now_ms()
+	return i64(time.duration_milliseconds(time.tick_diff({}, time.tick_now())))
+}
+
 // remote_state_save runs one save sequence (serialised). force saves even when clean
-// (drain).
-remote_state_save :: proc(s: ^Remote_State_Saver, force := false) -> Remote_Save_Result {
+// (drain). budget_ms > 0 bounds the whole sequence: each PUT's timeout is the time
+// left, no backoff runs past it, and it returns .Failed when the budget is spent.
+// takeover (drain) aborts an in-flight sequence of the saver thread first.
+remote_state_save :: proc(s: ^Remote_State_Saver, force := false, budget_ms := 0, takeover := false) -> Remote_Save_Result {
+	if takeover do sync.atomic_store(&s.cancel, true)
 	sync.mutex_lock(&s.save_mu)
 	defer sync.mutex_unlock(&s.save_mu)
+	if takeover do sync.atomic_store(&s.cancel, false)
+	started := saver_now(s)
+	left :: proc(s: ^Remote_State_Saver, started: i64, budget_ms: int) -> int {
+		if budget_ms <= 0 do return REMOTE_SAVE_ATTEMPT_TIMEOUT_MS
+		return budget_ms - int(saver_now(s) - started)
+	}
 	sync.mutex_lock(&s.mu)
 	seq := s.dirty_seq
 	clean := seq == s.saved_seq
@@ -336,7 +374,10 @@ remote_state_save :: proc(s: ^Remote_State_Saver, force := false) -> Remote_Save
 	conflict_retried, prune_retried := false, false
 	attempt := 0
 	for {
-		status, resp, _, transport_ok := s.put(s.put_ctx, gen, body)
+		if sync.atomic_load(&s.cancel) do return .Failed
+		remaining := left(s, started, budget_ms)
+		if remaining < 200 do return .Failed
+		status, resp, _, transport_ok := s.put(s.put_ctx, gen, body, min(remaining, REMOTE_SAVE_ATTEMPT_TIMEOUT_MS), &s.cancel)
 		switch {
 		case transport_ok && status == 200:
 			landed, has := remote_put_generation(resp, "generation")
@@ -373,9 +414,15 @@ remote_state_save :: proc(s: ^Remote_State_Saver, force := false) -> Remote_Save
 		case !transport_ok || status >= 500 || status == 0:
 			// Lost response or server error: resend the SAME bytes to the same
 			// generation; the Worker repeats a write it already has (200 repeated).
-			if attempt < len(REMOTE_SAVE_ATTEMPT_BACKOFF_MS) {
+			if attempt < len(REMOTE_SAVE_ATTEMPT_BACKOFF_MS) && !sync.atomic_load(&s.cancel) {
 				backoff := REMOTE_SAVE_ATTEMPT_BACKOFF_MS
-				s.sleep(s.sleep_ctx, backoff[attempt])
+				wait := backoff[attempt]
+				if budget_ms > 0 {
+					rem := left(s, started, budget_ms)
+					if rem <= 200 do return .Failed
+					wait = min(wait, rem / 4)
+				}
+				s.sleep(s.sleep_ctx, wait)
 				attempt += 1
 				continue
 			}
