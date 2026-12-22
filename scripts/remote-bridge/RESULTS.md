@@ -76,23 +76,23 @@ Raw numbers are in `.run/results.json` (gitignored).
 <!-- local-tests.sh: begin -->
 ## Latest automated run (written by local-tests.sh)
 
-- When: 2026-12-22T19:31:12Z
-- Image bundle: `source=4d2a2c3cd86048508e8b7ac923e3bd7394d86fbc`
+- When: 2026-12-22T20:48:50Z
+- Image bundle: `source=1b9dd1faf0fab766861b7a465fe32f02812dddd7`
 - Passed 13, failed 0
 
 ```
 PASS: podman stop drains, saves and exits 0 inside the deadline (enrolled start)
-PASS: stop/start unlocks with no device online (start 1: 580 ms to hello, hub online/unlocked)
+PASS: stop/start unlocks with no device online (start 1: 631 ms to hello, hub online/unlocked)
 PASS: claude home has onboarding and trust after every boot (start 1: /home/box/.claude.json uid 1001; no /home/heimdall/.claude.json)
-PASS: podman stop drains, saves and exits 0 inside the deadline (start 1: 318 ms, drained in 0.1 s)
-PASS: stop/start unlocks with no device online (start 2: 512 ms to hello, hub online/unlocked)
+PASS: podman stop drains, saves and exits 0 inside the deadline (start 1: 526 ms, drained in 0.3 s)
+PASS: stop/start unlocks with no device online (start 2: 513 ms to hello, hub online/unlocked)
 PASS: claude home has onboarding and trust after every boot (start 2: /home/box/.claude.json uid 1001; no /home/heimdall/.claude.json)
-PASS: podman stop drains, saves and exits 0 inside the deadline (start 2: 393 ms, drained in 0.2 s)
-PASS: stop/start unlocks with no device online (start 3: 556 ms to hello, hub online/unlocked)
+PASS: podman stop drains, saves and exits 0 inside the deadline (start 2: 406 ms, drained in 0.2 s)
+PASS: stop/start unlocks with no device online (start 3: 603 ms to hello, hub online/unlocked)
 PASS: claude home has onboarding and trust after every boot (start 3: /home/box/.claude.json uid 1001; no /home/heimdall/.claude.json)
-PASS: podman stop drains, saves and exits 0 inside the deadline (start 3: 573 ms, drained in 0.4 s)
-PASS: cold boot to hello in a local container: 580 512 556 ms (enrolment start incl. approval: 6852 ms)
-PASS: clone a test repo on the first lease (clone on first lease: 1.08 s)
-PASS: blob size recorded: PUT bytes in order: 4829 5828 5792 20793 20793 20793 20793 20793 20793 20793
+PASS: podman stop drains, saves and exits 0 inside the deadline (start 3: 338 ms, drained in 0.1 s)
+PASS: cold boot to hello in a local container: 631 513 603 ms (enrolment start incl. approval: 7279 ms)
+PASS: clone a test repo on the first lease (clone on first lease: 0.11 s)
+PASS: blob size recorded: PUT bytes in order: 4829 5792 5792 22781 22781 22781 22781 22781 22781 22781
 ```
 <!-- local-tests.sh: end -->
