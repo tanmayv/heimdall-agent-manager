@@ -32,6 +32,12 @@
 //   pty_host_start <ham-pty-host> daemon --socket <pty socket>, detached, new session
 //   quiesce        as box: SIGTERM the given process groups (and, really running as box,
 //                  every box process), SIGKILL at the grace (≤ 5 s)
+//   provider_cli   <provider CLI> <args>: a provider probe (`--version`, `plugin list
+//                  --json`) or extension install, as box with box's fixed env (HOME is
+//                  box's home, so it reads and writes box's provider config, which is
+//                  what the agents use). The CLI must be a root-owned regular file that
+//                  neither group nor others can write, in a root-owned directory; at
+//                  most 16 plain arguments; at most 30 s.
 //   claude_home    <this ham-bridge> claude-home --home <box home> --trust <root>...:
 //                  the agents' Claude home (onboarding and trust, C3.3/C3.5) written as
 //                  box; every trust root is inside box's home or the agents dir
@@ -115,6 +121,7 @@ Uid_Helper_Response :: struct {
 	sha:       string `json:"sha"`,
 	signalled: int `json:"signalled"`,
 	survivors: int `json:"survivors"`,
+	timed_out: bool `json:"timed_out"`,
 }
 
 @(private = "file")
@@ -678,6 +685,46 @@ uid_helper_op_claude_home :: proc(h: ^Uid_Helper, req: Uid_Helper_Request) -> Ui
 	return Uid_Helper_Response{ok = r.exit == 0, exit = r.exit, error = "" if r.exit == 0 else "claude_home_failed"}
 }
 
+UID_HELPER_PROVIDER_CLI_MAX_ARGS :: 16
+UID_HELPER_PROVIDER_CLI_MAX_MS :: 30_000
+
+// uid_helper_root_owned_not_writable: path is root's and neither group nor others may
+// write it (so neither the bridge nor box can have put it there).
+uid_helper_root_owned_not_writable :: proc(path: string, want_dir: bool) -> bool {
+	st: posix.stat_t
+	if posix.stat(strings.clone_to_cstring(path, context.temp_allocator), &st) != .OK do return false
+	if st.st_uid != 0 || .IWGRP in st.st_mode || .IWOTH in st.st_mode do return false
+	return posix.S_ISDIR(st.st_mode) if want_dir else posix.S_ISREG(st.st_mode)
+}
+
+// uid_helper_provider_cli_ok: the request's argv is a root-owned CLI and plain args.
+uid_helper_provider_cli_ok :: proc(args: []string) -> (exe: string, why: string) {
+	if len(args) == 0 || len(args) > UID_HELPER_PROVIDER_CLI_MAX_ARGS + 1 do return "", "argv_refused"
+	if !strings.has_prefix(args[0], "/") do return "", "cli_refused"
+	real, ok := bridge_os_real_path(args[0])
+	if !ok || !uid_helper_root_owned_not_writable(real, false) || !uid_helper_root_owned_not_writable(remote_uid_parent(real), true) do return "", "cli_refused"
+	for a in args[1:] do if len(a) > 256 || strings.contains_any(a, "\x00\n\r") do return "", "argv_refused"
+	return real, ""
+}
+
+// uid_helper_op_provider_cli: run a provider CLI as box (provider probes and the
+// extension install). Stdout in output, stderr in error_output.
+uid_helper_op_provider_cli :: proc(h: ^Uid_Helper, req: Uid_Helper_Request) -> Uid_Helper_Response {
+	exe, why := uid_helper_provider_cli_ok(req.args)
+	if why != "" do return refuse(why)
+	argv := make([dynamic]string, context.temp_allocator)
+	append(&argv, exe)
+	append(&argv, ..req.args[1:])
+	note(h, "provider_cli", h.box_root, argv[:])
+	timeout := clamp(req.timeout_ms, 1, UID_HELPER_PROVIDER_CLI_MAX_MS) if req.timeout_ms > 0 else UID_HELPER_PROVIDER_CLI_MAX_MS
+	env := make([dynamic]string, context.temp_allocator)
+	append(&env, ..uid_helper_box_env(h))
+	append(&env, "TERM=dumb", "NO_COLOR=1")
+	r := uid_helper_box_run(h, {exe = exe, argv = argv[:], env = env[:], cwd = h.box_root, sink_fd = -1, timeout_ms = timeout, umask = UID_HELPER_UMASK_BOX})
+	if !r.started do return refuse("not_started")
+	return Uid_Helper_Response{ok = true, exit = r.exit, output = r.output, timed_out = r.timed_out}
+}
+
 // uid_helper_handle: the whole policy for one request from an accepted caller.
 uid_helper_handle :: proc(h: ^Uid_Helper, req: Uid_Helper_Request) -> Uid_Helper_Response {
 	if req.as != "box" do return refuse("target_not_box")
@@ -689,6 +736,7 @@ uid_helper_handle :: proc(h: ^Uid_Helper, req: Uid_Helper_Request) -> Uid_Helper
 	case "pty_host_start": return uid_helper_op_pty_host_start(h)
 	case "quiesce":        return uid_helper_op_quiesce(h, req)
 	case "claude_home":    return uid_helper_op_claude_home(h, req)
+	case "provider_cli":   return uid_helper_op_provider_cli(h, req)
 	}
 	return refuse("op_refused")
 }

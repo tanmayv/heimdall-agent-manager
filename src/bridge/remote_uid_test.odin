@@ -725,3 +725,42 @@ remote_uid_entry_layout_and_bridge_env :: proc(t: ^testing.T) {
 	joined := strings.join(env, "\n", context.temp_allocator)
 	testing.expect(t, strings.contains(joined, "HOME=/home/heimdall") && !strings.contains(joined, "HOME=/root") && strings.contains(joined, REMOTE_UID_HELPER_ENV + "=/run/heimdall/helper/uid-helper.sock"), joined)
 }
+
+// C3.5b: provider probes (`--version`, `plugin list --json`) and extension installs run
+// as box through the helper, with box's HOME, never as the bridge with its own HOME
+// (the container saw `claude plugin list --json` write /home/heimdall/.claude.json on
+// every boot). Local bridges run them as before.
+@(test)
+remote_uid_provider_probes_run_as_box_with_box_s_home :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	context.allocator = runtime.heap_allocator()
+	u: UT
+	defer ut_close(&u)
+	if !ut_open(&u, t) do return
+	box_home := u.helper.box_root
+	out, _, code, ok, _ := bridge_provider_cli_run({"/bin/sh", "-c", `printf %s "$HOME"`}, 5 * time.Second, {"HOME=/bridge/home"})
+	testing.expect(t, ok && code == 0, "the probe ran")
+	testing.expect_value(t, out, box_home)
+	ext := Bridge_Catalog_Extension{plugin_id = "heimdall", detect_argv = {"-c", "printf '[]'"}}
+	state, version := bridge_provider_extension_probe("/bin/sh", ext, 5 * time.Second)
+	delete(version)
+	testing.expect_value(t, state, "absent")
+	n := 0
+	for r in helper_ops() do if r.op == "provider_cli" {n += 1; testing.expect_value(t, r.cwd, box_home)}
+	testing.expect_value(t, n, 2)
+	// The helper refuses a CLI that is not root's (one the bridge or box could write).
+	script := fmt.tprintf("%s/fake-cli", u.root)
+	_ = os.write_entire_file(script, transmute([]byte)string("#!/bin/sh\necho owned\n"))
+	posix.chmod(strings.clone_to_cstring(script, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR})
+	_, refusal, _, rok, _ := bridge_provider_cli_run({script, "--version"}, 5 * time.Second)
+	testing.expect(t, !rok && refusal == "cli_refused", "a CLI not owned by root is refused")
+	for bad in ([][]string{{}, {"sh", "--version"}, {"/bin/sh", "a\nb"}}) {
+		_, why := uid_helper_provider_cli_ok(bad)
+		testing.expectf(t, why != "", "%v refused", bad)
+	}
+	// Local bridge: as the bridge, with the env it was given.
+	bridge_remote_uid_set_for_test({}, false)
+	local, _, _, lok, _ := bridge_provider_cli_run({"/bin/sh", "-c", `printf %s "$HOME"`}, 5 * time.Second, {"HOME=/bridge/home", "PATH=/usr/bin:/bin"})
+	testing.expect(t, lok, "ran locally")
+	testing.expect_value(t, local, "/bridge/home")
+}

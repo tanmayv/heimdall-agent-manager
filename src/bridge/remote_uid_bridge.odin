@@ -169,6 +169,19 @@ bridge_remote_uid_claude_home :: proc(roots: []string) -> bool {
 	return called && resp.ok
 }
 
+// bridge_provider_cli_run runs a provider CLI (`--version`, `plugin list --json`, an
+// extension install step). In uid-separated remote mode it runs as box through the
+// helper (op provider_cli), with box's fixed environment: the bridge's uid never runs
+// a provider CLI against its own HOME, and the probe sees box's provider config, which
+// is the one the agents use (C3.5b). env is then not used (a provider profile's env
+// such as a config dir is not carried). Elsewhere: unchanged, as the bridge.
+bridge_provider_cli_run :: proc(argv: []string, timeout: time.Duration, env: []string = nil) -> (stdout, stderr: string, exit_code: int, ok, timed_out: bool) {
+	if !bridge_remote_uid_active() do return bridge_process_run_capture_status_env(argv, timeout, env)
+	resp, called := bridge_uid_helper_call({op = "provider_cli", as = "box", args = argv, timeout_ms = int(time.duration_milliseconds(timeout))})
+	if !called || !resp.ok do return strings.clone(""), strings.clone(resp.error if called else "the uid helper did not answer"), -1, false, false
+	return strings.clone(resp.output), strings.clone(""), resp.exit, !resp.timed_out && resp.exit == 0, resp.timed_out
+}
+
 // bridge_remote_uid_share_socket: the bridge's agent socket, reachable by box: 0660,
 // group box (set by the setgid agents dir; set again explicitly when possible).
 bridge_remote_uid_share_socket :: proc(path: string) -> bool {

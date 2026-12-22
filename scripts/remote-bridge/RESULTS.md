@@ -53,9 +53,9 @@ Raw numbers are in `.run/results.json` (gitignored).
   - UI VCS push/pull refused;
   - liveness reap and force reset signal box's pids directly (`EPERM` across uids).
 
-  New items of the same kind:
-  - the bridge's provider discovery runs `claude plugin list --json` as heimdall with the bridge's HOME (no box input);
+  New item of the same kind:
   - `bridge fs sandbox root: /home/heimdall` (the UI file browser root is the bridge's home, not box's).
+- **Fixed in C3.5b: provider probes now run as box.** Provider CLI probes (`--version`, `plugin list --json`) and extension installs no longer run as heimdall with the bridge's HOME. They run as box through the uid helper (op `provider_cli`: a root-owned CLI, box's fixed env, at most 30 s), so they read and write box's provider config, the one the agents use. A provider profile's own env, such as a config dir, is not carried under uid separation. The `node`/`npm --version` checks still run as the bridge; they write nothing.
 ## For E8 (before a deployed image)
 
 - **amd64 image.** Emulated amd64 containers run (`--platform linux/amd64`), but the bundle needs an amd64 builder with Odin and the native libraries.

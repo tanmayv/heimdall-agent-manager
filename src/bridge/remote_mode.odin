@@ -38,6 +38,17 @@ REMOTE_BOOT_VARS := [?]string{
 REMOTE_BOOT_FD_ENV :: "HEIMDALL_REMOTE_BOOT_FD"
 REMOTE_BOOT_FD :: 3
 REMOTE_BOOT_MAX_BYTES :: 16 * 1024
+// The first boot's re-exec (remote_enroll.odin bridge_remote_reexec) hands the values
+// on a descriptor at or above this number, never on fd 3: the enroll-only runtime's
+// threads still run until execve, and one of them may own (read, or close) whatever
+// descriptor number 3 is in that process.
+REMOTE_BOOT_FD_REEXEC_MIN :: 1000
+REMOTE_BOOT_FD_REEXEC_LIMIT :: 4096
+
+// remote_boot_fd_valid: fd 3 (remote-entry's fork) or a re-exec's high descriptor.
+remote_boot_fd_valid :: proc(fd: int) -> bool {
+	return fd == REMOTE_BOOT_FD || (fd >= REMOTE_BOOT_FD_REEXEC_MIN && fd < REMOTE_BOOT_FD_REEXEC_LIMIT)
+}
 
 Remote_Boot :: struct {
 	owner, hub_url, state_url, state_token, boot_token, start_id, state_secret, pair_code, pair_salt: string,
@@ -369,8 +380,8 @@ bridge_remote_boot_load :: proc() -> Remote_Boot_Load {
 	if fd_text == "" do return .Not_Remote
 	posix.unsetenv(REMOTE_BOOT_FD_ENV)
 	fd_num, ok := strconv.parse_int(fd_text)
-	if !ok || fd_num != REMOTE_BOOT_FD {
-		fmt.eprintln("bridge remote mode: HEIMDALL_REMOTE_BOOT_FD must be 3")
+	if !ok || !remote_boot_fd_valid(fd_num) {
+		fmt.eprintln("bridge remote mode: HEIMDALL_REMOTE_BOOT_FD must be 3 (or a re-exec's high descriptor)")
 		return .Invalid // the caller exits; fd 3 is never read as a local bridge
 	}
 	buf := make([dynamic]u8, 0, 1024, context.temp_allocator)

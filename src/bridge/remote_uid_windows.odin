@@ -43,6 +43,10 @@ bridge_remote_uid_share_socket :: proc(path: string) -> bool {return false}
 
 bridge_remote_uid_claude_home :: proc(roots: []string) -> bool {return false}
 
+bridge_provider_cli_run :: proc(argv: []string, timeout: time.Duration, env: []string = nil) -> (stdout, stderr: string, exit_code: int, ok, timed_out: bool) {
+	return bridge_process_run_capture_status_env(argv, timeout, env)
+}
+
 bridge_uid_helper_command :: proc(args: []string) -> int {return 2}
 
 bridge_remote_uid_start :: proc() {}

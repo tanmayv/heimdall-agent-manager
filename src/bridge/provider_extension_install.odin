@@ -297,7 +297,10 @@ bridge_extension_install_step :: proc(argv: []string, deadline: time.Time, env: 
 	stdout, stderr: string
 	exit_code: int
 	ran,timed_out: bool
-	if env == nil {
+	if bridge_remote_uid_active() {
+		// Uid-separated remote mode: the extension belongs in box's provider home (C3.5b).
+		stdout,stderr,exit_code,ran,timed_out = bridge_provider_cli_run(argv,min(remaining,25*time.Second),env)
+	} else if env == nil {
 		stdout,stderr,exit_code,ran,timed_out = bridge_extension_install_runner(argv,min(remaining,25*time.Second))
 	} else {
 		stdout,stderr,exit_code,ran,timed_out = bridge_process_run_capture_status_env(argv,min(remaining,25*time.Second),env)

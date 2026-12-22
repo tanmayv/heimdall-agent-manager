@@ -23,6 +23,7 @@
 // the pinned root); an unlock that fails is reported and the bridge exits.
 package main
 
+import "core:c"
 import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
@@ -372,28 +373,17 @@ bridge_remote_reexec :: proc(args: []string) -> int {
 	argv := make([dynamic]string, context.temp_allocator)
 	append(&argv, exe)
 	for a in args[1:] do append(&argv, a)
+	boot_fd, piped := remote_reexec_boot_pipe(payload)
+	if !piped do return 9
+	// The new image reads the values from boot_fd (remote_entry_child_env set fd 3).
+	for &e in child_env do if strings.has_prefix(e, REMOTE_BOOT_FD_ENV + "=") {
+		e = fmt.tprintf("%s=%d", REMOTE_BOOT_FD_ENV, int(boot_fd))
+	}
 	p := remote_entry_prepare(exe, argv[:], child_env, payload, context.temp_allocator)
-	fds: [2]posix.FD
-	if posix.pipe(&fds) != .OK do return 9
-	written := 0
-	for written < len(payload) {
-		n := posix.write(fds[1], raw_data(payload[written:]), uint(len(payload)) - uint(written))
-		if n < 0 {
-			if posix.errno() == .EINTR do continue
-			break
-		}
-		written += int(n)
-	}
-	posix.close(fds[1])
-	if written != len(payload) {posix.close(fds[0]); return 9}
-	if fds[0] != REMOTE_BOOT_FD {
-		if posix.dup2(fds[0], REMOTE_BOOT_FD) == -1 {posix.close(fds[0]); return 9}
-		posix.close(fds[0])
-	}
-	// The enroll-only runtime is still running: its socket, the keystore and curl
-	// handles must not reach the new image. Mark every descriptor above the boot fd
+	// The enroll-only runtime is still running: its sockets, the keystore and curl
+	// handles must not reach the new image. Mark every other descriptor above stderr
 	// close-on-exec (not close: the runtime's threads still hold them until execve).
-	remote_reexec_cloexec_above(REMOTE_BOOT_FD)
+	remote_reexec_cloexec_except(boot_fd)
 	posix.execve(p.exe, raw_data(p.argv), raw_data(p.env))
 	fmt.eprintln("bridge remote first boot: could not start the bridge again")
 	return 9
@@ -459,11 +449,44 @@ bridge_remote_unlock_at_start :: proc(fetch: proc(ctx: rawptr, api_base, access_
 
 REMOTE_REEXEC_FD_LIMIT :: 4096
 
-// remote_reexec_cloexec_above sets FD_CLOEXEC on every open descriptor above keep.
-// Returns how many it marked (a test seam).
-remote_reexec_cloexec_above :: proc(keep: posix.FD) -> int {
+// remote_reexec_boot_pipe: a pipe holding payload (write end closed), its read end
+// moved to a descriptor >= REMOTE_BOOT_FD_REEXEC_MIN that is not close-on-exec.
+//
+// Not fd 3 (C3.5b, a flaky "boot values missing or malformed" after the first boot):
+// the enroll-only runtime's threads keep running until execve, and fd 3 in this
+// process belongs to one of them (the hub socket, a process handle...). dup2 onto fd 3
+// closed that descriptor under its owner, which then closed (or read) "its" fd 3, and
+// the new image found the boot pipe empty or gone. A fresh high descriptor is owned by
+// nobody else: descriptors are allocated lowest-first.
+remote_reexec_boot_pipe :: proc(payload: []byte) -> (fd: posix.FD, ok: bool) {
+	fds: [2]posix.FD
+	if posix.pipe(&fds) != .OK do return -1, false
+	written := 0
+	for written < len(payload) {
+		n := posix.write(fds[1], raw_data(payload[written:]), uint(len(payload)) - uint(written))
+		if n < 0 {
+			if posix.errno() == .EINTR do continue
+			break
+		}
+		written += int(n)
+	}
+	posix.close(fds[1])
+	if written != len(payload) {posix.close(fds[0]); return -1, false}
+	high := posix.FD(posix.fcntl(fds[0], .DUPFD, c.int(REMOTE_BOOT_FD_REEXEC_MIN)))
+	posix.close(fds[0])
+	if high < 0 || !remote_boot_fd_valid(int(high)) {
+		if high >= 0 do posix.close(high)
+		return -1, false
+	}
+	return high, true
+}
+
+// remote_reexec_cloexec_except marks every descriptor above stderr but keep
+// close-on-exec. Returns how many it changed.
+remote_reexec_cloexec_except :: proc(keep: posix.FD) -> int {
 	n := 0
-	for fd in int(keep) + 1 ..< REMOTE_REEXEC_FD_LIMIT {
+	for fd in 3 ..< REMOTE_REEXEC_FD_LIMIT {
+		if posix.FD(fd) == keep do continue
 		flags := posix.fcntl(posix.FD(fd), .GETFD)
 		if flags < 0 do continue
 		if flags & i32(posix.FD_CLOEXEC) == 0 {
