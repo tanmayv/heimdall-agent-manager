@@ -22,7 +22,10 @@ C6.1 creates only the marker columns. Its other tables come from C3.3 (398) and 
 - C6's **Stop now** route calls it with `user_stop`.
 - C1's allowed table is unchanged.
 
-**Stop while not connected.** `drain` also accepts a `sleeping` or `starting` record: it sets the hold only. A `starting` container is drained by C5's monitor when it connects, because it is running while held.
+**Stop while not connected.** `drain` also accepts a `sleeping`, `starting` or `draining` record: it sets the hold only.
+- **Audited:** with no transition to carry it, the hold write adds its own audit row (`reason = hold:<kind>`, actor), inserted by C5.1's `set_hold` alongside the column.
+- **`draining`:** the hold is set, and the drain already under way finishes. Nothing restarts it, because the hold blocks `ensure_started`.
+- **`starting`, or a `sleeping` record whose container still runs** (a lost connection): C5's monitor stops it. A held, non-connected container gets `worker_stop` directly (C5.2's stop path for non-connected records); a starting one is drained when it connects.
 
 **Holds.** A stop that must not be undone by start on demand sets `remote_bridges.hold_reason` in the same transition:
 
