@@ -80,6 +80,13 @@ export interface TaskWire {
   kind: string;
   priority: string;
   attempt_no: number;
+  /**
+   * Review binding of the in-review attempt on `?view=summary` rows, which omit
+   * `requirements`: the requirements revision and VCS head it was submitted
+   * with. Absent on other states, and absent `submitted_head` means no head.
+   */
+  submitted_revision?: number;
+  submitted_head?: string;
   bridge_id: string;
   brief: TaskBriefWire | null;
   blocked_on: TaskBlockedOnWire | null;
@@ -131,7 +138,7 @@ export interface BriefIncompleteDetails {
 // review history. The opened task loads those independently.
 export interface TaskListSummaryWire extends Pick<TaskWire,
   'task_id' | 'chain_id' | 'title' | 'state' | 'priority' | 'publish_state' | 'kind' | 'depends_on' |
-  'blocked' | 'unblocks_dependents' | 'requires_user_approval' | 'user_approved' | 'attempt_no' |
+  'blocked' | 'unblocks_dependents' | 'requires_user_approval' | 'user_approved' | 'attempt_no' | 'submitted_revision' | 'submitted_head' |
   'workflow_run_id' | 'workflow_execution_no' | 'stage_key' | 'stage_index' | 'bridge_id' | 'ready_since' | 'created_at' | 'updated_at' | 'completed_at' | 'blocked_on'> {
   assignee: string;
   reviewers: string[];
