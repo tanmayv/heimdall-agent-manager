@@ -216,6 +216,16 @@ test('start failure leaves no live token', async () => {
   assert.equal((await core.status()).body.state, 'stopped');
 });
 
+test('without the STATE_KEY secret a start fails and no container runs (deploy before secrets)', async () => {
+  const s = memStorage();
+  const fc = fakeContainer();
+  const core = new RemoteBridgeCore('usr_a', s, fc.c, { ...config, stateKey: null }, random, () => 1_000_000);
+  await assert.rejects(core.start(), /STATE_KEY is not configured/);
+  assert.equal(fc.starts(), 0);
+  assert.equal(s.map.has('state_token_sha256'), false);
+  assert.equal((await core.status()).body.state, 'stopped');
+});
+
 test('stop keeps the state token until exit, then clears it', async () => {
   const { s, fc, core } = setup();
   await core.start();

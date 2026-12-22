@@ -10,6 +10,10 @@
   "observability": { "enabled": true },
   "containers": [
     {
+      // The container application and its image repository are named after the
+      // Worker, so teardown.sh can select them by exact name. deploy.sh rewrites
+      // both "name" lines for --name.
+      "name": "heimdall-remote-bridge",
       "class_name": "RemoteBridge",
       // deploy.sh replaces this with the pushed registry tag (C0 change 11: a podman
       // build's local digest differs from the pushed one, so pin the tag).

@@ -30,8 +30,10 @@ Design: `docs/plans/c2-cloudflare-worker-increments.md` (rev 3).
 
 | Secret | What | Create with |
 |---|---|---|
-| `HUB_KEY` | The hub's bearer key for the four control routes. The hub holds the same value in `HEIMDALL_REMOTE_WORKER_KEY` (or `_FILE`). | `openssl rand -hex 32 > hub.key` |
-| `STATE_KEY` | 32 bytes (64 hex). Per-user state keys are derived from it with HKDF. | `openssl rand -hex 32 > state.key` |
+| `HUB_KEY` | The hub's bearer key for the four control routes. The hub holds the same value in `HEIMDALL_REMOTE_WORKER_KEY` (or `_FILE`). | `openssl rand -hex 32 > ~/heimdall-secrets/hub.key` |
+| `STATE_KEY` | 32 bytes (64 hex). Per-user state keys are derived from it with HKDF. | `openssl rand -hex 32 > ~/heimdall-secrets/state.key` |
+
+Keep the key files **outside the repository** (for example `umask 077; mkdir -p ~/heimdall-secrets`). `*.key` is gitignored here as a second guard. Losing `state.key` makes every stored state undecryptable (see Rotating secrets).
 
 ### Variables (set by `deploy.sh` from arguments)
 
@@ -64,8 +66,14 @@ npm ci
   --image registry.cloudflare.com/<account>/heimdall-remote-bridge:<tag> \
   --hub-url https://hub.example --worker-origin https://heimdall-remote-bridge.<you>.workers.dev \
   --ui-origins https://app.example --ticket-public-key <b64url point> \
-  --hub-key-file hub.key --state-key-file state.key
+  --hub-key-file ~/heimdall-secrets/hub.key --state-key-file ~/heimdall-secrets/state.key
 ```
+
+Check first without an account login or upload: add `--dry-run`. It validates every argument, writes the same pinned config and runs `wrangler deploy --dry-run` against it.
+
+Every value is validated before anything runs: origins are `https://host[:port]` (UI origins may also be `http://localhost`), the ticket key is base64url, `--name` is lower-case letters, digits and dashes.
+
+**Order and partial failure.** The script deploys the Worker, then sets `HUB_KEY`, then `STATE_KEY`. Until both secrets exist the Worker is safe but useless: every control call gets 401 (no hub key) and a container start fails without starting anything (no state key). If a step fails, fix the cause and re-run `deploy.sh` with the same arguments; every step is repeatable. With `--image-dir`, a failed build or push prints wrangler's output and stops before the secrets.
 
 The script refuses to run without every argument, and it asks you to **type the account id** to confirm. Pass `--confirm <account id>` only for unattended runs. You need a wrangler login (`npx wrangler login`) for that account. Log out afterwards (`npx wrangler logout`) on shared machines.
 
@@ -75,7 +83,10 @@ The script refuses to run without every argument, and it asks you to **type the 
 ./teardown.sh --account <cloudflare account id> [--name heimdall-remote-bridge]
 ```
 
-This deletes the Worker, which takes its Durable Objects with it: **every user's remote bridge state and enrolment**. It also deletes the container application and the pushed images. It asks for the typed account id.
+This deletes the Worker, which takes its Durable Objects with it: **every user's remote bridge state and enrolment**. It also deletes the container application and every tag of the image repository. It asks for the typed account id.
+
+- **Exact names only.** The container application and the image repository are both named after the Worker (`wrangler.jsonc` sets the container `name`; `deploy.sh --name` renames both). Teardown selects them from `wrangler containers list --json` and `wrangler containers images list --json` by exact name, so another deployment such as `heimdall-remote-bridge-staging` is never touched. An image you pushed yourself under another repository name is not removed.
+- **Re-runnable.** A Worker that is already gone does not stop the cleanup. Any failed step (including a failed list, for example when not logged in) is reported and the script exits non-zero at the end; fix the cause and run it again.
 
 ## Rotating secrets
 - **`HUB_KEY`:** put the new value on the Worker (`npx wrangler secret put HUB_KEY`), then restart the hub with the same value. Control calls fail between the two steps, and the hub retries 5xx only.
@@ -88,6 +99,8 @@ npm test               # node --test test/*_test.ts (control, state, enrol, scri
 npm run typecheck      # tsc --noEmit over src/ and test/, incl. the adapter src/index.ts
 npm run build:check    # wrangler deploy --dry-run: bundles the Worker, uploads nothing
 ```
+
+`npm test` also runs `deploy.sh --dry-run` with the real wrangler. The script tests run in a new session without a terminal, so they never wait for a typed confirmation.
 
 ## Known follow-up
 `wrangler` 4.176 warns that the containers' default ("legacy") scheduling is deprecated in favour of Durable Object scheduling. Moving needs code changes and a replacement application. The C0 measurements and this code use the default scheduling. The move is tracked as a follow-up before production; it is not done here.
