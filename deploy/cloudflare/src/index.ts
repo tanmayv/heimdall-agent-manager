@@ -1,0 +1,132 @@
+// Cloudflare adapter (C2.1): the per-user Durable Object + Container and the Worker
+// entry. All decisions live in ./core (tested with node --test); this file only maps
+// Cloudflare's APIs onto the core's interfaces. Pinned to @cloudflare/containers 0.3.7
+// (the version the C0 spike measured). Type-checked by the C2.4 build (tsc and
+// wrangler deploy --dry-run).
+//
+// Logging: never log request bodies, headers, keys or tokens.
+
+import { Container, getContainer } from '@cloudflare/containers';
+import { OWNER_KEY, RemoteBridgeCore, resolveOwner, type OpResult } from './core/bridge.ts';
+import { handleControl, type ControlOp } from './core/router.ts';
+import {
+  cryptoRandom,
+  DEFAULT_DRAIN_DEADLINE_MS,
+  DEFAULT_HUB_SILENCE_LIMIT_MS,
+  type ContainerControl,
+  type Storage,
+  type WorkerConfig,
+} from './core/types.ts';
+
+export interface Env {
+  REMOTE_BRIDGE: DurableObjectNamespace<RemoteBridge>;
+  HUB_KEY: string;            // secret: the hub's bearer key for control routes
+  HUB_URL: string;            // var: the hub the bridge dials
+  WORKER_ORIGIN: string;      // var: this Worker's public origin
+  HUB_SILENCE_LIMIT_MS?: string; // var: activity-expiry backstop (default 6 h)
+  DRAIN_DEADLINE_MS?: string;    // var: drain deadline before a hard stop (default 30 s)
+}
+
+function positive(v: string | undefined, fallback: number): number {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function config(env: Env): WorkerConfig {
+  return {
+    hubKey: env.HUB_KEY,
+    hubUrl: env.HUB_URL,
+    workerOrigin: env.WORKER_ORIGIN,
+    drainDeadlineMs: positive(env.DRAIN_DEADLINE_MS, DEFAULT_DRAIN_DEADLINE_MS),
+    hubSilenceLimitMs: positive(env.HUB_SILENCE_LIMIT_MS, DEFAULT_HUB_SILENCE_LIMIT_MS),
+  };
+}
+
+export class RemoteBridge extends Container<Env> {
+  // Activity expiry is checked every 30 min; the core decides (renew or backstop stop).
+  sleepAfter = '30m';
+  enableInternet = true;
+  private cores = new Map<string, RemoteBridgeCore>();
+
+  private core(owner: string): RemoteBridgeCore {
+    let c = this.cores.get(owner);
+    if (c) return c;
+    const storage: Storage = {
+      get: (k) => this.ctx.storage.get(k),
+      put: (k, v) => this.ctx.storage.put(k, v),
+      delete: (k) => this.ctx.storage.delete(k),
+    };
+    const container: ContainerControl = {
+      running: async () => Boolean(this.ctx.container?.running),
+      // Env per call only: never assigned to this.envVars, so it does not linger.
+      start: (envVars) => this.start({ envVars }),
+      // Signal directly: Container.stop() also runs syncPendingStoppedEvents, which
+      // can call onStop from inside our stop operation.
+      signalStop: async () => {
+        if (this.ctx.container?.running) this.ctx.container.signal(15);
+      },
+      scheduleCheck: async (afterMs) => {
+        await this.schedule(Math.ceil(afterMs / 1000), 'drainCheck');
+      },
+      destroy: () => super.destroy(),
+    };
+    c = new RemoteBridgeCore(owner, storage, container, config(this.env), cryptoRandom);
+    this.cores.set(owner, c);
+    return c;
+  }
+
+  /** The core for lifecycle hooks, which run with no hub request (also after a DO restart). */
+  private async hookCore(): Promise<RemoteBridgeCore | null> {
+    const owner = await resolveOwner(this.ctx.id.name, { get: (k) => this.ctx.storage.get(k), put: async () => {}, delete: async () => false });
+    return owner === null ? null : this.core(owner);
+  }
+
+  // Without a known owner nothing of ours was ever started here; the library default
+  // (stop) is the safe answer.
+  override async onActivityExpired() {
+    const c = await this.hookCore();
+    if (c === null) {
+      if (this.ctx.container?.running) await this.stop('SIGTERM');
+      return;
+    }
+    if ((await c.onActivityExpired()) === 'renew') this.renewActivityTimeout();
+  }
+
+  // Exit, crash or rollout restart: the tokens of that start die with it. Hooks may
+  // run inside one of our operations (the library calls them from start()/stop()),
+  // so they only enqueue a settle and never wait on the core's queue.
+  override async onStop() {
+    (await this.hookCore())?.onContainerExit();
+  }
+
+  override async onError(_error: unknown) {
+    console.error('remote-bridge: container error');
+    (await this.hookCore())?.onContainerError();
+  }
+
+  /** Scheduled after a stop: enforce the drain deadline with no hub call needed. */
+  async drainCheck() {
+    await (await this.hookCore())?.settle();
+  }
+
+  async control(owner: string, op: ControlOp): Promise<OpResult> {
+    await this.ctx.storage.put(OWNER_KEY, owner);
+    const c = this.core(owner);
+    switch (op) {
+      case 'start': return c.start();
+      case 'stop': return c.stop();
+      case 'destroy': return c.destroy();
+      case 'status': return c.status();
+    }
+  }
+}
+
+export default {
+  async fetch(req: Request, env: Env): Promise<Response> {
+    const url = new URL(req.url);
+    const r = await handleControl(req.method, url.pathname, req.headers.get('authorization'), env.HUB_KEY, (owner, op) =>
+      getContainer(env.REMOTE_BRIDGE, owner).control(owner, op),
+    );
+    return Response.json(r.body, { status: r.status });
+  },
+};
