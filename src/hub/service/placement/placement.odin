@@ -1,6 +1,5 @@
 package placement
 
-import "core:fmt"
 import "core:mem"
 import "core:strings"
 import domain "odin_test:hub/domain"
@@ -228,7 +227,8 @@ match :: proc(rules: []Rule, all: []Candidate, allocator: mem.Allocator) -> []Ca
 }
 detail_error :: proc(detail: string) -> domain.Domain_Error {
 	e := domain.domain_error(.Validation_Failed, detail)
-	e.details_json = fmt.tprintf(`{"code":"%s"}`, detail)
+	// Not fmt.tprintf: a literal `{` there opens a format directive and breaks the JSON.
+	e.details_json = strings.concatenate({`{"code":"`, detail, `"}`}, context.temp_allocator)
 	return e
 }
 validate_rules :: proc(s: ^Service, owner: string, rules: []Rule, max: int) -> domain.Domain_Error {

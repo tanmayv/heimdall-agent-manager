@@ -18,6 +18,9 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
+import "core:time"
+import platform "odin_test:hub/platform"
+import rb "odin_test:hub/service/remote_bridge"
 import contracts "odin_test:contracts"
 import app "odin_test:hub/app"
 import domain "odin_test:hub/domain"
@@ -58,15 +61,17 @@ Attach_Enrollment :: struct {
 // attach_enroll authorizes a bridge grant (optionally carrying a previous_bridge_id
 // hint), resolves it on /device/verify as the approver, approves it (optionally onto
 // target_bridge_id) and, if approved, polls its credential. Nothing is committed.
-// A remote enrolment first gives the account a current recovery key (C6.1: the approval
-// commit requires one) unless recovery = false.
-attach_enroll :: proc(graph: ^app.App_Graph, headers: []contracts.HTTP_Header, label: string, target_bridge_id := "", previous_bridge_id := "", root_seed: u16 = VT_ROOT_SEED, remote := false, recovery := true) -> (out: Attach_Enrollment, ok: bool) {
+// A remote enrolment first gives the account a current recovery key and records an
+// Enable ceremony marker, as Enable does (C6.1: the approval commit requires both),
+// unless recovery = false / marker = false.
+attach_enroll :: proc(graph: ^app.App_Graph, headers: []contracts.HTTP_Header, label: string, target_bridge_id := "", previous_bridge_id := "", root_seed: u16 = VT_ROOT_SEED, remote := false, recovery := true, marker := true) -> (out: Attach_Enrollment, ok: bool) {
 	user_id, version, vault_ok := vt_ensure_vault(graph, headers, root_seed)
 	if !vault_ok do return out, false
 	if remote && recovery {
 		version, vault_ok = vt_ensure_recovery(graph, user_id, root_seed)
 		if !vault_ok do return out, false
 	}
+	if remote && marker do attach_enrol_marker(graph, user_id)
 	br: Vt_Dev
 	approval: string
 	if remote {
@@ -119,6 +124,17 @@ attach_enroll :: proc(graph: ^app.App_Graph, headers: []contracts.HTTP_Header, l
 	out.access_token = device_test_json_string(issued.body, "access_token")
 	out.refresh_token = device_test_json_string(issued.body, "refresh_token")
 	return out, out.bridge_id != "" && out.access_token != ""
+}
+
+// attach_enrol_marker records an unexpired Enable marker on the account's record (what
+// POST /api/v1/remote-bridge/enable does after its checks) when it is disabled or
+// needs_reenroll; an active record is left alone.
+attach_enrol_marker :: proc(graph: ^app.App_Graph, user_id: string) {
+	rec, err := rb.get(&graph.remote_bridges, domain.User_ID(user_id))
+	if err.code != .None do return
+	ms, _ := platform.rfc3339_to_unix_ms(platform.clock_now(&graph.clock))
+	exp := platform.format_rfc3339_utc(time.unix(ms / 1000 + 540, 0))
+	_, _ = iface.remote_bridge_set_enrol_marker(&graph.remote_bridge_repo, domain.User_ID(user_id), "test_marker_nonce_00000000000001", exp, rec.state_version)
 }
 
 // attach_commit commits the bridge's pending enrollment through the PRODUCTION commit

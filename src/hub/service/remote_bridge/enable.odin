@@ -175,3 +175,15 @@ start_status_name :: proc(k: Start_Status_Kind) -> string {
 	}
 	return ""
 }
+
+// enrol_marker_live: the record holds an Enable marker that has not expired. The
+// remote approval commit of a record that is not active requires one (C6.1), so an
+// approval after Disable (which clears it) or after it expired is refused.
+enrol_marker_live :: proc(svc: ^Service, rec: domain.Remote_Bridge) -> bool {
+	if rec.enrol_nonce == "" do return false
+	now, now_ok := platform.rfc3339_to_unix_ms(platform.clock_now(svc.clock))
+	exp, exp_ok := platform.rfc3339_to_unix_ms(rec.enrol_expires_at)
+	return now_ok && exp_ok && now < exp
+}
+
+ENABLE_ENROLMENT_NOT_CURRENT :: "enrolment_not_current"

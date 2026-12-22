@@ -585,7 +585,9 @@ bridge_enroll_commit :: proc(h: ^Bridge_Handlers, bridge: domain.Bridge) -> (dom
 //     with a wrap at the current epoch (re-checked here, so a recovery device revoked
 //     after the ticket was minted fails the approval);
 //   - the record names no bridge yet, or names exactly this one (re-enable and Set up
-//     again are attaches to the record's bridge_id; a new bridge is refused).
+//     again are attaches to the record's bridge_id; a new bridge is refused);
+//   - a record that is not active holds an unexpired Enable marker (a ceremony the
+//     owner has not turned off; Disable clears the marker).
 // A refused commit is rolled back by the enrolment sweep, as any uncommitted one.
 remote_enroll_commit_guard :: proc(h: ^Bridge_Handlers, bridge: domain.Bridge) -> domain.Domain_Error {
 	if h.vault == nil || h.remote_bridges == nil do return {}
@@ -600,6 +602,14 @@ remote_enroll_commit_guard :: proc(h: ^Bridge_Handlers, bridge: domain.Bridge) -
 	if gerr.code != .None do return gerr
 	if found && rec.bridge_id != "" && rec.bridge_id != bridge.bridge_id {
 		return rb.enable_refusal(.Conflict, "remote_bridge_mismatch", "this account's cloud bridge is another bridge; set it up again on that bridge")
+	}
+	// A record that is not active enrols only inside an Enable ceremony: an unexpired
+	// marker (Disable clears it; it expires with the ticket). An active record naming
+	// this bridge is a retried commit and is left to on_enrolled.
+	if !found || !rb.is_active(rec.state) {
+		if !found || !rb.enrol_marker_live(h.remote_bridges, rec) {
+			return rb.enable_refusal(.Conflict, rb.ENABLE_ENROLMENT_NOT_CURRENT, "this cloud bridge setup was cancelled or has expired; start again")
+		}
 	}
 	return {}
 }

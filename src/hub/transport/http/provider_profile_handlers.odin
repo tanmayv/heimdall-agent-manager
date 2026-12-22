@@ -120,12 +120,20 @@ bridge_provider_profiles_handler :: proc(ctx: rawptr, req: Request) -> Response 
 }
 
 // remote_profile_claude_only (C6.1; plan §3.1 "Claude only"): a remote (cloud) bridge
-// runs Claude only, so the profile relay writes only Claude profiles to it. The body is
-// sealed to the bridge, so the hub decides from what it can see: the provider of the
-// profile with this id that the bridge last reported, or, for an id it never reported,
-// the id itself (a Claude default profile is "claude"). Anything else is refused,
-// failing closed. Launch refuses a non-Claude provider on a remote bridge in any case
-// (placement.launchable). Local bridges never reach this.
+// runs Claude only, so the profile relay writes only Claude profiles to it.
+// It decides by PROFILE ID ONLY: the body is sealed to the bridge, so the hub cannot
+// read the provider inside it. Allowed: an id the bridge last reported as a Claude
+// profile, or, for an id it never reported, exactly "claude" (the Claude default
+// profile). Anything else is refused, failing closed. Intended for C6.2: on a remote
+// bridge a NEW Claude profile can only be created under the id "claude".
+// This is not the enforcement point: a sealed body under an allowed id can still name
+// another provider, so the launch side must refuse it, and does: placement.launchable
+// refuses a non-Claude provider on a remote bridge (remote_claude_only; tests
+// placement.test_launchable_remote_claude_only and the fleet/provider-test cases in
+// taskv2.test_fleet_settings_refuse_non_claude_on_a_remote_bridge and
+// main.test_remote_bridge_profile_relay_claude_only_http). The bridge itself should
+// also refuse a non-Claude profile op on a cloud container (follow-up, bridge side).
+// Local bridges never reach this.
 @(private = "file")
 remote_profile_claude_only :: proc(h: ^Provider_Handlers, bridge_id, profile_id: string) -> domain.Domain_Error {
 	refusal :: proc() -> domain.Domain_Error {

@@ -43,6 +43,10 @@ Remote_Bridge_Set_Start_Proc :: proc(ctx: rawptr, answer: domain.Remote_Bridge_S
 // when it moved. Never bumps state_version or updated_at. Every transition clears it.
 Remote_Bridge_Set_Enrol_Marker_Proc :: proc(ctx: rawptr, owner: domain.User_ID, nonce, expires_at: string, expected_version: i64) -> (bool, domain.Domain_Error)
 
+// clear_enrol_marker clears the marker only while it still holds nonce (compare-and-set);
+// false (no error) when it moved on or was already clear. No transition, no version bump.
+Remote_Bridge_Clear_Enrol_Marker_Proc :: proc(ctx: rawptr, owner: domain.User_ID, nonce: string) -> (bool, domain.Domain_Error)
+
 Remote_Bridge_Repository :: struct {
 	ctx:              rawptr,
 	get:              Remote_Bridge_Get_Proc,
@@ -57,6 +61,7 @@ Remote_Bridge_Repository :: struct {
 	bridge_kind:       Remote_Bridge_Kind_Proc,
 	set_start:         Remote_Bridge_Set_Start_Proc,
 	set_enrol_marker:  Remote_Bridge_Set_Enrol_Marker_Proc,
+	clear_enrol_marker: Remote_Bridge_Clear_Enrol_Marker_Proc,
 }
 
 remote_bridge_bridge_kind :: proc(repo: ^Remote_Bridge_Repository, bridge_id: string) -> (string, bool, domain.Domain_Error) {
@@ -122,4 +127,9 @@ remote_bridge_set_start :: proc(repo: ^Remote_Bridge_Repository, answer: domain.
 remote_bridge_set_enrol_marker :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID, nonce, expires_at: string, expected_version: i64) -> (bool, domain.Domain_Error) {
 	if repo == nil || repo.set_enrol_marker == nil do return false, remote_bridge_unconfigured()
 	return repo.set_enrol_marker(repo.ctx, owner, nonce, expires_at, expected_version)
+}
+
+remote_bridge_clear_enrol_marker :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID, nonce: string) -> (bool, domain.Domain_Error) {
+	if repo == nil || repo.clear_enrol_marker == nil do return false, remote_bridge_unconfigured()
+	return repo.clear_enrol_marker(repo.ctx, owner, nonce)
 }

@@ -204,13 +204,23 @@ Disable_Deps :: struct {
 // unlock and placement refuse from here on; then the token families are revoked and
 // the vault identity retired (hub half deleted). The bridges row is KEPT, so re-enable
 // is an attach to the same bridge_id. A repeat on a disabled record redoes the destroy
-// and the revocations (all idempotent) without a new transition.
+// and the revocations (all idempotent) without a new transition. An Enable ceremony
+// in progress (C6.1 marker) is ended too, also on an already-disabled record with no
+// bridge (a first enrolment): marker cleared, container destroyed.
 disable :: proc(svc: ^Service, owner: domain.User_ID, worker: ^Worker_Client, deps: Disable_Deps, actor_id: string) -> domain.Domain_Error {
 	cur, err := get(svc, owner)
 	if err.code != .None do return err
 	reason := "disabled; worker_destroy=ok"
 	last_error := ""
-	if cur.bridge_id != "" || cur.state != .Disabled {
+	// An Enable ceremony in progress (C6.1 marker; on a first enrolment the record is
+	// already disabled and names no bridge): end it. The marker is cleared FIRST, by
+	// compare-and-set on its nonce, so the approval commit (which requires an
+	// unexpired marker) is refused from here on; then the container the browser had
+	// the Worker start is destroyed below. A transition also clears the marker.
+	if cur.enrol_nonce != "" {
+		if _, cerr := iface.remote_bridge_clear_enrol_marker(svc.repo, owner, cur.enrol_nonce); cerr.code != .None do return cerr
+	}
+	if cur.bridge_id != "" || cur.state != .Disabled || cur.enrol_nonce != "" {
 		_, wres := worker_destroy(worker, string(owner))
 		if wres.err != .None {
 			reason = fmt.tprintf("disabled; worker_destroy=failed:%v", wres.err)

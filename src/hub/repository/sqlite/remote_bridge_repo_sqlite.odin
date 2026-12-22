@@ -25,6 +25,7 @@ new_remote_bridge_repository :: proc(impl: ^Remote_Bridge_Repo_SQLite, conn: ^Co
 		bridge_kind = remote_bridge_kind_sqlite,
 		set_start = remote_bridge_set_start_sqlite,
 		set_enrol_marker = remote_bridge_set_enrol_marker_sqlite,
+		clear_enrol_marker = remote_bridge_clear_enrol_marker_sqlite,
 	}
 }
 
@@ -308,5 +309,22 @@ remote_bridge_set_enrol_marker_sqlite :: proc(ctx: rawptr, owner: domain.User_ID
 	sqlite3_bind_int64(stmt, 4, expected_version)
 	rc, changes := step_changes(impl.conn.db, stmt)
 	if rc != SQLITE_DONE do return false, domain.domain_error(.Internal_Error, "failed to store the enrolment marker")
+	return changes == 1, {}
+}
+
+// remote_bridge_clear_enrol_marker_sqlite clears the marker while it still holds nonce.
+remote_bridge_clear_enrol_marker_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, nonce: string) -> (bool, domain.Domain_Error) {
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return false, domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	if owner == "" || nonce == "" do return false, domain.domain_error(.Validation_Failed, "owner and nonce are required")
+	stmt, p_ok := rb_prepare(impl, "UPDATE remote_bridges SET enrol_nonce = '', enrol_expires_at = '' WHERE owner_user_id = ?1 AND enrol_nonce = ?2;")
+	if !p_ok do return false, domain.domain_error(.Internal_Error, "failed to prepare the enrolment marker clear")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(owner))
+	bind_text(stmt, 2, nonce)
+	rc, changes := step_changes(impl.conn.db, stmt)
+	if rc != SQLITE_DONE do return false, domain.domain_error(.Internal_Error, "failed to clear the enrolment marker")
 	return changes == 1, {}
 }

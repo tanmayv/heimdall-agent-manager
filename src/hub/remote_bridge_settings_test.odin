@@ -482,6 +482,59 @@ test_remote_bridge_profile_relay_claude_only_http :: proc(t: ^testing.T) {
 	testing.expectf(t, claude.status != 422 && rbs_cause(claude) != "remote_claude_only", "claude allowed: %d %s", claude.status, claude.body)
 	local_codex := put(&graph, alice[:], local.bridge_id, "codex", body)
 	testing.expectf(t, local_codex.status == claude.status && rbs_cause(local_codex) != "remote_claude_only", "a local bridge is unchanged: %d %s", local_codex.status, local_codex.body)
+	// A non-Claude provider test is refused on a remote bridge (review round 1: the
+	// provider-test start validates with the bridge repository); not on a local one.
+	ptest := rbs_call(&graph, "POST", strings.concatenate({"/api/v1/bridges/", box.bridge_id, "/provider-tests"}, context.temp_allocator), alice[:], "req_rbs_ptest", `{"provider":"codex","model":"gpt-5"}`)
+	testing.expect_value(t, ptest.status, 422)
+	testing.expectf(t, rbs_cause(ptest) == "remote_claude_only" && strings.contains(ptest.body, `"details":{"code":"remote_claude_only"}`), "provider test on a remote bridge: %d %s", ptest.status, ptest.body)
+	ltest := rbs_call(&graph, "POST", strings.concatenate({"/api/v1/bridges/", local.bridge_id, "/provider-tests"}, context.temp_allocator), alice[:], "req_rbs_ltest", `{"provider":"codex","model":"gpt-5"}`)
+	testing.expectf(t, rbs_cause(ltest) != "remote_claude_only", "a local bridge's provider test is unchanged: %d %s", ltest.status, ltest.body)
+}
+
+// Review round 1: Disable ends a first-enrolment ceremony (record disabled, no bridge,
+// marker set): one more Worker destroy, the marker cleared, enrolment null in GET, and
+// the approval commit afterwards does not enrol. A new Enable lets the same approval
+// commit (it was the marker that refused it).
+@(test)
+test_remote_bridge_disable_ends_a_first_enrolment_ceremony_http :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	graph: app.App_Graph
+	db_path, built := attach_test_graph(t, &graph, "rbs-disable-ceremony")
+	defer _ = os.remove(db_path)
+	if !built do return
+	defer app.shutdown_graph(&graph)
+	w: Rbs_Worker
+	rbs_configure(&graph, &w)
+	alice := hub_test_user_headers(&graph, "alice")
+	user_id, _, vault_ok := vt_ensure_vault(&graph, alice[:])
+	_, rec_ok := vt_ensure_recovery(&graph, user_id)
+	if !testing.expect(t, vault_ok && rec_ok, "vault and recovery key") do return
+	en := rbs_call(&graph, "POST", "/api/v1/remote-bridge/enable", alice[:], "req_rbs_c_en")
+	testing.expectf(t, en.status == 200, "enable: %d %s", en.status, en.body)
+	testing.expect_value(t, len(w.paths), 1)
+	// The browser's device approval (the marker is the one Enable recorded).
+	box, box_ok := attach_enroll(&graph, alice[:], "cloud-box", remote = true, marker = false)
+	if !testing.expect(t, box_ok && box.approve_status == 200, box.approve_body) do return
+	testing.expect(t, rbs_record(&graph, user_id).enrol_nonce != "", "the ceremony is in progress")
+
+	dis := rbs_call(&graph, "POST", "/api/v1/remote-bridge/disable", alice[:], "req_rbs_c_dis")
+	testing.expectf(t, dis.status == 200, "disable: %d %s", dis.status, dis.body)
+	testing.expect(t, len(w.paths) == 2 && w.paths[1] == fmt.tprintf("v1/u/%s/destroy", user_id), "one more Worker destroy")
+	r := rbs_record(&graph, user_id)
+	testing.expect(t, r.state == .Disabled && r.bridge_id == "" && r.enrol_nonce == "" && r.enrol_expires_at == "", "disabled, no bridge, marker cleared")
+	st := rbs_status(t, &graph, alice[:])
+	testing.expect(t, st.enrolment == nil, "GET shows no enrolment")
+	testing.expect(t, !attach_commit(&graph, box.bridge_id), "the approval commit after Disable does not enrol")
+	r = rbs_record(&graph, user_id)
+	testing.expect(t, r.state == .Disabled && r.bridge_id == "", "the record did not move to sleeping")
+	testing.expect_value(t, kind_of_bridge(&graph, box.bridge_id), "local")
+
+	// A new Enable: the same approval now commits.
+	again := rbs_call(&graph, "POST", "/api/v1/remote-bridge/enable", alice[:], "req_rbs_c_en2")
+	testing.expect_value(t, again.status, 200)
+	testing.expect(t, attach_commit(&graph, box.bridge_id), "inside a ceremony the approval commits")
+	r = rbs_record(&graph, user_id)
+	testing.expect(t, r.state == .Sleeping && r.bridge_id == box.bridge_id && r.enrol_nonce == "", "sleeping naming the bridge; the enrolment cleared the marker")
 }
 
 // The hub refuses to start with a malformed ticket key; never echoing it.
