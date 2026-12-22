@@ -324,7 +324,7 @@ bridge_chain_verify :: proc(
 	s_seq, s_seq_ok := statement_seq(&s)
 	if !s_seq_ok || s_seq <= approver.seq do return {}, .Link_Invalid
 	bridge_id_derived, b_ok := device_id_from_sign_pub(bridge_identity_pub_hex, context.temp_allocator)
-	if !b_ok || s.subject_kind != "bridge" || s.subject_sign_pub != bridge_identity_pub_hex || s.subject_device_id != bridge_id_derived do return {}, .Not_This_Bridge
+	if !b_ok || !device_kind_id_is_bridge(s.subject_kind) || s.subject_sign_pub != bridge_identity_pub_hex || s.subject_device_id != bridge_id_derived do return {}, .Not_This_Bridge
 	if !verify(approver.alg, approver.pub, transmute([]byte)s_text, s_sig) do return {}, .Bad_Signature
 	return pin, .None
 }

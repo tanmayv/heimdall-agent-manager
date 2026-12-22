@@ -409,6 +409,22 @@
       "head_hash": "18a22f07c77f854f494e5d66577dfd56513305a1ea091097222c963e252718c8",
       "approve_mac": "1df5993879c60ca9234b42d041477e81d4281e52cc24d4072d9cceb71756fd04"
     },
+    "remote_bridge": {
+      "pair_salt": "120e1a56877579efa05bf559bc1c15a1",
+      "stretch_salt": "heimdall-pair/v2|remote_bridge||https://hub.example.test:443|120e1a56877579efa05bf559bc1c15a1",
+      "stretched_key": "59c6fb71cfce27cc4f4ca428ab23e54a361234e1197b42c21b9a82f347158e28",
+      "lookup": "68974574d0560d83018fa4b1fa51168d852348efa3ee6aa26c83f97d023bc4d8",
+      "mac_key": "a455526beebba20d1b0642b17c2c90c103d098b94741efaffb92c56f47373e47",
+      "identity_public_key": "0463854e30b4a82efff37a75264474262abebd420276d83920ac9b1dce39ee4e77c7e127edf6bdd9021f37af716006bfffcd438b1ccbe2df58371c777bf73dc1c0",
+      "ecdh_public_key": "04b31660bf44398802100b381819ed509e042c1d310179bf5da93a17f24bcf25f55b8c2bd81c181757868aaf3f421dd2d260d8d3266e67f39e616a086e3bdd6def",
+      "wrap_public_key": "040354c00129bfb65080faf00e572bbc06e5d36bfa9fdb30ddcf2a7a621076d7057e44ec4c15eee6a3f59b6ccc51062b91c6fd2d1e282d21c3703258790e764026",
+      "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+      "key_mac": "7907aa73d2dea9506b2a30cf52b093bf2fa8626959a2b48ffa5841b87c691ee7",
+      "approval_statement": "heimdall-vault-statement/v2\ntype=approve\nuser_id=usr_0123456789abcdef\nseq=6\nprev_hash=9e5743aa9fb3c41725c8537f1fdd3572a5eebb187531861164a7dff4321aae66\nissuer_device_id=dev_01e2f3cd6d9a41bc4b6a9cf66a2a4d51\nissued_at_ms=1760000006000\nsubject_device_id=dev_1a8f700cf38897903ebcfe73e1ef5142\nsubject_kind=remote_bridge\nsubject_sign_pub=0463854e30b4a82efff37a75264474262abebd420276d83920ac9b1dce39ee4e77c7e127edf6bdd9021f37af716006bfffcd438b1ccbe2df58371c777bf73dc1c0\nsubject_ecdh_pub=040354c00129bfb65080faf00e572bbc06e5d36bfa9fdb30ddcf2a7a621076d7057e44ec4c15eee6a3f59b6ccc51062b91c6fd2d1e282d21c3703258790e764026\nsubject_sign_alg=ecdsa-p256-sha256\nsubject_wrap_alg=ecdh-p256-hkdf-sha256-aes256gcm\nsubject_label_b64=Y2xvdWQtYnJpZGdl\nepoch=2\nepoch_commit=aabe8c0490f1e4d6754740170728a4ef286c80c1c2d180db826f956c3d9bd402\nwrap_sha256=08ae0ec48581e0a728eec705894ae5f910b6f118ed465fe1e130ad1a924529f0",
+      "root_sign_pub": "04668f04bc0ff1b2b76c78960c0ce53099acc48af87732d429a521ae5f83f0fa9e2a2a1ed19e869d2c256d361d5a802c32569d1ba6c9bd7e376059d36ae1bc06ff",
+      "head_hash": "bdb27eec8f6a7a3bb453070cbba59e7794a5b1cf3c88f153399c6521e8de1e64",
+      "approve_mac": "10aecf45000d7c3eb4be0cab2436e5c22ccd2f92d470d0bb22cbb91687cab5e5"
+    },
     "invalid_codes": [
       "K7QX-M2PA-ZD4H-R",
       "K7QX-M2PA-ZD4H-R5A",
@@ -436,6 +452,12 @@
         "user_id": "usr_0123456789abcdef",
         "hub_origin": "https://hub.example.test:443",
         "pair_salt": "d71a27aec3d07b85eaca8c32327ba477"
+      },
+      {
+        "kind": "remote_bridge",
+        "user_id": "usr_0123456789abcdef",
+        "hub_origin": "https://hub.example.test:443",
+        "pair_salt": "120e1a56877579efa05bf559bc1c15a1"
       },
       {
         "kind": "electron",

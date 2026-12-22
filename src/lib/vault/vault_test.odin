@@ -245,6 +245,11 @@ test_algorithm_allowlists_reject_unknown :: proc(t: ^testing.T) {
 	testing.expect(t, kind_policy(device_kind_from_id("recovery")).can_approve)
 	testing.expect(t, !kind_policy(device_kind_from_id("bridge")).can_approve)
 	testing.expect(t, !kind_policy(device_kind_from_id("passkey")).can_approve)
+	// A remote bridge only receives a wrap; a local bridge receives none.
+	rp := kind_policy(device_kind_from_id("remote_bridge"))
+	testing.expect(t, rp.receives_wrap && !rp.can_approve && !rp.counts_as_approver && !rp.can_be_root, "remote bridge: wrap only")
+	testing.expect(t, !kind_policy(device_kind_from_id("bridge")).receives_wrap, "local bridge: no standing wrap")
+	testing.expect(t, device_kind_id_is_bridge("bridge") && device_kind_id_is_bridge("remote_bridge") && !device_kind_id_is_bridge("browser"), "bridge-like kinds")
 }
 
 @(private = "file")
@@ -705,6 +710,37 @@ test_pairing_vectors :: proc(t: ^testing.T) {
 	_, salt_fail := pair_salt_generate(context.temp_allocator, "/nonexistent/heimdall-random")
 	testing.expect(t, !fail && !salt_fail, "randomness failure fails closed")
 }
+@(test)
+test_pairing_remote_bridge_vectors :: proc(t: ^testing.T) {
+	p := obj(load_vectors(t), "pairing")
+	r := obj(p, "remote_bridge")
+	ctx := Pair_Context{kind = "remote_bridge", hub_origin = str(p, "hub_origin"), pair_salt = str(r, "pair_salt")}
+	salt, s_ok := pair_stretch_salt(ctx, context.temp_allocator)
+	testing.expect(t, s_ok && salt == str(r, "stretch_salt"), "remote bridge stretch salt")
+	stretched: [32]byte
+	_ = hex_decode_into(stretched[:], str(r, "stretched_key"))
+	keys := pair_keys_from_stretched(stretched[:])
+	defer pair_keys_wipe(&keys)
+	testing.expect_value(t, pair_lookup_hex(&keys, context.temp_allocator), str(r, "lookup"))
+	payload, pl_ok := pair_remote_bridge_payload(str(r, "identity_public_key"), str(r, "ecdh_public_key"), str(r, "wrap_public_key"), str(r, "code_challenge"), context.temp_allocator)
+	testing.expect(t, pl_ok, "remote bridge payload")
+	km, _ := pair_key_mac_hex(&keys, "remote_bridge", payload, context.temp_allocator)
+	testing.expect(t, pair_mac_equal(km, str(r, "key_mac")), "remote bridge key_mac")
+	// A hub that substitutes the wrap key (or relays a plain-bridge payload) fails key_mac.
+	swapped, _ := pair_remote_bridge_payload(str(r, "identity_public_key"), str(r, "ecdh_public_key"), str(r, "ecdh_public_key"), str(r, "code_challenge"), context.temp_allocator)
+	sm, _ := pair_key_mac_hex(&keys, "remote_bridge", swapped, context.temp_allocator)
+	testing.expect(t, !pair_mac_equal(sm, str(r, "key_mac")), "wrap key is bound")
+	plain, _ := pair_bridge_payload(str(r, "identity_public_key"), str(r, "ecdh_public_key"), str(r, "code_challenge"), context.temp_allocator)
+	pm, _ := pair_key_mac_hex(&keys, "bridge", plain, context.temp_allocator)
+	testing.expect(t, !pair_mac_equal(pm, str(r, "key_mac")), "kind and payload shape are bound")
+	am, _ := pair_approve_mac_hex(&keys, str(r, "approval_statement"), str(r, "root_sign_pub"), context.temp_allocator)
+	testing.expect(t, pair_mac_equal(am, str(r, "approve_mac")), "remote bridge approve mac")
+	st, st_ok := statement_parse(str(r, "approval_statement"))
+	testing.expect(t, st_ok && st.subject_kind == "remote_bridge" && st.subject_ecdh_pub == str(r, "wrap_public_key") && st.wrap_sha256 != "", "approval names the wrap key and carries a wrap hash")
+	_, bad := pair_remote_bridge_payload(str(r, "identity_public_key"), str(r, "ecdh_public_key"), "04zz", str(r, "code_challenge"), context.temp_allocator)
+	testing.expect(t, !bad, "malformed wrap key rejected")
+}
+
 @(test)
 test_pairing_bridge_first_pin :: proc(t: ^testing.T) {
 	root := load_vectors(t)

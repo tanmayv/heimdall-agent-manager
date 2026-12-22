@@ -53,6 +53,10 @@ Device_Kind :: enum {
 	Browser,
 	Bridge,
 	Recovery,
+	// Remote_Bridge is a hosted bridge (a ham-bridge in a per-user cloud container) that must
+	// unlock with no device online, so unlike a local Bridge it holds a standing keyring wrap
+	// to a persistent wrap key. It still never approves anything and is never a root.
+	Remote_Bridge,
 }
 
 device_kind_from_id :: proc(id: string) -> Device_Kind {
@@ -60,8 +64,20 @@ device_kind_from_id :: proc(id: string) -> Device_Kind {
 	case "browser":  return .Browser
 	case "bridge":   return .Bridge
 	case "recovery": return .Recovery
+	case "remote_bridge": return .Remote_Bridge
 	}
 	return .Unknown
+}
+
+// device_kind_is_bridge: the kinds that act as a bridge (run agents, hold a hub bridge
+// id, prove a bridge chain). A remote bridge is a bridge that also receives a wrap.
+device_kind_is_bridge :: proc(kind: Device_Kind) -> bool {
+	return kind == .Bridge || kind == .Remote_Bridge
+}
+
+// device_kind_id_is_bridge is device_kind_is_bridge over the wire id.
+device_kind_id_is_bridge :: proc(id: string) -> bool {
+	return device_kind_is_bridge(device_kind_from_id(id))
 }
 
 Kind_Policy :: struct {
@@ -72,12 +88,13 @@ Kind_Policy :: struct {
 }
 
 // kind_policy is the ONE place that decides what a device kind may do. Bridges never
-// approve anything; an unknown kind may do nothing.
+// approve anything; an unknown kind may do nothing. A remote bridge only receives a wrap.
 kind_policy :: proc(kind: Device_Kind) -> Kind_Policy {
 	switch kind {
 	case .Browser:  return {can_approve = true, counts_as_approver = true, receives_wrap = true, can_be_root = true}
 	case .Recovery: return {can_approve = true, counts_as_approver = true, receives_wrap = true}
 	case .Bridge:   return {}
+	case .Remote_Bridge: return {receives_wrap = true}
 	case .Unknown:  return {}
 	}
 	return {}
