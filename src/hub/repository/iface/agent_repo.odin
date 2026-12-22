@@ -105,6 +105,13 @@ Agent_Repository :: struct {
 	get_user_activity: Agent_Get_User_Activity_Proc,
 	set_stop_reason: Agent_Set_Stop_Reason_Proc,
 	set_provider_group: Agent_Set_Provider_Group_Proc,
+	// Pending starts (C4.2a, agent_pending_start.odin); nil in repository doubles.
+	pending_start_set:         Agent_Pending_Start_Set_Proc,
+	pending_start_get:         Agent_Pending_Start_Get_Proc,
+	pending_start_take:        Agent_Pending_Start_Take_Proc,
+	pending_start_clear:       Agent_Pending_Start_Clear_Proc,
+	pending_start_list:        Agent_Pending_Start_List_Proc,
+	pending_start_clear_chain: Agent_Pending_Start_Clear_Chain_Proc,
 }
 
 agent_next_title_counter :: proc(repo: ^Agent_Repository, agent_id: string, owner_user_id: domain.User_ID, now: string) -> (int, bool, domain.Domain_Error) {

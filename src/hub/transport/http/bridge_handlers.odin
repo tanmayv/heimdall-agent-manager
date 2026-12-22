@@ -95,6 +95,10 @@ Bridge_Handlers :: struct {
 	vault: ^vd.Service,
 	// Remote-bridge lifecycle (C1.3); nil in tests that do not need it.
 	remote_bridges: ^rb.Service,
+	// The connect catalogue request's retry (remote_bridge_connect.odin, C4.2a): nil
+	// runs it on a thread after 5 s; tests run it at once.
+	remote_discover_schedule: Remote_Discover_Schedule,
+	remote_discover_schedule_ctx: rawptr, // for the test seam
 	// REQ-WAKE-4: where an agent_wake_stuck report goes (the automation alert,
 	// F3). nil report: the frame is accepted and ignored.
 	wake_stuck: Wake_Stuck_Port,
@@ -1996,6 +2000,9 @@ bridge_ws_upgrade_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_Soc
 	// and service restart. The enroll-only socket returned long before this point.
 	bridge_publish_online_status(h, bridge)
 	if ext_err := bridge_extension_reconnected(h, bridge); ext_err.code != .None do fmt.eprintfln("extension reconnect failed bridge=%s: %s", bridge.bridge_id, ext_err.message)
+	// C4.2a: a remote bridge is asked for its catalogue report on every connect; its
+	// pending starts launch only once that report is applied (never at the hello).
+	_ = bridge_remote_connect_discover(h, bridge, hello.generation)
 	if telemetry_enabled {
 		cmd_id := fmt.tprintf("cmd_tel_%d", time.to_unix_nanoseconds(time.now()))
 		payload := bridge_set_telemetry_payload(cmd_id, true)
@@ -2154,6 +2161,9 @@ bridge_remote_lifecycle_sync :: proc(h: ^Bridge_Handlers, bridge_id: string, eve
 	if h == nil || h.remote_bridges == nil do return
 	err := rb.on_hello(h.remote_bridges, bridge_id) if event == .Hello else rb.on_disconnect(h.remote_bridges, bridge_id)
 	if err.code != .None do fmt.eprintfln("hub: remote bridge %s lifecycle sync failed: %s", bridge_id, err.message)
+	// C4.2a: a disconnect that ends a drain (draining -> sleeping, a quiet transition)
+	// is the restart after the drain for pending starts (shared rules §2).
+	if event == .Disconnect && h.agents != nil do agent_service.pending_start_restart_sleeping(h.agents)
 }
 
 bridge_ws_disconnect :: proc(

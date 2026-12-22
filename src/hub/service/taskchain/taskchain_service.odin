@@ -845,6 +845,13 @@ change_chain_status_impl :: proc(service: ^Taskchain_Service, auth: contracts.Au
 // is already saved); the engine logs its own failures.
 // cancel_tasks also cancels them on archive (a closed draft keeps no open task).
 engine_chain_closed :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, chain: domain.Task_Chain, next: domain.Task_Chain_Status, cancel_tasks := false) {
+	// C4.2a: a closed (archived, cancelled, completed) chain launches nothing that was
+	// waiting for a remote bridge. The launcher's CAS also refuses a closed chain.
+	if service.agents != nil {
+		if _, perr := iface.agent_pending_start_clear_chain(service.agents, string(chain.chain_id)); perr.code != .None {
+			fmt.eprintfln("hub: chain %s closed: pending starts not cleared: %s", chain.chain_id, perr.message)
+		}
+	}
 	if service.engine == nil do return
 	_ = taskv2.chain_closed(service.engine, chain, engine_actor(auth), cancel_tasks || next == .Cancelled)
 }

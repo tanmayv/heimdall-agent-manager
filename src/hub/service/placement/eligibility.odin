@@ -69,6 +69,11 @@ bridge_eligible :: proc(s: ^Service, b: domain.Bridge, req: Requirements) -> (bo
 	for feature in req.features do if !bridge_has_feature(b, feature) do return false, REASON_MISSING_FEATURE
 	return true, ""
 }
+// bridge_live is placement's answer to "is this bridge connected now" for callers that
+// branch on it without judging eligibility (C4.2a: a remote bridge's pending start).
+bridge_live :: proc(s: ^Service, b: domain.Bridge) -> bool {
+	return project.bridge_is_connected(s.registry, b)
+}
 eligibility_error :: proc(s: ^Service, b: domain.Bridge, reason: string) -> domain.Domain_Error {
 	if reason == "" do return {}
 	if reason == REASON_PLAN_DISABLED {

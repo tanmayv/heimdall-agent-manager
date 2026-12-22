@@ -30,6 +30,9 @@ Agent_Service :: struct {
 	// The remote-bridge lifecycle (C4.1): placement reads it for kind=remote bridges
 	// and choose_bridge. nil: every bridge stays on the live-connection rule.
 	remote_bridges: ^remote_bridge_service.Service,
+	// The Worker client a pending start kicks (C4.2a, pending_start.odin). nil: the
+	// hub has no Worker, so a start on a sleeping remote bridge is refused.
+	remote_worker: ^remote_bridge_service.Worker_Client,
 	// A project with no folder launches in a checkout of its primary repo.
 	delivery_repos: ^iface.Delivery_Records_Repository,
 	reconfiguration_mutex: sync.Mutex,
@@ -38,6 +41,9 @@ Agent_Service :: struct {
 	force_resets: [dynamic]string,
 	// Unit fixture only: runs between a confirmed reset and the new start.
 	fixture_before_force_start: proc(service: ^Agent_Service),
+	// Unit fixture only: runs after the launcher took a pending start and before it
+	// launches it (C4.2a; tests re-enter the launcher here to prove the CAS).
+	fixture_pending_launch: proc(service: ^Agent_Service, instance_id: string),
 	liveness_cache: Agent_Liveness_Cache,
 	// Unit fixtures only. The observer is ignored in non-test builds.
 	fixture_start_fact: proc(domain.Agent_Instance) -> Agent_Liveness,
@@ -415,11 +421,14 @@ reserve_runtime_launch :: proc(service: ^Agent_Service, inst: domain.Agent_Insta
 	return generation, admitted, err
 }
 
-create_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, input: Create_Instance_Input) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
+// pending_out (C4.2a): set to PENDING_START_REMOTE when the launch waits for a remote
+// bridge to start and report (the route answers 202).
+create_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, input: Create_Instance_Input, pending_out: ^string = nil) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
  inst, created, err := create_instance_stopped(service, auth, input)
  if !created do return {}, false, err
  defer domain.agent_instance_destroy(&inst)
- return start_instance(service, auth, inst.agent_instance_id, .Instance_Create)
+ started, _, ok, start_err := start(service, auth, inst.agent_instance_id, {if_live=.Refuse, reason=.Instance_Create, pending_out=pending_out})
+ return started, ok, start_err
 }
 
 // prepare_instance validates and creates a stopped instance, conversation and
@@ -456,7 +465,12 @@ prepare_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	if bridge.owner_user_id != owner || bridge.owner_user_id != agent.owner_user_id do return domain.Agent_Instance{}, 0, false, domain.domain_error(.Not_Found, "bridge not found")
 	// A user may create an instance on a sleeping remote bridge (it is started when the
 	// instance starts, 4.2a); bridge and instance tokens keep the live-connection rule.
- if eligible,reason:=placement.bridge_eligible(&ps,bridge,{owner=string(owner),allow_remote_waiting=user_caller}); !eligible do return {},0,false,agent_placement_error(&ps,bridge,reason,"bridge is offline")
+ if eligible,reason:=placement.bridge_eligible(&ps,bridge,{owner=string(owner),allow_remote_waiting=user_caller}); !eligible {
+		// A draining remote bridge takes no new launch, but a user's instance may be
+		// created on it: its start becomes a pending start that the restart after the
+		// drain launches (C4.2a, plan rev 3 §3.3).
+		if !(user_caller && reason == placement.REASON_REMOTE_DRAINING) do return {},0,false,agent_placement_error(&ps,bridge,reason,"bridge is offline")
+	}
 	// A new managed instance takes the Fleet default (launch_runtime.odin).
 	if input.fleet_scope == "chain" {
 		runtime, e := new_instance_runtime(service, owner, input.chain_id, bridge.bridge_id, agent.agent_id, {input.provider, input.provider_profile, input.model, input.provider_group_id, input.provider_group_strategy})
@@ -950,8 +964,10 @@ stop_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, ins
 	if idle, err := reconfiguration_require_idle(service, instance_id); !idle do return {}, false, err
 	inst, ok, err := get_instance(service, auth, instance_id)
 	if !ok do return domain.Agent_Instance{}, false, err
-	if !project_service.bridge_runtime_registry_has_live(service.bridge_runtime_registry, inst.bridge_id) do return domain.Agent_Instance{}, false, domain.domain_error(.Bridge_Offline, "bridge is offline")
 	reason := input.reason; if reason == "" do reason = STOP_USER_REQUESTED
+	// C4.2a: a stop while the start is pending clears it; there is no process.
+	if stopped, handled, perr := stop_pending_start(service, inst, reason); handled do return stopped, perr.code == .None, perr
+	if !project_service.bridge_runtime_registry_has_live(service.bridge_runtime_registry, inst.bridge_id) do return domain.Agent_Instance{}, false, domain.domain_error(.Bridge_Offline, "bridge is offline")
 	// F4: a user stop sticks. Persist it first (the matcher reads stopped_by),
 	// then let the engine release the lease and re-plan, then send the stop.
 	if stop_reason_is_user(reason) && inst.stopped_by != STOPPED_BY_USER {
@@ -1054,10 +1070,12 @@ stop_instance_confirmed :: proc(service: ^Agent_Service, auth: contracts.Auth_Co
 	inst, ok, err := get_instance(service, auth, instance_id)
 	if !ok do return {}, false, err
 	defer domain.agent_instance_destroy(&inst)
-	dbt.timed_unlock(&service.reconfiguration_mutex, .Reconfig, lock_tok)
-	held = false
 	reason := input.reason
 	if reason == "" do reason = STOP_USER_REQUESTED
+	// C4.2a: a stop while the start is pending clears it; there is no process.
+	if stopped, handled, perr := stop_pending_start(service, inst, reason); handled do return stopped, perr.code == .None, perr
+	dbt.timed_unlock(&service.reconfiguration_mutex, .Reconfig, lock_tok)
+	held = false
 	fact := agent_liveness(service, inst, force_probe = true)
 	op := "" // generate_id results are temp-allocated; never delete them
 	switch fact.state {
