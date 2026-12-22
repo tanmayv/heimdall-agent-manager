@@ -10,7 +10,7 @@ One owner per table, and one reserved number. The owner creates the table; every
 | 397 | C3.2 | `remote_bridges.start_id`, `remote_bridges.boot_verifier` |
 | 398 | C3.3 | `provider_credentials` (C6.1 and C6.3 use it) |
 | 399 | C4.2a | `agent_instances.pending_start_reason` |
-| 400 | C5.1 | `remote_bridge_settings`, `remote_bridge_usage`, `remote_bridges.last_busy_at`, `remote_bridges.hold_reason` (C6.1's settings routes read and write them) |
+| 400 | C5.1 | `remote_bridge_runs` (metered container runs, indexed by owner and time), `remote_bridge_settings`, `remote_bridges.last_busy_at`, `remote_bridges.hold_reason` (C6.1's settings routes read and write the settings) |
 | 401 | C5.4 | `hub_remote_bridge_switch` (the operator pause row) |
 
 C6 creates no table; its order therefore depends on C3.3 and C5.1.
@@ -60,7 +60,14 @@ C4 owns both triggers. Nothing else restarts a bridge.
 - `.Never_After_Failure`: no kick while `last_error` is set, at any age. Automatic task dispatch and the pending-start sweep (C4) use it, so a failing Worker is never retried in a loop without the user.
 - `.Now`: ignore `last_error`. Used for the owner's Retry, the Start button, and a launch the owner makes in the UI.
 
-## 4. Claude login contract (C3.3 ↔ C6.3)
+## 4. Worker status reads
+- **One reader:** `remote_bridge.read_status(svc, owner, worker, purpose)`, built in **C3.2**. It is the only caller of `worker_status`, with one per-owner rate limit: at most 1 read per 10 s and 6 per minute, shared by every purpose.
+- **Users:**
+  - C3.2's report path (an unknown `start_id`);
+  - C5.2's monitor (a keepalive inside the Worker's silence limit, `state_lost`, and runs the hub did not start).
+- **Over the limit** the caller gets `rate_limited` and uses its last answer.
+
+## 5. Claude login contract (C3.3 ↔ C6.3)
 - **Owner:** C3.3 defines the bridge side and the fixture `docs/fixtures/claude_login_frames.json`; C6.3 builds the hub routes and the UI to it. Neither changes the frames without the other's plan being updated.
 - **Frames** (hub ↔ bridge, over the existing bridge socket; JSON, no prose):
 
@@ -78,6 +85,6 @@ C4 owns both triggers. Nothing else restarts a bridge.
   - `DELETE /api/v1/remote-bridge/claude-login/<login_id>` (cancel).
 - **Limits:** one login at a time per owner, a 10-minute timeout, and the token never appears in any frame. On `stored`, the credential is already in `provider_credentials` (C3.3's PUT).
 
-## 5. Open for the user
+## 6. Open for the user
 - **"Account-wide kill switch" (C5):** the plans assume the hub operator's switch for all accounts. A per-account switch would be a hold (`paused` per owner) with the same mechanics.
 - **Container size (C6):** read-only `standard-1` in this milestone.
