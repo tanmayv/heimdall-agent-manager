@@ -22,8 +22,15 @@
 //   /run/heimdall/bundles-in             heimdall:box 2750: inbound bundles (box reads)
 //   /run/heimdall/handoff                root:heimdall 0750: outbound bundles (0640)
 //
+//   /opt/heimdall/acp-runtimes           heimdall:box 2750: the ACP adapters the image
+//                                        installs at build time (box reads and runs them)
+//
+// The agents' environment (C3.5): HOME=/home/box, USER=LOGNAME=box in every spawn the
+// bridge sends to ham-pty-host (remote_uid_agent_env_pair), so the Claude home the
+// provider-home bootstrap writes as box (op claude_home) is the one agents use.
+//
 // Left for C3.5 (processes that still run as heimdall on box-influenced input, and
-// cross-uid gaps):
+// cross-uid gaps; status after C3.5 in scripts/remote-bridge/RESULTS.md):
 //   - language servers run as heimdall with their working directory in box's tree
 //     (lsp_session.odin, the lsp spawn; gated by the sealed start and
 //     lsp_allowed_commands)
@@ -52,6 +59,7 @@ Remote_Uid_Layout :: struct {
 	bridge_home, box_home:                    string,
 	helper_socket, pty_dir, agents_dir:       string,
 	bundles_in, handoff:                      string,
+	acp_runtimes:                             string,
 }
 
 remote_uid_layout_default :: proc() -> Remote_Uid_Layout {
@@ -60,6 +68,7 @@ remote_uid_layout_default :: proc() -> Remote_Uid_Layout {
 		bridge_home = "/home/heimdall", box_home = "/home/box",
 		helper_socket = "/run/heimdall/helper/uid-helper.sock", pty_dir = "/run/heimdall/pty",
 		agents_dir = "/run/heimdall/agents", bundles_in = "/run/heimdall/bundles-in", handoff = "/run/heimdall/handoff",
+		acp_runtimes = REMOTE_ACP_RUNTIMES_DIR,
 	}
 }
 
@@ -90,6 +99,29 @@ bridge_remote_uid_activate :: proc(socket: string) -> bool {
 bridge_remote_uid_set_for_test :: proc(l: Remote_Uid_Layout, on: bool) {
 	bridge_remote_uid_layout = l
 	sync.atomic_store(&bridge_remote_uid_on, on)
+}
+
+// The image's pre-installed ACP adapters (scripts/remote-bridge/Dockerfile, C0 change 6).
+REMOTE_ACP_RUNTIMES_DIR :: "/opt/heimdall/acp-runtimes"
+
+// remote_uid_acp_runtimes_base: in uid-separated remote mode, the directory the ACP
+// adapter roots live under (box must read and run them; the bridge's own data dir is
+// 0700). "" elsewhere: the data dir as on any bridge.
+remote_uid_acp_runtimes_base :: proc() -> string {
+	if !bridge_remote_uid_active() do return ""
+	return strings.trim_right(bridge_remote_uid_layout.acp_runtimes, "/")
+}
+
+// remote_uid_agent_env_pair: an agent spawn's (name, value) in uid-separated remote
+// mode: the agents run as box, so their HOME, USER and LOGNAME are box's, never the
+// bridge's (which box can neither read nor write). Other pairs are unchanged.
+remote_uid_agent_env_pair :: proc(name, value: string) -> string {
+	if !bridge_remote_uid_active() do return value
+	switch name {
+	case "HOME":            return bridge_remote_uid_layout.box_home
+	case "USER", "LOGNAME": return "box"
+	}
+	return value
 }
 
 // remote_uid_path_under: path is root itself or inside it (lexically; both absolute).

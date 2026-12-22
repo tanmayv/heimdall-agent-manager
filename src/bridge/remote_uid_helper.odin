@@ -32,6 +32,9 @@
 //   pty_host_start <ham-pty-host> daemon --socket <pty socket>, detached, new session
 //   quiesce        as box: SIGTERM the given process groups (and, really running as box,
 //                  every box process), SIGKILL at the grace (≤ 5 s)
+//   claude_home    <this ham-bridge> claude-home --home <box home> --trust <root>...:
+//                  the agents' Claude home (onboarding and trust, C3.3/C3.5) written as
+//                  box; every trust root is inside box's home or the agents dir
 package main
 
 import "base:runtime"
@@ -70,6 +73,7 @@ Uid_Helper :: struct {
 	switch_uid:  bool, // drop each child to box (production, as root); tests run as themselves
 	git:         string,
 	pty_bin:     string,
+	self_exe:    string, // this ham-bridge (claude_home); "" refuses that op
 	peer_uid:    Uid_Helper_Peer_Uid,
 	record:      Uid_Helper_Record,
 	handoff_max: int, // bytes; 0: UID_HELPER_HANDOFF_MAX_BYTES (tests set less)
@@ -650,6 +654,30 @@ uid_helper_proc_is_zombie :: proc(pid: int) -> bool {
 	return text[close + 2] == 'Z'
 }
 
+// uid_helper_trust_root_ok: an absolute, clean path inside box's home or the agents dir
+// (lexically; the CLI only records it as a trusted project root).
+uid_helper_trust_root_ok :: proc(h: ^Uid_Helper, path: string) -> bool {
+	if !strings.has_prefix(path, "/") || strings.contains_any(path, "\x00\n") do return false
+	return remote_uid_path_under(path, h.box_root) || remote_uid_path_under(path, h.layout.agents_dir)
+}
+
+// uid_helper_op_claude_home: write box's Claude home (onboarding, trust) as box, with
+// this ham-bridge's own claude-home subcommand. HOME is box's home and nothing else.
+uid_helper_op_claude_home :: proc(h: ^Uid_Helper, req: Uid_Helper_Request) -> Uid_Helper_Response {
+	if h.self_exe == "" do return refuse("op_refused")
+	if len(req.args) == 0 || len(req.args) > 8 do return refuse("trust_refused")
+	argv := make([dynamic]string, context.temp_allocator)
+	append(&argv, h.self_exe, "claude-home", "--home", h.box_root)
+	for r in req.args {
+		if !uid_helper_trust_root_ok(h, r) do return refuse("trust_refused")
+		append(&argv, "--trust", r)
+	}
+	note(h, "claude_home", h.box_root, argv[:])
+	r := uid_helper_box_run(h, {exe = h.self_exe, argv = argv[:], env = uid_helper_box_env(h), cwd = h.box_root, sink_fd = -1, timeout_ms = 10_000, umask = UID_HELPER_UMASK_BOX})
+	if !r.started do return refuse("not_started")
+	return Uid_Helper_Response{ok = r.exit == 0, exit = r.exit, error = "" if r.exit == 0 else "claude_home_failed"}
+}
+
 // uid_helper_handle: the whole policy for one request from an accepted caller.
 uid_helper_handle :: proc(h: ^Uid_Helper, req: Uid_Helper_Request) -> Uid_Helper_Response {
 	if req.as != "box" do return refuse("target_not_box")
@@ -660,6 +688,7 @@ uid_helper_handle :: proc(h: ^Uid_Helper, req: Uid_Helper_Request) -> Uid_Helper
 	case "handoff_remove": return uid_helper_op_handoff_remove(h, req)
 	case "pty_host_start": return uid_helper_op_pty_host_start(h)
 	case "quiesce":        return uid_helper_op_quiesce(h, req)
+	case "claude_home":    return uid_helper_op_claude_home(h, req)
 	}
 	return refuse("op_refused")
 }
@@ -789,6 +818,7 @@ bridge_uid_helper_command :: proc(args: []string) -> int {
 	h.switch_uid = true
 	h.git = option_value(args, "--git", "")
 	h.pty_bin = option_value(args, "--pty-host", "")
+	if exe, err := os.get_executable_path(runtime.heap_allocator()); err == nil do h.self_exe = exe
 	if ok, why := uid_helper_init(h); !ok {
 		fmt.eprintln("uid-helper:", why)
 		return 2
