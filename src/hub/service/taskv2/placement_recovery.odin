@@ -97,7 +97,7 @@ recover_placement_in_uow :: proc(svc: ^Service, u: ^Uow, auth: contracts.Auth_Co
 		if target_err.code != .None || !owned || target.owner_user_id != task.owner_user_id || target.state != .Active do return {}, false, domain.domain_error(.Validation_Failed, "target must be an owned active durable agent")
 		if worker { task.bridge_id = input.bridge_id } else { fleet.bridge_id = input.bridge_id }
 		p, resolved := resolve_placement(&ctx, task, fleet, worker)
-		if reason, message := placement_problem(svc, &ctx, p, resolved, fleet.agent_id); reason != "" do return {}, false, domain.domain_error(.Validation_Failed, message)
+		if reason, message := placement_problem(svc, &ctx, p, resolved, fleet.agent_id, .Choose); reason != "" do return {}, false, domain.domain_error(.Validation_Failed, message)
 		if !worker {
 			fleet.updated_at = platform.clock_now(svc.clock)
 			if _, e := iface.taskchain_upsert_fleet(svc.repo, fleet); e.code != .None do return {}, false, e
@@ -118,7 +118,7 @@ recover_placement_in_uow :: proc(svc: ^Service, u: ^Uow, auth: contracts.Auth_Co
 			for reviewer in brief_reviewer_agents(task.brief_json, context.temp_allocator) do if reviewer == id do return {}, false, domain.domain_error(.Validation_Failed, "the replacement assignee is a reviewer of this task", `{"code":"reviewer_is_assignee"}`)
 		}
 		p, resolved := resolve_placement(&ctx, task, replacement, worker)
-		if reason, message := placement_problem(svc, &ctx, p, resolved, id); reason != "" do return {}, false, domain.domain_error(.Validation_Failed, message)
+		if reason, message := placement_problem(svc, &ctx, p, resolved, id, .Choose); reason != "" do return {}, false, domain.domain_error(.Validation_Failed, message)
 		value, jerr := json.parse_string(task.brief_json, allocator = context.temp_allocator)
 		root, object := value.(json.Object)
 		if jerr != nil || !object do return {}, false, domain.domain_error(.Internal_Error, "invalid task brief")

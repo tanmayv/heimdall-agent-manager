@@ -215,7 +215,7 @@ attention_task_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: ^A
 	fix, hub_fix := taskv2.fix_card_for(eng, task)
 	if c.provider == CARD_PROVIDER_TASK_PLACEMENT {
 		failures, ferr := taskv2.placement_failures(eng, task)
-		fix, hub_fix = taskv2.fix_card_placement(ferr.code == .None && taskv2.placement_offline(eng, failures)), true
+		fix, hub_fix = (taskv2.fix_card_placement_for(eng, failures) if ferr.code == .None else taskv2.fix_card_placement(false)), true
 	}
 	if item.type == "answer" && hub_fix do item.type = "fix"
 	raw, legacy_shots_facet := "", ""

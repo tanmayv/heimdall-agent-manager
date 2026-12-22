@@ -34,6 +34,8 @@ Service :: struct {
 	question_content:    ^iface.Content_Repository,
 	agents:              ^iface.Agent_Repository,
 	bridges:             ^iface.Bridge_Repository,
+	// Remote-bridge lifecycle records (C1.4); nil = no remote bridges (unit fixtures).
+	remote_bridges:      ^iface.Remote_Bridge_Repository,
 	// Box audit events (sandbox_events); nil = no sandbox-aware recovery
 	// (recovery_sandbox.odin), e.g. unit fixtures.
 	sandbox_events:      ^iface.Sandbox_Event_Repository,
