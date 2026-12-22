@@ -1024,6 +1024,24 @@ bridge_identity_seq :: proc(d: domain.Vault_Device) -> i64 {
 	return v if v_ok else -1
 }
 
+// bridge_identity_kind returns the device kind ("bridge" or "remote_bridge") of the
+// newest live directory identity of bridge_id, or "" when it has none.
+bridge_identity_kind :: proc(svc: ^Service, user_id, bridge_id: string) -> (string, domain.Domain_Error) {
+	if user_id == "" || bridge_id == "" do return "", {}
+	devices, err := iface.vault_list_devices(svc.repo, user_id)
+	if err.code != .None do return "", err
+	kind := ""
+	best := i64(-2)
+	for d in devices {
+		if !bridge_identity_live(d, bridge_id) do continue
+		if seq := bridge_identity_seq(d); seq > best {
+			best = seq
+			kind = strings.clone(d.kind, context.temp_allocator)
+		}
+	}
+	return kind, {}
+}
+
 // Bridge_Retire_Scope selects which live identities of a bridge to hint retired.
 Bridge_Retire_Scope :: enum {
 	Newest,         // a rolled-back enrollment: only the identity approved with it

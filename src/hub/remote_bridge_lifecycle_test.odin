@@ -1,0 +1,154 @@
+package main
+
+// C1.3 through the production paths (device grant, enrolment commit, vault-wrap,
+// the app's disable, the bridge service's refresh): the remote-bridge record and
+// bridges.kind follow enrolment, disable keeps the bridges row and kills the
+// credentials, re-enable and re-enrolment are attaches to the same bridge_id, and a
+// revoked token family moves the bridge to needs_reenroll.
+
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:testing"
+import contracts "odin_test:contracts"
+import app "odin_test:hub/app"
+import domain "odin_test:hub/domain"
+import iface "odin_test:hub/repository/iface"
+import sqlite "odin_test:hub/repository/sqlite"
+import bridge_service "odin_test:hub/service/bridge"
+import rb "odin_test:hub/service/remote_bridge"
+import api_http "odin_test:hub/transport/http"
+import httpc "odin_test:lib/httpc"
+
+@(private = "file")
+kind_of :: proc(graph: ^app.App_Graph, bridge_id: string) -> string {
+	q := fmt.ctprintf("SELECT kind FROM bridges WHERE bridge_id = '%s';", bridge_id)
+	stmt: sqlite.sqlite3_stmt
+	if sqlite.sqlite3_prepare_v2(graph.db.db, q, -1, &stmt, nil) != sqlite.SQLITE_OK do return "?"
+	defer sqlite.sqlite3_finalize(stmt)
+	if sqlite.sqlite3_step(stmt) != sqlite.SQLITE_ROW do return ""
+	return strings.clone(sqlite.column_text(stmt, 0), context.temp_allocator)
+}
+
+@(private = "file")
+record :: proc(graph: ^app.App_Graph, user_id: string) -> domain.Remote_Bridge {
+	r, _, _ := iface.remote_bridge_get(&graph.remote_bridge_repo, domain.User_ID(user_id))
+	return r
+}
+
+@(private = "file")
+unlock_status :: proc(graph: ^app.App_Graph, token, id: string) -> int {
+	hdr := [?]contracts.HTTP_Header{{name = "Authorization", value = strings.concatenate({"Bearer ", token}, context.temp_allocator)}}
+	return api_http.router_dispatch(&graph.router, api_http.Request{method = "GET", path = "/api/v1/bridge/self/vault-wrap", headers = hdr[:], request_id = id, remote_addr = "127.0.0.1"}).status
+}
+
+@(private = "file")
+Fake_Worker :: struct {
+	paths: [dynamic]string,
+}
+
+@(private = "file")
+fake_worker_send :: proc(ctx: rawptr, req: httpc.Request) -> (int, string, bool, httpc.Error) {
+	append(&(^Fake_Worker)(ctx).paths, strings.join(req.path, "/", context.temp_allocator))
+	return 200, `{"state":"stopped"}`, true, .None
+}
+
+@(test)
+test_remote_bridge_lifecycle_enrol_disable_reenable_http :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	graph: app.App_Graph
+	db_path, built := attach_test_graph(t, &graph, "rb-lifecycle")
+	defer _ = os.remove(db_path)
+	if !built do return
+	defer app.shutdown_graph(&graph)
+	alice := hub_test_user_headers(&graph, "alice")
+	user_id := vt_user_id(&graph, alice[:])
+
+	// A local bridge: kind local, no record change.
+	local, local_ok := attach_enroll(&graph, alice[:], "alice-laptop")
+	testing.expect(t, local_ok && attach_commit(&graph, local.bridge_id), "local enrolment commits")
+	testing.expect_value(t, kind_of(&graph, local.bridge_id), "local")
+	testing.expect(t, record(&graph, user_id).bridge_id == "", "a local enrolment leaves the record alone")
+
+	// HTTP enrolment of a remote bridge: kind remote, record sleeping naming it.
+	box, box_ok := attach_enroll(&graph, alice[:], "cloud-box", remote = true)
+	testing.expect(t, box_ok && box.approve_status == 200, box.approve_body)
+	if !box_ok do return
+	testing.expect(t, attach_commit(&graph, box.bridge_id), "remote enrolment commits")
+	testing.expect_value(t, kind_of(&graph, box.bridge_id), "remote")
+	r := record(&graph, user_id)
+	testing.expect(t, r.state == .Sleeping && r.bridge_id == box.bridge_id, "sleeping naming the bridge")
+	testing.expectf(t, unlock_status(&graph, box.access_token, "req_rb_unlock_1") == 200, "vault-wrap while sleeping")
+
+	// Disable with a fake Worker.
+	fw: Fake_Worker
+	graph.remote_worker = rb.new_worker_client("https://rb.example.test", "hubkey-0123456789abcdef0123456789abcdef")
+	graph.remote_worker.send, graph.remote_worker.send_ctx = fake_worker_send, &fw
+	testing.expect_value(t, app.remote_bridge_disable(&graph, domain.User_ID(user_id), user_id).code, domain.Error_Code.None)
+	testing.expect(t, len(fw.paths) == 1 && fw.paths[0] == fmt.tprintf("v1/u/%s/destroy", user_id), "the Worker destroy was called")
+	r = record(&graph, user_id)
+	testing.expect(t, r.state == .Disabled && r.bridge_id == box.bridge_id, "disabled, bridge id kept")
+	testing.expect(t, !attach_token_works(&graph, box.access_token), "the token is dead")
+	_, half_found, _ := iface.vault_get_remote_half(&graph.vault_directory_repo, user_id, box.identity_id)
+	testing.expect(t, !half_found, "the hub half is deleted")
+	testing.expect(t, unlock_status(&graph, box.access_token, "req_rb_unlock_2") != 200, "vault-wrap refused")
+	row, row_found, _ := iface.bridge_get_bridge(graph.bridges.repo, box.bridge_id)
+	testing.expect(t, row_found && row.revoked_at == "", "the bridges row is kept and not revoked")
+	if row_found do domain.bridge_destroy(&row)
+	testing.expect_value(t, kind_of(&graph, local.bridge_id), "local")
+	testing.expect(t, attach_token_works(&graph, local.access_token), "the local bridge is untouched")
+
+	// Re-enable: an attach to the same bridge id -> sleeping; the new token unlocks.
+	again, again_ok := attach_enroll(&graph, alice[:], "cloud-box", target_bridge_id = box.bridge_id, previous_bridge_id = box.bridge_id, remote = true)
+	testing.expect(t, again_ok && again.approve_status == 200, again.approve_body)
+	if !again_ok do return
+	testing.expect_value(t, again.bridge_id, box.bridge_id)
+	testing.expect(t, attach_commit(&graph, again.bridge_id), "the re-enable attach commits")
+	r = record(&graph, user_id)
+	testing.expect(t, r.state == .Sleeping && r.bridge_id == box.bridge_id, "sleeping again, same bridge id")
+	testing.expectf(t, unlock_status(&graph, again.access_token, "req_rb_unlock_3") == 200, "vault-wrap after re-enable")
+}
+
+@(test)
+test_remote_bridge_lifecycle_needs_reenroll_and_revoked_family_http :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	graph: app.App_Graph
+	db_path, built := attach_test_graph(t, &graph, "rb-reenroll")
+	defer _ = os.remove(db_path)
+	if !built do return
+	defer app.shutdown_graph(&graph)
+	alice := hub_test_user_headers(&graph, "alice")
+	user_id := vt_user_id(&graph, alice[:])
+	box, box_ok := attach_enroll(&graph, alice[:], "cloud-box", remote = true)
+	testing.expect(t, box_ok && attach_commit(&graph, box.bridge_id), "remote enrolment commits")
+	if !box_ok do return
+
+	// A refresh presenting a token of a revoked family -> needs_reenroll.
+	testing.expect(t, box.refresh_token != "", "a refresh token was issued")
+	live, _ := iface.bridge_list_live_tokens_by_scope(graph.bridges.repo, bridge_service.BRIDGE_TOKEN_SCOPE)
+	family := ""
+	for tok in live do if tok.bridge_id == box.bridge_id do family = strings.clone(tok.family_id, context.temp_allocator)
+	testing.expect(t, family != "", "the bridge has a live family")
+	_, _, _ = bridge_service.revoke_token_family(&graph.bridges, family, "")
+	_, refreshed, _ := bridge_service.refresh_bridge_token(&graph.bridges, box.refresh_token)
+	testing.expect(t, !refreshed, "the revoked family does not refresh")
+	r := record(&graph, user_id)
+	testing.expect_value(t, r.state, domain.Remote_Bridge_State.Needs_Reenroll)
+	testing.expect(t, unlock_status(&graph, box.access_token, "req_rb_reenroll_1") != 200, "no vault-wrap in needs_reenroll")
+
+	// Re-enrolment: an attach to the same bridge id -> sleeping, the old token dead,
+	// and a late refresh from the old container does not undo it.
+	again, again_ok := attach_enroll(&graph, alice[:], "cloud-box", target_bridge_id = box.bridge_id, previous_bridge_id = box.bridge_id, remote = true)
+	testing.expect(t, again_ok && again.approve_status == 200, again.approve_body)
+	if !again_ok do return
+	testing.expect(t, attach_commit(&graph, again.bridge_id), "the re-enrolment attach commits")
+	r = record(&graph, user_id)
+	testing.expect(t, r.state == .Sleeping && r.bridge_id == box.bridge_id, "sleeping, same bridge id")
+	testing.expect(t, !attach_token_works(&graph, box.access_token), "the old token is dead")
+	_, _, _ = bridge_service.refresh_bridge_token(&graph.bridges, box.refresh_token)
+	testing.expect_value(t, record(&graph, user_id).state, domain.Remote_Bridge_State.Sleeping)
+	testing.expectf(t, unlock_status(&graph, again.access_token, "req_rb_reenroll_2") == 200, "vault-wrap after re-enrolment")
+	// The undecryptable-state service transition (its endpoint is C3).
+	testing.expect_value(t, rb.on_state_undecryptable(&graph.remote_bridges, box.bridge_id).code, domain.Error_Code.None)
+	testing.expect_value(t, record(&graph, user_id).state, domain.Remote_Bridge_State.Needs_Reenroll)
+}

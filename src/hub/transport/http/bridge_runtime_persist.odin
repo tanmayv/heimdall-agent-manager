@@ -1,11 +1,13 @@
 package http
 
+import "core:fmt"
 import "core:sync"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import bridge_service "odin_test:hub/service/bridge"
 import bridge_runtime_service "odin_test:hub/service/bridge_runtime"
 import project_service "odin_test:hub/service/project"
+import rb "odin_test:hub/service/remote_bridge"
 
 // Runtime admission and frame writers share this outer transaction boundary.
 // Take it BEFORE snapshotting connection state, and release state_mutex BEFORE
@@ -74,6 +76,13 @@ bridge_admit_hello :: proc(h: ^Bridge_Handlers, admitted: domain.Bridge, token, 
 	if !committed {
 		domain.bridge_destroy(&bridge)
 		return {}, {}, false, err
+	}
+	// Remote-bridge lifecycle (C1.3), after the commit: sleeping|starting|draining ->
+	// connected. Liveness and lifecycle follow the same admitted hello.
+	if h.remote_bridges != nil {
+		if rerr := rb.on_hello(h.remote_bridges, admitted.bridge_id); rerr.code != .None {
+			fmt.eprintfln("hub: remote bridge %s hello not recorded: %s", admitted.bridge_id, rerr.message)
+		}
 	}
 	return hello, bridge, true, {}
 }

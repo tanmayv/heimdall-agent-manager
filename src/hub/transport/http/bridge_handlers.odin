@@ -26,6 +26,7 @@ import auth_service "odin_test:hub/service/auth"
 import agent_service "odin_test:hub/service/agent"
 import events "odin_test:hub/service/events"
 import vd "odin_test:hub/service/vault_directory"
+import rb "odin_test:hub/service/remote_bridge"
 import platform "odin_test:hub/platform"
 import bridge_service "odin_test:hub/service/bridge"
 import device_auth_service "odin_test:hub/service/device_auth"
@@ -92,6 +93,8 @@ Bridge_Handlers :: struct {
 	task_engine: ^taskv2.Service,
 	// Passwordless vault: a rolled-back enrollment's directory entry is retired.
 	vault: ^vd.Service,
+	// Remote-bridge lifecycle (C1.3); nil in tests that do not need it.
+	remote_bridges: ^rb.Service,
 	// REQ-WAKE-4: where an agent_wake_stuck report goes (the automation alert,
 	// F3). nil report: the frame is accepted and ignored.
 	wake_stuck: Wake_Stuck_Port,
@@ -538,6 +541,18 @@ bridge_enroll_commit :: proc(h: ^Bridge_Handlers, bridge: domain.Bridge) -> (dom
 		retired, rerr := vd.retire_bridge_attach_predecessors(h.vault, owner, committed.bridge_id)
 		if rerr.code != .None do fmt.eprintfln("hub: bridge %s attach committed, but its previous vault directory identity was not retired: %s", committed.bridge_id, rerr.message)
 		if h.event_bus != nil do for id in retired do events.publish_resource_changed(h.event_bus, owner, VAULT_DEVICES_RESOURCE, id, "retired", "{}")
+	}
+	// A committed remote-bridge enrolment or attach (C1.3): bridges.kind = remote and
+	// the record -> sleeping naming this bridge. A failure cannot undo the commit; it
+	// is logged and the record stays where it was (placement keeps refusing it).
+	if h.vault != nil && h.remote_bridges != nil {
+		owner := string(committed.owner_user_id)
+		kind, kerr := vd.bridge_identity_kind(h.vault, owner, committed.bridge_id)
+		if kerr.code == .None && kind == "remote_bridge" {
+			if rerr := rb.on_enrolled(h.remote_bridges, committed.owner_user_id, committed.bridge_id); rerr.code != .None {
+				fmt.eprintfln("hub: remote bridge %s enrolled, but its lifecycle record was not updated: %s", committed.bridge_id, rerr.message)
+			}
+		}
 	}
 	publish_bridge_enrollment_changed(h, string(committed.owner_user_id), committed.bridge_id)
 	return domain.Domain_Error{}, true
@@ -2064,6 +2079,13 @@ bridge_offline_persist :: proc(h: ^Bridge_Handlers, bridge_id: string, guard: Br
 		return {}, false, nil, false
 	}
 	if h.bots != nil do bots.bots_on_bridge_disconnect(h.bots, bridge_id)
+	// Remote-bridge lifecycle (C1.3): after the commit, and only for a disconnect that
+	// passed the guard (the current connection), connected|draining -> sleeping.
+	if h.remote_bridges != nil {
+		if rerr := rb.on_disconnect(h.remote_bridges, bridge_id); rerr.code != .None {
+			fmt.eprintfln("hub: remote bridge %s disconnect not recorded: %s", bridge_id, rerr.message)
+		}
+	}
 	return bridge, changed, cleared, true
 }
 

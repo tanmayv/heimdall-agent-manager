@@ -29,6 +29,23 @@ Bridge_Service :: struct {
 	// tests). Revocation then still revokes; see revoke_bridge for why that is
 	// reported rather than ignored.
 	connection_closer: Bridge_Connection_Closer,
+	// family_revoked is told when a refresh proves a token family is revoked (theft
+	// detection, or a replayed token of a revoked family). The remote-bridge lifecycle
+	// (C1.3) uses it to move a remote bridge to needs_reenroll. May be nil.
+	family_revoked: Bridge_Family_Revoked_Hook,
+}
+
+Bridge_Family_Revoked_Hook :: struct {
+	ctx:    rawptr,
+	notify: proc(ctx: rawptr, bridge_id, family_id: string),
+}
+
+with_family_revoked_hook :: proc(service: ^Bridge_Service, hook: Bridge_Family_Revoked_Hook) {
+	service.family_revoked = hook
+}
+
+notify_family_revoked :: proc(service: ^Bridge_Service, bridge_id, family_id: string) {
+	if service != nil && service.family_revoked.notify != nil do service.family_revoked.notify(service.family_revoked.ctx, bridge_id, family_id)
 }
 
 // Bridge_Connection_Closer closes a bridge's in-flight control connection.
@@ -626,6 +643,17 @@ revoke_bridge :: proc(service: ^Bridge_Service, auth: contracts.Auth_Context, br
 		fmt.eprintfln("hub: bridge %s revoked; plan reconciliation failed: %s", bridge_id, plan_err.message)
 	}
 	return saved, true, domain.Domain_Error{}
+}
+
+// revoke_bridge_tokens revokes every token family of the bridge and closes its live
+// socket, WITHOUT changing the bridge row (a disabled remote bridge keeps its row so
+// re-enable is an attach to the same bridge_id, C1.3).
+revoke_bridge_tokens :: proc(service: ^Bridge_Service, bridge_id: string) -> domain.Domain_Error {
+	if service == nil || service.repo == nil do return domain.domain_error(.Internal_Error, "bridge service is not configured")
+	now := platform.clock_now(service.clock)
+	if _, ok, err := iface.bridge_revoke_tokens_for_bridge(service.repo, bridge_id, now); !ok do return err
+	_ = close_bridge_connection(service, bridge_id)
+	return {}
 }
 
 valid_hub_base_url :: proc(value: string) -> bool {

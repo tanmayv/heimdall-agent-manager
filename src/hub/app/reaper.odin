@@ -101,6 +101,8 @@ reaper_loop :: proc(graph: ^App_Graph) {
 		// REQ-CONN-4: a restart or crash skipped the disconnect path of every bridge
 		// that was connected; heal the ones that have not come back.
 		reaper_heal_stale_bridges(graph)
+		// C1.3: remote-bridge records a restart left connected/starting/draining.
+		reaper_reconcile_remote_bridges(graph)
 		// Attention cards: full check at startup, then on the sweep cadence below.
 		attention_reconcile_maybe(graph)
 		// REQ-EA-3: once at startup, before the first interval, so an enrollment that

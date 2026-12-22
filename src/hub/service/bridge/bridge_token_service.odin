@@ -519,6 +519,7 @@ refresh_bridge_token :: proc(service: ^Bridge_Service, presented: string, reques
 	// remaining branches may act on the family without being an oracle.
 	if row.revoked_at != "" {
 		if credential_revocation_is_recoverable(service, row.token_id) do return {}, false, pending_sunset_error()
+		notify_family_revoked(service, row.bridge_id, row.family_id)
 		return {}, false, invalid_grant
 	}
 	now := platform.clock_now(service.clock)
@@ -545,6 +546,7 @@ refresh_bridge_token :: proc(service: ^Bridge_Service, presented: string, reques
 		// and end the bridge's live session: its access token is one of them.
 		_, _, _ = revoke_token_family(service, row.family_id, now)
 		_ = close_bridge_connection(service, row.bridge_id)
+		notify_family_revoked(service, row.bridge_id, row.family_id)
 		return Bridge_Token_Pair{}, false, invalid_grant
 	}
 	return rotate_from(service, row, now, revoke_newer_generations = false, request_id = request_id)
@@ -668,6 +670,7 @@ rotate_from :: proc(service: ^Bridge_Service, row: domain.Bridge_Token, now: str
 			}
 			_, _, _ = revoke_token_family(service, row.family_id, now)
 			_ = close_bridge_connection(service, row.bridge_id)
+			notify_family_revoked(service, row.bridge_id, row.family_id)
 			return Bridge_Token_Pair{}, false, invalid_grant
 		}
 	}
@@ -729,6 +732,7 @@ rotate_from :: proc(service: ^Bridge_Service, row: domain.Bridge_Token, now: str
 		// pair the winner just received; see docs/bounded-action-recovery.md.
 		_, _, _ = revoke_token_family(service, row.family_id, now)
 		_ = close_bridge_connection(service, row.bridge_id)
+		notify_family_revoked(service, row.bridge_id, row.family_id)
 		return Bridge_Token_Pair{}, false, invalid_grant
 	}
 	free_bridge_tokens(family)

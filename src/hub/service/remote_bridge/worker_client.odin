@@ -6,7 +6,7 @@
 //   POST /v1/u/<owner>/start    -> {state, start_id, boot_verifier}
 //   POST /v1/u/<owner>/stop     -> {state}
 //   POST /v1/u/<owner>/destroy  -> {state}
-//   GET  /v1/u/<owner>/status   -> {state, start_id, enrolled, state_lost, last_restore, generation}
+//   GET  /v1/u/<owner>/status   -> {state, start_id, boot_verifier, enrolled, state_lost, last_restore, generation}
 //
 // Schemas: docs/plans/c2-cloudflare-worker-increments.md §2.1.
 //
@@ -15,8 +15,9 @@
 // receive) are retried with bounded attempts and backoff; 4xx is permanent. All four
 // operations are idempotent on the Worker (start returns the running container's
 // start id; stop, destroy and status are naturally idempotent), so a retry after a
-// response was lost (may_have_sent) is safe; a 'start' retried after may_have_sent
-// gets boot_verifier = "" and the first response's verifier is the one to keep (C3).
+// response was lost (may_have_sent) is safe. The Worker keeps the boot verifier for
+// the life of a start and repeats it on every start and in status (C2 plan rev 3), so
+// a retried start still returns it.
 package remote_bridge
 
 import "core:encoding/json"
@@ -103,14 +104,14 @@ Worker_Result :: struct {
 Worker_Start :: struct {
 	state:         string,
 	start_id:      string,
-	// SHA-256 of this start's boot token (C3 checks the container against it); ""
-	// when the container was already running.
+	// SHA-256 of this start's boot token (C3 checks the container against it).
 	boot_verifier: string,
 }
 
 Worker_Status :: struct {
-	state:        string,
-	start_id:     string,
+	state:         string,
+	start_id:      string,
+	boot_verifier: string, // "" while stopped
 	enrolled:     bool,
 	state_lost:   bool,
 	last_restore: string,
@@ -351,9 +352,10 @@ worker_status :: proc(c: ^Worker_Client, owner: string) -> (out: Worker_Status, 
 	if res.err != .None do return
 	obj, _, ok := parse_object(body)
 	if !ok {bad_response(&res, .Status); return}
-	ok_state, ok_id, ok_restore: bool
+	ok_state, ok_id, ok_ver, ok_restore: bool
 	out.state, ok_state = json_str(obj, "state")
 	out.start_id, ok_id = json_str(obj, "start_id")
+	out.boot_verifier, ok_ver = json_str(obj, "boot_verifier")
 	out.last_restore, ok_restore = json_str(obj, "last_restore")
 	enrolled, e_ok := obj["enrolled"].(json.Boolean)
 	lost, l_ok := obj["state_lost"].(json.Boolean)
@@ -364,7 +366,7 @@ worker_status :: proc(c: ^Worker_Client, owner: string) -> (out: Worker_Status, 
 	case json.Float:
 		out.generation = i64(g); gen_ok = f64(i64(g)) == f64(g)
 	}
-	if !ok_state || !ok_id || !ok_restore || !e_ok || !l_ok || !gen_ok || out.state == "" {bad_response(&res, .Status); return}
+	if !ok_state || !ok_id || !ok_ver || !ok_restore || !e_ok || !l_ok || !gen_ok || out.state == "" {bad_response(&res, .Status); return}
 	out.enrolled = bool(enrolled)
 	out.state_lost = bool(lost)
 	return

@@ -545,6 +545,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	// behaviour — the bridge stays connected and fully operational until it next
 	// reconnects, which with proactive refresh may be never.
 	bridge_service.with_connection_closer(&graph.bridges, bridge_runtime_service.new_bridge_connection_closer(&graph.bridge_runtime_registry))
+	bridge_service.with_family_revoked_hook(&graph.bridges, bridge_service.Bridge_Family_Revoked_Hook{ctx = graph, notify = remote_bridge_family_revoked})
 	graph.bridges.entitlements = billing_service.entitlement_lookup(&graph.billing)
 	graph.billing.plan_change_ctx = graph
 	graph.billing.on_entitlements = reconcile_bridge_entitlements
@@ -787,6 +788,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		sandbox_events = &graph.sandbox_events,
 		task_engine = &graph.task_engine,
 		vault = &graph.vault_directory,
+		remote_bridges = &graph.remote_bridges,
 		experiments = &graph.experiment_repo,
 	}
 	graph.task_engine.vcs_show_file = http.bridge_vcs_show_file_callback

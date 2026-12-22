@@ -166,8 +166,8 @@ test_worker_retries_503_then_succeeds :: proc(t: ^testing.T) {
 @(test)
 test_worker_retries_timeout_after_may_have_sent :: proc(t: ^testing.T) {
 	// The first start timed out after the request may have reached the Worker; the
-	// retry is safe because start is idempotent, and its verifier is "" (already running).
-	s := Script{steps = []Step{{err = .Timeout, sent = true}, {status = 200, body = `{"state":"running","start_id":"s1","boot_verifier":null}`, sent = true}}}
+	// retry is safe because start is idempotent, and it repeats the same verifier.
+	s := Script{steps = []Step{{err = .Timeout, sent = true}, {status = 200, body = `{"state":"running","start_id":"s1","boot_verifier":"v1"}`, sent = true}}}
 	defer script_destroy(&s)
 	c := test_client(&s)
 	defer worker_client_destroy(&c)
@@ -175,7 +175,7 @@ test_worker_retries_timeout_after_may_have_sent :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.err, Worker_Error.None)
 	testing.expect_value(t, r.attempts, 2)
 	testing.expect_value(t, out.start_id, "s1")
-	testing.expect_value(t, out.boot_verifier, "")
+	testing.expect_value(t, out.boot_verifier, "v1")
 }
 
 @(test)
@@ -233,9 +233,9 @@ test_worker_parses_schemas_and_refuses_bad_bodies :: proc(t: ^testing.T) {
 	s := Script {
 		steps = []Step {
 			{status = 200, body = `{"state":"running","start_id":"s9","boot_verifier":"ab12"}`, sent = true},
-			{status = 200, body = `{"state":"running","start_id":"s9","enrolled":true,"state_lost":true,"last_restore":"fallback","generation":42}`, sent = true},
+			{status = 200, body = `{"state":"running","start_id":"s9","boot_verifier":"ab12","enrolled":true,"state_lost":true,"last_restore":"fallback","generation":42}`, sent = true},
 			{status = 200, body = `not json`, sent = true},
-			{status = 200, body = `{"state":"running","start_id":"s9","enrolled":"yes","state_lost":false,"last_restore":"none","generation":1}`, sent = true},
+			{status = 200, body = `{"state":"running","start_id":"s9","boot_verifier":null,"enrolled":"yes","state_lost":false,"last_restore":"none","generation":1}`, sent = true},
 			{status = 200, body = `{"start_id":"s9","boot_verifier":"x"}`, sent = true},
 		},
 	}
@@ -251,6 +251,7 @@ test_worker_parses_schemas_and_refuses_bad_bodies :: proc(t: ^testing.T) {
 	testing.expect(t, status.enrolled && status.state_lost)
 	testing.expect_value(t, status.last_restore, "fallback")
 	testing.expect_value(t, status.generation, 42)
+	testing.expect_value(t, status.boot_verifier, "ab12")
 	_, r3 := worker_status(&c, "usr_a")
 	testing.expect_value(t, r3.err, Worker_Error.Bad_Response)
 	_, r4 := worker_status(&c, "usr_a")

@@ -16,6 +16,7 @@ import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import bridge_service "odin_test:hub/service/bridge"
 import vd "odin_test:hub/service/vault_directory"
+import rb "odin_test:hub/service/remote_bridge"
 
 Bridge_Vault_Unlock_Wire :: struct {
 	device_id:         string,
@@ -37,6 +38,17 @@ bridge_vault_unlock_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	// dead; this is the second lock).
 	if bridge.revoked_at != "" do return respond_error(domain.domain_error(.Forbidden, "this bridge is revoked"), req.request_id)
 	if plan_err := bridge_service.check_bridge_plan(h.bridges, bridge); plan_err.code != .None do return respond_error(plan_err, req.request_id)
+	// C1.3: a remote bridge whose lifecycle record is disabled or needs_reenroll gets
+	// nothing. Bridges no record names (local bridges) keep the vault's own refusal.
+	if h.remote_bridges != nil {
+		if _, named, rerr := rb.record_for_bridge(h.remote_bridges, bridge.bridge_id); rerr.code != .None {
+			return respond_error(rerr, req.request_id)
+		} else if named {
+			allowed, aerr := rb.unlock_allowed(h.remote_bridges, bridge.owner_user_id, bridge.bridge_id)
+			if aerr.code != .None do return respond_error(aerr, req.request_id)
+			if !allowed do return respond_error(domain.domain_error(.Forbidden, "this remote bridge is not active"), req.request_id)
+		}
+	}
 	unlock, err := vd.release_remote_unlock(h.vault, string(bridge.owner_user_id), bridge.bridge_id)
 	if err.code != .None do return respond_error(err, req.request_id)
 	w, w_ok := vault.wrap_wire_from_signed_json(unlock.wrap.wrap_json, context.temp_allocator)
