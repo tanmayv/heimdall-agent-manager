@@ -226,7 +226,7 @@ remote_harness_restore_against_a_state_server :: proc(t: ^testing.T) {
 			testing.expect_value(t, bridge_remote_saver.next_gen, i64(4))
 			testing.expect(t, sync.atomic_load(&bridge_remote_state_ready), "ready after restore")
 		}
-		if c.want == .First_Boot do testing.expect(t, sync.atomic_load(&bridge_remote_state_ready), "ready on first boot")
+		if c.want == .First_Boot do testing.expect(t, !sync.atomic_load(&bridge_remote_state_ready), "not ready on first boot until the first-boot save (nothing to save before the pin)")
 		if c.want == .Report_And_Exit || c.want == .Exit do testing.expect(t, !sync.atomic_load(&bridge_remote_state_ready), "not ready")
 		remote_end(saved)
 		os.remove_all(root)

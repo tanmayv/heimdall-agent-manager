@@ -25,8 +25,11 @@
 //   error   -> CAS starting->sleeping against the version the kick wrote, last_error a
 //              fixed kind (unavailable|refused|rejected); a record that moved since is
 //              left alone.
-//   success -> nothing, unless the start lost a race: a record now disabled gets
-//              worker_destroy, one now needs_reenroll gets worker_stop.
+//   success -> the start answer (start_id, boot_verifier; never the boot token) is
+//              stored on the record (C3.2) while it is still the starting version the
+//              kick wrote or that version's successor in connected, so a stale kick
+//              never overwrites a newer start. If the start lost a race, a record now
+//              disabled gets worker_destroy, one now needs_reenroll gets worker_stop.
 // reconcile_all (lifecycle.odin) moves a starting record back to sleeping
 // (start_timeout) once REMOTE_START_TIMEOUT has passed with no start in flight and no
 // live connection, which also covers a hub restart mid-start.
@@ -267,7 +270,7 @@ start_thread_body :: proc(job: ^Start_Job) {
 run_start_job :: proc(job: ^Start_Job) {
 	svc := job.svc
 	owner := domain.User_ID(job.owner)
-	_, res := worker_start(job.worker, job.owner)
+	answer, res := worker_start(job.worker, job.owner)
 	if res.err != .None {
 		// Only the record this kick moved to starting goes back; a newer one is not ours.
 		cur, found, err := iface.remote_bridge_get(svc.repo, owner)
@@ -281,8 +284,18 @@ run_start_job :: proc(job: ^Start_Job) {
 			}
 		}
 	} else {
-		// The container is up. If the record was switched off or invalidated while the
-		// start ran, this start lost the race: undo it.
+		// The container is up: remember which start it is (the report checks its boot
+		// token against this). Guarded by the kick's version: a no-op once the record
+		// moved on (a newer start, sleeping, disabled, needs_reenroll).
+		if answer.start_id != "" {
+			_, serr := iface.remote_bridge_set_start(svc.repo, domain.Remote_Bridge_Start_Answer{
+				owner_user_id = owner, start_id = answer.start_id, boot_verifier = answer.boot_verifier,
+				guard = .Kick, version = job.version,
+			})
+			if serr.code != .None do fmt.eprintfln("hub: remote bridge start answer not stored for %s: %s", job.owner, serr.message)
+		}
+		// If the record was switched off or invalidated while the start ran, this
+		// start lost the race: undo it.
 		cur, found, err := iface.remote_bridge_get(svc.repo, owner)
 		if err.code == .None && found {
 			#partial switch cur.state {

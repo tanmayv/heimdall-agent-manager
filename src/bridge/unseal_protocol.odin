@@ -753,6 +753,26 @@ bridge_unseal_decrypt_and_verify :: proc(
 		return false, "invalid nonce"
 	}
 
+	installed, install_err := bridge_vault_install_keyring(local_bridge_id, our_identity, &kr, payload.chain_proof, payload.pair_mac, allow_first_pin = true)
+	if !installed do return false, install_err
+	bridge_enrollment_unseal_mark_received()
+	return true, ""
+}
+
+// bridge_vault_expected_kind is the vault device kind this bridge enrolled as: a
+// remote (cloud) bridge is a remote_bridge, every other bridge a bridge. Chain proofs
+// must approve exactly this kind (vault.bridge_chain_verify expected_kind).
+bridge_vault_expected_kind :: proc() -> vault.Device_Kind {
+	return .Remote_Bridge if bridge_remote_mode_active() else .Bridge
+}
+
+// bridge_vault_install_keyring authenticates an opened keyring kr against this
+// bridge's enrolled owner, stored keyring, epoch floor and the signed chain proof to the
+// account root, then stores it. Shared by unseal v2 (the browser delivers kr) and the
+// remote bridge's unattended unlock (kr opened from its standing wrap,
+// remote_vault.odin). allow_first_pin=false refuses when no root is pinned yet: only
+// unseal v2 with the approver's pair_mac may pin one.
+bridge_vault_install_keyring :: proc(local_bridge_id, our_identity: string, kr: ^vault.Vault_Keyring, proof_value: json.Value, pair_mac: string, allow_first_pin: bool) -> (ok: bool, err_msg: string) {
 	// Check-then-store is one critical section: two concurrent unseals must not both
 	// pass the superset/floor checks against the same stored state and then install
 	// in either order (a lower keyring could land last). Held through the floor and
@@ -768,14 +788,14 @@ bridge_unseal_decrypt_and_verify :: proc(
 	//      (pinned in the identity record at enrollment). Unknown owner → refuse.
 	owner := bridge_enrolled_owner_user_id(local_bridge_id)
 	if owner == "" do return false, "this bridge's enrolled owner is unknown; re-enroll it"
-	kr_user := vault.keyring_user_id(&kr)
+	kr_user := vault.keyring_user_id(kr)
 	if len(kr_user) != len(owner) || crypto.compare_constant_time(transmute([]byte)kr_user, transmute([]byte)owner) != 1 {
 		return false, "keyring does not belong to this bridge's enrolled owner"
 	}
 	//  (b) once a keyring is stored, a new one is accepted only as a superset of
 	//      it: identical keys for every stored epoch and no current-epoch rollback.
 	if existing, has := keystore_read_vault_keyring(local_bridge_id); has {
-		update_err := vault.keyring_check_update(&existing, &kr)
+		update_err := vault.keyring_check_update(&existing, kr)
 		vault.keyring_wipe(&existing)
 		switch update_err {
 		case .None:
@@ -804,7 +824,7 @@ bridge_unseal_decrypt_and_verify :: proc(
 	case .Error:
 		return false, "this bridge's epoch floor record could not be read; unseal refused"
 	}
-	switch epoch_floor_check(&floor, local_bridge_id, &kr) {
+	switch epoch_floor_check(&floor, local_bridge_id, kr) {
 	case .None:
 	case .Rollback:
 		return false, "keyring rollback rejected: current epoch is below this bridge's epoch floor"
@@ -827,13 +847,15 @@ bridge_unseal_decrypt_and_verify :: proc(
 	//      under this bridge's pairing code (bridge_pairing_first_pin_ok): only the
 	//      device the operator typed the code into can have made it, so a hub racing
 	//      the approver with its own root and keyring is refused.
-	proof_value := payload.chain_proof
-	if _, proof_ok := proof_value.(json.Object); !proof_ok do return false, vault.chain_error_message(.Malformed)
-	root, chain_err := vault.bridge_chain_verify(proof_value, owner, our_identity, &kr, &floor.root)
-	if chain_err != .None do return false, vault.chain_error_message(chain_err)
+	//  (e) An unattended unlock (a remote bridge's standing wrap) never pins: with no
+	//      root pinned it is refused before anything else is trusted.
 	first_pin := !floor.root.set
+	if first_pin && !allow_first_pin do return false, "no account root is pinned; an unattended unlock cannot pin one (only the approver's unseal with pair_mac can)"
+	if _, proof_ok := proof_value.(json.Object); !proof_ok do return false, vault.chain_error_message(.Malformed)
+	root, chain_err := vault.bridge_chain_verify(proof_value, owner, our_identity, kr, &floor.root, bridge_vault_expected_kind())
+	if chain_err != .None do return false, vault.chain_error_message(chain_err)
 	if first_pin {
-		if !bridge_pairing_first_pin_ok(proof_value, payload.pair_mac) {
+		if !bridge_pairing_first_pin_ok(proof_value, pair_mac) {
 			return false, "first unseal refused: it carries no valid pairing proof from the device this bridge's pairing code was typed into"
 		}
 	}
@@ -841,10 +863,15 @@ bridge_unseal_decrypt_and_verify :: proc(
 
 	raw: [vault.KEYRING_MAX_BYTES]byte
 	defer crypto.zero_explicit(&raw, size_of(raw))
-	bytes, ser_ok := vault.keyring_serialize_into(&kr, raw[:])
+	bytes, ser_ok := vault.keyring_serialize_into(kr, raw[:])
 	if !ser_ok do return false, "keyring could not be serialized"
+	// A remote bridge keeps the proof a browser delivered (public signed data): its
+	// unattended unlock at the next boot verifies the wrap's keyring against it.
+	if allow_first_pin && bridge_remote_mode_active() && !bridge_remote_store_chain_proof(local_bridge_id, proof_value) {
+		return false, "failed to persist the chain proof for unattended unlock; unseal refused"
+	}
 	// Raise the floor BEFORE installing: a keyring is never live without its floor.
-	epoch_floor_merge(&floor, local_bridge_id, &kr)
+	epoch_floor_merge(&floor, local_bridge_id, kr)
 	if !keystore_store_epoch_floor(local_bridge_id, &floor) do return false, "failed to persist the epoch floor; unseal refused"
 	if first_pin {
 		// The pairing code has done its job; nothing may pin again in this process.
@@ -863,6 +890,9 @@ bridge_unseal_decrypt_and_verify :: proc(
 
 	// The new keyring also re-salts every PTY stream.
 	bridge_pty_stream_resalt_all()
-	bridge_enrollment_unseal_mark_received()
+	// A remote bridge saves after every accepted unseal or unlock (plan §3.2): the next
+	// boot's unattended unlock verifies the stored chain proof and floor written above.
+	// The state_ready gate keeps the first boot out (it saves once, after the pin).
+	bridge_remote_state_changed()
 	return true, ""
 }

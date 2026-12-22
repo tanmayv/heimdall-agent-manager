@@ -52,6 +52,11 @@ Remote_Bridge :: struct {
 	last_error:    string,
 	created_at:    string,
 	updated_at:    string,
+	// The running start (migration 397, C3.2): the Worker's start id and the hex
+	// SHA-256 of that start's boot token. '' when unknown; cleared on the move to
+	// disabled or needs_reenroll.
+	start_id:      string,
+	boot_verifier: string,
 }
 
 // Remote_Bridge_Transition is one audit row (written by a trigger with the change).
@@ -80,4 +85,26 @@ Remote_Bridge_Change :: struct {
 	// Set bridge_id with this transition (enrolment); '' keeps the current one.
 	bridge_id:        string,
 	now:              string,
+}
+
+// Remote_Bridge_Start_Guard says when a start answer may be stored (migration 397).
+Remote_Bridge_Start_Guard :: enum u8 {
+	// The start thread's answer: only while the record is the starting version its kick
+	// wrote, or that version's direct successor in connected (the hello beat the
+	// answer). A newer start (another kick) is never overwritten.
+	Kick,
+	// A Worker status read: only while the record is still at the version read before
+	// the call and in an active state (sleeping, starting, connected, draining).
+	Status_Read,
+}
+
+// Remote_Bridge_Start_Answer stores a start id and boot verifier (never the token).
+Remote_Bridge_Start_Answer :: struct {
+	owner_user_id: User_ID,
+	start_id:      string,
+	boot_verifier: string,
+	guard:         Remote_Bridge_Start_Guard,
+	// Kick: the state_version the kick's sleeping->starting move wrote.
+	// Status_Read: the state_version read before the Worker call.
+	version:       i64,
 }

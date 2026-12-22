@@ -203,6 +203,7 @@ App_Graph :: struct {
 	forge_handlers: http.Forge_Handlers,
 	// C12.2: POST /api/v1/bridge/git-token (cloud bridges' repo-scoped GitHub tokens).
 	bridge_git_token_handlers: http.Bridge_Git_Token_Handlers,
+	remote_bridge_report_handlers: http.Remote_Bridge_Report_Handlers,
 	task_prose_handlers: http.Task_Prose_Handlers,
 	search_handlers: http.Search_Handlers,
 	skills_handlers: http.Skills_Handlers,
@@ -1574,6 +1575,9 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/bridge/self/vault-wrap", rawptr(&graph.bridge_handlers), http.bridge_vault_unlock_handler)
 	graph.bridge_git_token_handlers = http.Bridge_Git_Token_Handlers{bridges = &graph.bridge_handlers, forge = &graph.forge_handlers, rate_per_hour = remote_git_token_rate()}
 	http.router_add(&graph.router, "POST", "/api/v1/bridge/git-token", rawptr(&graph.bridge_git_token_handlers), http.bridge_git_token_handler)
+	// C3.2: undecryptable-state report from a cloud container (unauthenticated; the boot token is checked).
+	graph.remote_bridge_report_handlers = http.Remote_Bridge_Report_Handlers{remote_bridges = &graph.remote_bridges, worker = &graph.remote_worker}
+	http.router_add(&graph.router, "POST", "/api/v1/remote-bridge/report", rawptr(&graph.remote_bridge_report_handlers), http.remote_bridge_report_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/update", rawptr(&graph.bridge_handlers), http.bridge_update_handler)
 	// Cross-bridge agent runs: stateless relay to the target bridge (agent_run_handlers.odin).
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/agent-runs", rawptr(&graph.bridge_handlers), http.agent_run_start_handler)

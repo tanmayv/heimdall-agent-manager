@@ -363,6 +363,11 @@ Bridge_Authorize_Request :: struct {
 	// UNTRUSTED hint: the hub shows it only to an approver who owns that bridge, and
 	// the approver decides whether to reuse it or register a new bridge.
 	previous_bridge_id:         string `json:"previous_bridge_id,omitempty"`,
+	// C3.2: a remote (cloud) bridge enrols as vault kind remote_bridge with its
+	// persistent wrap key (covered by pair_key_mac, pair_remote_bridge_payload). Both
+	// are omitted for a local bridge, which the hub then enrols as kind bridge.
+	bridge_device_kind:         string `json:"bridge_device_kind,omitempty"`,
+	bridge_wrap_public_key:     string `json:"bridge_wrap_public_key,omitempty"`,
 }
 
 // bridge_enroll_authorize_body builds the /device/authorize request body as JSON

@@ -446,7 +446,7 @@ header_i64 :: proc(resp: httpc.Response, name: string) -> (i64, bool) {
 Remote_Boot_Outcome :: enum u8 {
 	Restored,
 	First_Boot,
-	Report_And_Exit, // missing or lost state: C3.2 reports it (boot token); exit non-zero
+	Report_And_Exit, // missing, lost or undecryptable state: reported (bridge_remote_boot_failed); exit non-zero
 	Exit,
 }
 
@@ -458,6 +458,7 @@ bridge_remote_restore_at_start :: proc(root: string) -> Remote_Boot_Outcome {
 		return .Exit
 	}
 	bridge_remote_root = strings.clone(root, runtime.heap_allocator())
+	bridge_remote_report_reason = .None
 	for attempt in 0 ..< 4 {
 		resp, err := remote_state_request(.GET, 0, nil)
 		status := 0 if err != .None else resp.status
@@ -469,6 +470,7 @@ bridge_remote_restore_at_start :: proc(root: string) -> Remote_Boot_Outcome {
 			files, uerr := remote_state_unpack(root, resp.body)
 			if uerr != "" {
 				fmt.eprintln("bridge remote mode: state does not unpack:", uerr)
+				bridge_remote_report_reason = .State_Undecryptable
 				return .Report_And_Exit
 			}
 			bridge_remote_fallback_restore = remote_restore_is_fallback(served, next)
@@ -479,14 +481,17 @@ bridge_remote_restore_at_start :: proc(root: string) -> Remote_Boot_Outcome {
 			return .Restored
 		case .First_Boot:
 			bridge_remote_first_boot = true
-			sync.atomic_store(&bridge_remote_state_ready, true)
+			// Not ready until the first-boot save (remote_enroll.odin): a stop or a save
+			// trigger before the root is pinned must not store an identity with no pin.
 			bridge_remote_saver_start(1)
 			return .First_Boot
 		case .Report_Missing:
 			fmt.eprintln("bridge remote mode: no saved state and no pairing values (state missing)")
+			bridge_remote_report_reason = .State_Missing
 			return .Report_And_Exit
 		case .Report_Lost:
 			fmt.eprintln("bridge remote mode: the saved state is lost (410)")
+			bridge_remote_report_reason = .State_Lost
 			return .Report_And_Exit
 		case .Retry:
 			time.sleep(time.Duration(1 << uint(attempt)) * time.Second)
@@ -512,7 +517,7 @@ bridge_remote_saver_start :: proc(next_gen: i64) {
 // bridge_remote_state_changed: a save trigger (credential publication, enrolment, pin,
 // unlock). No-op outside remote mode.
 bridge_remote_state_changed :: proc() {
-	if !bridge_remote_mode_active() do return
+	if !bridge_remote_mode_active() || !sync.atomic_load(&bridge_remote_state_ready) do return
 	remote_state_saver_mark_dirty(&bridge_remote_saver)
 }
 
