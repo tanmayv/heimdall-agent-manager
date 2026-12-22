@@ -89,7 +89,10 @@ mcp_runtime_call :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,tool:string,
 	} else {
 		bridge,found,err:=iface.bridge_get_bridge(&g.repos.bridges,i.bridge_id)
 		if !found || err.code!=.None || string(bridge.owner_user_id)!=view.owner do return "","not_found"
-		if !mcp.catalog_bridge_eligible(bridge) || !project.bridge_is_connected(g.agents.bridge_runtime_registry,bridge) do return "","bridge_offline"
+		// C4.2a: a start on a remote bridge that is not live waits for it (start_begin
+		// admits it as a pending start or refuses with the reason).
+		waits:=tool=="instances.start" && bridge.kind=="remote"
+		if !waits && (!mcp.catalog_bridge_eligible(bridge) || !project.bridge_is_connected(g.agents.bridge_runtime_registry,bridge)) do return "","bridge_offline"
 	}
 	state:=MCP_Runtime_State{args=a,result={operation_id=mcp_runtime_key(view,tool,a.request_id),tool=tool,agent_instance_id=i.agent_instance_id,agent_id=i.agent_id,status="accepted",phase="prepared",created_at=platform.clock_now(&g.clock)},run_count=i.run_count}
 	if tool=="instances.start" do state.run_count+=1
@@ -136,9 +139,12 @@ mcp_runtime_call :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,tool:string,
 		if sent && pending!="" {state.result.pending_start=pending} else if sent { state.run_count=row.run_count; state.launch_hash=auth.sha256_hex(row.launch_epoch); state.result.revision=mcp.runtime_revision(row) }
 		if !sent {state.result.status="repair_required";state.result.phase="launch_unconfirmed";state.result.error_code=mcp_task_error(send_err)}
 	case "instances.start":
-		row,accepted,action_err:=agent.start_instance_confirmed(&g.agents,principal,i.agent_instance_id,.User_Start,&guard,mcp_runtime_native_guard)
+		pending:=""
+		row,accepted,action_err:=agent.start_instance_confirmed(&g.agents,principal,i.agent_instance_id,.User_Start,&guard,mcp_runtime_native_guard,pending_out=&pending)
 		// A start can rotate the launch epoch; the poll compares with the started generation.
-		if accepted {state.run_count=row.run_count;state.launch_hash=auth.sha256_hex(row.launch_epoch)} else {state.result.status="repair_required";state.result.phase="start_unconfirmed";state.result.error_code=mcp_task_error(action_err)}
+		// A pending start (C4.2a) has launched nothing yet: the generation to follow is
+		// the next one (state.run_count already holds run_count + 1), launched after the report.
+		if accepted && pending!="" {state.result.pending_start=pending} else if accepted {state.run_count=row.run_count;state.launch_hash=auth.sha256_hex(row.launch_epoch)} else {state.result.status="repair_required";state.result.phase="start_unconfirmed";state.result.error_code=mcp_task_error(action_err)}
 	case "instances.stop":
 		_,accepted,action_err:=agent.stop_instance_confirmed(&g.agents,principal,i.agent_instance_id,{reason=agent.STOP_USER_REQUESTED},&guard,mcp_runtime_native_guard)
 		if !accepted {state.result.status="repair_required";state.result.phase="stop_unconfirmed";state.result.error_code=mcp_task_error(action_err)}

@@ -33,6 +33,11 @@ Agent_Service :: struct {
 	// The Worker client a pending start kicks (C4.2a, pending_start.odin). nil: the
 	// hub has no Worker, so a start on a sleeping remote bridge is refused.
 	remote_worker: ^remote_bridge_service.Worker_Client,
+	// Asks a live, unreported remote connection for its catalogue again once its last
+	// request is past the report bound (C4.2a; wired to the bridge handlers). nil: no
+	// re-request (a reconnect asks anew).
+	catalogue_request: proc(ctx: rawptr, bridge_id: string) -> bool,
+	catalogue_request_ctx: rawptr,
 	// A project with no folder launches in a checkout of its primary repo.
 	delivery_repos: ^iface.Delivery_Records_Repository,
 	reconfiguration_mutex: sync.Mutex,

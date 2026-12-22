@@ -44,6 +44,10 @@ PENDING_START_REMOTE :: "remote_start"
 // A connected remote bridge that has not reported its catalogue this long after its
 // hello is treated as a launch failure.
 REMOTE_CATALOGUE_REPORT_BOUND_MS :: 60_000
+// The sweep never clears a pending start for a failed bridge start this soon after it
+// was recorded: the owner's .Now kick runs after start_begin's commit, and a reaper
+// pass in between must not take the old failure for this start's.
+PENDING_START_GRACE_MS :: 15_000
 
 Remote_Start_Decision :: enum u8 {
 	Not_Remote, // not a remote bridge, or not a start that may wait: today's rules
@@ -135,7 +139,7 @@ start_pending_ticket :: proc(service: ^Agent_Service, inst: domain.Agent_Instanc
 	if gerr.code != .None do return {}, gerr
 	kick := false
 	if existing == "" {
-		changed, serr := iface.agent_pending_start_set(service.agents, inst.agent_instance_id, PENDING_START_REMOTE)
+		changed, serr := iface.agent_pending_start_set(service.agents, inst.agent_instance_id, PENDING_START_REMOTE, platform.clock_now(service.clock))
 		if serr.code != .None do return {}, serr
 		kick = changed
 	}
@@ -144,8 +148,17 @@ start_pending_ticket :: proc(service: ^Agent_Service, inst: domain.Agent_Instanc
 	if retry == .Now do kick = true
 	// The start supersedes an earlier stop by its owner, as a launch does
 	// (start_begin clears stopped_by); otherwise the launcher's CAS would refuse it.
+	// The card of an earlier pending start that was cleared ("could not start", ...)
+	// no longer applies: this start is pending now (the instance, and a coordinator's
+	// chain, show the wait instead of the old failure).
 	next := inst
-	if inst.stopped_by != "" {
+	old_card := pending_start_card_of(inst)
+	if old_card {
+		next.runtime_status, next.startup_status = "stopped", "stopped"
+		next.last_error_json = ""
+		next.status_message = ""
+	}
+	if inst.stopped_by != "" || old_card {
 		next.stopped_by = ""
 		next.updated_at = platform.clock_now(service.clock)
 		if _, saved, serr := iface.agent_save_instance(service.agents, next); !saved {
@@ -160,16 +173,30 @@ start_pending_ticket :: proc(service: ^Agent_Service, inst: domain.Agent_Instanc
 	return t, {}
 }
 
+// pending_start_card_of: the instance shows a card pending_start_fail raised (a
+// failed status whose typed error names a remote_* reason).
+pending_start_card_of :: proc(inst: domain.Agent_Instance) -> bool {
+	if inst.runtime_status != "failed" do return false
+	werr, found := instance_last_error(inst)
+	return found && strings.has_prefix(werr.cause, "remote_")
+}
+
 // pending_start_kick runs after the caller's commit, never inside a unit of work: it
 // starts the owner's remote bridge for a pending start this call recorded. A bridge
 // that is live needs no start (the report launches it). An answer that is no longer a
 // wait (the record changed since start_begin) clears the pending start with its card.
 pending_start_kick :: proc(service: ^Agent_Service, t: Start_Ticket) {
-	if !t.pending_kick || service.remote_bridges == nil do return
+	if t.pending_start == "" || service.remote_bridges == nil do return
 	bridge, found, _ := iface.bridge_get_bridge(service.bridges, t.instance.bridge_id)
 	if !found do return
 	defer domain.bridge_destroy(&bridge)
-	if pending_bridge_live(service, bridge) do return
+	// Live but unreported: nothing to start. If the last catalogue request is past the
+	// bound, ask again (the bound then runs from this request).
+	if pending_bridge_live(service, bridge) {
+		if service.catalogue_request != nil do _ = service.catalogue_request(service.catalogue_request_ctx, bridge.bridge_id)
+		return
+	}
+	if !t.pending_kick do return
 	st, err := remote_bridge_service.ensure_started(service.remote_bridges, t.instance.owner_user_id, service.remote_worker, t.pending_retry)
 	if err.code != .None {
 		fmt.eprintfln("hub: pending start %s: remote bridge start not requested: %s", t.instance.agent_instance_id, err.message)
@@ -292,10 +319,12 @@ stop_pending_start :: proc(service: ^Agent_Service, inst: domain.Agent_Instance,
 //   needs_reenroll                              cleared, card
 //   admission refuses (holds, limit, pause)     cleared, card
 //   sleeping with last_error                    cleared, card (Retry); never re-kicked
+//     (not within PENDING_START_GRACE_MS of being recorded: its kick may be due)
 //   sleeping, no last_error (after a drain)     ensure_started(.Never_After_Failure)
 //   starting, draining                          waits
 //   connected, live, reported                   launched (heals a missed report hook)
-//   connected, live, no report 60 s after hello cleared, card
+//   connected, live, no report 60 s after    cleared, card
+//     the last catalogue request (hello or re-request)
 //   chain closed, instance gone                 cleared
 sweep_pending_starts :: proc(service: ^Agent_Service, now_ms: i64 = 0) -> (cleared: int) {
 	if service == nil || service.agents == nil || service.remote_bridges == nil do return 0
@@ -339,14 +368,18 @@ pending_start_sweep_one :: proc(service: ^Agent_Service, row: iface.Agent_Pendin
 	if !adm.ok do return pending_start_choice(placement.admission_refusal(adm.reason))
 	#partial switch rec.state {
 	case .Sleeping:
-		if rec.last_error != "" do return pending_start_choice(placement.remote_status_refusal("start_failed"))
+		if rec.last_error != "" {
+			// A start recorded moments ago: its owner's kick (.Now) may not have run yet.
+			if pending_start_recent(service, row.set_at) do return "", ""
+			return pending_start_choice(placement.remote_status_refusal("start_failed"))
+		}
 		// The restart after a drain (shared rules §2); never re-kicks a failure.
 		st, serr := remote_bridge_service.ensure_started(service.remote_bridges, inst.owner_user_id, service.remote_worker, .Never_After_Failure)
 		if serr.code != .None do return "", ""
 		if choice, refused := pending_start_refusal_choice(st); refused do return pending_start_choice(choice)
 	case .Connected:
 		if !pending_bridge_live(service, bridge) do return "", ""
-		_, seen, hello_at := project_service.bridge_runtime_registry_catalogue_state(service.bridge_runtime_registry, bridge.bridge_id)
+		_, seen, asked_at := project_service.bridge_runtime_registry_catalogue_state(service.bridge_runtime_registry, bridge.bridge_id)
 		if seen {
 			if !launched[bridge.bridge_id] {
 				launched[strings.clone(bridge.bridge_id, context.temp_allocator)] = true
@@ -354,11 +387,19 @@ pending_start_sweep_one :: proc(service: ^Agent_Service, row: iface.Agent_Pendin
 			}
 			return "", ""
 		}
-		if hello_at > 0 && now_ms - hello_at > REMOTE_CATALOGUE_REPORT_BOUND_MS {
+		if asked_at > 0 && now_ms - asked_at > REMOTE_CATALOGUE_REPORT_BOUND_MS {
 			return placement.REASON_REMOTE_CATALOGUE_MISSING, "Your cloud bridge did not report its agents."
 		}
 	}
 	return "", ""
+}
+
+// pending_start_recent: recorded less than PENDING_START_GRACE_MS ago (hub clock).
+@(private = "file")
+pending_start_recent :: proc(service: ^Agent_Service, set_at: string) -> bool {
+	at, ok_at := platform.rfc3339_to_unix_ms(set_at)
+	now, ok_now := platform.rfc3339_to_unix_ms(platform.clock_now(service.clock))
+	return ok_at && ok_now && now - at < PENDING_START_GRACE_MS
 }
 
 @(private = "file")

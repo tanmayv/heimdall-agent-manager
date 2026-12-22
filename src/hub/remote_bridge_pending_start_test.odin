@@ -23,6 +23,8 @@ import project_service "odin_test:hub/service/project"
 import rb "odin_test:hub/service/remote_bridge"
 import api_http "odin_test:hub/transport/http"
 import httpc "odin_test:lib/httpc"
+import platform "odin_test:hub/platform"
+import "core:time"
 
 PENDING_MODEL :: "claude-sonnet-5-5"
 
@@ -50,6 +52,14 @@ Pending_Env :: struct {
 	held:      bool,
 	hold_log:  [dynamic]string,
 	hold_on:   bool,
+	// The hub clock runs this far ahead of the wall clock (ms).
+	clock_offset_ms: i64,
+}
+
+@(private = "file")
+pending_clock_now :: proc(ctx: rawptr) -> string {
+	env := (^Pending_Env)(ctx)
+	return platform.format_rfc3339_utc(time.time_add(time.now(), time.Duration(env.clock_offset_ms) * time.Millisecond))
 }
 
 @(private = "file")
@@ -116,6 +126,7 @@ pending_env :: proc(t: ^testing.T, name: string) -> (^Pending_Env, bool) {
 	env.db_path = db_path
 	if !built do return env, false
 	g := &env.graph
+	g.clock = platform.Clock{ctx = env, now = pending_clock_now}
 	env.headers = hub_test_user_headers(g, "alice")
 	env.user_id = vt_user_id(g, env.headers[:])
 	box, ok := attach_enroll(g, env.headers[:], "cloud-box", remote = true)
@@ -613,6 +624,7 @@ test_c42a_start_failure_the_sweep_clears_it_and_raises_retry_no_automatic_rekick
 	r := pending_record(env)
 	testing.expectf(t, r.state == .Sleeping && r.last_error != "", "start failed: %v %s", r.state, r.last_error)
 	starts := env.worker_starts
+	env.clock_offset_ms += agent_service.PENDING_START_GRACE_MS + 1_000
 	for _ in 0 ..< 3 {
 		_ = agent_service.sweep_pending_starts(&env.graph.agents)
 		agent_service.pending_start_restart_sleeping(&env.graph.agents)
@@ -726,4 +738,100 @@ test_c42a_a_start_after_the_owners_stop_launches_after_the_report :: proc(t: ^te
 	gen := pending_hello(t, env)
 	_ = pending_report(env, gen)
 	testing.expect_value(t, pending_launches(env, id), 1)
+}
+
+// Review round 1, finding 2: a live connection that did not report within the bound is
+// asked again when the owner starts something on it; the bound then runs from that request.
+@(test)
+test_c42a_a_connection_unreported_past_60_s_is_asked_again_by_a_later_owner_start :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	env, ok := pending_env(t, "c42a-ask-again")
+	defer pending_env_close(env)
+	if !ok do return
+	gen := pending_hello(t, env)
+	n, _ := pending_discovers(env, env.box.bridge_id)
+	testing.expect_value(t, n, 1)
+	// Not ready the whole time: the last request is now older than the bound.
+	stale := project_service.bridge_runtime_wall_ms() - 61_000
+	testing.expect(t, project_service.bridge_runtime_registry_mark_catalogue_asked(&env.graph.bridge_runtime_registry, env.box.bridge_id, gen, stale), "aged")
+	res := pending_create(env)
+	testing.expectf(t, res.status == 202 && strings.contains(res.body, `"pending_start":"remote_start"`), "pending: %d %s", res.status, res.body)
+	id := pending_id_of(res.body)
+	n2, last := pending_discovers(env, env.box.bridge_id)
+	testing.expectf(t, n2 == 2 && last == fmt.tprintf("rb-connect-%d", gen), "a fresh request: %d %s", n2, last)
+	_, _, asked := project_service.bridge_runtime_registry_catalogue_state(&env.graph.bridge_runtime_registry, env.box.bridge_id)
+	testing.expect(t, asked > stale, "the bound runs from the new request")
+	// The sweep does not clear it as "did not report" within the new bound.
+	testing.expect_value(t, agent_service.sweep_pending_starts(&env.graph.agents, asked + 30_000), 0)
+	testing.expect_value(t, pending_of(env, id), "remote_start")
+	// A second start within the bound asks nothing more.
+	_ = pending_call(env, "POST", fmt.tprintf("/api/v1/agent-instances/%s/start", id), "")
+	n3, _ := pending_discovers(env, env.box.bridge_id)
+	testing.expect_value(t, n3, 2)
+	_ = pending_report(env, gen)
+	testing.expect_value(t, pending_launches(env, id), 1)
+	testing.expect_value(t, pending_kicks(env), 0) // live: nothing to start
+}
+
+// Review round 1, finding 3: a new pending start clears the card an earlier one left,
+// on the instance and on a chain's coordinator.
+@(test)
+test_c42a_a_new_pending_start_clears_the_previous_card :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	env, ok := pending_env(t, "c42a-clear-card")
+	defer pending_env_close(env)
+	if !ok do return
+	env.worker_fail = true
+	id := pending_id_of(pending_create(env).body)
+	chain := pending_call(env, "POST", "/api/v1/task-chains", fmt.tprintf(`{{"title":"Card again","coordinator_agent_id":"%s","provider":"claude","model":"%s"}}`, env.agent_id, PENDING_MODEL))
+	coordinator := pending_id_of(chain.body, "coordinator_agent_instance_id")
+	pending_run_jobs(env)
+	env.clock_offset_ms += agent_service.PENDING_START_GRACE_MS + 1_000
+	testing.expect_value(t, agent_service.sweep_pending_starts(&env.graph.agents), 2)
+	expect_card(t, env, id, "remote_start_failed", "could not start")
+	expect_card(t, env, coordinator, "remote_start_failed", "could not start")
+	env.worker_fail = false
+	for inst in ([]string{id, coordinator}) {
+		res := pending_call(env, "POST", fmt.tprintf("/api/v1/agent-instances/%s/start", inst), "")
+		testing.expectf(t, res.status == 202 && strings.contains(res.body, `"pending_start":"remote_start"`), "start again: %d %s", res.status, res.body)
+		i := pending_instance(env, inst)
+		testing.expectf(t, i.runtime_status == "stopped" && i.last_error_json == "", "the old card is gone: %s %s", i.runtime_status, i.last_error_json)
+		shown := pending_call(env, "GET", fmt.tprintf("/api/v1/agent-instances/%s", inst), "")
+		testing.expectf(t, !strings.contains(shown.body, "remote_start_failed"), "not shown: %s", shown.body)
+	}
+}
+
+// Review round 1, finding 4: an owner UI start on a record that is sleeping with a
+// failed start records the pending start inside start_begin; its .Now kick runs after
+// the commit. A reaper pass in between does not take the old failure for this start's.
+@(test)
+test_c42a_a_sweep_between_the_record_and_the_kick_keeps_the_owners_start :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	env, ok := pending_env(t, "c42a-race")
+	defer pending_env_close(env)
+	if !ok do return
+	env.worker_fail = true
+	id := pending_stopped_instance(t, env)
+	_ = pending_call(env, "POST", fmt.tprintf("/api/v1/agent-instances/%s/start", id), "")
+	pending_run_jobs(env)
+	env.clock_offset_ms += agent_service.PENDING_START_GRACE_MS + 1_000
+	_ = agent_service.sweep_pending_starts(&env.graph.agents)
+	r := pending_record(env)
+	testing.expect(t, r.state == .Sleeping && r.last_error != "", "the bridge failed to start")
+	env.worker_fail = false
+	// The owner starts it again: start_begin records it; the kick has not run yet.
+	ticket, err := agent_service.start_begin(&env.graph.agents, session_auth(env), id, {if_live = .Relaunch, reason = .User_Start})
+	if !testing.expectf(t, err.code == .None && ticket.pending_start == "remote_start", "recorded: %s", err.message) do return
+	defer agent_service.start_ticket_destroy(&ticket)
+	// A reaper pass now (same instant on the hub clock) keeps it ...
+	testing.expect_value(t, agent_service.sweep_pending_starts(&env.graph.agents), 0)
+	testing.expect_value(t, pending_of(env, id), "remote_start")
+	// ... and the kick starts the bridge for it.
+	before := pending_kicks(env)
+	agent_service.pending_start_kick(&env.graph.agents, ticket)
+	testing.expect_value(t, pending_kicks(env), before + 1)
+	testing.expect_value(t, pending_record(env).state, domain.Remote_Bridge_State.Starting)
+	// The bridge start succeeds; the start still waits for the report.
+	pending_run_jobs(env)
+	testing.expect_value(t, pending_of(env, id), "remote_start")
 }

@@ -73,15 +73,30 @@ remote_connect_discover_parse :: proc(id: string) -> (generation, attempt: int, 
 // connection is gone, already reported, or (a retry) past the bound.
 remote_connect_discover_send :: proc(h: ^Bridge_Handlers, bridge_id: string, generation, attempt: int) -> bool {
 	if h == nil || h.agents == nil do return false
-	current, seen, hello_at := project_service.bridge_runtime_registry_catalogue_state(h.bridge_runtime_registry, bridge_id)
+	current, seen, asked_at := project_service.bridge_runtime_registry_catalogue_state(h.bridge_runtime_registry, bridge_id)
 	if current != generation || seen do return false
-	if attempt > 0 && project_service.bridge_runtime_wall_ms() - hello_at > REMOTE_CONNECT_DISCOVER_BOUND_MS do return false
+	// Retries of a not-ready answer stop 60 s after the last fresh request.
+	if attempt > 0 && project_service.bridge_runtime_wall_ms() - asked_at > REMOTE_CONNECT_DISCOVER_BOUND_MS do return false
 	id := remote_connect_discover_request_id(generation, attempt)
 	body := provider_discover_command_json(id, nil, "")
 	defer delete(body)
 	sent, err := project_service.bridge_command_send_runtime(h.agents.bridge_command_sink, project_service.Runtime_Command{bridge_id = bridge_id, command_id = id, body_json = body})
 	if !sent do fmt.eprintfln("hub: remote bridge %s: catalogue request not sent: %s", bridge_id, err.message)
 	return sent
+}
+
+// remote_connect_discover_again asks a live, unreported remote connection for its
+// catalogue once more, when the last request is older than the 60 s bound (the bridge
+// was not ready the whole time, or a request or reply was lost). The bound then runs
+// from this request. Called when a pending start is recorded on such a connection
+// (agent.Agent_Service.catalogue_request). False: not needed, or not sent.
+remote_connect_discover_again :: proc(h: ^Bridge_Handlers, bridge_id: string) -> bool {
+	if h == nil do return false
+	generation, seen, asked_at := project_service.bridge_runtime_registry_catalogue_state(h.bridge_runtime_registry, bridge_id)
+	if generation == 0 || seen do return false
+	if project_service.bridge_runtime_wall_ms() - asked_at <= REMOTE_CONNECT_DISCOVER_BOUND_MS do return false
+	if !project_service.bridge_runtime_registry_mark_catalogue_asked(h.bridge_runtime_registry, bridge_id, generation) do return false
+	return remote_connect_discover_send(h, bridge_id, generation, 0)
 }
 
 // remote_connect_discover_frame handles this request's replies (true: it was one).

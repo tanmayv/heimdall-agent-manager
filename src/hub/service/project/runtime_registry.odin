@@ -144,16 +144,31 @@ Bridge_Runtime_Connection :: struct {
 	// own report before pending starts launch on it.
 	hello_at_ms:    i64,
 	catalogue_seen: bool,
+	// When the hub last asked this connection for a fresh catalogue report (unix ms,
+	// atomic): the hello, then any re-request. The 60 s report bound runs from it.
+	catalogue_asked_at_ms: i64,
 }
 
 // bridge_runtime_registry_catalogue_state answers the live connection's catalogue
 // gate: its generation (0 = no live connection), whether its report was applied, and
-// its hello time (unix ms).
-bridge_runtime_registry_catalogue_state :: proc(r: ^Bridge_Runtime_Registry, id: string) -> (generation: int, seen: bool, hello_at_ms: i64) {
+// when the hub last asked it for one (unix ms: the hello, or a later re-request).
+bridge_runtime_registry_catalogue_state :: proc(r: ^Bridge_Runtime_Registry, id: string) -> (generation: int, seen: bool, asked_at_ms: i64) {
 	c := bridge_runtime_connection_acquire(r, id)
 	if c == nil do return 0, false, 0
 	defer bridge_runtime_connection_release(r, c)
-	return c.generation, sync.atomic_load(&c.catalogue_seen), sync.atomic_load(&c.hello_at_ms)
+	asked := sync.atomic_load(&c.catalogue_asked_at_ms)
+	if asked == 0 do asked = sync.atomic_load(&c.hello_at_ms)
+	return c.generation, sync.atomic_load(&c.catalogue_seen), asked
+}
+
+// bridge_runtime_registry_mark_catalogue_asked records a fresh catalogue request on
+// the connection of this generation at at_ms (0 = now). False: that connection is gone.
+bridge_runtime_registry_mark_catalogue_asked :: proc(r: ^Bridge_Runtime_Registry, id: string, generation: int, at_ms: i64 = 0) -> bool {
+	c := bridge_runtime_connection_acquire(r, id, generation)
+	if c == nil do return false
+	defer bridge_runtime_connection_release(r, c)
+	sync.atomic_store(&c.catalogue_asked_at_ms, at_ms if at_ms > 0 else bridge_runtime_wall_ms())
+	return true
 }
 
 // bridge_runtime_registry_mark_catalogue_seen records that the connection of this

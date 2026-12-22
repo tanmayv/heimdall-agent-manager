@@ -42,8 +42,8 @@ test_migration_399_pending_start_column_and_launcher_cas :: proc(t: ^testing.T) 
 		testing.expect(t, saved, serr.message)
 	}
 	// set is idempotent: only the first records it.
-	first, _ := iface.agent_pending_start_set(&repo, "inst_a", "remote_start")
-	again, _ := iface.agent_pending_start_set(&repo, "inst_a", "remote_start")
+	first, _ := iface.agent_pending_start_set(&repo, "inst_a", "remote_start", "2026-12-22T00:00:01Z")
+	again, _ := iface.agent_pending_start_set(&repo, "inst_a", "remote_start", "2026-12-22T00:00:01Z")
 	testing.expect(t, first && !again, "set once")
 	// An instance save never clears it.
 	row, _, _ := iface.agent_get_instance(&repo, "inst_a")
@@ -52,17 +52,17 @@ test_migration_399_pending_start_column_and_launcher_cas :: proc(t: ^testing.T) 
 	reason, _ := iface.agent_pending_start_get(&repo, "inst_a")
 	testing.expect_value(t, reason, "remote_start")
 	rows, _ := iface.agent_pending_start_list(&repo, "brg_r")
-	testing.expect(t, len(rows) == 1 && rows[0].agent_instance_id == "inst_a" && rows[0].owner_user_id == "u1", "listed by bridge")
+	testing.expect(t, len(rows) == 1 && rows[0].agent_instance_id == "inst_a" && rows[0].owner_user_id == "u1" && rows[0].set_at == "2026-12-22T00:00:01Z", "listed by bridge, with when it was recorded")
 	// take: once, and only while still set.
 	taken, _ := iface.agent_pending_start_take(&repo, "inst_a")
 	again_taken, _ := iface.agent_pending_start_take(&repo, "inst_a")
 	testing.expect(t, taken && !again_taken, "taken once")
 	// take refuses an instance its owner stopped, one that is running, and a closed chain.
-	_, _ = iface.agent_pending_start_set(&repo, "inst_b", "remote_start")
+	_, _ = iface.agent_pending_start_set(&repo, "inst_b", "remote_start", "t")
 	testing.expect(t, exec(&conn, "UPDATE agent_instances SET stopped_by = 'user' WHERE agent_instance_id = 'inst_b';"))
-	_, _ = iface.agent_pending_start_set(&repo, "inst_c", "remote_start")
+	_, _ = iface.agent_pending_start_set(&repo, "inst_c", "remote_start", "t")
 	testing.expect(t, exec(&conn, "UPDATE agent_instances SET runtime_status = 'running' WHERE agent_instance_id = 'inst_c';"))
-	_, _ = iface.agent_pending_start_set(&repo, "inst_d", "remote_start")
+	_, _ = iface.agent_pending_start_set(&repo, "inst_d", "remote_start", "t")
 	testing.expect(t, exec(&conn, "UPDATE task_chains SET status = 'archived' WHERE chain_id = 'chain_1';"))
 	for id in ([]string{"inst_b", "inst_c", "inst_d"}) {
 		took, _ := iface.agent_pending_start_take(&repo, id)

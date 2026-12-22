@@ -18,9 +18,10 @@ Agent_Pending_Start :: struct {
 	bridge_id:         string,
 	chain_id:          string,
 	reason:            string,
+	set_at:            string, // hub clock when recorded
 }
 
-Agent_Pending_Start_Set_Proc :: proc(ctx: rawptr, instance_id, reason: string) -> (changed: bool, err: domain.Domain_Error)
+Agent_Pending_Start_Set_Proc :: proc(ctx: rawptr, instance_id, reason, now: string) -> (changed: bool, err: domain.Domain_Error)
 Agent_Pending_Start_Get_Proc :: proc(ctx: rawptr, instance_id: string) -> (reason: string, err: domain.Domain_Error)
 Agent_Pending_Start_Take_Proc :: proc(ctx: rawptr, instance_id: string) -> (taken: bool, err: domain.Domain_Error)
 Agent_Pending_Start_Clear_Proc :: proc(ctx: rawptr, instance_id: string) -> (changed: bool, err: domain.Domain_Error)
@@ -28,9 +29,9 @@ Agent_Pending_Start_Clear_Proc :: proc(ctx: rawptr, instance_id: string) -> (cha
 Agent_Pending_Start_List_Proc :: proc(ctx: rawptr, bridge_id: string) -> ([]Agent_Pending_Start, domain.Domain_Error)
 Agent_Pending_Start_Clear_Chain_Proc :: proc(ctx: rawptr, chain_id: string) -> (int, domain.Domain_Error)
 
-agent_pending_start_set :: proc(repo: ^Agent_Repository, instance_id, reason: string) -> (bool, domain.Domain_Error) {
+agent_pending_start_set :: proc(repo: ^Agent_Repository, instance_id, reason, now: string) -> (bool, domain.Domain_Error) {
 	if repo == nil || repo.pending_start_set == nil do return false, domain.domain_error(.Internal_Error, "pending starts are not configured")
-	return repo.pending_start_set(repo.ctx, instance_id, reason)
+	return repo.pending_start_set(repo.ctx, instance_id, reason, now)
 }
 
 agent_pending_start_get :: proc(repo: ^Agent_Repository, instance_id: string) -> (string, domain.Domain_Error) {

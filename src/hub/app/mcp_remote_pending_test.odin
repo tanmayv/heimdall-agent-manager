@@ -13,7 +13,9 @@ import "core:testing"
 import contracts "odin_test:contracts"
 import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
+import domain "odin_test:hub/domain"
 import mcp "odin_test:hub/service/mcp"
+import agent "odin_test:hub/service/agent"
 import provider "odin_test:hub/service/provider"
 import project "odin_test:hub/service/project"
 import rb "odin_test:hub/service/remote_bridge"
@@ -84,6 +86,36 @@ mcp_remote_pending_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	polled:=mcp_runtime_test_poll(t,h,headers,"instances.create","remote_pending_create")
 	pp,_:=polled["pending_start"].(json.String)
 	testing.expectf(t,pp=="remote_start","poll: %v",polled)
+	// instances.start of a stopped instance on the sleeping bridge: pending as well.
+	stopped,made,merr:=agent.create_instance_stopped(&g.agents,mcp.delegated_auth(view.owner,view.grant),{agent_id=string(definition["agent_id"].(json.String)),bridge_id="brg_placement_offline",chain_id="chain_placement",provider="codex",provider_profile="codex",model=model})
+	if !testing.expectf(t,made,"stopped instance: %s",merr.message) do return
+	start:=json.Object{"agent_instance_id"=json.String(stopped.agent_instance_id),"request_id"=json.String("remote_pending_start"),"expected_revision"=mcp_runtime_test_revision(g,stopped.agent_instance_id)}
+	started:=mcp_task_test_output(t,mcp_runtime_heap_call(h,headers,"instances.start",start));if started==nil do return
+	sp,_:=started["pending_start"].(json.String)
+	testing.expectf(t,sp=="remote_start","instances.start: %v",started)
+	reason,_=iface.agent_pending_start_get(&g.repos.agents,stopped.agent_instance_id)
+	testing.expect_value(t,reason,"remote_start")
+	testing.expect_value(t,len(sink.commands),0)
+	// The bridge starts, connects and reports its catalogue: the pending starts launch.
 	for j in kicks.jobs do rb.run_start_job(j)
+	clear(&kicks.jobs)
+	b,_,_:=iface.bridge_get_bridge(&g.repos.bridges,"brg_placement_offline");b.status=.Online;_,_,_=iface.bridge_save_bridge(&g.repos.bridges,b)
+	_,gen,live:=project.bridge_runtime_registry_accept_live(&g.bridge_runtime_registry,"brg_placement_offline",false,"",view.owner)
+	testing.expect(t,live)
+	cur,_,_:=iface.remote_bridge_get(&g.remote_bridge_repo,domain.User_ID(view.owner))
+	_,terr:=rb.transition(&g.remote_bridges,rb.Transition_Request{owner=domain.User_ID(view.owner),to=.Connected,reason="hello",actor_kind=.Bridge,expected_version=cur.state_version})
+	testing.expect_value(t,terr.code,domain.Error_Code.None)
+	testing.expect(t,project.bridge_runtime_registry_mark_catalogue_seen(&g.bridge_runtime_registry,"brg_placement_offline",gen))
+	testing.expect_value(t,agent.launch_pending_starts(&g.agents,"brg_placement_offline"),3)
+	// Each launched process reports start-success; the operations complete (never
+	// repair_required: the launched generation is the one they follow).
+	for op in ([]struct {tool,key,id:string}{{"instances.create","remote_pending_create",id},{"instances.start","remote_pending_start",stopped.agent_instance_id}}) {
+		i,_,_:=iface.agent_get_instance(&g.repos.agents,op.id)
+		_,ready,rerr:=agent.mark_instance_start_success(&g.agents,{kind=.Instance_Token,user_id=view.owner,agent_instance_id=op.id},i.run_count)
+		testing.expectf(t,ready,"%s ready: %s",op.tool,rerr.message)
+		after:=mcp_runtime_test_poll(t,h,headers,op.tool,op.key)
+		st,_:=after["status"].(json.String);ph,_:=after["phase"].(json.String)
+		testing.expectf(t,st=="completed" && ph=="ready","%s after the launch: %v",op.tool,after)
+	}
 	delete(kicks.jobs)
 }
