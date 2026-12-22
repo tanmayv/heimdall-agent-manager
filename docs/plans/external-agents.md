@@ -431,6 +431,34 @@ Change, in later PRs (PR 66 can merge as is):
 9. MCP gaps for MCP-only clients: `automations.*`, conversation read and send.
 10. Takeover between Bridge and Bridge-less holders (phases 4 and 5).
 
+### 11.4.1 Built: steps 2 and 3 (2026-12-22)
+
+- **Seats (Hub).** `POST /api/v1/agent-instances/{id}/external/join-code` (the owner's session)
+  returns a one-time code `hjc_<seat_id>.<secret>` valid for 15 minutes.
+  `POST /api/v1/external-seats/join {join_code}` (no other credential) exchanges it once for a seat
+  token `hst_<seat_id>.<secret>`. Table `agent_instance_seats` (migration
+  `external_agents_002_seats.sql`) stores SHA-256 digests only; one live seat per instance. A new
+  code revokes the earlier seat, and a detach revokes it in the same savepoint.
+- **Auth.** A `Bearer hst_...` resolves, in `resolve_bridge_instance_auth`, `resolve_auth_any` and
+  `resolve_auth_or_bridge_token`, to the same `Instance_Token` context a Bridge relay produces, with
+  `bridge_id = ''`, for an attached external instance only. It is refused on user APIs, with an
+  instance assertion header, in the query or body, and for any other instance named in the body.
+- **Shared route table.** `bridge_agent_route` moved to `src/lib/agentroute`; the Bridge keeps its
+  names as aliases.
+- **ham-ctl direct mode.** `ham-ctl join --hub <url> --code <code>` (or `HEIMDALL_JOIN_CODE`)
+  writes the seat file (owner-only; `--seat-file`, `HEIMDALL_SEAT_FILE` or
+  `~/.config/heimdall/seat.json`; or `HEIMDALL_HUB_URL` + `HEIMDALL_SEAT_TOKEN`). With a seat and no
+  Bridge endpoint, agent commands go through the shared table straight to the Hub. A Bridge endpoint
+  always wins.
+- **UI.** The external agent strip has a "Join code" button that shows the command once.
+
+Not yet (later steps): notices in the event inbox (the agent polls `chat read` and `lease next`),
+bootstrap files, the lease git enrichment and TASK.md (lease verbs are relayed without them),
+Bridge-local ops (topics, recall, search, shell, runs, vault, app seal answer `bridge_required`),
+and opening sealed text (section 11.6). Holding leases as an external instance is step 6: the Hub
+accepts the calls, but the lease engine's Bridge-side effects have not been reviewed for external
+holders.
+
 ### 11.5 Limits
 
 - The thread's environment must reach the Hub over HTTPS (its network allowlist must include the

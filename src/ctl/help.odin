@@ -55,6 +55,11 @@ print_usage :: proc(config_path, daemon_url: string) {
 	fmt.println("         Run `ham-ctl search --help` for the flags your mode accepts")
 	fmt.println("  recall Ranked Bridge-local excerpts with provenance and a token budget")
 	fmt.println("  hub    Hub /api/v1 user commands (needs --hub-url + --user-token)")
+	fmt.println("  join   An agent with no Bridge: ham-ctl join --hub <url> --code <join code>")
+	fmt.println("         exchanges the owner's one-time code for a seat; agent commands then")
+	fmt.println("         call the Hub directly (seat file: --seat-file, HEIMDALL_SEAT_FILE,")
+	fmt.println("         or ~/.config/heimdall/seat.json). Nothing wakes it: poll ham-ctl chat read")
+	fmt.println("         and ham-ctl lease next")
 	fmt.println("  help   ham-ctl <group> --help | ham-ctl help hub | ham-ctl help work-guide")
 }
 

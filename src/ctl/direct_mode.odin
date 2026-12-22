@@ -129,7 +129,7 @@ ctl_join_command :: proc(args: []string) {
 	json_write_string(&b, seat.chain_id)
 	strings.write_string(&b, `","seat_file":"`)
 	json_write_string(&b, path)
-	strings.write_string(&b, `","next":"run ham-ctl events next --wait 30s, then ham-ctl chat read or ham-ctl lease next"}}`)
+	strings.write_string(&b, `","next":"nothing wakes this agent: poll ham-ctl chat read and ham-ctl lease next"}}`)
 	fmt.println(strings.to_string(b))
 }
 

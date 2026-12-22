@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mcpWorkerFixture } from './helpers/mcpWorkerFixture.ts';
 import { encryptVaultText } from '../src/ui/utils/vaultContent.ts';
 import {
+  externalHubBase, externalJoinCommand,
   externalLastSeenText, externalLinkEditError, externalLinkValid, externalRefusalText, isExternalRuntimeStatus, openExternalAgent,
   type ExternalAgentWire,
 } from '../src/ui/api/externalAgent.ts';
@@ -64,4 +65,18 @@ test('refusals and check-ins read as sentences', () => {
   assert.equal(externalLastSeenText('2026-12-19T11:59:30Z', now), 'Checked in just now');
   assert.equal(externalLastSeenText('2026-12-19T11:57:00Z', now), 'Checked in 3 minutes ago');
   assert.equal(externalLastSeenText('2026-12-19T09:00:00Z', now), 'Checked in 3 hours ago');
+});
+
+// Seats (docs/plans/external-agents.md 11.2): the join command carries the
+// one-time code in an environment variable and the Hub's own base URL.
+test('the join command names the hub and keeps the code out of argv', () => {
+  assert.equal(externalHubBase('https://hub.example/chat/inst_x', '/api/v1/health'), 'https://hub.example');
+  assert.equal(externalHubBase('https://hub.example/app/', '/preview/api/v1/health'), 'https://hub.example/preview');
+  assert.equal(externalHubBase('file:///Applications/Heimdall.app/index.html', '/api/v1/health'), '');
+  const code = 'hjc_seat_18f.QUJDREVG-_x';
+  assert.equal(externalJoinCommand('https://hub.example', code), `HEIMDALL_JOIN_CODE='${code}' ham-ctl join --hub https://hub.example`);
+  assert.equal(externalJoinCommand('', code), `HEIMDALL_JOIN_CODE='${code}' ham-ctl join --hub <hub-url>`);
+  // Anything that is not a join code never reaches a shell command.
+  assert.equal(externalJoinCommand('https://hub.example', "hjc_x.a'; rm -rf ~"), '');
+  assert.equal(externalJoinCommand('https://hub.example', 'hst_seat.abc'), '');
 });

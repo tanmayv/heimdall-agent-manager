@@ -7,6 +7,7 @@
  *   GET   /agent-instances/{id}/external
  *   PATCH /agent-instances/{id}/external          { expected_revision, label, conversation_url }
  *   POST  /agent-instances/{id}/external/detach   { expected_revision }
+ *   POST  /agent-instances/{id}/external/join-code -> ExternalJoinCode (section 11.2)
  *
  * label and conversation_url arrive as stored: a vault envelope this device
  * opens, or plaintext. An edit is sealed here before it is sent.
@@ -133,4 +134,47 @@ export async function saveExternalAgentLink(instanceId: string, expectedRevision
 
 export async function detachExternalAgent(instanceId: string, expectedRevision: number): Promise<ExternalAgentView> {
   return openExternalAgent(await cookieMutation(`${path(instanceId)}/detach`, 'POST', { expected_revision: expectedRevision }) as ExternalAgentWire);
+}
+
+/**
+ * A one-time join code (docs/plans/external-agents.md 11.2). The agent's own
+ * environment runs `ham-ctl join` with it once to get its seat; a new code
+ * replaces the earlier seat. Shown once: the Hub keeps only a digest.
+ */
+export interface ExternalJoinCode {
+  agent_instance_id: string;
+  seat_id: string;
+  join_code: string;
+  expires_at: string;
+}
+
+const JOIN_CODE_PATTERN = /^hjc_[A-Za-z0-9_]+\.[A-Za-z0-9_-]+$/;
+
+export async function createExternalJoinCode(instanceId: string): Promise<ExternalJoinCode> {
+  const out = await cookieMutation(`${path(instanceId)}/join-code`, 'POST', {}) as ExternalJoinCode;
+  if (!out || !JOIN_CODE_PATTERN.test(String(out.join_code || ''))) throw new Error('The Hub answered without a join code.');
+  return out;
+}
+
+/** The Hub's base URL as ham-ctl needs it, or '' when this page is not served over http(s). */
+export function externalHubBase(href: string, apiPath: string): string {
+  try {
+    const url = new URL(apiPath, href);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return '';
+    const suffix = '/api/v1/health';
+    const prefix = url.pathname.endsWith(suffix) ? url.pathname.slice(0, -suffix.length) : '';
+    return `${url.origin}${prefix}`;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * The command the agent runs. The code travels in an environment variable so it
+ * stays out of the agent's shell history; it is single-use and short-lived.
+ */
+export function externalJoinCommand(hubBase: string, joinCode: string): string {
+  if (!JOIN_CODE_PATTERN.test(joinCode)) return '';
+  const hub = hubBase || '<hub-url>';
+  return `HEIMDALL_JOIN_CODE='${joinCode}' ham-ctl join --hub ${hub}`;
 }
