@@ -18,11 +18,13 @@ C6.1 creates only the marker columns. Its other tables come from C3.3 (398) and 
 
 ## 2. Stopping and restarting
 **One owner for stops.** `remote_bridge.drain(svc, owner, reason, actor)` in `service/remote_bridge` (built in C5.2) is the only path that moves `connected → draining` and calls `worker_stop`. Reasons: `idle`, `max_uptime`, `limit_reached`, `paused`, `user_stop`.
-
-**Stopping a container with no connection.** `remote_bridge.stop_unconnected(svc, owner, reason)` (C5.2) is the second and only other stop path, for a record that is `sleeping` while its container still runs, or is held while `starting` past the start deadline. It calls `worker_stop` with **no state transition**, writes an audit row (`reason = stop:<reason>`), and sets `stop_requested_at`. C5's monitor retries it and closes the run (C5 plan §3.1). Reasons: `orphan` (running with no connection for 10 min), `held` (a hold is set), `paused`, `limit_reached`.
 - C5's sweep calls it for idle, max uptime, limit and pause.
 - C6's **Stop now** route calls it with `user_stop`.
 - C1's allowed table is unchanged.
+
+**Stopping a container with no connection.** `remote_bridge.stop_unconnected(svc, owner, reason)` (C5.2) is the second and only other stop path. It is for a container that still runs while its record is `sleeping`, is held while `starting` past the start deadline, or is `needs_reenroll`. It calls `worker_stop` with **no state transition**, writes an audit row (`reason = stop:<reason>`), and sets `stop_requested_at`. C5's monitor retries it and closes the run (C5 plan §3.1). Reasons: `orphan` (running with no connection for 10 min), `held` (a hold is set), `paused`, `limit_reached`, `reenroll` (the record is `needs_reenroll`).
+- Only C5's monitor calls it.
+- A `disabled` record with a running container is not stopped this way: the monitor retries C1's `worker_destroy` instead (C1 left that retry to C5).
 
 **Stop while not connected.** `drain` also accepts a `sleeping`, `starting` or `draining` record: it sets the hold only.
 - **Audited:** with no transition to carry it, the hold write adds its own audit row (`reason = hold:<kind>`, actor), inserted by C5.2's `set_hold` alongside the column (C5.1 adds the column).
