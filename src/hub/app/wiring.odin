@@ -2,6 +2,7 @@ package app
 
 
 import apps_service "odin_test:hub/service/apps"
+import remote_bridge_service "odin_test:hub/service/remote_bridge"
 import webhooks "odin_test:hub/service/webhooks"
 
 import "core:fmt"
@@ -150,6 +151,10 @@ App_Graph :: struct {
 	sandbox_event_repo: iface.Sandbox_Event_Repository,
 	sqlite_sandbox_access: sqlite.Sandbox_Access_Repo_SQLite,
 	sandbox_access_repo: iface.Sandbox_Access_Repository,
+	// C1: the per-user remote (cloud) bridge lifecycle.
+	sqlite_remote_bridge: sqlite.Remote_Bridge_Repo_SQLite,
+	remote_bridge_repo: iface.Remote_Bridge_Repository,
+	remote_bridges: remote_bridge_service.Service,
 	sandbox_events: sandbox_events_service.Service,
 	sqlite_uow_factory: sqlite.SQLite_Unit_Of_Work_Factory,
 	repos: iface.Repositories,
@@ -496,6 +501,8 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.bridge_logs = bridge_log_service.new_service(&graph.bridge_log_repo)
 	graph.sandbox_event_repo = sqlite.new_sandbox_event_repository(&graph.sqlite_sandbox_events, &graph.db)
 	graph.sandbox_access_repo = sqlite.new_sandbox_access_repository(&graph.sqlite_sandbox_access, &graph.db)
+	graph.remote_bridge_repo = sqlite.new_remote_bridge_repository(&graph.sqlite_remote_bridge, &graph.db)
+	graph.remote_bridges = remote_bridge_service.new_service(&graph.remote_bridge_repo, &graph.clock, &graph.event_bus)
 	// The agent repository lets the writer drop events for instances not placed on the reporting bridge.
 	graph.sandbox_events = sandbox_events_service.new_service(&graph.sandbox_event_repo, &graph.repos.agents)
 	if strings.trim_space(config.log_push_url) != "" {
