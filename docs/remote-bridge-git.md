@@ -46,6 +46,24 @@ returns it to the bridge once. It never stores the token, never logs it, and nev
 puts it in the cache that lists repositories for the New project page. The hub
 records every request, minted or refused, in an audit table that has no token column.
 
+## Who can use the token (the threat model)
+
+**Agents on a cloud bridge run with the bridge's trust.** Today there is no wall
+between the bridge and the agents it runs, so an agent there can obtain the same token
+the bridge can. Do not rely on the bridge to keep a token from its agents. The real
+limits are the hub's:
+
+- **One repository at a time.** It must be a repository with live work on that bridge
+  (a work or review lease, or a pending merge) right now.
+- **Narrow scope.** The token has `contents: write` only, enforced by GitHub, and
+  expires after about an hour.
+- **Rate and audit.** Requests per bridge are capped
+  (`HEIMDALL_REMOTE_GIT_TOKEN_RATE`), and every request is recorded.
+
+The token never goes to disk, to logs, into an agent's environment variables or
+into the cloud bridge's saved state. It is held in the bridge's memory and passed
+only to the single `git` process that needs it.
+
 A contents-only token cannot push changes to `.github/workflows/*`. GitHub requires a
 separate permission for that, and this hub does not ask for it.
 
@@ -61,4 +79,10 @@ separate permission for that, and this hub does not ask for it.
 | `not_github` | The repository is not on github.com | Cloud bridges support GitHub repositories only |
 | `repo_moved` | GitHub says the repository was renamed or moved | Update the repository in Heimdall |
 | `not_configured` | The hub has no App private key | The operator sets `HEIMDALL_GITHUB_PRIVATE_KEY_FILE` |
+| `repo_not_found` (404) | The repository is not one of yours in Heimdall | Check the task's repository |
+| `github_unavailable` | GitHub could not be reached, or answered unexpectedly | Retry; the bridge retries on its next git call |
+| `audit_failed` (500) | The hub could not record the request, so it discarded the token | Retry; tell the operator if it persists |
+| 403, no code: "git tokens are for cloud bridges only" | A local bridge asked | Local bridges use your own Git credentials |
+| 403, no code: "this cloud bridge is not active" | Your cloud bridge is turned off or must be set up again | Turn it on, or set it up again, in Settings |
+| 401 | The bridge credential is missing, invalid or revoked | The bridge signs in again (or is set up again) |
 | HTTP 429 | Too many requests from this bridge in the last hour | Retry later; see `HEIMDALL_REMOTE_GIT_TOKEN_RATE` |

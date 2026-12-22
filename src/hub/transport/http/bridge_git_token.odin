@@ -12,13 +12,16 @@ package http
 //     pending from this bridge), then GitHub's checks; one audit row per request.
 // The answer is {token, expires_at} only. The token is never stored or logged.
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:strings"
 import "core:sync"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import bridge_service "odin_test:hub/service/bridge"
+import project_service "odin_test:hub/service/project"
 import rb "odin_test:hub/service/remote_bridge"
+import metrics "odin_test:lib/metrics"
 
 // HEIMDALL_REMOTE_GIT_TOKEN_RATE default: requests per bridge per hour, refusals included.
 BRIDGE_GIT_TOKEN_RATE_DEFAULT :: 60
@@ -29,9 +32,11 @@ Bridge_Git_Token_Handlers :: struct {
 	forge:         ^Forge_Handlers,
 	rate_per_hour: int, // 0 = BRIDGE_GIT_TOKEN_RATE_DEFAULT
 	mu:            sync.Mutex,
-	// bridge_id -> request times (ms) inside the current hour. Heap-owned.
+	// bridge_id -> request times (ms) inside the current hour. Heap-owned (the
+	// handler runs on a per-request arena; this state outlives every request).
 	windows:       map[string][dynamic]i64,
-	// Requests refused by the limit (a metric; they get no audit row).
+	// Requests refused by the limit, also counted in the hub metric
+	// heimdall_limit_rejections_total{limit="remote_git_token_rate"}. No audit row.
 	over_limit:    u64,
 }
 
@@ -48,10 +53,11 @@ bridge_git_token_rate_ok :: proc(h: ^Bridge_Git_Token_Handlers, bridge_id: strin
 	limit := h.rate_per_hour if h.rate_per_hour > 0 else BRIDGE_GIT_TOKEN_RATE_DEFAULT
 	sync.mutex_lock(&h.mu)
 	defer sync.mutex_unlock(&h.mu)
-	if h.windows == nil do h.windows = make(map[string][dynamic]i64, 8, context.allocator)
+	heap := runtime.heap_allocator()
+	if h.windows == nil do h.windows = make(map[string][dynamic]i64, 8, heap)
 	ws, found := &h.windows[bridge_id]
 	if !found {
-		h.windows[strings.clone(bridge_id)] = make([dynamic]i64, 0, 8)
+		h.windows[strings.clone(bridge_id, heap)] = make([dynamic]i64, 0, 8, heap)
 		ws = &h.windows[bridge_id]
 	}
 	// Drop the times older than an hour.
@@ -60,6 +66,7 @@ bridge_git_token_rate_ok :: proc(h: ^Bridge_Git_Token_Handlers, bridge_id: strin
 	resize(ws, keep)
 	if len(ws^) >= limit {
 		h.over_limit += 1
+		if family := project_service.fleet_metrics.limit_rejections; family != nil do metrics.counter_inc(metrics.with(family, "remote_git_token_rate"))
 		return false
 	}
 	append(ws, now)
@@ -136,7 +143,7 @@ bridge_git_token_handler :: proc(ctx: rawptr, req: Request) -> Response {
 
 // bridge_git_token_handlers_destroy frees the rate windows (tests).
 bridge_git_token_handlers_destroy :: proc(h: ^Bridge_Git_Token_Handlers) {
-	for k, v in h.windows {delete(k); delete(v)}
+	for k, v in h.windows {delete(k, runtime.heap_allocator()); delete(v)}
 	delete(h.windows)
 	h.windows = nil
 }

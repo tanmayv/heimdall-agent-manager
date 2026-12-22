@@ -3,6 +3,7 @@ package http
 // C12.1: repo-scoped GitHub App tokens, against a stubbed GitHub API.
 
 import "core:fmt"
+import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
 import contracts "odin_test:contracts"
@@ -438,5 +439,26 @@ test_c122_request_over_the_limit_gets_429_and_adds_no_audit_row :: proc(t: ^test
 	resp := rt_call(r, r.repo_id)
 	testing.expect_value(t, resp.status, 429)
 	testing.expect_value(t, len(gt_mints(r.f)), before)
+	testing.expect_value(t, r.gh.over_limit, u64(1))
+}
+
+// The rate-limit state outlives the request arena: each call runs on its own arena,
+// destroyed between calls as server.odin does, and the count carries over.
+@(test)
+test_c122_rate_limit_state_survives_per_request_arenas :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	r := rt_setup(t); defer rt_close(r)
+	r.gh.rate_per_hour = 1
+	statuses: [2]int
+	for i in 0 ..< 2 {
+		arena: virtual.Arena
+		assert(virtual.arena_init_growing(&arena) == nil)
+		{
+			context.allocator = virtual.arena_allocator(&arena)
+			statuses[i] = rt_call(r, r.repo_id).status
+		}
+		virtual.arena_destroy(&arena)
+	}
+	testing.expectf(t, statuses[0] == 200 && statuses[1] == 429, "first counted, second over the limit: %v", statuses)
 	testing.expect_value(t, r.gh.over_limit, u64(1))
 }
