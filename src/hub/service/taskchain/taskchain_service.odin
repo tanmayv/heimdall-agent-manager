@@ -1162,6 +1162,8 @@ create_task_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Conte
 		if _, serr := dr.set_task_repo(dr.ctx, string(chain.owner_user_id), string(saved_task.task_id), input.repo_id, strings.trim_prefix(input.dest_ref, "refs/heads/")); serr.code != .None {
 			return domain.Task{}, false, serr
 		}
+	} else {
+		create_task_default_repo(service, chain, saved_task.task_id)
 	}
 
 	for dep_id in input.depends_on {
@@ -1180,6 +1182,30 @@ create_task_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Conte
 		if fresh, fresh_ok, _ := iface.taskchain_get_task(service.repo, saved_task.task_id); fresh_ok do saved_task = fresh
 	}
 	return saved_task, true, domain.Domain_Error{}
+}
+
+// create_task_default_repo (C12.4; plan docs/plans/c12-git-app-increments.md row 4): a
+// task created with no repo whose chain has no repo task yet (the inherit trigger,
+// 367_repo_clone_url.sql, found nothing to copy) gets the primary repo of the chain's
+// project, the coordinator's project, with that repo's default branch as its
+// destination, exactly as the trigger copies both. Best effort: a chain without a
+// coordinator, a coordinator without a project, or a project without repos leaves the
+// task without one, and a read error never fails the create.
+@(private = "file")
+create_task_default_repo :: proc(service: ^Taskchain_Service, chain: domain.Task_Chain, task_id: domain.Task_ID) {
+	dr := service.delivery_records
+	if dr == nil || dr.task_repo == nil || dr.set_task_repo == nil do return
+	owner := string(chain.owner_user_id)
+	if _, has, err := dr.task_repo(dr.ctx, owner, string(task_id)); err.code != .None || has do return // inherited
+	as := service.agent_service
+	if as == nil || as.projects == nil || service.agents == nil || chain.coordinator_agent_instance_id == "" do return
+	inst, found, ierr := iface.agent_get_instance(service.agents, chain.coordinator_agent_instance_id)
+	if ierr.code != .None || !found || inst.owner_user_id != chain.owner_user_id || string(inst.project_id) == "" do return
+	proj, pfound, perr := iface.project_get(as.projects, inst.project_id)
+	if perr.code != .None || !pfound || proj.owner_user_id != chain.owner_user_id do return
+	repo, rfound, rerr := agent.project_primary_repo(as, chain.owner_user_id, proj)
+	if rerr.code != .None || !rfound do return
+	_, _ = dr.set_task_repo(dr.ctx, owner, string(task_id), repo.repo_id, repo.default_branch)
 }
 
 // create_task_repo_check validates Create_Task_Input.repo_id/dest_ref before
