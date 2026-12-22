@@ -10,6 +10,8 @@ import { Container, getContainer } from '@cloudflare/containers';
 import { OWNER_KEY, RemoteBridgeCore, resolveOwner, type OpResult } from './core/bridge.ts';
 import { parseStateKey } from './core/crypto.ts';
 import { handleRequest, type ControlOp, type StateOp } from './core/router.ts';
+import { parseOrigins } from './core/enrol.ts';
+import { importTicketKey, type Ticket } from './core/ticket.ts';
 import type { StateResult } from './core/state.ts';
 import {
   cryptoRandom,
@@ -24,6 +26,8 @@ export interface Env {
   REMOTE_BRIDGE: DurableObjectNamespace<RemoteBridge>;
   HUB_KEY: string;            // secret: the hub's bearer key for control routes
   STATE_KEY: string;          // secret: 64 hex chars; per-owner state keys derive from it
+  HUB_TICKET_PUBLIC_KEY: string; // var: b64url raw P-256 point; verifies enrol tickets
+  UI_ORIGINS: string;         // var: comma-separated UI origins allowed to enrol (CORS)
   HUB_URL: string;            // var: the hub the bridge dials
   WORKER_ORIGIN: string;      // var: this Worker's public origin
   HUB_SILENCE_LIMIT_MS?: string; // var: activity-expiry backstop (default 6 h)
@@ -132,6 +136,11 @@ export class RemoteBridge extends Container<Env> {
     }
   }
 
+  async enrol(ticket: Ticket, code: string, pairSalt: string): Promise<OpResult> {
+    await this.ctx.storage.put(OWNER_KEY, ticket.owner);
+    return this.core(ticket.owner).enrol(ticket.nonce, ticket.exp, code, pairSalt);
+  }
+
   async state(owner: string, op: StateOp, token: string, gen: number, body: Uint8Array): Promise<StateResult> {
     const c = this.core(owner);
     return op === 'get' ? c.stateGet(token) : c.statePut(token, gen, body);
@@ -154,6 +163,11 @@ export default {
       (cap) => readCapped(req, cap),
       (owner, op) => getContainer(env.REMOTE_BRIDGE, owner).control(owner, op),
       (owner, op, token, gen, body) => getContainer(env.REMOTE_BRIDGE, owner).state(owner, op, token, gen, body),
+      {
+        origin: req.headers.get('origin'),
+        cfg: { hubKey: env.HUB_KEY, workerOrigin: env.WORKER_ORIGIN, uiOrigins: parseOrigins(env.UI_ORIGINS), ticketKey: await importTicketKey(env.HUB_TICKET_PUBLIC_KEY), now: Date.now },
+        call: (ticket, code, salt) => getContainer(env.REMOTE_BRIDGE, ticket.owner).enrol(ticket, code, salt),
+      },
     );
     if (r.bytes) return new Response(r.bytes, { status: r.status, headers: { ...r.headers, 'content-type': 'application/octet-stream' } });
     return Response.json(r.body, { status: r.status, headers: r.headers });

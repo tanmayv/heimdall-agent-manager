@@ -1,0 +1,27 @@
+{
+  "_comment": "Shared enrol-ticket fixture (C2.3 <-> C6). TEST KEY ONLY: never deploy it. Verify `ticket` with `public_key` at `now_ms` for aud `payload.aud`; C6 signs the same payload shape with its own key.",
+  "domain": "heimdall-enrol-ticket-v1",
+  "public_key": "BGXngw3sqz_vrGVeyMY8OkHdQQ78GWkqzy09WEEi40nUwRMZTkSDOHrOIMuOEjC9z4bP-QVFJ9ii1rlMsd8zeJA",
+  "private_key_jwk": {
+    "key_ops": [
+      "sign"
+    ],
+    "ext": true,
+    "kty": "EC",
+    "x": "ZeeDDeyrP--sZV7Ixjw6Qd1BDvwZaSrPLT1YQSLjSdQ",
+    "y": "wRMZTkSDOHrOIMuOEjC9z4bP-QVFJ9ii1rlMsd8zeJA",
+    "crv": "P-256",
+    "d": "XEvdQ0wzzbKnXR2gE8hLcij0AFULGl-WM4S1TCFRU58"
+  },
+  "now_ms": 1797930000000,
+  "payload": {
+    "v": 1,
+    "aud": "https://rb.example.workers.dev",
+    "owner": "usr_fixture",
+    "bridge_slot": "default",
+    "exp": 1797930300,
+    "nonce": "nonce_fixture_0001"
+  },
+  "payload_b64url": "eyJ2IjoxLCJhdWQiOiJodHRwczovL3JiLmV4YW1wbGUud29ya2Vycy5kZXYiLCJvd25lciI6InVzcl9maXh0dXJlIiwiYnJpZGdlX3Nsb3QiOiJkZWZhdWx0IiwiZXhwIjoxNzk3OTMwMzAwLCJub25jZSI6Im5vbmNlX2ZpeHR1cmVfMDAwMSJ9",
+  "ticket": "eyJ2IjoxLCJhdWQiOiJodHRwczovL3JiLmV4YW1wbGUud29ya2Vycy5kZXYiLCJvd25lciI6InVzcl9maXh0dXJlIiwiYnJpZGdlX3Nsb3QiOiJkZWZhdWx0IiwiZXhwIjoxNzk3OTMwMzAwLCJub25jZSI6Im5vbmNlX2ZpeHR1cmVfMDAwMSJ9.1EdtWFTMbUFPZHsJrFLYjtMn7Sw9U-DaxRZXKrhYh4VDouBeDvZlDUOCEp3rYai94c86-iTiKFAClAIHBqsA6g"
+}
