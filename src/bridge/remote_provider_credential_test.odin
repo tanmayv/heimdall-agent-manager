@@ -116,9 +116,12 @@ rpc_store :: proc(c: Rpc_Case, version: i64) {
 // rpc_launch_env builds a Claude PTY launch the production way and returns its env
 // as "NAME=value" (temp).
 @(private = "file")
-rpc_launch_env :: proc(t: ^testing.T, instance, run_dir: string, provider := "claude") -> map[string]string {
+rpc_launch_env :: proc(t: ^testing.T, instance, run_dir: string, provider := "claude", extra: []string = nil) -> map[string]string {
 	profile := Bridge_Provider_Profile{name = provider, command = {provider}, model_flag = "--model", prompt_delivery = "flag-injection", starter_prompt = "go"}
-	req, ok := bridge_pty_host_build_spawn_for_profile(instance, run_dir, profile, "model", "token", []string{"HEIMDALL_AGENT_INSTANCE_ID=x"})
+	base := make([dynamic]string, context.temp_allocator)
+	append(&base, "HEIMDALL_AGENT_INSTANCE_ID=x")
+	append(&base, ..extra)
+	req, ok := bridge_pty_host_build_spawn_for_profile(instance, run_dir, profile, "model", "token", base[:])
 	out := make(map[string]string, 16, context.temp_allocator)
 	if !testing.expect(t, ok, "the spawn builds") do return out
 	defer bridge_pty_host_spawn_request_delete(req)
@@ -244,10 +247,14 @@ test_remote_sealed_credential_reaches_claude_code_oauth_token_of_launched_agent_
 	_ = os.make_directory_all(run_dir, {.Read_User, .Write_User, .Execute_User})
 
 	rpc_store(oauth, 1)
-	env := rpc_launch_env(t, "inst_rpc_oauth", run_dir)
+	// A profile/launch env that carries the OTHER credential variable, and the same in
+	// what ham-pty-host inherits: neither may reach the agent.
+	os.set_env("ANTHROPIC_API_KEY", "planted-inherited-api-key")
+	env := rpc_launch_env(t, "inst_rpc_oauth", run_dir, extra = []string{"ANTHROPIC_API_KEY=planted-profile-api-key"})
+	os.unset_env("ANTHROPIC_API_KEY")
 	testing.expect_value(t, env["CLAUDE_CODE_OAUTH_TOKEN"], oauth.plaintext)
-	_, has_api := env["ANTHROPIC_API_KEY"]
-	testing.expect(t, !has_api, "only the oauth variable is set")
+	testing.expect_value(t, env["ANTHROPIC_API_KEY"], "") // absent, or the removal entry
+	testing.expect(t, strings.contains(env[AGENT_ENV_REMOVE_MARKER], "ANTHROPIC_API_KEY"), "ham-pty-host's inherited ANTHROPIC_API_KEY is removed")
 	testing.expect_value(t, rpc_hub.asked, 1)
 	// Not on disk anywhere under the container's home, and not in the state blob.
 	testing.expect(t, !rpc_tree_contains(root, oauth.plaintext), "the token is on no file")
@@ -282,10 +289,12 @@ test_remote_sealed_credential_api_key_variant :: proc(t: ^testing.T) {
 	api := f.cases[1]
 	testing.expect_value(t, api.env, "ANTHROPIC_API_KEY")
 	rpc_store(api, 1)
-	env := rpc_launch_env(t, "inst_rpc_api", "/tmp/unused-run")
+	os.set_env("CLAUDE_CODE_OAUTH_TOKEN", "planted-inherited-oauth")
+	env := rpc_launch_env(t, "inst_rpc_api", "/tmp/unused-run", extra = []string{"CLAUDE_CODE_OAUTH_TOKEN=planted-profile-oauth"})
+	os.unset_env("CLAUDE_CODE_OAUTH_TOKEN")
 	testing.expect_value(t, env["ANTHROPIC_API_KEY"], api.plaintext)
-	_, has_oauth := env["CLAUDE_CODE_OAUTH_TOKEN"]
-	testing.expect(t, !has_oauth, "only the API key variable is set")
+	testing.expect_value(t, env["CLAUDE_CODE_OAUTH_TOKEN"], "") // absent, or the removal entry
+	testing.expect(t, strings.contains(env[AGENT_ENV_REMOVE_MARKER], "CLAUDE_CODE_OAUTH_TOKEN"), "ham-pty-host's inherited CLAUDE_CODE_OAUTH_TOKEN is removed")
 }
 
 // The ACP launch path sets the same variable (agent env only).
@@ -302,12 +311,21 @@ test_remote_sealed_credential_reaches_acp_launch :: proc(t: ^testing.T) {
 	pp := Provider_Profile{provider = "claude", profile_id = "claude", enabled = true,
 		config = {binary_path = "profile-claude", config_dir = profile_join(st.dir, "claude-config")},
 		environment = {{name = "PATH", value = st.dir}}}
+	pp.environment = {{name = "PATH", value = st.dir}, {name = "ANTHROPIC_API_KEY", value = "planted-profile-api-key"}}
 	r := ACP_Runtime{run_dir = st.dir, instance = "inst_rpc_acp", epoch = "epoch_rpc"}
+	os.set_env("ANTHROPIC_API_KEY", "planted-inherited-api-key")
 	req, built := acp_runtime_build_spawn(&r, "unix:/tmp/unused", "test-token", &pp)
+	os.unset_env("ANTHROPIC_API_KEY")
 	if !testing.expect(t, built) do return
-	got := ""
-	for kv in req.env do if kv[0] == "CLAUDE_CODE_OAUTH_TOKEN" do got = kv[1]
+	got, other, marker := "", "", ""
+	for kv in req.env {
+		if kv[0] == "CLAUDE_CODE_OAUTH_TOKEN" do got = kv[1]
+		if kv[0] == "ANTHROPIC_API_KEY" do other = kv[1]
+		if kv[0] == AGENT_ENV_REMOVE_MARKER do marker = kv[1]
+	}
 	testing.expect_value(t, got, f.cases[0].plaintext)
+	testing.expect_value(t, other, "")
+	testing.expect(t, strings.contains(marker, "ANTHROPIC_API_KEY"), "ham-pty-host's inherited ANTHROPIC_API_KEY is removed (ACP)")
 }
 
 @(test)

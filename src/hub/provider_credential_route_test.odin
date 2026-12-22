@@ -240,3 +240,57 @@ test_provider_credential_hub_stores_and_returns_ciphertext_only :: proc(t: ^test
 	testing.expect(t, raw_err.code != .None, "the table's CHECK refuses a non-envelope")
 	testing.expect_value(t, pc_stored_envelope(&graph, alice_id), sealed_api)
 }
+
+// Review round 1: a version (the ETag) is never reused after a delete, so a bridge that
+// cached version 1 of the old credential gets the new one (200), not a 304; and the
+// delete is audited with the actor who deleted, not the last writer.
+@(test)
+test_provider_credential_version_is_never_reused_after_a_delete_and_delete_names_its_actor :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	graph: app.App_Graph
+	db_path, built := attach_test_graph(t, &graph, "pc-version")
+	defer _ = os.remove(db_path)
+	if !built do return
+	defer app.shutdown_graph(&graph)
+	f := pc_fixture(t)
+	alice := hub_test_user_headers(&graph, "alice")
+	alice_id := vt_user_id(&graph, alice[:])
+	box, box_ok := attach_enroll(&graph, alice[:], "cloud-box", remote = true)
+	testing.expect(t, box_ok && attach_commit(&graph, box.bridge_id), "remote enrolment commits")
+	if !box_ok do return
+	oauth, api := f.cases[0], f.cases[1]
+
+	// Store A (version 1); the bridge caches ETag "1".
+	first := pc_send(&graph, "PUT", box.access_token, "req_pcv_a", pc_body("claude", oauth.kind, pc_aad(alice_id, oauth.kind), pc_seal(f, oauth, alice_id)))
+	testing.expect_value(t, first.status, 200)
+	testing.expect_value(t, pc_header(first, "ETag"), `"1"`)
+
+	// The owner signs out (C6's DELETE route uses this repository call).
+	removed, derr := iface.provider_credential_delete(&graph.provider_credential_repo, domain.User_ID(alice_id), "claude", strings.concatenate({"user:", alice_id}), "2026-12-22T01:00:00Z")
+	testing.expect(t, removed && derr.code == .None, "deleted")
+	testing.expect_value(t, pc_send(&graph, "GET", box.access_token, "req_pcv_gone", if_none_match = `"1"`).status, 404)
+
+	// Signs in again with B, no launch in between: the bridge's cached "1" must not match.
+	sealed_b := pc_seal(f, api, alice_id)
+	second := pc_send(&graph, "PUT", box.access_token, "req_pcv_b", pc_body("claude", api.kind, pc_aad(alice_id, api.kind), sealed_b))
+	testing.expect_value(t, second.status, 200)
+	testing.expect(t, pc_header(second, "ETag") != `"1"`, "a new row never reuses a version")
+	got := pc_send(&graph, "GET", box.access_token, "req_pcv_get", if_none_match = `"1"`)
+	testing.expect_value(t, got.status, 200)
+	testing.expect(t, strings.contains(got.body, sealed_b), "the old ETag gets the new envelope")
+
+	// Audit: stored (bridge), deleted (the user who deleted), stored again (bridge).
+	writes, _ := iface.provider_credential_list_writes(&graph.provider_credential_repo, domain.User_ID(alice_id), 10)
+	if testing.expect_value(t, len(writes), 3) {
+		testing.expect_value(t, writes[1].action, "deleted")
+		testing.expect_value(t, writes[1].actor, strings.concatenate({"user:", alice_id}))
+		testing.expect_value(t, writes[1].at, "2026-12-22T01:00:00Z")
+		testing.expect_value(t, writes[1].version, i64(1))
+		testing.expect_value(t, writes[2].action, "stored")
+		testing.expect(t, writes[2].version > writes[1].version, "the new row's version is past every audited one")
+	}
+	// A delete with no actor is refused and changes nothing.
+	_, no_actor := iface.provider_credential_delete(&graph.provider_credential_repo, domain.User_ID(alice_id), "claude", "", "2026-12-22T02:00:00Z")
+	testing.expect(t, no_actor.code != .None, "a delete names its actor")
+	testing.expect_value(t, pc_stored_envelope(&graph, alice_id), sealed_b)
+}

@@ -5,8 +5,10 @@
 -- fixture docs/fixtures/provider_credential_envelope.json). The hub holds no key that
 -- opens it. version is the ETag of GET /api/v1/bridge/self/provider-credential and
 -- grows by one on every write. updated_by names the writer (bridge:<id> or user:<id>).
--- C6 writes the same table through its own user route; the triggers audit every write
--- (insert, replace, delete) whoever makes it. The audit rows carry no envelope.
+-- C6 writes the same table through its own user route; every write is audited (insert
+-- and replace by triggers, delete by the repository). The audit rows carry no envelope.
+-- A version is never reused for an (owner, provider), even across a delete: a new row
+-- starts at 1 + the highest audited version, so a cached ETag never matches new content.
 BEGIN IMMEDIATE;
 
 CREATE TABLE provider_credentials (
@@ -45,10 +47,8 @@ BEGIN
   VALUES (NEW.owner_user_id, NEW.provider, 'replaced', NEW.kind, NEW.version, NEW.updated_by, NEW.updated_at);
 END;
 
-CREATE TRIGGER provider_credentials_deleted AFTER DELETE ON provider_credentials
-BEGIN
-  INSERT INTO provider_credential_writes (owner_user_id, provider, action, kind, version, actor, at)
-  VALUES (OLD.owner_user_id, OLD.provider, 'deleted', OLD.kind, OLD.version, OLD.updated_by, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
-END;
+-- A delete is audited by the repository (provider_credential_delete), which writes the
+-- 'deleted' row with the real actor and time in the same savepoint as the DELETE: a
+-- trigger could only name OLD.updated_by, the last writer.
 
 COMMIT;

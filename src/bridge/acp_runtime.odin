@@ -723,11 +723,18 @@ acp_runtime_build_spawn :: proc(r: ^ACP_Runtime, endpoint, token: string, pp: ^P
     append(&plan.set, [2]string{"HEIMDALL_STARTUP_KEY", r.rec.token_hash}, [2]string{"HEIMDALL_RUNTIME_TRANSPORT", "acp"})
     // C3.3 remote mode: the owner's sealed Claude credential, refetched for THIS launch
     // (If-None-Match) and set in this agent's env only. No-op on a local bridge.
-    if cred, has_cred := bridge_remote_provider_credential_pair(pp.provider); has_cred do append(&plan.set, cred)
+    // The other Claude credential variable is unset here and removed from what
+    // ham-pty-host inherits, so the hub's credential is the one the agent uses.
+    cred_other := ""
+    if cred, has_cred := bridge_remote_provider_credential_pair(pp.provider); has_cred {
+        append(&plan.set, cred)
+        cred_other = remote_claude_other_env(cred[0])
+        append(&plan.unset, cred_other)
+    }
     full := profile_apply_env_plan(env, plan)
     pairs := bridge_pty_host_env_pairs(full)
     // ham-pty-host also starts from its own inherited environment.
-    if removals := bridge_agent_env_removals(bridge_agent_env_inherited(), pairs, bridge_config.agent_env_deny); removals != nil {
+    if removals := bridge_agent_env_removals(bridge_agent_env_inherited(), pairs, bridge_remote_credential_deny(bridge_config.agent_env_deny, cred_other)); removals != nil {
         all := make([dynamic][2]string, 0, len(pairs) + len(removals))
         append(&all, ..pairs); append(&all, ..removals)
         pairs = all[:]

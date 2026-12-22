@@ -260,15 +260,25 @@ bridge_remote_provider_credential_pair :: proc(provider: string, allocator := co
 	return [2]string{strings.clone(entry[:eq], allocator), strings.clone(entry[eq + 1:], allocator)}, true
 }
 
+// remote_claude_other_env: the Claude credential variable that is NOT name (an
+// inherited ANTHROPIC_API_KEY must not override the hub's OAuth token, and the reverse).
+remote_claude_other_env :: proc(name: string) -> string {
+	return REMOTE_CLAUDE_ENV_API_KEY if profile_env_name_equal(name, REMOTE_CLAUDE_ENV_OAUTH) else REMOTE_CLAUDE_ENV_OAUTH
+}
+
 // bridge_remote_provider_credential_into_spawn sets the credential in a PTY spawn's
-// heap env pairs (replacing any pair of the same name, so the hub's credential is the
-// one the agent sees). bridge_pty_host_spawn_request_delete wipes it on free.
-bridge_remote_provider_credential_into_spawn :: proc(spawn_env: ^[dynamic][2]string, provider: string) {
+// heap env pairs, replacing any pair of the same name and dropping the other Claude
+// credential variable, so the hub's credential is the one the agent sees. Returns the
+// other variable's name ("" with no credential): the caller also removes it from what
+// ham-pty-host inherits. bridge_pty_host_spawn_request_delete wipes the value on free.
+bridge_remote_provider_credential_into_spawn :: proc(spawn_env: ^[dynamic][2]string, provider: string) -> (other: string) {
 	pair, ok := bridge_remote_provider_credential_pair(provider)
-	if !ok do return
+	if !ok do return ""
+	other = remote_claude_other_env(pair[0])
 	keep := 0
 	for kv in spawn_env^ {
-		if profile_env_name_equal(kv[0], pair[0]) {
+		if profile_env_name_equal(kv[0], pair[0]) || profile_env_name_equal(kv[0], other) {
+			if len(kv[1]) > 0 do crypto.zero_explicit(raw_data(kv[1]), len(kv[1]))
 			delete(kv[0]); delete(kv[1])
 			continue
 		}
@@ -277,6 +287,17 @@ bridge_remote_provider_credential_into_spawn :: proc(spawn_env: ^[dynamic][2]str
 	}
 	resize(spawn_env, keep)
 	append(spawn_env, pair)
+	return other
+}
+
+// bridge_remote_credential_deny: deny plus other (when set), for the removals of
+// ham-pty-host's inherited environment (temp allocator).
+bridge_remote_credential_deny :: proc(deny: []string, other: string) -> []string {
+	if other == "" do return deny
+	out := make([dynamic]string, 0, len(deny) + 1, context.temp_allocator)
+	append(&out, ..deny)
+	append(&out, other)
+	return out[:]
 }
 
 // bridge_remote_provider_credential_forget wipes the cached credential (drain, tests).

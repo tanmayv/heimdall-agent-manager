@@ -485,9 +485,11 @@ bridge_pty_host_build_spawn_for_profile :: proc(instance_id, run_dir: string, pr
 	append(&spawn_env, [2]string{strings.clone("HEIMDALL_STARTUP_KEY"), bridge_local_hash_token(agent_token)})
 	// C3.3 remote mode: the owner's sealed Claude credential, refetched for THIS launch
 	// (If-None-Match) and set in this agent's env only. No-op on a local bridge.
-	bridge_remote_provider_credential_into_spawn(&spawn_env, profile.name)
+	// The other Claude credential variable is dropped from the pairs and from what
+	// ham-pty-host inherits.
+	cred_other := bridge_remote_provider_credential_into_spawn(&spawn_env, profile.name)
 	// The agent never inherits this bridge's own secrets or [bridge].agent_env_deny.
-	removals := bridge_agent_env_removals(bridge_agent_env_inherited(), spawn_env[:], bridge_config.agent_env_deny)
+	removals := bridge_agent_env_removals(bridge_agent_env_inherited(), spawn_env[:], bridge_remote_credential_deny(bridge_config.agent_env_deny, cred_other))
 	append(&spawn_env, ..removals)
 	delete(removals)
 	req := Pty_Host_Spawn_Request{
