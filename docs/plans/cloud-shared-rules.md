@@ -34,9 +34,11 @@ C6 creates no table; its order therefore depends on C3.3 and C5.1.
 
 | Hold | Cleared by | Where |
 |---|---|---|
-| `user_stop` | an owner action: `POST /remote-bridge/start` (C6.1), Retry (C4.2b), or a launch the owner makes in the UI (C4.2a) | `remote_bridge.clear_hold(owner, .User_Stop)`, then `ensure_started(.Now)` |
+| `user_stop` | an owner UI action (owner browser session only, never a bridge, instance or MCP token): `POST /remote-bridge/start` (C6.1), Retry (C4.2b), or an instance or chain launch from the UI (C4.2a). Order: clear, then admit | `remote_bridge.clear_hold(owner, .User_Stop)`, then `ensure_started(.Now)` |
 | `limit` | C5.3: a settings change that raises the limit above usage, and the month rollover in C5's sweep | `clear_hold(owner, .Limit)` |
 | `paused` | C5.4: the operator's unpause, for every owner holding `paused` | `clear_hold(owner, .Paused)` |
+
+**Before C5.1:** C4.1 ships `clear_hold` as a no-op and `admission` allowing everything; C5.1 makes both real.
 
 **Readers:** holds are read only through `admission` (§3). C4's pending-start sweep and its matcher grant path both call `ensure_started`, which calls `admission` first, so both honour every hold. C4.2a and C4.2b each test it.
 
@@ -77,6 +79,11 @@ C4 owns both triggers. Nothing else restarts a bridge.
   | `claude_login_url` | bridge → hub | `login_id`, `url` (must match `^https://claude\.ai/oauth/authorize\?`) |
   | `claude_login_code` | hub → bridge | `login_id`, `sealed_code` (sealed by the browser to the bridge's device key, as unseal) |
   | `claude_login_status` | bridge → hub | `login_id`, `status` ∈ `waiting_for_code`, `exchanging`, `stored`, `failed`, `cancelled`, plus `failure` ∈ `timeout`, `bad_code`, `cli_error`, `not_headless` |
+
+**Hub-side states** (in `GET .../claude-login/<login_id>`, never sent to the bridge):
+- `waking_bridge`: `ensure_started` answered Starting, or the bridge has not connected yet;
+- `refused` with the `Start_Status` reason (`off`, `reenroll`, `not_configured`, `start_failed`, or an admission reason);
+- `failed` with `bridge_disconnected` when the bridge disconnects or drains during a login. The hub ends the login, and the bridge kills its PTY on drain (C3.3).
 
 - **Hub routes (C6.3):**
   - `POST /api/v1/remote-bridge/claude-login` → `{login_id}`;
