@@ -170,6 +170,21 @@ vt_bridge_approval :: proc(graph: ^app.App_Graph, user_id: string, version: i64,
 	return br, strings.concatenate({`{"expected_version":`, fmt.tprintf("%d", version), `,"statement":"`, vt_escape(st), `","signature":`, vt_sign(&root, st), "}"})
 }
 
+// vt_remote_bridge_approval is vt_bridge_approval for a REMOTE bridge (C11.3/C11.4):
+// the identity's ecdh_pub is its persistent wrap key, and the approval carries a
+// standing keyring wrap to it at the version it creates (dummy ciphertext).
+vt_remote_bridge_approval :: proc(graph: ^app.App_Graph, user_id: string, version: i64, root_seed: u16 = VT_ROOT_SEED) -> (br: Vt_Dev, approval_json: string) {
+	seed := sync.atomic_add(&vt_bridge_seed, 1)
+	br = vt_make_dev(u16(seed) + 0x4000, "remote_bridge")
+	root := vt_make_dev(root_seed)
+	view, _ := vd.get_directory(&graph.vault_directory, user_id)
+	epoch := u64(view.directory.current_epoch)
+	sha := vt_wrap_sha(&root, &br, u64(version + 1), epoch)
+	st := vt_statement("approve", user_id, &root, &br, fmt.tprintf("%d", version + 1), fmt.tprintf("%d", epoch), wrap_sha = sha, prev = view.directory.head_hash)
+	wrap := vt_wrap_json(user_id, &root, &br, u64(version + 1), epoch)
+	return br, strings.concatenate({`{"expected_version":`, fmt.tprintf("%d", version), `,"statement":"`, vt_escape(st), `","signature":`, vt_sign(&root, st), `,"wrap":`, wrap, "}"})
+}
+
 // vt_lookup stands in for a 64-hex pairing value a device derives from its code.
 vt_lookup :: proc(tag: string) -> string {
 	return vault.log_entry_hash(strings.concatenate({"vt-pair|", tag}, context.temp_allocator), context.temp_allocator)

@@ -333,9 +333,25 @@ vault_mark_retired_sqlite :: proc(ctx: rawptr, user_id, device_id, bridge_id, no
 	bind_text(stmt, 4, bridge_id)
 	rc, changes := step_changes(conn.db, stmt)
 	if rc != SQLITE_DONE do return false, repo_err("the retirement hint failed")
-	// C11.4: a retired identity is never unlocked again; drop its hub half.
-	if changes == 1 && !delete_remote_half_on(conn, user_id, device_id) do return true, repo_err("the retired identity's hub half was not deleted")
+	// C11.4: a retired identity is never unlocked again; drop its hub half. Also on a
+	// retry that finds the row already retired (changes == 0), so a delete that failed
+	// once is finished by the next attempt.
+	if !delete_retired_remote_half_on(conn, user_id, device_id) do return changes == 1, repo_err("the retired identity's hub half was not deleted")
 	return changes == 1, domain.Domain_Error{}
+}
+
+// delete_retired_remote_half_on removes device_id's hub half if that identity is
+// retired (no-op otherwise, and for devices without one).
+@(private = "file")
+delete_retired_remote_half_on :: proc(conn: ^Conn, user_id, device_id: string) -> bool {
+	stmt, ok := prepare(conn, "DELETE FROM vault_remote_bridge_halves WHERE user_id = ? AND device_id = ? AND EXISTS (SELECT 1 FROM vault_devices d WHERE d.user_id = ? AND d.device_id = ? AND d.retired_at IS NOT NULL);")
+	if !ok do return false
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, user_id)
+	bind_text(stmt, 2, device_id)
+	bind_text(stmt, 3, user_id)
+	bind_text(stmt, 4, device_id)
+	return sqlite3_step(stmt) == SQLITE_DONE
 }
 
 // delete_remote_half_on removes a remote bridge's hub half (no-op for other devices).
@@ -905,9 +921,10 @@ vault_list_due_resets_sqlite :: proc(ctx: rawptr, now: string) -> ([]string, dom
 	return out[:], domain.Domain_Error{}
 }
 
-VAULT_RESET_DELETES :: [8]string{
+// The release audit (vault_remote_bridge_releases) deliberately survives a reset:
+// it is the record someone investigating a compromise needs most.
+VAULT_RESET_DELETES :: [7]string{
 	"DELETE FROM vault_remote_bridge_halves WHERE user_id = ?;",
-	"DELETE FROM vault_remote_bridge_releases WHERE user_id = ?;",
 	"DELETE FROM vault_log WHERE user_id = ?;",
 	"DELETE FROM vault_wrapped_keyrings WHERE user_id = ?;",
 	"DELETE FROM vault_epochs WHERE user_id = ?;",

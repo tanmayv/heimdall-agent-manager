@@ -821,6 +821,7 @@ test_vault_remote_bridge_unlock_release :: proc(t: ^testing.T) {
 	testing.expect(t, local.code == .Forbidden && unknown.code == .Forbidden && other_owner.code == .Forbidden, "only a remote bridge is released anything")
 
 	rb := make_dev(41, "remote_bridge")
+	rb_old := rb
 	testing.expect_value(t, remote_commit(f, &a, &rb, 2, "brg_remote").code, domain.Error_Code.None)
 	half, has_half, _ := iface.vault_get_remote_half(&f.repo, USER, rb.id)
 	testing.expect(t, has_half && len(half.hub_half) == 64 && vault.is_lower_hex(half.hub_half), "a 32-byte hub half is stored with the approval")
@@ -831,6 +832,24 @@ test_vault_remote_bridge_unlock_release :: proc(t: ^testing.T) {
 	rel, _ := iface.vault_list_remote_releases(&f.repo, USER, rb.id)
 	testing.expect_value(t, len(rel), 2)
 	testing.expect(t, len(rel) == 2 && rel[0].bridge_id == "brg_remote" && rel[0].current_epoch == 1 && rel[0].directory_version == 3, "each release is audited")
+	// A pending attach (a second live identity on the same bridge_id) refuses release
+	// to the bridge token, which cannot say which identity it is, and audits nothing.
+	rb_new := make_dev(43, "remote_bridge")
+	testing.expect_value(t, remote_commit(f, &a, &rb_new, 3, "brg_remote").code, domain.Error_Code.None)
+	_, during_attach := release_remote_unlock(&f.svc, USER, "brg_remote")
+	testing.expect_value(t, during_attach.code, domain.Error_Code.Forbidden)
+	rel_attach, _ := iface.vault_list_remote_releases(&f.repo, USER, rb.id)
+	rel_attach_new, _ := iface.vault_list_remote_releases(&f.repo, USER, rb_new.id)
+	testing.expect(t, len(rel_attach) == 2 && len(rel_attach_new) == 0, "no audit row for a refused release")
+	// The attach commits: the old identity is retired (its half deleted), the new one is released.
+	retired_old, _ := retire_bridge_attach_predecessors(&f.svc, USER, "brg_remote")
+	testing.expect(t, len(retired_old) == 1 && retired_old[0] == rb.id, "old identity retired on commit")
+	_, old_half, _ := iface.vault_get_remote_half(&f.repo, USER, rb.id)
+	testing.expect(t, !old_half, "the superseded identity's half is gone")
+	u_new, new_err := release_remote_unlock(&f.svc, USER, "brg_remote")
+	testing.expect(t, new_err.code == .None && u_new.device_id == rb_new.id, "after the commit the new identity is released")
+	rb = rb_new
+	half, _, _ = iface.vault_get_remote_half(&f.repo, USER, rb.id)
 	// The half is in no directory view (device rows, log, wraps).
 	view, _ := get_directory(&f.svc, USER)
 	vj, _ := json.marshal(view, allocator = context.temp_allocator)
@@ -838,8 +857,8 @@ test_vault_remote_bridge_unlock_release :: proc(t: ^testing.T) {
 
 	// After a rotation that covers it, the bridge gets the new epoch's wrap.
 	signer := dev_row(f, a.id)
-	st := statement("rotate", &a, nil, "4", "2", prev = head(f))
-	_, rerr := rotate(&f.svc, Rotate_Input{user_id = USER, expected_version = 3, statement = st, signature = sign(&a, st), wraps = {wrap_for(&a, &a, 4, 2), wrap_for(&a, &rb, 4, 2)}, signer = signer})
+	st := statement("rotate", &a, nil, "5", "2", prev = head(f))
+	_, rerr := rotate(&f.svc, Rotate_Input{user_id = USER, expected_version = 4, statement = st, signature = sign(&a, st), wraps = {wrap_for(&a, &a, 5, 2), wrap_for(&a, &rb, 5, 2), wrap_for(&a, &rb_old, 5, 2)}, signer = signer})
 	testing.expect_value(t, rerr.code, domain.Error_Code.None)
 	u2, _ := release_remote_unlock(&f.svc, USER, "brg_remote")
 	testing.expect(t, u2.current_epoch == 2 && u2.wrap.current_epoch == 2, "current-epoch wrap after rotation")
@@ -868,7 +887,7 @@ test_vault_remote_bridge_unlock_release :: proc(t: ^testing.T) {
 	dir2, _, _ := iface.vault_get_directory(&f.repo, USER)
 	r := statement("revoke", &a, &rb2, itoa(dir2.version + 1), "3", prev = head(f))
 	_, rv_err := revoke(&f.svc, Revoke_Input{user_id = USER, device_id = rb2.id, expected_version = dir2.version, revoke_statement = r, signature = sign(&a, r),
-		wraps = {wrap_for(&a, &a, dir2.version + 1, 3), wrap_for(&a, &rb, dir2.version + 1, 3)}, signer = v})
+		wraps = {wrap_for(&a, &a, dir2.version + 1, 3), wrap_for(&a, &rb, dir2.version + 1, 3), wrap_for(&a, &rb_old, dir2.version + 1, 3)}, signer = v})
 	// rb is retired (a hint only; still approved in the log), so it still receives a wrap.
 	testing.expect_value(t, rv_err.code, domain.Error_Code.None)
 	_, has2_after, _ := iface.vault_get_remote_half(&f.repo, USER, rb2.id)

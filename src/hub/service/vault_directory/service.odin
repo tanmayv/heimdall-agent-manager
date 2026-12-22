@@ -977,12 +977,17 @@ release_remote_unlock :: proc(svc: ^Service, owner_user_id, bridge_id: string) -
 	devices, derr := iface.vault_list_devices(svc.repo, owner_user_id)
 	if derr.code != .None do return {}, derr
 	me: domain.Vault_Device
-	newest_seq := i64(-2)
+	live := 0
 	for d in devices {
 		if !bridge_identity_live(d, bridge_id) || d.revoked_at != "" do continue
-		if seq := bridge_identity_seq(d); seq > newest_seq do me, newest_seq = d, seq
+		live += 1
+		me = d
 	}
-	if me.device_id == "" || me.kind != "remote_bridge" do return {}, refused()
+	// The bridge token names a bridge, not an identity. During a pending attach two
+	// identities are live on one bridge_id and the OLD device's token is still valid,
+	// so releasing "the newest" could hand the new identity's half to the old device.
+	// Fail closed until the attach commits (or rolls back) and one identity remains.
+	if live != 1 || me.kind != "remote_bridge" do return {}, refused()
 	w, has_wrap, werr := iface.vault_get_wrap(svc.repo, owner_user_id, me.device_id)
 	if werr.code != .None do return {}, werr
 	// A wrap behind the current epoch means a rotation skipped this device: refuse
