@@ -213,4 +213,8 @@ test_external_agents_migration_repairs_a_missing_ledger_row :: proc(t: ^testing.
 	migrated, err = run_migrations(&conn)
 	testing.expect(t, migrated, err.message)
 	testing.expect(t, migration_applied(&conn, "external_agents_001.sql"))
+	testing.expect(t, exec(&conn, "DELETE FROM schema_migrations WHERE version='external_agents_002_seats.sql';"))
+	migrated, err = run_migrations(&conn)
+	testing.expect(t, migrated, err.message)
+	testing.expect(t, migration_applied(&conn, "external_agents_002_seats.sql"))
 }

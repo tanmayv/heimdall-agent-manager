@@ -59,6 +59,8 @@ ROUTE_BUDGET_OVERRIDES := [?]Route_Budget{
 	{"GET", "/api/v1/device/add", .Public, ""},
 	{"POST", "/api/v1/device/verify", .Public, ""},
 	{"POST", "/api/v1/device/token", .Public, ""},
+	// The one-time join code is the credential (docs/plans/external-agents.md 11.2).
+	{"POST", "/api/v1/external-seats/join", .Public, ""},
 	// Signed in, but with no single owner to charge: charged to the IP.
 	{"GET", "/api/v1/auth/sessions", .Public, "session ring: reads every account signed in on this browser, no single owner"},
 	{"POST", "/api/v1/auth/switch", .Public, "session ring: moves between accounts signed in on this browser, no single owner"},

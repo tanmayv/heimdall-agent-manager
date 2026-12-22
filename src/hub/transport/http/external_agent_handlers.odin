@@ -81,3 +81,37 @@ external_agent_detach_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if !detached do return respond_error(err, req.request_id)
 	return external_agent_respond(req, auth, out)
 }
+
+// POST /api/v1/agent-instances/{id}/external/join-code
+// The owner issues a one-time join code for an attached external instance
+// (docs/plans/external-agents.md 11.2). It replaces any earlier seat, so the
+// previous holder's token stops working. The code is shown once.
+external_agent_join_code_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Agent_Handlers)(ctx)
+	auth, ok, refusal := require_auth(h.auth, req)
+	if !ok do return refusal
+	if !external_agent_person(auth) do return respond_error(domain.domain_error(.Forbidden, "a join code is issued by the agent's owner"), req.request_id)
+	id, valid := external_agent_id(req);if !valid do return respond_error(domain.domain_error(.Not_Found, "route not found"), req.request_id)
+	out, issued, err := agent_service.issue_external_join_code(h.agents, auth, id)
+	if !issued do return respond_error(err, req.request_id)
+	encoded, jerr := json.marshal(out, allocator = context.temp_allocator)
+	if jerr != nil do return respond_error(domain.domain_error(.Internal_Error, "could not encode the join code"), req.request_id)
+	return respond_success(string(encoded), req.request_id, auth_ctx_server_time(req), 201)
+}
+
+// POST /api/v1/external-seats/join {join_code}
+// No session: the one-time code is the credential. Answers the seat token
+// once; every bad, used or expired code gets the same refusal.
+external_seat_join_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Agent_Handlers)(ctx)
+	if header_value(req.headers, "Authorization") != "" do return respond_error(domain.domain_error(.Validation_Failed, "joining takes the join code alone"), req.request_id)
+	input: contracts.External_Seat_Join_Request
+	if json.unmarshal_string(req.body, &input, allocator = context.temp_allocator) != nil || strings.trim_space(input.join_code) == "" {
+		return respond_error(domain.domain_error(.Validation_Failed, "join_code is required"), req.request_id)
+	}
+	out, joined, err := agent_service.join_external_seat(h.agents, input.join_code)
+	if !joined do return respond_error(err, req.request_id)
+	encoded, jerr := json.marshal(out, allocator = context.temp_allocator)
+	if jerr != nil do return respond_error(domain.domain_error(.Internal_Error, "could not encode the seat"), req.request_id)
+	return respond_success(string(encoded), req.request_id, auth_ctx_server_time(req), 201)
+}

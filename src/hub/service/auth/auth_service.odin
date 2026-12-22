@@ -122,6 +122,28 @@ is_bridge_bearer :: proc(token: string) -> bool {
 	return strings.has_prefix(token, BRIDGE_LEGACY_BEARER_PREFIX) || strings.has_prefix(token, BRIDGE_ACCESS_BEARER_PREFIX)
 }
 
+// is_seat_bearer reports whether a bearer is an external agent's seat token.
+is_seat_bearer :: proc(token: string) -> bool {
+	return strings.has_prefix(token, contracts.SEAT_TOKEN_PREFIX)
+}
+
+// resolve_seat_auth authenticates ham-ctl direct mode: a seat token held by
+// an agent with no Bridge. Tokens in the query or body are refused like every
+// other bearer; an instance assertion header is refused because no Bridge
+// launched this instance.
+resolve_seat_auth :: proc(service: ^Auth_Service, req: Auth_Request, token: string) -> (contracts.Auth_Context, bool, domain.Domain_Error) {
+	if service == nil || service.agents == nil do return {}, false, domain.domain_error(.Internal_Error, "seat auth is not configured")
+	if token_in_query_or_body(req.query, req.body) do return {}, false, domain.domain_error(.Unauthenticated, "bearer tokens must use the Authorization header")
+	if header_value(req.headers, "X-Heimdall-Instance-Token") != "" do return {}, false, domain.domain_error(.Forbidden, "a seat token carries no instance assertion")
+	auth, ok, err := agent_service.verify_seat_token(service.agents, token)
+	if !ok do return {}, false, err
+	// A body that names an instance must name the seat's own.
+	if named := extract_body_instance_id(req.body); named != "" && named != auth.agent_instance_id {
+		return {}, false, domain.domain_error(.Forbidden, "a seat acts only for its own instance")
+	}
+	return auth, true, {}
+}
+
 resolve_bridge_instance_auth :: proc(service: ^Auth_Service, req: Auth_Request) -> (contracts.Auth_Context, bool, domain.Domain_Error) {
 	if service == nil || service.bridges == nil || service.agents == nil {
 		return contracts.Auth_Context{}, false, domain.domain_error(.Internal_Error, "bridge auth service is not configured")
@@ -134,6 +156,10 @@ resolve_bridge_instance_auth :: proc(service: ^Auth_Service, req: Auth_Request) 
 		return contracts.Auth_Context{}, false, domain.domain_error(.Unauthenticated, "bridge bearer token is required")
 	}
 	bridge_token := strings.trim_space(authz[len("Bearer "):])
+	// A seat token (ham-ctl direct mode, docs/plans/external-agents.md 11.2)
+	// resolves to the same Instance_Token context for an external instance,
+	// with no bridge. It never carries an instance assertion.
+	if is_seat_bearer(bridge_token) do return resolve_seat_auth(service, req, bridge_token)
 	bridge_auth, bridge_ok, bridge_err := bridge_service.verify_bridge_token(service.bridges, bridge_token)
 	if !bridge_ok do return contracts.Auth_Context{}, false, bridge_err
 	old_db_owner := budget.db_owner_push(bridge_auth.user_id)
@@ -178,6 +204,7 @@ resolve_auth_any :: proc(service: ^Auth_Service, req: Auth_Request) -> (contract
 	authz := header_value(req.headers, "Authorization")
 	if authz != "" && strings.has_prefix(authz, "Bearer ") {
 		token := strings.trim_space(authz[len("Bearer "):])
+		if is_seat_bearer(token) do return resolve_seat_auth(service, req, token)
 		if is_bridge_bearer(token) {
 			// A bridge token that carries an instance assertion resolves via the
 			// normal Instance_Token path. A BARE bridge token (no instance
@@ -241,6 +268,7 @@ resolve_auth_or_bridge_token :: proc(service: ^Auth_Service, req: Auth_Request) 
 	authz := header_value(req.headers, "Authorization")
 	if authz != "" && strings.has_prefix(authz, "Bearer ") {
 		token := strings.trim_space(authz[len("Bearer "):])
+		if is_seat_bearer(token) do return resolve_seat_auth(service, req, token)
 		// Both bridge credential shapes, legacy and expiring: these endpoints are
 		// bridge endpoints, so there is no transition-period question here — an
 		// `hba_` must work exactly where an `hbr_` does.
@@ -301,6 +329,7 @@ resolve_auth :: proc(service: ^Auth_Service, req: Auth_Request) -> (contracts.Au
 			// of its pair learns which rule it broke.
 			if is_bridge_bearer(token) || strings.has_prefix(token, "hbf_") do return contracts.Auth_Context{}, false, domain.domain_error(.Forbidden, "bridge token cannot call user APIs")
 			if strings.has_prefix(token, "hut_") do return contracts.Auth_Context{}, false, domain.domain_error(.Unauthenticated, USER_TOKENS_REMOVED_MESSAGE)
+			if is_seat_bearer(token) do return contracts.Auth_Context{}, false, domain.domain_error(.Forbidden, "a seat token cannot call user APIs")
 		}
 		return resolve_oidc_auth(service, req)
 	}

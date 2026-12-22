@@ -19,7 +19,16 @@ External_Agent_Repository :: struct {
 	// last_seen_at only, attached rows only; never changes the revision.
 	touch:        proc(ctx: rawptr, owner, instance_id, now: string) -> domain.Domain_Error,
 	// attached -> detached (final, X5); revision + 1.
+	// Also revokes the instance's live seat in the same savepoint.
 	detach:       proc(ctx: rawptr, owner, instance_id: string, expected_revision: int, reason, now: string) -> (domain.Agent_Instance_External, domain.Domain_Error),
+	// Seats (section 11.2). seat_issue revokes the instance's live seat and
+	// inserts the new pending one in one savepoint; the instance must be
+	// attached. seat_get looks a seat up by id alone: the caller proves the
+	// secret against the stored digest before trusting it. seat_activate moves
+	// a pending, unexpired seat whose code digest matches to active, once.
+	seat_issue:    proc(ctx: rawptr, seat: domain.Agent_Instance_Seat) -> domain.Domain_Error,
+	seat_get:      proc(ctx: rawptr, seat_id: string) -> (domain.Agent_Instance_Seat, bool, domain.Domain_Error),
+	seat_activate: proc(ctx: rawptr, seat_id, join_code_hash, token_hash, now: string) -> domain.Domain_Error,
 }
 
 external_agent_get :: proc(repo: ^External_Agent_Repository, owner, instance_id: string) -> (domain.Agent_Instance_External, bool, domain.Domain_Error) {
