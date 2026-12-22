@@ -162,6 +162,16 @@ export class RemoteBridgeCore {
           },
         };
       }
+      return this.freshStartLocked({});
+    });
+  }
+
+  /**
+   * Start a new container (the phase is 'stopped'). extraEnv carries only the
+   * enrolment's HEIMDALL_PAIR_* values, passed to this one start and never stored.
+   */
+  private async freshStartLocked(extraEnv: Record<string, string>): Promise<OpResult> {
+    {
       const stateToken = toHex(this.random.bytes(32));
       const bootToken = toHex(this.random.bytes(32));
       const startId = toHex(this.random.bytes(16));
@@ -174,7 +184,7 @@ export class RemoteBridgeCore {
       try {
         const store = await this.state();
         if (!store) throw new Error('STATE_KEY is not configured');
-        await this.container.start(this.containerEnv(stateToken, bootToken, startId, toHex(await store.secret())));
+        await this.container.start({ ...this.containerEnv(stateToken, bootToken, startId, toHex(await store.secret())), ...extraEnv });
       } catch (e) {
         // It may have come up before failing: never leave it running untracked.
         try {
@@ -185,6 +195,44 @@ export class RemoteBridgeCore {
         throw e;
       }
       return { status: 200, body: { state: 'running', start_id: startId, boot_verifier: verifier } };
+    }
+  }
+
+  /**
+   * Enrolment (C2.3): the ticket was verified by the Worker. Single-use nonce, refuse
+   * while a container is active, reset the state for this enrolment in one
+   * transaction, then start with the pair env. code and pairSalt are never stored.
+   */
+  enrol(nonce: string, expS: number, code: string, pairSalt: string): Promise<OpResult> {
+    return this.serial(async () => {
+      const now = this.now();
+      for (const k of await this.storage.list('nonce/')) {
+        if (((await this.storage.get<number>(k)) ?? 0) * 1000 <= now) await this.storage.delete(k);
+      }
+      if ((await this.storage.get(`nonce/${nonce}`)) !== undefined) return { status: 409, body: { error: 'ticket_used' } };
+      const p = await this.phase();
+      if (p !== 'stopped' || (await this.container.running())) return { status: 409, body: { error: 'container_active' } };
+      const store = await this.state();
+      if (!store) return { status: 500, body: { error: 'internal' } };
+      await this.storage.transaction(async (txn) => {
+        const hi = (await txn.get<number>('hi')) ?? 0;
+        await txn.put(`nonce/${nonce}`, expS);
+        for (const k of await txn.list('g/')) await txn.delete(k);
+        for (const k of ['cur', 'prev', 'good', 'state_lost', 'secret']) await txn.delete(k);
+        await txn.put('enrolled', true);
+        await txn.put('hi_at_enrol', hi);
+        await txn.put('last_restore', 'none');
+        // The hub has not called yet: without this the silence backstop would stop
+        // the enrol-started container at its first activity expiry.
+        await txn.put('hub_seen_at', now);
+      });
+      try {
+        await this.freshStartLocked({ HEIMDALL_PAIR_CODE: code, HEIMDALL_PAIR_SALT: pairSalt });
+      } catch {
+        // Fail closed: S is gone with this request; the browser needs a new ticket and S.
+        return { status: 502, body: { error: 'start_failed' } };
+      }
+      return { status: 200, body: { accepted: true } };
     });
   }
 
@@ -214,6 +262,7 @@ export class RemoteBridgeCore {
         await this.container.destroy();
       } finally {
         for (const k of CONTROL_KEYS) await this.storage.delete(k);
+        for (const k of await this.storage.list('nonce/')) await this.storage.delete(k);
         await (await this.state())?.destroy();
       }
       return { status: 200, body: { state: 'stopped' } };

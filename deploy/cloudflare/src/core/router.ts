@@ -3,11 +3,13 @@
 // There is deliberately no route that exports state, sets the image or command, or
 // passes environment variables (P-cloud3 §4.1 item 6). The container's state routes
 // (/v1/c/<owner>/state, C2.2) take the container's state token and refuse the hub
-// key; browser enrolment (/v1/enrol, C2.3) is not open yet.
+// key; browser enrolment (POST /v1/enrol, C2.3) takes a hub-signed ticket from a
+// pinned UI origin and refuses the hub key.
 
 import { bearerToken, isHub } from './auth.ts';
 import type { OpResult } from './bridge.ts';
 import { STATE_CAP_BYTES, type StateResult } from './state.ts';
+import { ENROL_PATH, handleEnrol, type EnrolCall, type EnrolConfig } from './enrol.ts';
 
 export type ControlOp = 'start' | 'stop' | 'destroy' | 'status';
 
@@ -94,7 +96,12 @@ export type BodyReader = (cap: number) => Promise<Uint8Array | null>;
 export async function handleRequest(
   method: string, pathname: string, authorization: string | null, hubKey: unknown,
   readBody: BodyReader, control: ControlCall, state: StateCall,
+  enrol?: { origin: string | null; cfg: EnrolConfig; call: EnrolCall },
 ): Promise<StateResult> {
+  if (pathname === ENROL_PATH) {
+    if (!enrol) return { status: 404, body: { error: 'not_found' } };
+    return handleEnrol(method, enrol.origin, authorization, readBody, enrol.cfg, enrol.call);
+  }
   const sr = routeState(method, pathname, authorization, hubKey);
   if (sr === null) return handleControl(method, pathname, authorization, hubKey, control);
   if (sr.kind === 'refuse') return { status: sr.status, body: { error: sr.error } };
