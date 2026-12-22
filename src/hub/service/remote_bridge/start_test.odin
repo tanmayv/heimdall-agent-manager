@@ -5,6 +5,7 @@ package remote_bridge
 
 import "base:runtime"
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -415,4 +416,57 @@ test_start_no_second_kick_while_one_is_in_flight :: proc(t: ^testing.T) {
 	run_start_job(job)
 	testing.expect_value(t, ensure(t, e).kind, Start_Status_Kind.Starting)
 	testing.expect_value(t, len(e.cap.jobs), 1)
+}
+
+@(test)
+test_start_thread_body_leaves_nothing_on_the_callers_allocator :: proc(t: ^testing.T) {
+	// The production thread body on a thread whose context allocator is a tracker: a failing
+	// Worker makes the job read the record and write a transition; none of it may land
+	// on the context allocator (on a real thread that is the process heap, never freed).
+	context.allocator = context.temp_allocator
+	e := start_env(t)
+	defer start_env_destroy(e)
+	e.fake.start_status = 503
+	testing.expect_value(t, ensure(t, e).kind, Start_Status_Kind.Starting)
+	job := take_job(e)
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, runtime.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	// A real thread (its own temp allocator) whose context allocator is the tracker.
+	ctx := context
+	ctx.allocator = mem.tracking_allocator(&track)
+	th := thread.create_and_start_with_poly_data(job, start_thread_body, init_context = ctx)
+	thread.join(th)
+	thread.destroy(th)
+	testing.expect_value(t, len(track.allocation_map), 0)
+	testing.expect(t, track.total_allocation_count == 0, "no allocation reached the caller's allocator")
+	rb := record(e)
+	testing.expect(t, rb.state == .Sleeping && rb.last_error == "unavailable", "the failure was still recorded")
+}
+
+@(test)
+test_start_hello_alone_clears_last_error :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	for kind in ([]string{"failed", "timeout"}) {
+		e := start_env(t)
+		if kind == "failed" {
+			e.fake.start_status = 503
+			_ = ensure(t, e)
+			run_start_job(take_job(e))
+			testing.expect_value(t, record(e).last_error, "unavailable")
+		} else {
+			_ = ensure(t, e)
+			run_start_job(take_job(e))
+			e.f.now = "2026-12-22T08:04:01Z"
+			_, _ = reconcile_all(&e.f.svc)
+			testing.expect_value(t, record(e).last_error, "start_timeout")
+		}
+		// The bridge connects on its own (no new start): the hello alone clears it.
+		testing.expect_value(t, record(e).state, domain.Remote_Bridge_State.Sleeping)
+		e.live.live = true
+		_ = on_hello(&e.f.svc, "brg_r")
+		rb := record(e)
+		testing.expect(t, rb.state == .Connected && rb.last_error == "", kind)
+		start_env_destroy(e)
+	}
 }

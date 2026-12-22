@@ -223,9 +223,18 @@ kick :: proc(svc: ^Service, owner: domain.User_ID, worker: ^Worker_Client, versi
 @(private = "file")
 spawn_start_thread :: proc(job: ^Start_Job) {
 	thread.run_with_data(rawptr(job), proc(data: rawptr) {
-		run_start_job((^Start_Job)(data))
-		free_all(context.temp_allocator)
+		start_thread_body((^Start_Job)(data))
 	})
+}
+
+// start_thread_body is the start thread: everything the job reads (record rows, the
+// Worker answer, audit text) is scoped to the thread's temp allocator and freed when
+// the job ends; the job itself and the in-flight set are heap-owned and freed
+// explicitly. Without this the rows the repository clones would leak on every kick.
+start_thread_body :: proc(job: ^Start_Job) {
+	context.allocator = context.temp_allocator
+	run_start_job(job)
+	free_all(context.temp_allocator)
 }
 
 // run_start_job performs the Worker start and settles the outcome (see the header).
