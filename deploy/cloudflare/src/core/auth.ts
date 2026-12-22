@@ -1,5 +1,5 @@
-// Hub authentication for the control routes: Authorization: Bearer <HUB_KEY>,
-// compared in constant time. The key is a Worker secret and never logged.
+// Credentials: the hub's bearer key for the control routes, compared in constant time.
+// The key is a Worker secret and never logged.
 
 const utf8 = new TextEncoder();
 
@@ -20,8 +20,18 @@ export function bearerToken(header: string | null | undefined): string | null {
   return m ? m[1] : null;
 }
 
-/** True only when the request carries exactly the configured, non-empty hub key. */
-export function isHub(header: string | null | undefined, hubKey: string): boolean {
+/** True only when the request carries exactly the configured hub key (at least 32 chars). */
+export function isHub(header: string | null | undefined, hubKey: unknown): boolean {
+  if (typeof hubKey !== 'string' || hubKey.length < 32) return false;
   const tok = bearerToken(header);
-  return hubKey.length >= 32 && tok !== null && constantTimeEqual(tok, hubKey);
+  return tok !== null && constantTimeEqual(tok, hubKey);
+}
+
+export function toHex(b: Uint8Array): string {
+  return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+}
+
+/** SHA-256 as lowercase hex (Web Crypto; available in Workers and Node). */
+export async function sha256Hex(s: string): Promise<string> {
+  return toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', utf8.encode(s))));
 }

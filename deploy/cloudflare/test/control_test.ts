@@ -3,10 +3,10 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { routeControl } from '../src/core/router.ts';
-import { constantTimeEqual, isHub } from '../src/core/auth.ts';
-import { OWN_KEYS, RemoteBridgeCore } from '../src/core/bridge.ts';
-import type { ContainerControl, Storage } from '../src/core/types.ts';
+import { handleControl, routeControl } from '../src/core/router.ts';
+import { constantTimeEqual, isHub, sha256Hex } from '../src/core/auth.ts';
+import { CONTROL_KEYS, RemoteBridgeCore } from '../src/core/bridge.ts';
+import type { ContainerControl, Storage, WorkerConfig } from '../src/core/types.ts';
 
 const HUB_KEY = 'k'.repeat(48);
 const AUTH = `Bearer ${HUB_KEY}`;
@@ -22,101 +22,344 @@ function memStorage() {
   return s;
 }
 
-function fakeContainer() {
+/** Models @cloudflare/containers 0.3.7: a start on a running container is ignored. */
+function fakeContainer(opts: { failStart?: boolean; failDestroy?: boolean; failSignal?: boolean } = {}) {
   const calls: Array<{ op: string; env?: Record<string, string> }> = [];
-  let state = 'stopped';
-  const c: ContainerControl & { calls: typeof calls } = {
+  const f = {
     calls,
-    async start(env) { calls.push({ op: 'start', env }); state = 'running'; },
-    async stop() { calls.push({ op: 'stop' }); state = 'stopping'; },
-    async destroy() { calls.push({ op: 'destroy' }); state = 'stopped'; },
-    async state() { return state; },
+    isRunning: false,
+    env: null as Record<string, string> | null,
+    exit() { f.isRunning = false; f.env = null; },
+    starts() { return calls.filter((c) => c.op === 'start' && !('ignored' in c)).length; },
   };
-  return c;
+  const c: ContainerControl = {
+    async running() { return f.isRunning; },
+    async start(env) {
+      if (f.isRunning) { calls.push({ op: 'start', ignored: true } as never); return; }
+      calls.push({ op: 'start', env });
+      if (opts.failStart) throw new Error(`boom ${JSON.stringify(env)}`);
+      f.isRunning = true;
+      f.env = env;
+    },
+    async signalStop() { calls.push({ op: 'signal' }); if (opts.failSignal) throw new Error('signal failed'); },
+    async destroy() { calls.push({ op: 'destroy' }); if (opts.failDestroy) throw new Error('destroy failed'); f.isRunning = false; },
+  };
+  return Object.assign(f, { c });
 }
 
 let seq = 0;
-const random = { bytes: (n: number) => { seq++; return new Uint8Array(n).fill(seq); } };
-const config = { hubKey: HUB_KEY, hubUrl: 'https://hub.example.test', workerOrigin: 'https://rb.example.workers.dev' };
+const random = { bytes: (n: number) => { seq++; return new Uint8Array(n).fill(seq % 256); } };
+const config: WorkerConfig = {
+  hubKey: HUB_KEY,
+  hubUrl: 'https://hub.example.test',
+  workerOrigin: 'https://rb.example.workers.dev',
+  drainDeadlineMs: 30_000,
+  hubSilenceLimitMs: 6 * 3600_000,
+};
 
-test('only the four operations are reachable, and only with the hub key', () => {
+function setup(opts: Parameters<typeof fakeContainer>[0] = {}) {
+  const s = memStorage();
+  const fc = fakeContainer(opts);
+  const clock = { t: 1_000_000 };
+  const core = new RemoteBridgeCore('usr_a', s, fc.c, config, random, () => clock.t);
+  return { s, fc, clock, core };
+}
+
+/** Capture console output during fn. */
+async function captureLogs(fn: () => Promise<void>): Promise<string> {
+  const out: string[] = [];
+  const saved = { log: console.log, warn: console.warn, error: console.error, info: console.info, debug: console.debug };
+  for (const k of Object.keys(saved) as Array<keyof typeof saved>) console[k] = (...a: unknown[]) => { out.push(a.map(String).join(' ')); };
+  try { await fn(); } finally { Object.assign(console, saved); }
+  return out.join('\n');
+}
+
+test('hub key gets 403 on every non-hub route and method', () => {
   assert.deepEqual(routeControl('POST', '/v1/u/usr_a/start', AUTH, HUB_KEY), { kind: 'control', owner: 'usr_a', op: 'start' });
   assert.deepEqual(routeControl('POST', '/v1/u/usr_a/stop', AUTH, HUB_KEY), { kind: 'control', owner: 'usr_a', op: 'stop' });
   assert.deepEqual(routeControl('POST', '/v1/u/usr_a/destroy', AUTH, HUB_KEY), { kind: 'control', owner: 'usr_a', op: 'destroy' });
   assert.deepEqual(routeControl('GET', '/v1/u/usr_a/status', AUTH, HUB_KEY), { kind: 'control', owner: 'usr_a', op: 'status' });
-  // With the hub key: every other path or method is 403.
   for (const [m, p] of [
-    ['GET', '/v1/u/usr_a/start'], ['POST', '/v1/u/usr_a/status'], ['PUT', '/v1/u/usr_a/start'],
+    ['GET', '/v1/u/usr_a/start'], ['POST', '/v1/u/usr_a/status'], ['PUT', '/v1/u/usr_a/start'], ['DELETE', '/v1/u/usr_a/destroy'],
     ['GET', '/v1/u/usr_a/state'], ['PUT', '/v1/u/usr_a/state'], ['POST', '/v1/u/usr_a/wipe'], ['POST', '/v1/u/usr_a/pin'],
     ['POST', '/v1/u/usr_a/env'], ['POST', '/v1/u/usr_a/image'], ['POST', '/v1/u/usr_a/export'], ['GET', '/v1/u/usr_a'],
     ['POST', '/v1/u/usr_a/start/extra'], ['GET', '/'], ['POST', '/b/usr_a/start'], ['POST', '/v1/u/bad|owner/start'],
-    ['POST', '/v1/enrol'], ['POST', '/v1/u/%E0%A4%A/start'], ['POST', '/v1/u/usr%2Fa/start'],
+    ['POST', '//v1//u/usr_a/start'], ['POST', '/v1/u/usr_a/start/'], ['POST', '/v1/u/usr%2Fa/start'], ['POST', '/v1/u/%E0%A4%A/start'],
   ] as const) {
     const r = routeControl(m, p, AUTH, HUB_KEY);
     assert.equal(r.kind === 'refuse' && r.status, 403, `${m} ${p}`);
   }
-  // Without or with a wrong key: 401, whatever the path.
-  for (const h of [null, '', 'Bearer', `Bearer ${HUB_KEY}x`, `bearer ${HUB_KEY}`, `Basic ${HUB_KEY}`, `Bearer ${'k'.repeat(47)}`]) {
-    const r = routeControl('POST', '/v1/u/usr_a/start', h, HUB_KEY);
-    assert.equal(r.kind === 'refuse' && r.status, 401, String(h));
+});
+
+test('hub key on /v1/c and /v1/enrol gets 403', () => {
+  for (const [m, p] of [
+    ['GET', '/v1/c/usr_a/state'], ['PUT', '/v1/c/usr_a/state/1'], ['POST', '/v1/enrol'], ['OPTIONS', '/v1/enrol'],
+  ] as const) {
+    const r = routeControl(m, p, AUTH, HUB_KEY);
+    assert.equal(r.kind === 'refuse' && r.status, 403, `${m} ${p}`);
   }
 });
 
-test('a short or empty configured hub key never authenticates', () => {
-  assert.equal(isHub('Bearer short', 'short'), false);
-  assert.equal(isHub('Bearer ', ''), false);
-  assert.ok(constantTimeEqual('abc', 'abc'));
-  assert.ok(!constantTimeEqual('abc', 'abd') && !constantTimeEqual('abc', 'abcd'));
+test('missing or wrong key gets 401', () => {
+  for (const h of [null, '', 'Bearer', `Bearer ${HUB_KEY}x`, `bearer ${HUB_KEY}`, `Basic ${HUB_KEY}`, `Bearer ${'k'.repeat(47)}`, `Bearer  ${HUB_KEY}`]) {
+    for (const [m, p] of [['POST', '/v1/u/usr_a/start'], ['GET', '/v1/c/usr_a/state'], ['GET', '/nope']] as const) {
+      const r = routeControl(m, p, h, HUB_KEY);
+      assert.equal(r.kind === 'refuse' && r.status, 401, `${String(h)} ${p}`);
+    }
+  }
 });
 
-test('start mints and rotates the per-start token; stop clears it; status shows no secret', async () => {
-  const s = memStorage();
-  const c = fakeContainer();
-  const core = new RemoteBridgeCore('usr_a', s, c, config, random, () => 1000);
+test('an unset, short or non-string configured hub key never authenticates (401, no throw)', () => {
+  for (const k of [undefined, null, '', 'short', 42]) {
+    const r = routeControl('POST', '/v1/u/usr_a/start', 'Bearer short', k);
+    assert.equal(r.kind === 'refuse' && r.status, 401, String(k));
+    assert.equal(isHub(`Bearer ${String(k)}`, k), false);
+  }
+});
+
+test('state token on hub routes gets 401', async () => {
+  const { fc, core } = setup();
   await core.start();
-  const t1 = s.map.get('start_token') as string;
-  assert.match(t1, /^[0-9a-f]{64}$/);
-  assert.ok(await core.startTokenOk(t1));
-  await core.start();
-  const t2 = s.map.get('start_token') as string;
-  assert.notEqual(t1, t2, 'rotated on every start');
-  assert.equal(await core.startTokenOk(t1), false, 'the old token is dead');
-  const st = await core.status();
-  assert.deepEqual(st, { state: 'running', start_token_live: true, started_at: 1000 });
-  assert.ok(!JSON.stringify(st).includes(t2));
+  const r = routeControl('POST', '/v1/u/usr_a/stop', `Bearer ${fc.env!.HEIMDALL_STATE_TOKEN}`, HUB_KEY);
+  assert.equal(r.kind === 'refuse' && r.status, 401);
+});
+
+test('owner ids outside the allowed alphabet are refused', () => {
+  for (const o of ['.', '..', 'a:b', 'a.b', 'a%2Fb', 'a b', 'x'.repeat(129), 'é']) {
+    const r = routeControl('POST', `/v1/u/${o}/start`, AUTH, HUB_KEY);
+    assert.equal(r.kind === 'refuse' && r.status, 403, o);
+  }
+  assert.equal(routeControl('POST', `/v1/u/${'x'.repeat(128)}/start`, AUTH, HUB_KEY).kind, 'control');
+  assert.equal(routeControl('POST', '/v1/u/tanmay/start', AUTH, HUB_KEY).kind, 'control');
+});
+
+test('start mints both tokens and rotates them on the next start', async () => {
+  const { s, fc, core } = setup();
+  const r1 = await core.start();
+  assert.equal(r1.status, 200);
+  const e1 = fc.env!;
+  assert.match(e1.HEIMDALL_STATE_TOKEN, /^[0-9a-f]{64}$/);
+  assert.match(e1.HEIMDALL_BOOT_TOKEN, /^[0-9a-f]{64}$/);
+  assert.notEqual(e1.HEIMDALL_STATE_TOKEN, e1.HEIMDALL_BOOT_TOKEN);
+  assert.equal(r1.body.start_id, e1.HEIMDALL_START_ID);
+  assert.equal(r1.body.boot_verifier, await sha256Hex(e1.HEIMDALL_BOOT_TOKEN));
+  assert.equal(s.map.get('state_token_sha256'), await sha256Hex(e1.HEIMDALL_STATE_TOKEN), 'storage keeps only the hash');
+  assert.ok(![...s.map.values()].some((v) => String(v).includes(e1.HEIMDALL_STATE_TOKEN) || String(v).includes(e1.HEIMDALL_BOOT_TOKEN)), 'no token in storage');
+  assert.ok(![...s.map.values()].includes(r1.body.boot_verifier), 'the verifier is not stored');
+  assert.ok(await core.stateTokenOk(e1.HEIMDALL_STATE_TOKEN));
+  // Stop, exit, start again: new tokens and start id; the old state token is dead.
   await core.stop();
-  assert.equal(s.map.has('start_token'), false);
-  assert.equal(await core.startTokenOk(t2), false, 'a stopped container has no live token');
-  assert.equal(await core.startTokenOk(null), false);
+  fc.exit();
+  await core.onContainerExit();
+  const r2 = await core.start();
+  const e2 = fc.env!;
+  assert.notEqual(e2.HEIMDALL_STATE_TOKEN, e1.HEIMDALL_STATE_TOKEN);
+  assert.notEqual(e2.HEIMDALL_BOOT_TOKEN, e1.HEIMDALL_BOOT_TOKEN);
+  assert.notEqual(r2.body.start_id, r1.body.start_id);
+  assert.equal(await core.stateTokenOk(e1.HEIMDALL_STATE_TOKEN), false);
+  assert.ok(await core.stateTokenOk(e2.HEIMDALL_STATE_TOKEN));
+  assert.equal(fc.starts(), 2);
 });
 
-test('the container env holds only fixed HEIMDALL_* names and no hub key', async () => {
-  const s = memStorage();
-  const c = fakeContainer();
-  const core = new RemoteBridgeCore('usr_a', s, c, config, random);
+test('start while running is idempotent and re-sends no verifier', async () => {
+  const { fc, core } = setup();
+  const r1 = await core.start();
+  const env = fc.env!;
+  const r2 = await core.start();
+  assert.deepEqual(r2, { status: 200, body: { state: 'running', start_id: r1.body.start_id, boot_verifier: null } });
+  assert.equal(fc.starts(), 1, 'one container start');
+  assert.equal(fc.calls.filter((c) => c.op === 'start').length, 1, 'the library is not even asked again');
+  assert.equal(fc.env, env, 'same env');
+  assert.ok(await core.stateTokenOk(env.HEIMDALL_STATE_TOKEN), 'the running bridge keeps its token');
+  // Concurrent starts (a retried start racing the first): still one container start.
+  const { fc: fc2, core: core2 } = setup();
+  const [a, b] = await Promise.all([core2.start(), core2.start()]);
+  assert.equal(fc2.starts(), 1);
+  assert.equal(a.body.start_id, b.body.start_id);
+  assert.ok((a.body.boot_verifier === null) !== (b.body.boot_verifier === null), 'exactly one response carries the verifier');
+});
+
+test('start while draining returns 503', async () => {
+  const { fc, clock, core } = setup();
   await core.start();
-  const env = c.calls.find((x) => x.op === 'start')!.env!;
-  assert.deepEqual(Object.keys(env).sort(), ['HEIMDALL_HUB_URL', 'HEIMDALL_REMOTE_OWNER', 'HEIMDALL_START_TOKEN', 'HEIMDALL_STATE_URL']);
-  for (const k of Object.keys(env)) assert.ok(k.startsWith('HEIMDALL_'), k);
-  assert.ok(!Object.values(env).some((v) => v.includes(HUB_KEY)), 'the hub key never reaches the container');
+  await core.stop();
+  assert.deepEqual(await core.start(), { status: 503, body: { error: 'draining' } });
+  // Past the deadline but the container has not exited yet: still 503.
+  clock.t += 31_000;
+  assert.deepEqual(await core.start(), { status: 503, body: { error: 'draining' } });
+  fc.exit();
+  const r = await core.start();
+  assert.equal(r.status, 200);
+  assert.equal(fc.starts(), 2);
+});
+
+test('start response has a verifier, and no value in it opens a state route', async () => {
+  const { core } = setup();
+  const r = await core.start();
+  for (const v of Object.values(r.body)) {
+    if (typeof v === 'string') assert.equal(await core.stateTokenOk(v), false, v);
+  }
+  const st = await core.status();
+  for (const v of Object.values(st.body)) {
+    if (typeof v === 'string') assert.equal(await core.stateTokenOk(v), false, v);
+  }
+});
+
+test('start failure leaves no live token', async () => {
+  const { s, core } = setup({ failStart: true });
+  await assert.rejects(core.start());
+  assert.equal(s.map.has('state_token_sha256'), false);
+  assert.equal(s.map.has('start_id'), false);
+  assert.equal(s.map.get('phase'), 'stopped');
+  assert.equal((await core.status()).body.state, 'stopped');
+});
+
+test('stop keeps the state token until exit, then clears it', async () => {
+  const { s, fc, core } = setup();
+  await core.start();
+  const tok = fc.env!.HEIMDALL_STATE_TOKEN;
+  assert.deepEqual(await core.stop(), { status: 200, body: { state: 'draining' } });
+  assert.deepEqual(fc.calls.map((c) => c.op), ['start', 'signal'], 'stop only signals');
+  assert.ok(await core.stateTokenOk(tok), 'the drain save can still authenticate');
+  assert.equal((await core.status()).body.state, 'draining');
+  fc.exit();
+  await core.onContainerExit();
+  assert.equal(await core.stateTokenOk(tok), false);
+  assert.equal(s.map.has('state_token_sha256'), false);
+  assert.equal((await core.status()).body.state, 'stopped');
+  assert.deepEqual(await core.stop(), { status: 200, body: { state: 'stopped' } }, 'stop when stopped is a no-op');
+});
+
+test('drain deadline clears the token', async () => {
+  const { fc, clock, core } = setup();
+  await core.start();
+  const tok = fc.env!.HEIMDALL_STATE_TOKEN;
+  await core.stop();
+  clock.t += 29_999;
+  assert.ok(await core.stateTokenOk(tok));
+  clock.t += 1;
+  assert.equal(await core.stateTokenOk(tok), false);
+});
+
+test('a container that exits on its own loses its token', async () => {
+  // Crash, OOM or rollout restart: the exit hook clears it...
+  const a = setup();
+  await a.core.start();
+  const t1 = a.fc.env!.HEIMDALL_STATE_TOKEN;
+  a.fc.exit();
+  await a.core.onContainerExit();
+  assert.equal(await a.core.stateTokenOk(t1), false);
+  assert.equal((await a.core.status()).body.state, 'stopped');
+  // ...and if the hook never reaches us (evicted DO), the next check settles it.
+  const b = setup();
+  await b.core.start();
+  const t2 = b.fc.env!.HEIMDALL_STATE_TOKEN;
+  b.fc.exit();
+  assert.equal(await b.core.stateTokenOk(t2), false);
+  assert.equal(b.s.map.has('state_token_sha256'), false);
+});
+
+test('env holds only HEIMDALL_ names and nothing from the request body', async () => {
+  const { fc, core } = setup();
+  await core.start();
+  const env = fc.env!;
+  assert.deepEqual(Object.keys(env).sort(), [
+    'HEIMDALL_BOOT_TOKEN', 'HEIMDALL_HUB_URL', 'HEIMDALL_REMOTE_OWNER', 'HEIMDALL_START_ID', 'HEIMDALL_STATE_TOKEN', 'HEIMDALL_STATE_URL',
+  ]);
+  assert.equal(env.HEIMDALL_HUB_URL, 'https://hub.example.test');
   assert.equal(env.HEIMDALL_STATE_URL, 'https://rb.example.workers.dev/v1/c/usr_a/state');
-  // start() takes no caller input: there is no parameter through which a request body could flow.
+  assert.ok(!Object.values(env).some((v) => v.includes(HUB_KEY)), 'the hub key never reaches the container');
+  // There is no parameter through which a request could flow: start() takes none, and
+  // the handler passes only (owner, op) from the matched path.
   assert.equal(core.start.length, 0);
+  const seen: unknown[][] = [];
+  await handleControl('POST', '/v1/u/usr_a/start', AUTH, HUB_KEY, async (...args) => { seen.push(args); return { status: 200, body: {} }; });
+  assert.deepEqual(seen, [['usr_a', 'start']]);
 });
 
-test('destroy hard-stops and deletes only our keys', async () => {
-  const s = memStorage();
+test('env is passed per call, never set on the class', async () => {
+  // The adapter hands envVars to this.start({ envVars }) per call; the library keeps
+  // class-level envVars only when set via the constructor options (0.3.7, container.js:381).
+  const src = await import('node:fs').then((fs) => fs.readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8'));
+  assert.match(src, /start: \(envVars\) => this\.start\(\{ envVars \}\)/);
+  assert.doesNotMatch(src, /this\.envVars\s*=/);
+  assert.doesNotMatch(src, /^\s*envVars\s*=/m);
+});
+
+test('destroy deletes only our keys and keeps hi', async () => {
+  const { s, fc, core } = setup();
   await s.put('someone_elses_key', 'keep');
-  const c = fakeContainer();
-  const core = new RemoteBridgeCore('usr_a', s, c, config, random);
+  await s.put('hi', 7);
   await core.start();
-  await core.destroy();
-  assert.deepEqual(c.calls.map((x) => x.op), ['start', 'destroy']);
-  for (const k of OWN_KEYS) assert.equal(s.map.has(k), false, k);
+  assert.deepEqual(await core.destroy(), { status: 200, body: { state: 'stopped' } });
+  assert.deepEqual(fc.calls.map((c) => c.op), ['start', 'destroy']);
+  for (const k of CONTROL_KEYS) assert.equal(s.map.has(k), false, k);
   assert.equal(s.map.get('someone_elses_key'), 'keep', 'never deleteAll');
+  assert.equal(s.map.get('hi'), 7);
+  // A failing destroy still deletes our keys.
+  const f = setup({ failDestroy: true });
+  await f.core.start();
+  await assert.rejects(f.core.destroy());
+  for (const k of CONTROL_KEYS) assert.equal(f.s.map.has(k), false, k);
 });
 
-test('activity expiry never stops the container', () => {
-  const core = new RemoteBridgeCore('usr_a', memStorage(), fakeContainer(), config, random);
-  assert.equal(core.onActivityExpired(), 'renew');
+test('activity expiry renews while the hub is active and stops after HUB_SILENCE_LIMIT', async () => {
+  const { fc, clock, core } = setup();
+  await core.start();
+  clock.t += config.hubSilenceLimitMs;
+  assert.equal(await core.onActivityExpired(), 'renew');
+  await core.status(); // the hub polls: activity
+  clock.t += config.hubSilenceLimitMs - 1;
+  assert.equal(await core.onActivityExpired(), 'renew');
+  clock.t += 2;
+  assert.equal(await core.onActivityExpired(), 'stop');
+  assert.equal(fc.calls.at(-1)!.op, 'signal', 'stops through the normal drain path');
+  assert.equal((await core.status()).body.state, 'draining');
+});
+
+test('status returns the full schema and no secret', async () => {
+  const { fc, core } = setup();
+  assert.deepEqual((await core.status()).body, { state: 'stopped', start_id: null, enrolled: false, state_lost: false, last_restore: 'none', generation: 0 });
+  const r = await core.start();
+  const st = await core.status();
+  assert.deepEqual(Object.keys(st.body).sort(), ['enrolled', 'generation', 'last_restore', 'start_id', 'state', 'state_lost']);
+  assert.equal(st.body.start_id, r.body.start_id);
+  const text = JSON.stringify(st);
+  assert.ok(!text.includes(fc.env!.HEIMDALL_STATE_TOKEN) && !text.includes(fc.env!.HEIMDALL_BOOT_TOKEN));
+});
+
+test('keys and tokens never appear in responses or logs', async () => {
+  const bodies: string[] = [];
+  const secrets: string[] = [HUB_KEY];
+  const logs = await captureLogs(async () => {
+    for (const opts of [{}, { failStart: true }, { failSignal: true }, { failDestroy: true }]) {
+      const { fc, core } = setup(opts);
+      const call = async (owner: string, op: 'start' | 'stop' | 'destroy' | 'status') => {
+        const r = await (core as unknown as Record<string, () => Promise<{ status: number; body: Record<string, unknown> }>>)[op]();
+        if (fc.env) secrets.push(fc.env.HEIMDALL_STATE_TOKEN, fc.env.HEIMDALL_BOOT_TOKEN);
+        for (const c of fc.calls) if (c.env) secrets.push(c.env.HEIMDALL_STATE_TOKEN, c.env.HEIMDALL_BOOT_TOKEN);
+        void owner;
+        return r;
+      };
+      for (const [m, op] of [['POST', 'start'], ['GET', 'status'], ['POST', 'start'], ['POST', 'stop'], ['POST', 'destroy']] as const) {
+        const r = await handleControl(m, `/v1/u/usr_a/${op}`, AUTH, HUB_KEY, call);
+        bodies.push(JSON.stringify(r));
+      }
+    }
+    // Refusals do not echo the Authorization header.
+    for (const h of [`Bearer ${HUB_KEY}x`, `Basic ${HUB_KEY}`]) bodies.push(JSON.stringify(await handleControl('POST', '/v1/u/usr_a/start', h, HUB_KEY, async () => { throw new Error('unreachable'); })));
+    bodies.push(JSON.stringify(await handleControl('POST', '/v1/u/usr_a/wipe', AUTH, HUB_KEY, async () => { throw new Error('unreachable'); })));
+  });
+  assert.ok(secrets.length > 4);
+  for (const sec of new Set(secrets)) {
+    for (const b of bodies) assert.ok(!b.includes(sec), `secret in response ${b}`);
+    assert.ok(!logs.includes(sec), 'secret in logs');
+  }
+  assert.ok(!logs.includes('boom'), 'exception text is not logged');
+  assert.ok(bodies.some((b) => b.includes('"status":500') && b.includes('"internal"')), 'errors map to a generic 500');
+});
+
+test('constant-time compare', () => {
+  assert.ok(constantTimeEqual('abc', 'abc'));
+  assert.ok(!constantTimeEqual('abc', 'abd') && !constantTimeEqual('abc', 'abcd') && !constantTimeEqual('', 'a'));
 });

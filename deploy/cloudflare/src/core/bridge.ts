@@ -1,27 +1,34 @@
-// The per-user Durable Object's control logic (C2.1): start, stop, destroy, status.
+// The per-user Durable Object's control logic (C2.1; plan docs/plans/c2-cloudflare-
+// worker-increments.md §2.1–§2.2).
 //
-// - Start mints a fresh per-start token (32 random bytes, hex), stores it, and starts
-//   the container with an environment built ONLY from fixed configuration and that
-//   token. Nothing from the request body reaches the container. Every name has the
-//   HEIMDALL_ prefix, which ham-bridge strips from agent environments (C0 change 7).
-// - Stop clears the token (a stopped container's token is dead) and stops gracefully.
-// - Destroy hard-stops and deletes OUR keys only: never storage.deleteAll() on a live
-//   Container DO (C0 change 5).
-// - Status reports the container state and whether a start token is live; no secret.
-// - Activity expiry never stops the container: the hub decides idleness (C0 change 4).
+// Two independent tokens per container start, both 32 random bytes:
+// - the STATE token (HEIMDALL_STATE_TOKEN) gates the container's state routes. It
+//   never leaves the DO except into the container env; storage keeps only its SHA-256.
+// - the BOOT token (HEIMDALL_BOOT_TOKEN) is for C3's report to the hub. The hub gets
+//   only boot_verifier = SHA-256(boot token) from the start that minted it. The DO
+//   keeps neither the token nor the verifier.
+// Start is idempotent: a start while a container runs keeps its tokens (the library
+// ignores a second start, so rotating would lock the running bridge out).
+// Stop only signals SIGTERM. The state token stays valid while the bridge drains and
+// saves (C0 change 3), until the exit is observed or the drain deadline passes.
+// Destroy hard-stops and deletes OUR keys only, never storage.deleteAll() (C0 change 5).
+// Activity expiry renews while the hub is active; after HUB_SILENCE_LIMIT of hub
+// silence it stops the container (a backstop; C5 owns the idle policy).
+// Every env name has the HEIMDALL_ prefix, which ham-bridge strips from agent
+// environments (C0 change 7). Nothing from a request reaches the container.
 
-import { constantTimeEqual } from './auth.ts';
+import { constantTimeEqual, sha256Hex, toHex } from './auth.ts';
 import type { ContainerControl, Random, Storage, WorkerConfig } from './types.ts';
 
-/** Storage keys this object owns (destroy deletes exactly these). */
-export const OWN_KEYS = ['start_token', 'started_at'] as const;
+export type Phase = 'stopped' | 'running' | 'draining';
 
-const toHex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+/** Storage keys of the control plane; destroy deletes exactly these. */
+export const CONTROL_KEYS = ['phase', 'state_token_sha256', 'start_id', 'started_at', 'drain_deadline', 'hub_seen_at'] as const;
 
-export interface StatusView {
-  state: string;
-  start_token_live: boolean;
-  started_at: number | null;
+/** Result of a control operation: an HTTP status and a JSON body with no secret. */
+export interface OpResult {
+  status: number;
+  body: Record<string, unknown>;
 }
 
 export class RemoteBridgeCore {
@@ -31,6 +38,7 @@ export class RemoteBridgeCore {
   readonly config: WorkerConfig;
   readonly random: Random;
   readonly now: () => number;
+  private queue: Promise<unknown> = Promise.resolve();
 
   constructor(owner: string, storage: Storage, container: ContainerControl, config: WorkerConfig, random: Random, now: () => number = Date.now) {
     this.owner = owner;
@@ -41,50 +49,150 @@ export class RemoteBridgeCore {
     this.now = now;
   }
 
-  /** The container environment. Fixed names, fixed sources; all HEIMDALL_*. */
-  containerEnv(startToken: string): Record<string, string> {
+  /** Run operations one at a time (a DO may interleave requests across awaits). */
+  private serial<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.queue.then(fn, fn);
+    this.queue = next.catch(() => undefined);
+    return next;
+  }
+
+  /** The container environment. Fixed names and sources; all HEIMDALL_*. */
+  containerEnv(stateToken: string, bootToken: string, startId: string): Record<string, string> {
     return {
       HEIMDALL_REMOTE_OWNER: this.owner,
       HEIMDALL_HUB_URL: this.config.hubUrl,
-      HEIMDALL_STATE_URL: `${this.config.workerOrigin}/v1/c/${encodeURIComponent(this.owner)}/state`,
-      HEIMDALL_START_TOKEN: startToken,
+      HEIMDALL_STATE_URL: `${this.config.workerOrigin}/v1/c/${this.owner}/state`,
+      HEIMDALL_STATE_TOKEN: stateToken,
+      HEIMDALL_BOOT_TOKEN: bootToken,
+      HEIMDALL_START_ID: startId,
     };
   }
 
-  async start(): Promise<{ ok: true }> {
-    const token = toHex(this.random.bytes(32));
-    await this.storage.put('start_token', token);
-    await this.storage.put('started_at', this.now());
-    await this.container.start(this.containerEnv(token));
-    return { ok: true };
+  private async clearStart(): Promise<void> {
+    for (const k of ['state_token_sha256', 'start_id', 'started_at', 'drain_deadline'] as const) await this.storage.delete(k);
+    await this.storage.put('phase', 'stopped');
   }
 
-  async stop(): Promise<{ ok: true }> {
-    await this.storage.delete('start_token');
-    await this.container.stop();
-    return { ok: true };
+  /** The phase after settling a passed drain deadline or a container that is gone. */
+  private async phase(): Promise<Phase> {
+    const p = ((await this.storage.get<Phase>('phase')) ?? 'stopped') as Phase;
+    if (p === 'draining') {
+      const deadline = (await this.storage.get<number>('drain_deadline')) ?? 0;
+      if (this.now() >= deadline || !(await this.container.running())) {
+        await this.clearStart();
+        return 'stopped';
+      }
+    }
+    if (p === 'running' && !(await this.container.running())) {
+      // It exited without the exit hook reaching us: its token dies with it.
+      await this.clearStart();
+      return 'stopped';
+    }
+    return p;
   }
 
-  async destroy(): Promise<{ ok: true }> {
-    await this.container.destroy();
-    for (const k of OWN_KEYS) await this.storage.delete(k);
-    return { ok: true };
+  private async touchHub(): Promise<void> {
+    await this.storage.put('hub_seen_at', this.now());
   }
 
-  async status(): Promise<StatusView> {
-    const token = await this.storage.get<string>('start_token');
-    const started = await this.storage.get<number>('started_at');
-    return { state: await this.container.state(), start_token_live: Boolean(token), started_at: started ?? null };
+  start(): Promise<OpResult> {
+    return this.serial(async () => {
+      await this.touchHub();
+      const p = await this.phase();
+      // Still draining, or past the deadline but not yet exited: a start now would be
+      // ignored by the library, so the hub retries (C1.2 retries 5xx).
+      if (p === 'draining' || (p === 'stopped' && (await this.container.running()))) return { status: 503, body: { error: 'draining' } };
+      if (p === 'running') {
+        return { status: 200, body: { state: 'running', start_id: (await this.storage.get<string>('start_id')) ?? null, boot_verifier: null } };
+      }
+      const stateToken = toHex(this.random.bytes(32));
+      const bootToken = toHex(this.random.bytes(32));
+      const startId = toHex(this.random.bytes(16));
+      await this.storage.put('state_token_sha256', await sha256Hex(stateToken));
+      await this.storage.put('start_id', startId);
+      await this.storage.put('started_at', this.now());
+      await this.storage.put('phase', 'running');
+      try {
+        await this.container.start(this.containerEnv(stateToken, bootToken, startId));
+      } catch (e) {
+        await this.clearStart();
+        throw e;
+      }
+      return { status: 200, body: { state: 'running', start_id: startId, boot_verifier: await sha256Hex(bootToken) } };
+    });
   }
 
-  /** The per-start token check for container-originated routes (C2.2 uses it). */
-  async startTokenOk(presented: string | null): Promise<boolean> {
-    const live = await this.storage.get<string>('start_token');
-    return Boolean(live) && presented !== null && constantTimeEqual(presented, live as string);
+  stop(): Promise<OpResult> {
+    return this.serial(async () => {
+      await this.touchHub();
+      return this.stopLocked();
+    });
   }
 
-  /** Activity expiry: always renew; idleness is the hub's decision. */
-  onActivityExpired(): 'renew' {
-    return 'renew';
+  private async stopLocked(): Promise<OpResult> {
+    const p = await this.phase();
+    if (p === 'running') {
+      await this.storage.put('phase', 'draining');
+      await this.storage.put('drain_deadline', this.now() + this.config.drainDeadlineMs);
+      await this.container.signalStop();
+      return { status: 200, body: { state: 'draining' } };
+    }
+    return { status: 200, body: { state: p } };
+  }
+
+  destroy(): Promise<OpResult> {
+    return this.serial(async () => {
+      try {
+        await this.container.destroy();
+      } finally {
+        for (const k of CONTROL_KEYS) await this.storage.delete(k);
+      }
+      return { status: 200, body: { state: 'stopped' } };
+    });
+  }
+
+  status(): Promise<OpResult> {
+    return this.serial(async () => {
+      await this.touchHub();
+      const p = await this.phase();
+      return {
+        status: 200,
+        body: {
+          state: p,
+          start_id: p === 'stopped' ? null : ((await this.storage.get<string>('start_id')) ?? null),
+          // Filled by C2.2 (state store) and C2.3 (enrolment).
+          enrolled: (await this.storage.get<boolean>('enrolled')) ?? false,
+          state_lost: (await this.storage.get<boolean>('state_lost')) ?? false,
+          last_restore: (await this.storage.get<string>('last_restore')) ?? 'none',
+          generation: (await this.storage.get<number>('hi')) ?? 0,
+        },
+      };
+    });
+  }
+
+  /** The container exited (exit hook, crash or rollout): its tokens die now. */
+  onContainerExit(): Promise<void> {
+    return this.serial(() => this.clearStart());
+  }
+
+  /** The state-token check for the container's state routes (C2.2 uses it). */
+  stateTokenOk(presented: string | null): Promise<boolean> {
+    return this.serial(async () => {
+      if (presented === null) return false;
+      const p = await this.phase();
+      if (p === 'stopped') return false;
+      const live = await this.storage.get<string>('state_token_sha256');
+      return typeof live === 'string' && constantTimeEqual(await sha256Hex(presented), live);
+    });
+  }
+
+  /** Activity expiry: renew while the hub is active; stop after HUB_SILENCE_LIMIT. */
+  onActivityExpired(): Promise<'renew' | 'stop'> {
+    return this.serial(async () => {
+      const seen = (await this.storage.get<number>('hub_seen_at')) ?? 0;
+      if (this.now() - seen <= this.config.hubSilenceLimitMs) return 'renew';
+      await this.stopLocked();
+      return 'stop';
+    });
   }
 }

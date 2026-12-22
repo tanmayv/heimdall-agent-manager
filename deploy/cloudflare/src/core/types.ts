@@ -10,15 +10,20 @@ export interface Storage {
   delete(key: string): Promise<boolean>;
 }
 
-/** The user's container. env is applied at start only. */
+/** The user's container. */
 export interface ContainerControl {
+  /** True while a container is running or starting (Cloudflare's own view). */
+  running(): Promise<boolean>;
+  /**
+   * Start a container with this environment, for this start only. The adapter passes
+   * it per call and never keeps it. Must only be called when running() is false:
+   * @cloudflare/containers 0.3.7 ignores a start on a running container.
+   */
   start(envVars: Record<string, string>): Promise<void>;
-  /** Graceful stop (SIGTERM; the bridge drains and saves state). */
-  stop(): Promise<void>;
+  /** Graceful stop: SIGTERM only. The bridge drains and saves state, then exits. */
+  signalStop(): Promise<void>;
   /** Hard stop (SIGKILL). */
   destroy(): Promise<void>;
-  /** Cloudflare's container state, for status only. */
-  state(): Promise<string>;
 }
 
 /** Worker configuration: secrets and fixed deploy values, never from a request. */
@@ -29,6 +34,10 @@ export interface WorkerConfig {
   hubUrl: string;
   /** This Worker's public origin, for the container's state routes. */
   workerOrigin: string;
+  /** After a stop, the state token stays valid until exit or this long (ms). */
+  drainDeadlineMs: number;
+  /** Activity expiry stops the container when the hub has been silent this long (ms). */
+  hubSilenceLimitMs: number;
 }
 
 export interface Random {
@@ -40,3 +49,6 @@ export const cryptoRandom: Random = {
     return crypto.getRandomValues(new Uint8Array(n));
   },
 };
+
+export const DEFAULT_DRAIN_DEADLINE_MS = 30_000;
+export const DEFAULT_HUB_SILENCE_LIMIT_MS = 6 * 60 * 60 * 1000;
