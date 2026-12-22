@@ -1184,28 +1184,52 @@ create_task_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Conte
 	return saved_task, true, domain.Domain_Error{}
 }
 
-// create_task_default_repo (C12.4; plan docs/plans/c12-git-app-increments.md row 4): a
-// task created with no repo whose chain has no repo task yet (the inherit trigger,
-// 367_repo_clone_url.sql, found nothing to copy) gets the primary repo of the chain's
-// project, the coordinator's project, with that repo's default branch as its
-// destination, exactly as the trigger copies both. Best effort: a chain without a
-// coordinator, a coordinator without a project, or a project without repos leaves the
-// task without one, and a read error never fails the create.
+// create_task_default_repo (C12.4; plan docs/plans/c12-git-app-increments.md row 4,
+// rule agreed with the reviewer): only the FIRST task of a new chain in a REPO-ONLY
+// project gets a default repo. All must hold, else the task is left as the trigger
+// (367_repo_clone_url.sql) left it:
+//   - no explicit repo (the caller's branch) and the trigger inherited nothing;
+//   - this task is the chain's only task (an older chain whose tasks have no repo keeps
+//     working that way);
+//   - the chain has no chain directory (a chain working in a Git directory keeps the
+//     directory's destination; dr_adopt_folder applies a folder's repo later);
+//   - the chain's project (its coordinator instance's project, as the brief names it)
+//     is repo-only: no default_path folder.
+// Then it attaches agent.project_primary_repo with dest_ref = that repo's default
+// branch, as the trigger copies both. A chain without a coordinator, a coordinator
+// without a project, or a project without repos leaves the task without one. Best
+// effort: a failure never fails the create, but it is logged (no secrets involved).
 @(private = "file")
 create_task_default_repo :: proc(service: ^Taskchain_Service, chain: domain.Task_Chain, task_id: domain.Task_ID) {
 	dr := service.delivery_records
 	if dr == nil || dr.task_repo == nil || dr.set_task_repo == nil do return
 	owner := string(chain.owner_user_id)
-	if _, has, err := dr.task_repo(dr.ctx, owner, string(task_id)); err.code != .None || has do return // inherited
+	fail :: proc(task_id: domain.Task_ID, what: string, err: domain.Domain_Error) {
+		log.warnf("taskchain: default repo for task %s not applied: %s: %s", string(task_id), what, err.message)
+	}
+	if _, has, err := dr.task_repo(dr.ctx, owner, string(task_id)); err.code != .None || has {
+		if err.code != .None do fail(task_id, "task repo read", err)
+		return // inherited, or unreadable
+	}
+	tasks, terr := iface.taskchain_list_tasks_by_chain(service.repo, chain.chain_id, chain.owner_user_id)
+	if terr.code != .None {fail(task_id, "chain tasks read", terr); return}
+	if len(tasks) != 1 do return // not the first task of a new chain
+	dirs, derr := iface.taskchain_list_directories_by_chain(service.repo, chain.chain_id, chain.owner_user_id)
+	if derr.code != .None {fail(task_id, "chain directories read", derr); return}
+	if len(dirs) > 0 do return // the chain works in a directory
 	as := service.agent_service
 	if as == nil || as.projects == nil || service.agents == nil || chain.coordinator_agent_instance_id == "" do return
 	inst, found, ierr := iface.agent_get_instance(service.agents, chain.coordinator_agent_instance_id)
-	if ierr.code != .None || !found || inst.owner_user_id != chain.owner_user_id || string(inst.project_id) == "" do return
+	if ierr.code != .None {fail(task_id, "coordinator read", ierr); return}
+	if !found || inst.owner_user_id != chain.owner_user_id || string(inst.project_id) == "" do return
 	proj, pfound, perr := iface.project_get(as.projects, inst.project_id)
-	if perr.code != .None || !pfound || proj.owner_user_id != chain.owner_user_id do return
+	if perr.code != .None {fail(task_id, "project read", perr); return}
+	if !pfound || proj.owner_user_id != chain.owner_user_id do return
+	if strings.trim_space(proj.default_path) != "" do return // a folder project: not repo-only
 	repo, rfound, rerr := agent.project_primary_repo(as, chain.owner_user_id, proj)
-	if rerr.code != .None || !rfound do return
-	_, _ = dr.set_task_repo(dr.ctx, owner, string(task_id), repo.repo_id, repo.default_branch)
+	if rerr.code != .None {fail(task_id, "primary repo read", rerr); return}
+	if !rfound do return
+	if _, serr := dr.set_task_repo(dr.ctx, owner, string(task_id), repo.repo_id, repo.default_branch); serr.code != .None do fail(task_id, "set task repo", serr)
 }
 
 // create_task_repo_check validates Create_Task_Input.repo_id/dest_ref before

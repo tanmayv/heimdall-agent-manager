@@ -44,21 +44,22 @@ Default_Repo_Fixture :: struct {
 
 // dr_setup: a project with repos, linked to the chain through its coordinator.
 @(private = "file")
-dr_setup :: proc(t: ^testing.T, f: ^Brief_Contract_Fixture, d: ^Default_Repo_Fixture, with_repos: bool) -> (primary: domain.Repo) {
+dr_setup :: proc(t: ^testing.T, f: ^Brief_Contract_Fixture, d: ^Default_Repo_Fixture, with_repos: bool, folder := "", coordinator := true, coordinator_project := "proj_app") -> (primary: domain.Repo) {
 	d.records = sqlite.new_delivery_records_repository(&f.conn)
 	f.svc.delivery_records = &d.records
 	d.projects = sqlite.new_project_repository(&d.pimpl, &f.conn)
 	d.as = agent.Agent_Service{projects = &d.projects, delivery_repos = &d.records}
 	f.svc.agent_service = &d.as
 	now := "2026-12-22T00:00:00Z"
-	_, saved, serr := iface.project_save(&d.projects, domain.Project{project_id = "proj_app", owner_user_id = "owner", name = "app", slug = "app", state = .Active, created_at = now, updated_at = now})
+	_, saved, serr := iface.project_save(&d.projects, domain.Project{project_id = "proj_app", owner_user_id = "owner", name = "app", slug = "app", default_path = folder, state = .Active, created_at = now, updated_at = now})
 	testing.expect(t, saved, serr.message)
 	if with_repos {
 		older, _ := d.records.create_repo(d.records.ctx, {owner_user_id = "owner", name = "app", vcs = "git", remote_url_norm = "https://github.com/acme/app", default_branch = "trunk", created_at = 1}, "proj_app")
 		_, _ = d.records.create_repo(d.records.ctx, {owner_user_id = "owner", name = "docs", vcs = "git", remote_url_norm = "https://github.com/acme/docs", default_branch = "main", created_at = 2}, "proj_app")
 		primary = older
 	}
-	_, iok, ierr := iface.agent_save_instance(&f.agents, domain.Agent_Instance{agent_instance_id = "inst_coord", owner_user_id = "owner", agent_id = "agt_worker", project_id = "proj_app", display_name = "c", created_at = now, updated_at = now})
+	if !coordinator do return
+	_, iok, ierr := iface.agent_save_instance(&f.agents, domain.Agent_Instance{agent_instance_id = "inst_coord", owner_user_id = "owner", agent_id = "agt_worker", project_id = domain.Project_ID(coordinator_project), display_name = "c", created_at = now, updated_at = now})
 	testing.expect(t, iok, ierr.message)
 	f.chain.coordinator_agent_instance_id = "inst_coord"
 	_, _, _ = iface.taskchain_save_chain(&f.repo, f.chain)
@@ -105,4 +106,77 @@ test_c124_explicit_repo_wins_and_a_project_without_repos_leaves_it_empty :: proc
 	if !testing.expect(t, bok) do return
 	_, has, _ := e.records.task_repo(e.records.ctx, "owner", string(bare.task_id))
 	testing.expect(t, !has, "a project without repos leaves the task without one")
+}
+
+@(private = "file")
+dr_first_task_repo :: proc(t: ^testing.T, f: ^Brief_Contract_Fixture, d: ^Default_Repo_Fixture, title := "first") -> (string, bool) {
+	task, ok, err := create_task(&f.svc, f.owner, Create_Task_Input{chain_id = f.chain.chain_id, title = title, brief_json = FULL_BRIEF})
+	if !testing.expectf(t, ok, "create: %s", err.message) do return "", false
+	info, found, _ := d.records.task_repo(d.records.ctx, "owner", string(task.task_id))
+	return info.repo_id, found
+}
+
+// A chain that works in a Git chain directory keeps the directory's destination: no
+// default repo (dr_adopt_folder applies a folder's repo).
+@(test)
+test_c124_a_chain_with_a_git_directory_gets_no_default_repo :: proc(t: ^testing.T) {
+	f: Brief_Contract_Fixture
+	if !brief_contract_open(t, &f, "c124_dir") do return
+	defer brief_contract_close(&f)
+	d: Default_Repo_Fixture
+	_ = dr_setup(t, &f, &d, true)
+	_, _, _ = iface.taskchain_save_directory(&f.repo, domain.Task_Chain_Directory{directory_id = "dir_app", chain_id = f.chain.chain_id, owner_user_id = "owner", path = "/srv/app", bridge_id = "brg_x", vcs_kind = "git", created_at = "2026-12-22T00:00:00Z", updated_at = "2026-12-22T00:00:00Z"})
+	_, found := dr_first_task_repo(t, &f, &d)
+	testing.expect(t, !found, "the directory decides placement and merge")
+}
+
+// A folder project (default_path set) with a linked repo is unchanged.
+@(test)
+test_c124_a_folder_project_with_a_linked_repo_is_unchanged :: proc(t: ^testing.T) {
+	f: Brief_Contract_Fixture
+	if !brief_contract_open(t, &f, "c124_folder") do return
+	defer brief_contract_close(&f)
+	d: Default_Repo_Fixture
+	_ = dr_setup(t, &f, &d, true, folder = "/home/me/app")
+	_, found := dr_first_task_repo(t, &f, &d)
+	testing.expect(t, !found, "not a repo-only project")
+}
+
+// No coordinator, or a coordinator without a project: no default (recorded decision).
+@(test)
+test_c124_no_coordinator_or_a_coordinator_without_a_project_leaves_it_empty :: proc(t: ^testing.T) {
+	f: Brief_Contract_Fixture
+	if !brief_contract_open(t, &f, "c124_nocoord") do return
+	defer brief_contract_close(&f)
+	d: Default_Repo_Fixture
+	_ = dr_setup(t, &f, &d, true, coordinator = false)
+	_, found := dr_first_task_repo(t, &f, &d)
+	testing.expect(t, !found, "no coordinator: no chain project")
+
+	g: Brief_Contract_Fixture
+	if !brief_contract_open(t, &g, "c124_noproj") do return
+	defer brief_contract_close(&g)
+	e: Default_Repo_Fixture
+	_ = dr_setup(t, &g, &e, true, coordinator_project = "")
+	_, found2 := dr_first_task_repo(t, &g, &e)
+	testing.expect(t, !found2, "coordinator without a project")
+}
+
+// An older chain whose tasks have no repo keeps working that way: only the first task
+// of a new chain gets the default.
+@(test)
+test_c124_an_existing_chain_without_repos_is_not_changed :: proc(t: ^testing.T) {
+	f: Brief_Contract_Fixture
+	if !brief_contract_open(t, &f, "c124_old") do return
+	defer brief_contract_close(&f)
+	d: Default_Repo_Fixture
+	_ = dr_setup(t, &f, &d, true, coordinator = false)
+	_, found := dr_first_task_repo(t, &f, &d, "old")
+	if !testing.expect(t, !found) do return
+	// The coordinator (with a repo-only project) arrives later.
+	_, _, _ = iface.agent_save_instance(&f.agents, domain.Agent_Instance{agent_instance_id = "inst_coord", owner_user_id = "owner", agent_id = "agt_worker", project_id = "proj_app", display_name = "c", created_at = "2026-12-22T00:00:00Z", updated_at = "2026-12-22T00:00:00Z"})
+	f.chain.coordinator_agent_instance_id = "inst_coord"
+	_, _, _ = iface.taskchain_save_chain(&f.repo, f.chain)
+	_, found2 := dr_first_task_repo(t, &f, &d, "next")
+	testing.expect(t, !found2, "not the first task of a new chain")
 }
