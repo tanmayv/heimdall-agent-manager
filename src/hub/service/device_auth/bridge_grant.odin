@@ -289,6 +289,24 @@ validate_bridge_authorize_input :: proc(input: Authorize_Input, allocator := con
 	if !vault.valid_pair_hub_origin(input.pair_hub_origin) {
 		return "", kind, false, domain.domain_error(.Validation_Failed, "bridge enrollment requires pair_hub_origin (canonical scheme://host:port); update ham-bridge")
 	}
+	// C11.3: a remote bridge also names the persistent wrap key its standing keyring
+	// wrap is sealed to. Shape only: the approver checks it under pair_key_mac (which
+	// for this kind covers identity|ecdh|wrap|challenge) before it signs or wraps.
+	switch bridge_device_kind_of(input) {
+	case "bridge":
+		if input.bridge_wrap_public_key != "" {
+			return "", kind, false, domain.domain_error(.Validation_Failed, "a local bridge has no wrap key; bridge_wrap_public_key is only for bridge_device_kind remote_bridge")
+		}
+	case "remote_bridge":
+		if !valid_bridge_public_key(input.bridge_wrap_public_key) {
+			return "", kind, false, domain.domain_error(.Validation_Failed, "a remote bridge requires bridge_wrap_public_key (130-char lowercase-hex uncompressed P-256 point)")
+		}
+		if input.bridge_wrap_public_key == input.bridge_public_key || input.bridge_wrap_public_key == input.bridge_identity_public_key {
+			return "", kind, false, domain.domain_error(.Validation_Failed, "bridge_wrap_public_key must differ from the ECDH and identity keys")
+		}
+	case:
+		return "", kind, false, domain.domain_error(.Validation_Failed, "bridge_device_kind must be bridge or remote_bridge")
+	}
 	// Only the SHAPE of the hint is checked here; whether it names a bridge the
 	// approver may reuse is decided per approver at verify time.
 	if input.previous_bridge_id != "" && !valid_previous_bridge_id(input.previous_bridge_id) {
@@ -303,6 +321,13 @@ validate_bridge_authorize_input :: proc(input: Authorize_Input, allocator := con
 		return "", kind, false, domain.domain_error(.Validation_Failed, "bridge_key_fingerprint does not match bridge_public_key")
 	}
 	return fingerprint, kind, true, domain.Domain_Error{}
+}
+
+// bridge_device_kind_of is the vault device kind a bridge grant enrols as: "bridge"
+// when the request names none (every ham-bridge before C11.3), else what it names.
+// validate_bridge_authorize_input refuses anything but bridge / remote_bridge.
+bridge_device_kind_of :: proc(input: Authorize_Input) -> string {
+	return "bridge" if input.bridge_device_kind == "" else input.bridge_device_kind
 }
 
 // PREVIOUS_BRIDGE_ID_MAX bounds the stored hint; real ids are "brg_" + hex nanoseconds.

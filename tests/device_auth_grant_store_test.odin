@@ -408,3 +408,46 @@ test_bridge_identity :: proc(ecdh_pub, challenge: string) -> (pub_hex: string, p
 	proof, _ = vault.signature_object(&sig)
 	return
 }
+
+// C11.3: a remote bridge grant names its vault kind and its persistent wrap key; the
+// hub checks only their shape (the approver checks the key under pair_key_mac), keeps
+// both on the grant, and serves them to the approver through verify.
+REMOTE_WRAP_PUB :: "04aa0a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bc"
+@(test)
+test_device_auth_remote_bridge_grant :: proc(t: ^testing.T) {
+	store := device_auth.new_grant_store(device_auth.Grant_Store_Config{
+		verification_uri = "https://auth.example.com/device/",
+		expires_in = 600, interval = 5, rate_limit = 50, rate_window = 60,
+	})
+	defer device_auth.grant_store_free(&store)
+	svc := device_auth.new_device_auth_service(&store, fake_clock(), []string{"127.0.0.1/32"})
+	refused :: proc(t: ^testing.T, svc: ^device_auth.Device_Auth_Service, in_: device_auth.Authorize_Input, label: string) {
+		_, ok, err := device_auth.authorize(svc, in_, "127.0.0.1:1", "")
+		testing.expectf(t, !ok && err.code == .Validation_Failed, "%s: refused", label)
+	}
+	// Missing, malformed or reused wrap key; a wrap key on a local bridge; an unknown kind.
+	r := bridge_input(); r.bridge_device_kind = "remote_bridge"
+	refused(t, &svc, r, "remote bridge without a wrap key")
+	r.bridge_wrap_public_key = "04zz"
+	refused(t, &svc, r, "malformed wrap key")
+	r.bridge_wrap_public_key = r.bridge_public_key
+	refused(t, &svc, r, "wrap key equal to the ECDH key")
+	r.bridge_wrap_public_key = r.bridge_identity_public_key
+	refused(t, &svc, r, "wrap key equal to the identity key")
+	l := bridge_input(); l.bridge_wrap_public_key = REMOTE_WRAP_PUB
+	refused(t, &svc, l, "local bridge with a wrap key")
+	u := bridge_input(); u.bridge_device_kind = "browser"
+	refused(t, &svc, u, "unknown bridge kind")
+	// A valid remote grant keeps both and verify serves them; a legacy grant is a bridge.
+	ok_in := bridge_input(); ok_in.bridge_device_kind = "remote_bridge"; ok_in.bridge_wrap_public_key = REMOTE_WRAP_PUB
+	res, ok, err := device_auth.authorize(&svc, ok_in, "127.0.0.1:1", "")
+	testing.expect(t, ok && err.code == .None, "valid remote bridge grant")
+	g, _ := device_auth.get_grant(&store, res.device_code)
+	testing.expect(t, g.bridge_device_kind == "remote_bridge" && g.bridge_wrap_public_key == REMOTE_WRAP_PUB, "grant keeps kind and wrap key")
+	info, vok, _ := device_auth.verify(&svc, ok_in.pair_lookup)
+	testing.expect(t, vok && info.bridge_device_kind == "remote_bridge" && info.bridge_wrap_public_key == REMOTE_WRAP_PUB, "verify serves kind and wrap key")
+	legacy := bridge_input()
+	lres, lok, _ := device_auth.authorize(&svc, legacy, "127.0.0.1:1", "")
+	lg, _ := device_auth.get_grant(&store, lres.device_code)
+	testing.expect(t, lok && lg.bridge_device_kind == "bridge" && lg.bridge_wrap_public_key == "", "a grant naming no kind is a local bridge")
+}

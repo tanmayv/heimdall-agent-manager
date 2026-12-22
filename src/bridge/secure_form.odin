@@ -259,7 +259,7 @@ secure_form_verify_device :: proc(owner, bridge_id: string, digest: [32]byte, an
 	sync.mutex_unlock(&secure_form_directory_mutex)
 	if !advanced do return false
 	target, paired := dir.trusted[device]
-	if !paired || target.kind != "bridge" do return false
+	if !paired || !vault.device_kind_id_is_bridge(target.kind) do return false
 	signer, signer_ok := dir.trusted[answer.device]
 	if !signer_ok || signer.approval_seq > proof.version || !vault.kind_policy(vault.device_kind_from_id(signer.kind)).can_approve do return false
 	head: [32]byte

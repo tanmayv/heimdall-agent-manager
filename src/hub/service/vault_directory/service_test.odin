@@ -717,8 +717,9 @@ test_vault_genesis_rejects_recovery_root :: proc(t: ^testing.T) {
 	testing.expect(t, !exists)
 }
 
-// C11.1: the vault lib knows remote_bridge, but the hub stays closed to it until C11.3
-// opens the grant path deliberately: no browser-style register, no bridge grant commit.
+// The browser-style register path stays closed to every bridge-like kind (bridges,
+// local or remote, enrol only through the device grant with its PKCE binding), and a
+// grant that enrols as a local bridge cannot carry a remote_bridge approval.
 @(test)
 test_vault_remote_bridge_kind_not_enrollable_yet :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
@@ -732,5 +733,70 @@ test_vault_remote_bridge_kind_not_enrollable_yet :: proc(t: ^testing.T) {
 	testing.expect_value(t, rerr.code, domain.Error_Code.Validation_Failed)
 	devs, _ := iface.vault_list_devices(&f.repo, USER)
 	for d in devs do testing.expect(t, d.device_id != rb.id, "no pending row for a remote bridge")
-	testing.expect(t, bridge_commit(t, f, &a, &rb, 1, "brg_rb").code != .None, "the bridge grant path refuses remote_bridge for now")
+	testing.expect(t, bridge_commit(t, f, &a, &rb, 1, "brg_rb").code != .None, "a local-bridge grant refuses a remote_bridge approval")
+}
+
+// remote_commit enrols `rb` as a remote bridge through the grant path with a standing
+// wrap. Knobs let a test break exactly one binding.
+remote_commit :: proc(f: ^Fixture, a, rb: ^Dev, version: i64, bridge_id: string, grant_wrap_pub := "", with_wrap := true, wrap_to: ^Dev = nil, kind := "remote_bridge") -> domain.Domain_Error {
+	w := wrap_for(a, wrap_to if wrap_to != nil else rb, version + 1, 1)
+	st := statement("approve", a, rb, itoa(version + 1), "1", wrap_sha = wrap_sha(w) if with_wrap else "", prev = head(f))
+	bin := Bridge_Approval_Input{user_id = USER, expected_version = version, statement = st, signature = sign(a, st), bridge_identity_public_key = rb.sign_pub,
+		device_kind = kind, wrap_public_key = grant_wrap_pub if grant_wrap_pub != "" else rb.ecdh_pub, has_wrap = with_wrap, wrap = w}
+	row, cerr := check_bridge_approval(&f.svc, bin)
+	if cerr.code != .None do return cerr
+	_, err := commit_bridge_approval(&f.svc, bin, row, bridge_id)
+	return err
+}
+
+// C11.3: a remote bridge enrols through the grant with a standing keyring wrap sealed
+// to the wrap key the grant named; every binding is enforced, a local bridge still
+// gets no wrap, and revoke/rotate must then cover the remote bridge.
+@(test)
+test_vault_remote_bridge_enrolment_with_standing_wrap :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f := fixture(t)
+	defer fixture_close(f)
+	a := make_dev(1)
+	do_genesis(t, f, &a)
+	rb := make_dev(31, "remote_bridge")
+	other := make_dev(32, "remote_bridge")
+	// No wrap, a wrap key other than the grant's (hub substitution), a wrap sealed to
+	// another device, or an unknown kind: refused, and nothing is written.
+	testing.expect_value(t, remote_commit(f, &a, &rb, 1, "brg_rb", with_wrap = false).code, domain.Error_Code.Validation_Failed)
+	testing.expect_value(t, remote_commit(f, &a, &rb, 1, "brg_rb", grant_wrap_pub = other.ecdh_pub).code, domain.Error_Code.Validation_Failed)
+	testing.expect_value(t, remote_commit(f, &a, &rb, 1, "brg_rb", wrap_to = &other).code, domain.Error_Code.Validation_Failed)
+	testing.expect_value(t, remote_commit(f, &a, &rb, 1, "brg_rb", kind = "browser").code, domain.Error_Code.Validation_Failed)
+	dir0, _, _ := iface.vault_get_directory(&f.repo, USER)
+	testing.expect_value(t, dir0.version, i64(1))
+	// A local bridge carrying a wrap is refused.
+	lb := make_dev(33, "bridge")
+	lw := wrap_for(&a, &lb, 2, 1)
+	lst := statement("approve", &a, &lb, "2", "1", prev = head(f))
+	lbin := Bridge_Approval_Input{user_id = USER, expected_version = 1, statement = lst, signature = sign(&a, lst), bridge_identity_public_key = lb.sign_pub, has_wrap = true, wrap = lw}
+	_, lerr := check_bridge_approval(&f.svc, lbin)
+	testing.expect_value(t, lerr.code, domain.Error_Code.Validation_Failed)
+
+	// The valid enrolment stores the device and its wrap.
+	testing.expect_value(t, remote_commit(f, &a, &rb, 1, "brg_rb").code, domain.Error_Code.None)
+	row := dev_row(f, rb.id)
+	testing.expect(t, row.kind == "remote_bridge" && row.status == .Approved && row.bridge_id == "brg_rb" && row.ecdh_public_key == rb.ecdh_pub, "remote bridge row")
+	_, has_wrap, _ := iface.vault_get_wrap(&f.repo, USER, rb.id)
+	testing.expect(t, has_wrap, "the remote bridge holds a standing wrap")
+	// It is still not a user device or an approver.
+	_, self := verify_request(&f.svc, USER, signed_req(&rb, "GET", "/api/v1/vault/devices/self", "", "nonce-00000000000000c1"), .Self)
+	_, appr := verify_request(&f.svc, USER, signed_req(&rb, "POST", "/api/v1/vault/devices/x/deny", "{}", "nonce-00000000000000c2"), .Approver)
+	testing.expect(t, self.code == .Forbidden && appr.code == .Forbidden, "a remote bridge signs nothing on user endpoints")
+
+	// Rotate (v2 -> epoch 2): wraps must cover the remote bridge.
+	signer := dev_row(f, a.id)
+	rot := proc(f: ^Fixture, a: ^Dev, signer: domain.Vault_Device, wraps: []Wrap_Input) -> domain.Domain_Error {
+		st := statement("rotate", a, nil, "3", "2", prev = head(f))
+		_, err := rotate(&f.svc, Rotate_Input{user_id = USER, expected_version = 2, statement = st, signature = sign(a, st), wraps = wraps, signer = signer})
+		return err
+	}
+	testing.expect_value(t, rot(f, &a, signer, {wrap_for(&a, &a, 3, 2)}).code, domain.Error_Code.Validation_Failed)
+	testing.expect_value(t, rot(f, &a, signer, {wrap_for(&a, &a, 3, 2), wrap_for(&a, &rb, 3, 2)}).code, domain.Error_Code.None)
+	_, still, _ := iface.vault_get_wrap(&f.repo, USER, rb.id)
+	testing.expect(t, still, "the rotation re-wrapped the remote bridge")
 }

@@ -22,6 +22,7 @@ import "core:slice"
 import "core:strings"
 import "core:sync"
 import domain "odin_test:hub/domain"
+import vault "odin_test:lib/vault"
 
 // Device_Auth_Service is the orchestrator. All fields are read-only after
 // construction except `store`, which carries its own mutex.
@@ -66,6 +67,9 @@ Bridge_Mint_Request :: struct {
 	// minter validates the approval BEFORE minting and commits it with the mint.
 	bridge_identity_public_key: string,
 	vault_approval:             Vault_Approval,
+	// C11.3: the vault kind the grant enrols as and, for a remote bridge, its wrap key.
+	bridge_device_kind:         string,
+	bridge_wrap_public_key:     string,
 }
 
 // Vault_Approval is the `vault_approval` object of POST /device/approve.
@@ -74,6 +78,11 @@ Vault_Approval :: struct {
 	expected_version: i64,
 	statement:        string,
 	signature:        string,
+	// C11.3: a remote bridge's approval carries its standing keyring wrap (sealed to
+	// the bridge's wrap key) and the approver's signature over the wrap statement.
+	has_wrap:         bool,
+	wrap:             vault.Keyring_Wrap,
+	wrap_signature:   string,
 }
 
 // Bridge_Mint_Result is what the bridge minter hands back.
@@ -177,6 +186,8 @@ Device_Info :: struct {
 	is_bridge_enrollment:   bool,
 	bridge_identity_public_key:  string, // host-asserted persistent identity key
 	bridge_identity_fingerprint: string, // hub-computed
+	bridge_device_kind:          string, // "bridge" | "remote_bridge" (C11.3)
+	bridge_wrap_public_key:      string, // remote_bridge only; covered by pair_key_mac
 	// server_time is the Hub's own clock reading at the moment it answered this
 	// verify, in unix seconds -- the SAME units as requested_at, so the two are
 	// directly subtractable.
@@ -260,6 +271,8 @@ verify_with_ip :: proc(service: ^Device_Auth_Service, user_code, request_ip: str
 		is_bridge_enrollment = is_bridge_grant(grant),
 		bridge_identity_public_key = grant.bridge_identity_public_key,
 		bridge_identity_fingerprint = grant.bridge_identity_fingerprint,
+		bridge_device_kind = grant.bridge_device_kind,
+		bridge_wrap_public_key = grant.bridge_wrap_public_key,
 		server_time = now,
 		pair_key_mac = grant.pair_key_mac,
 		code_challenge = grant.code_challenge,
@@ -388,6 +401,8 @@ approve :: proc(service: ^Device_Auth_Service, input: Approve_Input, owner_user_
 				sunset_bridge_id = input.sunset_bridge_id,
 				bridge_identity_public_key = grant.bridge_identity_public_key,
 				vault_approval = input.vault_approval,
+				bridge_device_kind = grant.bridge_device_kind,
+				bridge_wrap_public_key = grant.bridge_wrap_public_key,
 			})
 			if !tok_ok {
 				if mint.error.code != .None do return false, mint.error

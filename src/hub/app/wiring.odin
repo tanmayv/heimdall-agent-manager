@@ -1700,6 +1700,10 @@ device_bridge_minter :: proc(graph_ptr: rawptr, req: device_auth_service.Bridge_
 		statement = req.vault_approval.statement,
 		signature = req.vault_approval.signature,
 		bridge_identity_public_key = req.bridge_identity_public_key,
+		device_kind = req.bridge_device_kind,
+		wrap_public_key = req.bridge_wrap_public_key,
+		has_wrap = req.vault_approval.has_wrap,
+		wrap = vault_directory_service.Wrap_Input{wrap = req.vault_approval.wrap, signature = req.vault_approval.wrap_signature},
 	}
 	vault_device, check_err := vault_directory_service.check_bridge_approval(&graph.vault_directory, approval_in)
 	if check_err.code != .None do return device_auth_service.Bridge_Mint_Result{error = check_err}, false

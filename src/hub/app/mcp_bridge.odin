@@ -32,7 +32,7 @@ mcp_bridge_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool) {
 		if !valid do continue
 		// Only a currently approved bridge directory identity may receive the job.
 		trusted:=false
-		for d in job.directory.devices do if d.id==device && d.kind=="bridge" && d.approved do trusted=true
+		for d in job.directory.devices do if d.id==device && vault.device_kind_id_is_bridge(d.kind) && d.approved do trusted=true
 		if !trusted || generation==0 || !mcp.worker_assign(&g.mcp_control_handlers.workers,job.request_id,job.generation,device,generation) do continue
 		defer mcp.worker_unclaim(&g.mcp_control_handlers.workers,job.request_id,job.generation,device)
 		command,enc_err:=json.marshal(struct {type,command_id:string,job:vault.Control_Job}{"mcp_transform",job.request_id,job},allocator=context.temp_allocator)
