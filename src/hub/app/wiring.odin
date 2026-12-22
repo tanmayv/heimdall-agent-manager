@@ -155,6 +155,8 @@ App_Graph :: struct {
 	sqlite_remote_bridge: sqlite.Remote_Bridge_Repo_SQLite,
 	remote_bridge_repo: iface.Remote_Bridge_Repository,
 	remote_bridges: remote_bridge_service.Service,
+	// Disabled (with a reason naming the settings) unless the Worker URL and key are set.
+	remote_worker: remote_bridge_service.Worker_Client,
 	sandbox_events: sandbox_events_service.Service,
 	sqlite_uow_factory: sqlite.SQLite_Unit_Of_Work_Factory,
 	repos: iface.Repositories,
@@ -503,6 +505,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.sandbox_access_repo = sqlite.new_sandbox_access_repository(&graph.sqlite_sandbox_access, &graph.db)
 	graph.remote_bridge_repo = sqlite.new_remote_bridge_repository(&graph.sqlite_remote_bridge, &graph.db)
 	graph.remote_bridges = remote_bridge_service.new_service(&graph.remote_bridge_repo, &graph.clock, &graph.event_bus)
+	graph.remote_worker = remote_bridge_service.new_worker_client(config.remote_worker_url, config.remote_worker_key)
 	// The agent repository lets the writer drop events for instances not placed on the reporting bridge.
 	graph.sandbox_events = sandbox_events_service.new_service(&graph.sandbox_event_repo, &graph.repos.agents)
 	if strings.trim_space(config.log_push_url) != "" {

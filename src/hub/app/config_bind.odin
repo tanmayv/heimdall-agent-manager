@@ -174,6 +174,11 @@ Hub_Config :: struct {
 	// `<url>/insert/loki/api/v1/push`. Empty (the default) disables the push;
 	// the SQLite ring and the owner API work regardless.
 	log_push_url: string,
+	// Remote bridges (C1.2): the Cloudflare Worker that runs each user's cloud
+	// bridge (deploy/cloudflare). Empty disables remote bridges. The key is the
+	// Worker's HUB_KEY secret; never logged.
+	remote_worker_url: string,
+	remote_worker_key: string, // secret; never logged
 	// Optional operator Grafana base URL (http/https, e.g. https://grafana.example).
 	// When set, the Home Recall widget offers "Open in Grafana" on the
 	// "Heimdall / Recall" dashboard (tools/telemetry/hub). Empty hides the link.
@@ -417,6 +422,8 @@ default_config :: proc() -> Hub_Config {
 		metrics_addr = "",
 		retention_modes = "",
 		log_push_url = "",
+		remote_worker_url = "",
+		remote_worker_key = "",
 		grafana_url = "",
 		db_telemetry = "",
 		db_slow_ms = -1,
