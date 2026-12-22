@@ -10,16 +10,19 @@ One owner per table, and one reserved number. The owner creates the table; every
 | 397 | C3.2 | `remote_bridges.start_id`, `remote_bridges.boot_verifier` |
 | 398 | C3.3 | `provider_credentials` (C6.1 and C6.3 use it) |
 | 399 | C4.2a | `agent_instances.pending_start_reason` |
-| 400 | C5.1 | `remote_bridge_runs` (metered container runs, indexed by owner and time), `remote_bridge_settings`, `remote_bridges.last_busy_at`, `remote_bridges.hold_reason` (C6.1's settings routes read and write the settings) |
+| 400 | C5.1 | `remote_bridge_runs` (metered container runs, indexed by owner and time), `remote_bridge_settings`, `remote_bridges.last_busy_at`, `remote_bridges.hold_reason` (C6.5's settings routes read and write the settings) |
 | 401 | C5.4 | `hub_remote_bridge_switch` (the operator pause row) |
+| 402 | C6.1 | `remote_bridges.enrol_nonce`, `remote_bridges.enrol_expires_at` (the Enable ceremony marker) |
 
-C6 creates no table; its order therefore depends on C3.3 and C5.1.
+C6.1 creates only the marker columns. Its other tables come from C3.3 (398) and C5.1 (400).
 
 ## 2. Stopping and restarting
 **One owner for stops.** `remote_bridge.drain(svc, owner, reason, actor)` in `service/remote_bridge` (built in C5.2) is the only path that moves `connected → draining` and calls `worker_stop`. Reasons: `idle`, `max_uptime`, `limit_reached`, `paused`, `user_stop`.
 - C5's sweep calls it for idle, max uptime, limit and pause.
 - C6's **Stop now** route calls it with `user_stop`.
 - C1's allowed table is unchanged.
+
+**Stop while not connected.** `drain` also accepts a `sleeping` or `starting` record: it sets the hold only. A `starting` container is drained by C5's monitor when it connects, because it is running while held.
 
 **Holds.** A stop that must not be undone by start on demand sets `remote_bridges.hold_reason` in the same transition:
 
@@ -34,7 +37,7 @@ C6 creates no table; its order therefore depends on C3.3 and C5.1.
 
 | Hold | Cleared by | Where |
 |---|---|---|
-| `user_stop` | an owner UI action (owner browser session only, never a bridge, instance or MCP token): `POST /remote-bridge/start` (C6.1), Retry (C4.2b), or an instance or chain launch from the UI (C4.2a). Order: clear, then admit | `remote_bridge.clear_hold(owner, .User_Stop)`, then `ensure_started(.Now)` |
+| `user_stop` | an owner UI action (owner browser session only, never a bridge, instance or MCP token): `POST /remote-bridge/start` (C6), Retry (C4.2b), an instance or chain launch from the UI (C4.2a), or starting a Claude login (C6.3). Order: clear, then admit | `remote_bridge.clear_hold(owner, .User_Stop)`, then `ensure_started(.Now)` |
 | `limit` | C5.3: a settings change that raises the limit above usage, and the month rollover in C5's sweep | `clear_hold(owner, .Limit)` |
 | `paused` | C5.4: the operator's unpause, for every owner holding `paused` | `clear_hold(owner, .Paused)` |
 
@@ -75,9 +78,9 @@ C4 owns both triggers. Nothing else restarts a bridge.
 
   | Frame | Direction | Fields |
   |---|---|---|
-  | `claude_login_start` | hub → bridge | `login_id` |
+  | `claude_login_start` | hub → bridge | `login_id`, `expires_at` (hub clock, now + 10 min; the bridge also caps it at its own now + 10 min) |
   | `claude_login_url` | bridge → hub | `login_id`, `url` (must match `^https://claude\.ai/oauth/authorize\?`) |
-  | `claude_login_code` | hub → bridge | `login_id`, `sealed_code` (sealed by the browser to the bridge's device key, as unseal) |
+  | `claude_login_code` | hub → bridge | `login_id`, `sealed_code` (sealed by the browser to the bridge's device key with AAD `heimdall-claude-login-code-v1|<owner>|<bridge_id>|<login_id>|<expires_at>`; the bridge rebuilds the AAD from its own owner and bridge_id and the start frame's `login_id` and `expires_at`, and refuses after `expires_at`) |
   | `claude_login_status` | bridge → hub | `login_id`, `status` ∈ `waiting_for_code`, `exchanging`, `stored`, `failed`, `cancelled`, plus `failure` ∈ `timeout`, `bad_code`, `cli_error`, `not_headless` |
 
 **Hub-side states** (in `GET .../claude-login/<login_id>`, never sent to the bridge):
