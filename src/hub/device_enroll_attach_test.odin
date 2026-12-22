@@ -268,3 +268,31 @@ test_device_attach_refuses_foreign_revoked_and_hides_unusable_hints :: proc(t: ^
 	testing.expect(t, strings.contains(hinted_pending.verify_body, `"previous_bridge_id":""`), hinted_pending.verify_body)
 	testing.expect(t, !strings.contains(hinted_pending.verify_body, fmt.tprintf(`"bridge_id":"%s"`, pending_box.bridge_id)), hinted_pending.verify_body)
 }
+
+// C11.4: GET /api/v1/bridge/self/vault-wrap answers only a remote bridge. A local
+// bridge's own token is refused (it holds no standing wrap or hub half), and the
+// route needs a bridge bearer token at all.
+@(test)
+test_bridge_vault_unlock_refuses_local_bridge :: proc(t: ^testing.T) {
+	// Response bodies are allocated per request; this test does not free them.
+	context.allocator = context.temp_allocator
+	graph: app.App_Graph
+	db_path, built := attach_test_graph(t, &graph, "vault-unlock")
+	defer _ = os.remove(db_path)
+	if !built do return
+	defer app.shutdown_graph(&graph)
+	alice := hub_test_user_headers(&graph, "alice")
+	box, box_ok := attach_enroll(&graph, alice[:], "alice-box")
+	testing.expect(t, box_ok && box.approve_status == 200, box.approve_body)
+	if !box_ok do return
+	testing.expect(t, attach_commit(&graph, box.bridge_id), "enrollment commits")
+	hdr := [?]contracts.HTTP_Header{{name = "Authorization", value = strings.concatenate({"Bearer ", box.access_token}, context.temp_allocator)}}
+	local := api_http.router_dispatch(&graph.router, api_http.Request{method = "GET", path = "/api/v1/bridge/self/vault-wrap", headers = hdr[:], request_id = "req_unlock_local", remote_addr = "127.0.0.1"})
+	testing.expectf(t, local.status == 403, "a local bridge gets 403, got %d %s", local.status, local.body)
+	testing.expect(t, !strings.contains(local.body, "hub_half"), "no half in a refusal")
+	anon := api_http.router_dispatch(&graph.router, api_http.Request{method = "GET", path = "/api/v1/bridge/self/vault-wrap", request_id = "req_unlock_anon", remote_addr = "127.0.0.1"})
+	testing.expectf(t, anon.status == 401, "no bearer token gets 401, got %d", anon.status)
+	// A user session is not a bridge credential.
+	user := api_http.router_dispatch(&graph.router, api_http.Request{method = "GET", path = "/api/v1/bridge/self/vault-wrap", headers = alice[:], request_id = "req_unlock_user", remote_addr = "127.0.0.1"})
+	testing.expectf(t, user.status == 401 || user.status == 403, "a user session gets 401/403, got %d", user.status)
+}

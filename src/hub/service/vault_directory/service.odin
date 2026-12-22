@@ -930,12 +930,74 @@ commit_bridge_approval :: proc(svc: ^Service, in_: Bridge_Approval_Input, dev: d
 		insert_device = d,
 		wraps = wraps,
 	}
+	// C11.4: a remote bridge gets the hub's half of its split wrap key, written in the
+	// same commit as its approval (fail closed: no randomness, no enrolment).
+	if d.kind == "remote_bridge" {
+		half: [REMOTE_HALF_BYTES]byte
+		defer crypto.zero_explicit(&half, size_of(half))
+		if !os_random.fill(half[:], svc.random_source) do return 0, domain.domain_error(.Internal_Error, "no randomness for the remote bridge's hub half")
+		cm.insert_remote_half = domain.Vault_Remote_Half{user_id = in_.user_id, device_id = d.device_id, hub_half = vault.hex_encode_lower(half[:], context.temp_allocator), created_at = cm.now}
+	}
 	devices, err := iface.vault_list_devices(svc.repo, in_.user_id)
 	if err.code != .None do return 0, err
 	live := 0
 	for other in devices do if bridge_identity_live(other, bridge_id) do live += 1
 	if live > 1 do return 0, domain.domain_error(.Conflict, "another enrollment onto this bridge is already pending; cancel it or wait for it to finish")
 	return iface.vault_commit(svc.repo, cm)
+}
+
+// ── Remote bridge unlock (C11.4) ────────────────────────────────────────────
+
+REMOTE_HALF_BYTES :: 32
+
+// Remote_Unlock is what an authenticated boot of a live remote bridge receives: its
+// current standing keyring wrap and the hub's half of its split wrap key.
+Remote_Unlock :: struct {
+	device_id:         string,
+	directory_version: i64,
+	current_epoch:     i64,
+	wrap:              domain.Vault_Wrap_Row,
+	hub_half:          string,
+}
+
+// release_remote_unlock hands bridge_id's live remote identity its wrap and hub half.
+// The caller has authenticated the bridge token (owner_user_id, bridge_id) and checked
+// the bridge row is usable. Refused unless exactly the newest live identity of
+// bridge_id is an approved, unretired, unrevoked remote_bridge with a wrap at the
+// directory's current epoch and a stored half. The audit row is written BEFORE the
+// half is returned; if it cannot be written, nothing is released.
+release_remote_unlock :: proc(svc: ^Service, owner_user_id, bridge_id: string) -> (Remote_Unlock, domain.Domain_Error) {
+	refused :: proc() -> domain.Domain_Error {
+		return domain.domain_error(.Forbidden, "this bridge has no standing vault wrap (only an approved, live remote bridge has one)")
+	}
+	if owner_user_id == "" || bridge_id == "" do return {}, refused()
+	dir, found, err := iface.vault_get_directory(svc.repo, owner_user_id)
+	if err.code != .None do return {}, err
+	if !found do return {}, refused()
+	devices, derr := iface.vault_list_devices(svc.repo, owner_user_id)
+	if derr.code != .None do return {}, derr
+	me: domain.Vault_Device
+	newest_seq := i64(-2)
+	for d in devices {
+		if !bridge_identity_live(d, bridge_id) || d.revoked_at != "" do continue
+		if seq := bridge_identity_seq(d); seq > newest_seq do me, newest_seq = d, seq
+	}
+	if me.device_id == "" || me.kind != "remote_bridge" do return {}, refused()
+	w, has_wrap, werr := iface.vault_get_wrap(svc.repo, owner_user_id, me.device_id)
+	if werr.code != .None do return {}, werr
+	// A wrap behind the current epoch means a rotation skipped this device: refuse
+	// rather than hand out a stale key (the next rotation must cover it).
+	if !has_wrap || w.current_epoch != dir.current_epoch do return {}, refused()
+	half, has_half, herr := iface.vault_get_remote_half(svc.repo, owner_user_id, me.device_id)
+	if herr.code != .None do return {}, herr
+	if !has_half do return {}, refused()
+	if aerr := iface.vault_record_remote_release(svc.repo, domain.Vault_Remote_Release{
+		user_id = owner_user_id, device_id = me.device_id, bridge_id = bridge_id,
+		directory_version = dir.version, current_epoch = dir.current_epoch, released_at = platform.clock_now(svc.clock),
+	}); aerr.code != .None {
+		return {}, domain.domain_error(.Internal_Error, "the release could not be audited; nothing was released")
+	}
+	return Remote_Unlock{device_id = me.device_id, directory_version = dir.version, current_epoch = dir.current_epoch, wrap = w, hub_half = half.hub_half}, domain.Domain_Error{}
 }
 
 // bridge_identity_live reports whether d is a live (approved, not retired) directory

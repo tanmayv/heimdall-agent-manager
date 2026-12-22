@@ -1547,6 +1547,8 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "DELETE", "/api/v1/forge/github/installations/*", rawptr(&graph.forge_handlers), http.forge_github_unlink_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/forge/github/webhook", rawptr(&graph.forge_handlers), http.forge_github_webhook_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridge/self/revoke", rawptr(&graph.bridge_handlers), http.bridge_self_revoke_handler)
+	// C11.4: a remote bridge's standing wrap + hub half of its split wrap key (bridge token).
+	http.router_add(&graph.router, "GET", "/api/v1/bridge/self/vault-wrap", rawptr(&graph.bridge_handlers), http.bridge_vault_unlock_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/update", rawptr(&graph.bridge_handlers), http.bridge_update_handler)
 	// Cross-bridge agent runs: stateless relay to the target bridge (agent_run_handlers.odin).
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/agent-runs", rawptr(&graph.bridge_handlers), http.agent_run_start_handler)

@@ -16,6 +16,11 @@ Vault_List_Log_Proc :: proc(ctx: rawptr, user_id: string) -> ([]domain.Vault_Log
 // op. False when no such row.
 Vault_Mark_Retired_Proc :: proc(ctx: rawptr, user_id, device_id, bridge_id, now: string) -> (bool, domain.Domain_Error)
 Vault_Get_Wrap_Proc :: proc(ctx: rawptr, user_id, device_id: string) -> (domain.Vault_Wrap_Row, bool, domain.Domain_Error)
+// C11.4 remote bridges: the hub half of the split wrap key, and its release audit.
+// record_remote_release only appends; it is written BEFORE a half is handed out.
+Vault_Get_Remote_Half_Proc :: proc(ctx: rawptr, user_id, device_id: string) -> (domain.Vault_Remote_Half, bool, domain.Domain_Error)
+Vault_Record_Remote_Release_Proc :: proc(ctx: rawptr, r: domain.Vault_Remote_Release) -> domain.Domain_Error
+Vault_List_Remote_Releases_Proc :: proc(ctx: rawptr, user_id, device_id: string) -> ([]domain.Vault_Remote_Release, domain.Domain_Error)
 Vault_Find_Pending_By_Lookup_Proc :: proc(ctx: rawptr, user_id, pair_lookup: string) -> (domain.Vault_Device, bool, domain.Domain_Error)
 // register_pending first purges the user's expired pending rows, then inserts a
 // pending device, or returns the existing row for the same (user_id,
@@ -55,6 +60,9 @@ Vault_Directory_Repository :: struct {
 	list_log:             Vault_List_Log_Proc,
 	mark_retired:         Vault_Mark_Retired_Proc,
 	get_wrap:             Vault_Get_Wrap_Proc,
+	get_remote_half:      Vault_Get_Remote_Half_Proc,
+	record_remote_release: Vault_Record_Remote_Release_Proc,
+	list_remote_releases: Vault_List_Remote_Releases_Proc,
 	find_pending_by_lookup: Vault_Find_Pending_By_Lookup_Proc,
 	register_pending:     Vault_Register_Pending_Proc,
 	touch_last_seen:      Vault_Touch_Last_Seen_Proc,
@@ -101,6 +109,21 @@ vault_mark_retired :: proc(repo: ^Vault_Directory_Repository, user_id, device_id
 vault_get_wrap :: proc(repo: ^Vault_Directory_Repository, user_id, device_id: string) -> (domain.Vault_Wrap_Row, bool, domain.Domain_Error) {
 	if repo == nil || repo.get_wrap == nil do return {}, false, vault_repo_missing()
 	return repo.get_wrap(repo.ctx, user_id, device_id)
+}
+
+vault_get_remote_half :: proc(repo: ^Vault_Directory_Repository, user_id, device_id: string) -> (domain.Vault_Remote_Half, bool, domain.Domain_Error) {
+	if repo == nil || repo.get_remote_half == nil do return {}, false, vault_repo_missing()
+	return repo.get_remote_half(repo.ctx, user_id, device_id)
+}
+
+vault_record_remote_release :: proc(repo: ^Vault_Directory_Repository, r: domain.Vault_Remote_Release) -> domain.Domain_Error {
+	if repo == nil || repo.record_remote_release == nil do return vault_repo_missing()
+	return repo.record_remote_release(repo.ctx, r)
+}
+
+vault_list_remote_releases :: proc(repo: ^Vault_Directory_Repository, user_id, device_id: string) -> ([]domain.Vault_Remote_Release, domain.Domain_Error) {
+	if repo == nil || repo.list_remote_releases == nil do return nil, vault_repo_missing()
+	return repo.list_remote_releases(repo.ctx, user_id, device_id)
 }
 
 vault_find_pending_by_lookup :: proc(repo: ^Vault_Directory_Repository, user_id, pair_lookup: string) -> (domain.Vault_Device, bool, domain.Domain_Error) {

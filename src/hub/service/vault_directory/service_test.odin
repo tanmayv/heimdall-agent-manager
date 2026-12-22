@@ -4,6 +4,7 @@
 package vault_directory
 
 import "core:crypto/ecdsa"
+import "core:encoding/json"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
@@ -799,4 +800,78 @@ test_vault_remote_bridge_enrolment_with_standing_wrap :: proc(t: ^testing.T) {
 	testing.expect_value(t, rot(f, &a, signer, {wrap_for(&a, &a, 3, 2), wrap_for(&a, &rb, 3, 2)}).code, domain.Error_Code.None)
 	_, still, _ := iface.vault_get_wrap(&f.repo, USER, rb.id)
 	testing.expect(t, still, "the rotation re-wrapped the remote bridge")
+}
+
+// C11.4: the hub half of a remote bridge's split wrap key is released only to that
+// bridge's live identity, with its current-epoch wrap, and audited every time;
+// revoke and retirement delete it; it never shows up in directory views.
+@(test)
+test_vault_remote_bridge_unlock_release :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f := fixture(t)
+	defer fixture_close(f)
+	a := make_dev(1)
+	do_genesis(t, f, &a)
+	// A local bridge (no standing wrap) and an unknown bridge get nothing.
+	lb := make_dev(40, "bridge")
+	testing.expect_value(t, bridge_commit(t, f, &a, &lb, 1, "brg_local").code, domain.Error_Code.None)
+	_, local := release_remote_unlock(&f.svc, USER, "brg_local")
+	_, unknown := release_remote_unlock(&f.svc, USER, "brg_nope")
+	_, other_owner := release_remote_unlock(&f.svc, OTHER, "brg_local")
+	testing.expect(t, local.code == .Forbidden && unknown.code == .Forbidden && other_owner.code == .Forbidden, "only a remote bridge is released anything")
+
+	rb := make_dev(41, "remote_bridge")
+	testing.expect_value(t, remote_commit(f, &a, &rb, 2, "brg_remote").code, domain.Error_Code.None)
+	half, has_half, _ := iface.vault_get_remote_half(&f.repo, USER, rb.id)
+	testing.expect(t, has_half && len(half.hub_half) == 64 && vault.is_lower_hex(half.hub_half), "a 32-byte hub half is stored with the approval")
+	u, err := release_remote_unlock(&f.svc, USER, "brg_remote")
+	testing.expect_value(t, err.code, domain.Error_Code.None)
+	testing.expect(t, u.device_id == rb.id && u.hub_half == half.hub_half && u.current_epoch == 1 && u.wrap.current_epoch == 1, "wrap and half released")
+	_, _ = release_remote_unlock(&f.svc, USER, "brg_remote")
+	rel, _ := iface.vault_list_remote_releases(&f.repo, USER, rb.id)
+	testing.expect_value(t, len(rel), 2)
+	testing.expect(t, len(rel) == 2 && rel[0].bridge_id == "brg_remote" && rel[0].current_epoch == 1 && rel[0].directory_version == 3, "each release is audited")
+	// The half is in no directory view (device rows, log, wraps).
+	view, _ := get_directory(&f.svc, USER)
+	vj, _ := json.marshal(view, allocator = context.temp_allocator)
+	testing.expect(t, !strings.contains(string(vj), half.hub_half), "the hub half never appears in the directory view")
+
+	// After a rotation that covers it, the bridge gets the new epoch's wrap.
+	signer := dev_row(f, a.id)
+	st := statement("rotate", &a, nil, "4", "2", prev = head(f))
+	_, rerr := rotate(&f.svc, Rotate_Input{user_id = USER, expected_version = 3, statement = st, signature = sign(&a, st), wraps = {wrap_for(&a, &a, 4, 2), wrap_for(&a, &rb, 4, 2)}, signer = signer})
+	testing.expect_value(t, rerr.code, domain.Error_Code.None)
+	u2, _ := release_remote_unlock(&f.svc, USER, "brg_remote")
+	testing.expect(t, u2.current_epoch == 2 && u2.wrap.current_epoch == 2, "current-epoch wrap after rotation")
+
+	// Retirement (bridge revoked in settings) deletes the half and refuses release.
+	retired, ret_err := retire_bridge_identities(&f.svc, USER, "brg_remote", .All)
+	testing.expect(t, ret_err.code == .None && len(retired) == 1, "retired")
+	_, gone, _ := iface.vault_get_remote_half(&f.repo, USER, rb.id)
+	_, after_retire := release_remote_unlock(&f.svc, USER, "brg_remote")
+	testing.expect(t, !gone && after_retire.code == .Forbidden, "a retired remote bridge loses its half")
+
+	// A signed revoke deletes the half too (second remote bridge).
+	rb2 := make_dev(42, "remote_bridge")
+	v := dev_row(f, a.id)
+	dir, _, _ := iface.vault_get_directory(&f.repo, USER)
+	w := wrap_for(&a, &rb2, dir.version + 1, 2)
+	ast := statement("approve", &a, &rb2, itoa(dir.version + 1), "2", wrap_sha = wrap_sha(w), prev = head(f))
+	bin := Bridge_Approval_Input{user_id = USER, expected_version = dir.version, statement = ast, signature = sign(&a, ast), bridge_identity_public_key = rb2.sign_pub,
+		device_kind = "remote_bridge", wrap_public_key = rb2.ecdh_pub, has_wrap = true, wrap = w}
+	row, cerr := check_bridge_approval(&f.svc, bin)
+	testing.expect_value(t, cerr.code, domain.Error_Code.None)
+	_, cmerr := commit_bridge_approval(&f.svc, bin, row, "brg_remote2")
+	testing.expect_value(t, cmerr.code, domain.Error_Code.None)
+	_, has2, _ := iface.vault_get_remote_half(&f.repo, USER, rb2.id)
+	testing.expect(t, has2, "second remote bridge has a half")
+	dir2, _, _ := iface.vault_get_directory(&f.repo, USER)
+	r := statement("revoke", &a, &rb2, itoa(dir2.version + 1), "3", prev = head(f))
+	_, rv_err := revoke(&f.svc, Revoke_Input{user_id = USER, device_id = rb2.id, expected_version = dir2.version, revoke_statement = r, signature = sign(&a, r),
+		wraps = {wrap_for(&a, &a, dir2.version + 1, 3), wrap_for(&a, &rb, dir2.version + 1, 3)}, signer = v})
+	// rb is retired (a hint only; still approved in the log), so it still receives a wrap.
+	testing.expect_value(t, rv_err.code, domain.Error_Code.None)
+	_, has2_after, _ := iface.vault_get_remote_half(&f.repo, USER, rb2.id)
+	_, after_revoke := release_remote_unlock(&f.svc, USER, "brg_remote2")
+	testing.expect(t, !has2_after && after_revoke.code == .Forbidden, "a revoked remote bridge loses its half")
 }
