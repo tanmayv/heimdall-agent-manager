@@ -162,6 +162,13 @@ bridge_remote_uid_quiesce :: proc(pids: []int, grace_ms: int) -> (stopped, survi
 	return resp.signalled, resp.survivors, true
 }
 
+// bridge_remote_uid_claude_home: the agents' Claude home (box's), written as box by
+// the helper (op claude_home), trusting roots.
+bridge_remote_uid_claude_home :: proc(roots: []string) -> bool {
+	resp, called := bridge_uid_helper_call({op = "claude_home", as = "box", args = roots})
+	return called && resp.ok
+}
+
 // bridge_remote_uid_share_socket: the bridge's agent socket, reachable by box: 0660,
 // group box (set by the setgid agents dir; set again explicitly when possible).
 bridge_remote_uid_share_socket :: proc(path: string) -> bool {

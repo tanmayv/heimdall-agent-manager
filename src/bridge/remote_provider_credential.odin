@@ -6,10 +6,10 @@
 // onboarding, skip-permissions consent and project trust keys, as
 // scripts/local-runtime/provider-home.mjs seeds an isolated local bridge
 // (mergeClaudeJson: CLAUDE_JSON_KEYS + projects[<root>].hasTrustDialogAccepted). Keys the
-// CLI wrote itself are kept. Agents run as this bridge's uid with its HOME on this
-// base (C3.4's uid separation, which would move the agents' home to box's, is not
-// here yet), so the agents' Claude home is the bridge's own HOME. No credential is
-// ever written there.
+// CLI wrote itself are kept. With agent uid separation (C3.4) the agents run as box
+// with HOME=/home/box (remote_uid_agent_env_pair), so the uid helper writes box's home
+// as box (op claude_home, `ham-bridge claude-home`); without it (remote-entry not
+// root) the agents share the bridge's uid and HOME. No credential is ever written there.
 //
 // Sealed credential: the owner's Claude sign-in (a pasted `claude setup-token` OAuth
 // token or an API key) is stored on the hub as a vault v2 token under AAD
@@ -51,6 +51,12 @@ bridge_remote_provider_home_bootstrap :: proc() {
 	home := bridge_remote_root if bridge_remote_root != "" else os.get_env("HOME", context.temp_allocator)
 	run_base := strings.trim_right(bridge_config.local_endpoint_run_dir, "/")
 	if run_base == "" do run_base = bridge_scratch_local_default(context.temp_allocator)
+	if bridge_remote_uid_active() {
+		if !bridge_remote_uid_claude_home({bridge_remote_uid_layout.box_home, run_base}) {
+			fmt.eprintln("bridge remote mode: the agents' Claude home (box) could not be prepared (onboarding and trust); agents may show first-run screens")
+		}
+		return
+	}
 	if !remote_claude_home_bootstrap(home, {home, run_base}) {
 		fmt.eprintln("bridge remote mode: the Claude home could not be prepared (onboarding and trust); agents may show first-run screens")
 	}
@@ -98,6 +104,22 @@ remote_claude_home_bootstrap :: proc(home: string, trust_roots: []string) -> boo
 		return false
 	}
 	return true
+}
+
+// bridge_claude_home_command: `ham-bridge claude-home --home <dir> --trust <root>...`,
+// run as box by the uid helper (op claude_home). Writes only <dir>/.claude.json.
+bridge_claude_home_command :: proc(args: []string) -> int {
+	home := ""
+	roots := make([dynamic]string, context.temp_allocator)
+	for i := 2; i + 1 < len(args); i += 2 {
+		switch args[i] {
+		case "--home":  home = args[i + 1]
+		case "--trust": append(&roots, args[i + 1])
+		case:           return 2
+		}
+	}
+	if home == "" || len(roots) == 0 do return 2
+	return 0 if remote_claude_home_bootstrap(home, roots[:]) else 1
 }
 
 // ── Sealed credential ───────────────────────────────────────────────────────────────

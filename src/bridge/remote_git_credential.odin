@@ -54,7 +54,8 @@ remote_git_github_base := "https://github.com"
 
 // Tests only: a local repository (an absolute path or a file:// URL) is reached without
 // a token, as before C12.3 (the C3.4 tests' origins). Never set in production, where a
-// remote bridge refuses anything but GitHub.
+// remote bridge refuses anything but GitHub. Only test binaries set it (no build define
+// or setting turns it on).
 remote_git_local_urls_ok: bool
 
 Remote_Git_Work :: struct {

@@ -65,6 +65,11 @@ acp_adapter_recipe :: proc(provider: string) -> (Bridge_Catalog_Provider, bool) 
 acp_adapter_root :: proc(provider: string) -> string {
     d, known := contracts.acp_provider_descriptor(provider)
     if !known do return ""
+    // Uid-separated remote mode (C3.5): the image's adapters, which box can read and
+    // run (the bridge's data dir is 0700); no legacy root there.
+    if image := remote_uid_acp_runtimes_base(); image != "" {
+        return strings.concatenate({image, "/", d.provider, "/", d.id, fmt.tprintf("-r%d/", d.revision), d.pkg.version})
+    }
     base := bridge_shell_data_dir(); defer delete(base)
     root := strings.concatenate({base, "/bridge/acp-runtimes/", d.provider, "/", d.id, fmt.tprintf("-r%d/", d.revision), d.pkg.version})
     if contracts.acp_descriptor_legacy_runtime(d) && !os.is_dir(root) {

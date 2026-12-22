@@ -354,6 +354,12 @@ bridge_remote_first_boot_main :: proc(args: []string) -> int {
 // unlocks through vault-wrap like every later boot. Returns only on failure.
 bridge_remote_reexec :: proc(args: []string) -> int {
 	remote_state_saver_stop(&bridge_remote_saver)
+	// The enroll-only runtime may have started ham-pty-host (as this uid, on its own
+	// socket) for its transport probe. The new image never uses it (with uid separation
+	// ham-pty-host runs as box), so it must not outlive this image as an orphan of the
+	// bridge's uid (found in the C3.5 container run). First, before the boot pipe:
+	// the process handle's descriptor may be fd 3, which the pipe is about to take.
+	remote_reexec_stop_pty_host()
 	boot := bridge_remote
 	boot.pair_code, boot.pair_salt = "", ""
 	payload, ok := remote_boot_encode(boot, context.temp_allocator)
@@ -391,6 +397,20 @@ bridge_remote_reexec :: proc(args: []string) -> int {
 	posix.execve(p.exe, raw_data(p.argv), raw_data(p.env))
 	fmt.eprintln("bridge remote first boot: could not start the bridge again")
 	return 9
+}
+
+// remote_reexec_stop_pty_host: SIGTERM the ham-pty-host this process started (if any),
+// SIGKILL after 2 s. It hosts nothing yet: a first boot launches no agent.
+remote_reexec_stop_pty_host :: proc() {
+	if !bridge_pty_host_daemon_process_running(&pty_host_daemon_process, &pty_host_daemon_has_process) do return
+	_ = os.process_terminate(pty_host_daemon_process)
+	if _, err := os.process_wait(pty_host_daemon_process, 2 * time.Second); err == nil {
+		pty_host_daemon_has_process = false
+		return
+	}
+	_ = os.process_kill(pty_host_daemon_process)
+	_, _ = os.process_wait(pty_host_daemon_process, 1 * time.Second)
+	pty_host_daemon_has_process = false
 }
 
 // ── Every later boot ────────────────────────────────────────────────────────

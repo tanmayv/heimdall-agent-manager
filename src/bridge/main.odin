@@ -86,6 +86,10 @@ main :: proc() {
 	if len(os.args) > 1 && os.args[1] == "uid-helper" {
 		os.exit(bridge_uid_helper_command(os.args))
 	}
+	// The agents' Claude home, written as box by the uid helper's claude_home op (C3.5).
+	if len(os.args) > 1 && os.args[1] == "claude-home" {
+		os.exit(bridge_claude_home_command(os.args))
+	}
 	bridge_strip_parent_session_env()
 	if !bridge_capture_keyring_env_override() {
 		fmt.eprintln("ERROR: could not remove HEIMDALL_VAULT_KEYRING from the environment; refusing to start so no child inherits it")

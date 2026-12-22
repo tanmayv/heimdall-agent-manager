@@ -934,3 +934,89 @@ remote_uid_linux_an_agent_can_still_run_ham_ctl_lease_next_and_submit_as_box :: 
 	for r in ops do testing.expectf(t, remote_uid_path_under(r.cwd, x.layout.box_home), "helper op %s in %s", r.op, r.cwd)
 	for r in lx_bridge_gits() do testing.expectf(t, remote_uid_path_under(r.cwd, remote_uid_mirrors_dir()), "bridge git in %s: %v", r.cwd, r.argv)
 }
+
+// ---- C3.5: inside the remote-bridge image ---------------------------------------------------
+
+// Run by scripts/remote-bridge/image-tests.sh as root INSIDE the image built from
+// scripts/remote-bridge/Dockerfile (HEIMDALL_IMAGE_TESTS=1): the image's own users
+// (heimdall 1000, box 1001), its git, and the production layout
+// (remote_uid_layout_default: /home/heimdall, /home/box, /run/heimdall/...).
+@(private = "file")
+lx_image_enabled :: proc(t: ^testing.T) -> bool {
+	if os.get_env("HEIMDALL_IMAGE_TESTS", context.temp_allocator) != "1" || posix.geteuid() != 0 {
+		fmt.println("SKIP (C3.5 image test): needs root in the remote-bridge image; run scripts/remote-bridge/image-tests.sh")
+		return false
+	}
+	return true
+}
+
+// The first lease for a project after a start clones it (plan §3.7 "Clone on start":
+// nothing is pre-cloned): the bridge clones its bare mirror as heimdall, bundles it to
+// box, and box makes the clone and the task's worktree. Driven through
+// bridge_taskv2_ensure_pack_worktree, the proc the bridge runs on a lease pack (the hub
+// command and lease next), with the pack a repo lease carries.
+@(test)
+remote_image_clone_a_test_repo_on_the_first_lease :: proc(t: ^testing.T) {
+	if !lx_image_enabled(t) do return
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	context.allocator = runtime.heap_allocator()
+	l := remote_uid_layout_default()
+	if ok, why := remote_entry_prepare_uid_dirs(l); !testing.expect(t, ok, why) do return
+	origin := "/srv/c35/origin.git"
+	url := "file:///srv/c35/origin.git"
+	script := `set -e; rm -rf /srv/c35; mkdir -p /srv/c35; git init -q --bare -b main /srv/c35/origin.git; git init -q -b main /srv/c35/seed;
+		cd /srv/c35/seed; echo one > app.txt; git add app.txt; git -c user.name=T -c user.email=t@x commit -qm base; git push -q /srv/c35/origin.git main;
+		chown -R 1000:1000 /srv/c35/origin.git`
+	if out, code := lx_run_as(0, 0, {"/bin/sh", "-c", script}); !testing.expectf(t, code == 0, "origin: %s", out) do return
+	mirror := fmt.tprintf("%s/mirrors/repo_c35.git", l.bridge_home)
+	testing.expect(t, !os.exists(mirror), "nothing is pre-cloned")
+	git := bridge_runtime_find_on_path("git")
+	h := new(Uid_Helper, runtime.heap_allocator())
+	h.layout = l
+	h.allowed_uid = REMOTE_BRIDGE_UID
+	h.switch_uid = true
+	h.git = strings.clone(git, runtime.heap_allocator())
+	if ok, why := uid_helper_init(h); !testing.expect(t, ok, why) do return
+	if !testing.expect(t, uid_helper_listen(h), "helper listens") do return
+	th := thread.create_and_start_with_poly_data(h, proc(h: ^Uid_Helper) {
+		context.allocator = runtime.heap_allocator()
+		uid_helper_accept_loop(h)
+	})
+	sync.atomic_store(&bridge_remote_active, true)
+	bridge_remote_uid_set_for_test(l, true)
+	remote_git_local_urls_ok = true // test-only seam: the origin is a local file:// repo, reached without a token
+	defer {
+		lx_become_root()
+		remote_git_local_urls_ok = false
+		remote_git_forget()
+		bridge_remote_uid_set_for_test({}, false)
+		sync.atomic_store(&bridge_remote_active, false)
+		uid_helper_stop(h)
+		thread.join(th); thread.destroy(th)
+		uid_helper_close(h)
+	}
+	// Built by concatenation: fmt's format syntax treats braces as directives.
+	pack := strings.concatenate({`{"task_id":"task_c35","placement":{"repo":{"repo_id":"repo_c35","name":"o/app","vcs":"git","remote_url":"`,
+		libvcs.normalize_repo_url(url), `","clone_url":"`, url, `","dest":"main","branch":"heimdall/task_c35"}}}`}, context.temp_allocator)
+	if !testing.expect(t, lx_become(1000, 1000)) do return
+	started := time.tick_now()
+	filled := delivery_fill_pack_json(pack) // as the hub command path does before the worktree
+	ok := bridge_taskv2_ensure_pack_worktree(filled)
+	elapsed := time.tick_since(started)
+	home := strings.clone(delivery_home())
+	spec := Delivery_Repo_Spec{repo_id = "repo_c35", name = "o/app", branch = "heimdall/task_c35"}
+	clone := strings.clone(delivery_managed_clone_path(home, "repo_c35"))
+	workdir := strings.clone(delivery_worktree_path(home, spec, "task_c35"))
+	lx_become_root()
+	if !testing.expect(t, ok, "the lease's worktree is made") do return
+	fmt.printfln("C35 clone on first lease: %.2f s (mirror %s, clone %s, worktree %s)", time.duration_seconds(elapsed), mirror, clone, workdir)
+	muid, _, _, mok := lx_owner(mirror)
+	testing.expectf(t, mok && muid == 1000, "the mirror is the bridge's (uid %d)", muid)
+	for p in ([]string{clone, workdir, fmt.tprintf("%s/app.txt", workdir)}) {
+		uid, _, _, pok := lx_owner(p)
+		testing.expectf(t, pok && uid == 1001, "%s is box's (uid %d)", p, uid)
+	}
+	branch, _ := lx_run_as(1001, 1001, {"/usr/bin/git", "-C", workdir, "rev-parse", "--abbrev-ref", "HEAD"}, workdir)
+	testing.expect_value(t, branch, "heimdall/task_c35")
+	testing.expect(t, remote_uid_path_under(clone, l.box_home) && remote_uid_path_under(workdir, l.box_home), "clone and worktree are in box's home")
+}

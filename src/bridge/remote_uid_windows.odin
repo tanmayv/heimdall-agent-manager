@@ -41,6 +41,8 @@ bridge_remote_uid_secure_files :: proc() {}
 
 bridge_remote_uid_share_socket :: proc(path: string) -> bool {return false}
 
+bridge_remote_uid_claude_home :: proc(roots: []string) -> bool {return false}
+
 bridge_uid_helper_command :: proc(args: []string) -> int {return 2}
 
 bridge_remote_uid_start :: proc() {}

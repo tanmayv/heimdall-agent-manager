@@ -525,12 +525,13 @@ bridge_pty_host_build_spawn_for_profile :: proc(instance_id, run_dir: string, pr
 }
 
 // bridge_pty_host_env_pairs converts BR-1's "KEY=VALUE" env slice into the
-// (key,value) pairs the Spawn codec wants. Entries without '=' are skipped.
+// (key,value) pairs the Spawn codec wants. Entries without '=' are skipped. In
+// uid-separated remote mode HOME/USER/LOGNAME are box's (remote_uid_agent_env_pair).
 bridge_pty_host_env_pairs :: proc(env: []string) -> [][2]string {
 	out := make([dynamic][2]string)
 	for e in env {
 		if eq := strings.index_byte(e, '='); eq > 0 {
-			append(&out, [2]string{strings.clone(e[:eq]), strings.clone(e[eq + 1:])})
+			append(&out, [2]string{strings.clone(e[:eq]), strings.clone(remote_uid_agent_env_pair(e[:eq], e[eq + 1:]))})
 		}
 	}
 	return out[:]
