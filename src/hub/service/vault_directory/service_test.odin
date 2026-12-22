@@ -716,3 +716,21 @@ test_vault_genesis_rejects_recovery_root :: proc(t: ^testing.T) {
 	exists, _ := directory_exists(&f.svc, USER)
 	testing.expect(t, !exists)
 }
+
+// C11.1: the vault lib knows remote_bridge, but the hub stays closed to it until C11.3
+// opens the grant path deliberately: no browser-style register, no bridge grant commit.
+@(test)
+test_vault_remote_bridge_kind_not_enrollable_yet :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f := fixture(t)
+	defer fixture_close(f)
+	a := make_dev(1)
+	do_genesis(t, f, &a)
+	rb := make_dev(30, "remote_bridge")
+	s := statement("register", &rb, &rb, "", "")
+	_, rerr := register(&f.svc, USER, s, sign(&rb, s), lookup_of(&rb), PAIR_MAC, PAIR_SALT, PAIR_ORIGIN)
+	testing.expect_value(t, rerr.code, domain.Error_Code.Validation_Failed)
+	devs, _ := iface.vault_list_devices(&f.repo, USER)
+	for d in devs do testing.expect(t, d.device_id != rb.id, "no pending row for a remote bridge")
+	testing.expect(t, bridge_commit(t, f, &a, &rb, 1, "brg_rb").code != .None, "the bridge grant path refuses remote_bridge for now")
+}

@@ -668,6 +668,10 @@ const vectors = {
     account_fingerprint: accountFingerprint,
     proof: chainProof,
     proof_json: JSON.stringify(chainProof),
+    // The same proof for a REMOTE bridge: its subject approval is the root-signed
+    // remote_bridge approval (pairing.remote_bridge), so issuer_chain is empty.
+    remote_bridge_identity_public_key: chainRemote.sign_pub,
+    remote_proof_json: JSON.stringify({ ...chainProof, subject_approval: { statement: chApproveRemote.statement, signature: chApproveRemote.signature, issuer_chain: [] } }),
     // Validly signed but wrong for this proof (negative tests).
     epoch2_by_b: chEpoch2ByB,
     approve_c_link: chainLink(chainC, chApproveC),

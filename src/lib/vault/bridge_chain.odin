@@ -249,13 +249,18 @@ verify_epoch_carrier :: proc(v: json.Value, root: Signer, user_id: string, entry
 // kr delivered to the bridge whose identity public key is bridge_identity_pub_hex and
 // whose enrolled owner is owner_user_id. pinned may be nil or unset (first unseal):
 // the verified root is returned for the caller to pin. Nothing is trusted on failure.
+// expected_kind is the kind this bridge enrolled as (.Bridge or .Remote_Bridge): the
+// subject approval must name exactly that kind, so a local bridge never accepts an
+// approval of it as a remote bridge (a device that holds a standing wrap) or the reverse.
 bridge_chain_verify :: proc(
 	proof_value: json.Value,
 	owner_user_id: string,
 	bridge_identity_pub_hex: string,
 	kr: ^Vault_Keyring,
 	pinned: ^Root_Pin,
+	expected_kind := Device_Kind.Bridge,
 ) -> (root: Root_Pin, err: Chain_Error) {
+	if !device_kind_is_bridge(expected_kind) do return {}, .Malformed
 	if kr == nil || !keyring_validate(kr) || owner_user_id == "" do return {}, .Malformed
 	if keyring_user_id(kr) != owner_user_id do return {}, .Wrong_Account
 	p, is_obj := proof_value.(json.Object)
@@ -324,7 +329,7 @@ bridge_chain_verify :: proc(
 	s_seq, s_seq_ok := statement_seq(&s)
 	if !s_seq_ok || s_seq <= approver.seq do return {}, .Link_Invalid
 	bridge_id_derived, b_ok := device_id_from_sign_pub(bridge_identity_pub_hex, context.temp_allocator)
-	if !b_ok || !device_kind_id_is_bridge(s.subject_kind) || s.subject_sign_pub != bridge_identity_pub_hex || s.subject_device_id != bridge_id_derived do return {}, .Not_This_Bridge
+	if !b_ok || device_kind_from_id(s.subject_kind) != expected_kind || s.subject_sign_pub != bridge_identity_pub_hex || s.subject_device_id != bridge_id_derived do return {}, .Not_This_Bridge
 	if !verify(approver.alg, approver.pub, transmute([]byte)s_text, s_sig) do return {}, .Bad_Signature
 	return pin, .None
 }

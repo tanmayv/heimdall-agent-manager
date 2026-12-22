@@ -372,9 +372,9 @@ verify_request :: proc(svc: ^Service, user_id: string, r: Signed_Request, need: 
 		if dev.status != .Approved do return {}, forbidden("signing device is not approved")
 		if !policy.can_approve do return {}, forbidden("signing device kind may not approve")
 	case .Self:
-		if dev.kind == "bridge" || !domain.vault_kind_valid(dev.kind) do return {}, forbidden("signing device kind may not use this endpoint")
+		if vault.device_kind_id_is_bridge(dev.kind) || !domain.vault_kind_valid(dev.kind) do return {}, forbidden("signing device kind may not use this endpoint")
 	case .Approved:
-		if dev.status != .Approved || dev.kind == "bridge" || !domain.vault_kind_valid(dev.kind) do return {}, forbidden("approved user device required")
+		if dev.status != .Approved || vault.device_kind_id_is_bridge(dev.kind) || !domain.vault_kind_valid(dev.kind) do return {}, forbidden("approved user device required")
 	}
 	msg := request_canonical(r.method, r.path, user_id, r.ts, r.nonce, r.body, context.temp_allocator)
 	if v2 {
@@ -635,9 +635,9 @@ register :: proc(svc: ^Service, user_id, statement, signature, pair_lookup, pair
 	if !vault.valid_decimal(st.issued_at_ms) do return {}, invalid("issued_at_ms is required")
 	dev, derr := subject_device_from_statement(&st, user_id)
 	if derr.code != .None do return {}, derr
-	// Bridges enroll through the device grant; a browser-style pending row for one would
-	// be an approval path that skips the grant's PKCE binding.
-	if dev.kind == "bridge" do return {}, invalid("bridges enroll with ham-bridge enroll")
+	// Bridges (local or remote) enroll through the device grant; a browser-style pending
+	// row for one would be an approval path that skips the grant's PKCE binding.
+	if vault.device_kind_id_is_bridge(dev.kind) do return {}, invalid("bridges enroll with ham-bridge enroll")
 	if st.issuer_device_id != dev.device_id do return {}, invalid("register statements are self-signed")
 	if !vault.verify(dev.sign_alg, dev.sign_public_key, transmute([]byte)statement, signature) do return {}, unauth("proof_signature does not verify")
 	if !vault.valid_pair_hex(pair_lookup) || !vault.valid_pair_hex(pair_key_mac) do return {}, invalid("pair_lookup and pair_key_mac must be 64 lowercase hex")
@@ -697,7 +697,7 @@ approve :: proc(svc: ^Service, in_: Approve_Input) -> (i64, domain.Domain_Error)
 	if !vault.valid_pair_hex(in_.pair_mac) do return 0, invalid("pair_mac must be 64 lowercase hex")
 	now := platform.clock_now(svc.clock)
 	if target.code_expires_at <= now do return 0, GENERIC_CODE_ERROR()
-	if target.kind == "bridge" || !domain.vault_kind_valid(target.kind) do return 0, invalid("this device kind is not approved here")
+	if vault.device_kind_id_is_bridge(target.kind) || !domain.vault_kind_valid(target.kind) do return 0, invalid("this device kind is not approved here")
 
 	slot := next_slot(dir)
 	st, serr := parse_signed_statement(in_.statement, in_.signature, "approve", in_.user_id, slot, in_.signer)
