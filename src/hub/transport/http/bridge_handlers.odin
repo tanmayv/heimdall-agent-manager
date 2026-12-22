@@ -551,6 +551,8 @@ bridge_enroll_commit :: proc(h: ^Bridge_Handlers, bridge: domain.Bridge) -> (dom
 		if kerr.code == .None && kind == "remote_bridge" {
 			if rerr := rb.on_enrolled(h.remote_bridges, committed.owner_user_id, committed.bridge_id); rerr.code != .None {
 				fmt.eprintfln("hub: remote bridge %s enrolled, but its lifecycle record was not updated: %s", committed.bridge_id, rerr.message)
+			} else {
+				bridge_seed_remote_catalog(h, committed.bridge_id)
 			}
 		}
 	}
@@ -2110,6 +2112,26 @@ bridge_offline_publish :: proc(h: ^Bridge_Handlers, bridge_id: string, bridge: d
 	}
 	for inst in cleared {
 		publish_instance_changed(h.event_bus, inst, "status_changed")
+	}
+}
+
+// REMOTE_BRIDGE_IMAGE_PROVIDERS: the provider catalogue baked into the remote-bridge
+// image (Claude only, P-cloud3). Seeded at remote enrolment so a sleeping bridge is
+// placeable before its first discovery; the first connect's discovery replaces it.
+REMOTE_BRIDGE_IMAGE_PROVIDERS :: [?]string{"claude"}
+
+// bridge_seed_remote_catalog records the image-pinned providers as present for a newly
+// enrolled remote bridge that has no discovery yet. Models come from the global
+// catalogue until a discovery snapshot exists. Never overwrites a discovery.
+bridge_seed_remote_catalog :: proc(h: ^Bridge_Handlers, bridge_id: string) {
+	if h.providers == nil || h.providers.repo == nil do return
+	existing, err := iface.bridge_provider_status_list(h.providers.repo, bridge_id)
+	defer delete(existing)
+	if err.code != .None || len(existing) > 0 do return
+	statuses := make([dynamic]domain.Bridge_Provider_Status, context.temp_allocator)
+	for p in REMOTE_BRIDGE_IMAGE_PROVIDERS do append(&statuses, domain.Bridge_Provider_Status{bridge_id = bridge_id, provider = p, state = "present"})
+	if derr := provider_service.apply_discovery_report(h.providers, bridge_id, statuses[:], report_health = false); derr.code != .None {
+		fmt.eprintfln("hub: remote bridge %s: image catalogue not seeded: %s", bridge_id, derr.message)
 	}
 }
 

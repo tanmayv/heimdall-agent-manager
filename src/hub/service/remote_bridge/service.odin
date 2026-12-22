@@ -49,6 +49,15 @@ Service :: struct {
 	live_ctx: rawptr,
 	// Serializes liveness syncs so each reads liveness and moves the record as one step.
 	sync_mu:  sync.Mutex,
+	// Told after every committed transition (placement re-evaluates tasks on the
+	// bridge, C1.4). Must not run inside a unit of work: transitions never do.
+	on_changed:     proc(ctx: rawptr),
+	on_changed_ctx: rawptr,
+}
+
+with_on_changed :: proc(svc: ^Service, hook: proc(ctx: rawptr), ctx: rawptr) {
+	svc.on_changed = hook
+	svc.on_changed_ctx = ctx
 }
 
 with_live_check :: proc(svc: ^Service, live: Live_Check, ctx: rawptr) {
@@ -77,6 +86,9 @@ Transition_Request :: struct {
 	// that decided on a state they read). Zero: from whatever the current state is,
 	// still compare-and-set against the version just read.
 	expected_version: i64,
+	// Skip the on_changed hook (liveness syncs: the hello/disconnect paths already
+	// re-run placement themselves, and the caller may hold sync_mu).
+	quiet: bool,
 }
 
 // transition moves the owner's record to req.to. Refused (Validation_Failed, nothing
@@ -103,5 +115,6 @@ transition :: proc(svc: ^Service, req: Transition_Request) -> (domain.Remote_Bri
 	if svc.bus != nil {
 		events.publish_resource_changed(svc.bus, string(req.owner), RESOURCE, string(req.owner), "state_changed", "{}")
 	}
+	if svc.on_changed != nil && !req.quiet do svc.on_changed(svc.on_changed_ctx)
 	return row, {}
 }

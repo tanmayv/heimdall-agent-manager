@@ -161,6 +161,17 @@ fix_card_placement :: proc(offline: bool) -> Fix_Card {
 	return {"Its machine is offline." if offline else "It cannot start on its machine.", "", fix_options({})}
 }
 
+// fix_card_placement_for: the card sentence for these failures. A remote bridge that
+// must be set up again or is turned off says so (C1.4; the wording of its action is
+// C6's); otherwise the offline / cannot-start sentence.
+fix_card_placement_for :: proc(svc: ^Service, failures: []Placement_Failure) -> Fix_Card {
+	for f in failures {
+		if f.reason == REASON_REMOTE_REENROLL do return {"Its cloud bridge must be set up again.", "", fix_options({})}
+		if f.reason == REASON_REMOTE_DISABLED do return {"Its cloud bridge is turned off.", "", fix_options({})}
+	}
+	return fix_card_placement(placement_offline(svc, failures))
+}
+
 // fix_option_answer is the answer recorded when the user picks a hub option of
 // this block; "" = the option does not answer it.
 fix_option_answer :: proc(svc: ^Service, task: domain.Task, option_id: string) -> string {

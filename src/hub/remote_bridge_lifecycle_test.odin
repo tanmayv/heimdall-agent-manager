@@ -199,3 +199,29 @@ test_remote_bridge_reaper_reconcile_moves_connected_without_connection :: proc(t
 	app.reaper_reconcile_remote_bridges(&graph)
 	testing.expect_value(t, record(&graph, user_id).state, domain.Remote_Bridge_State.Sleeping)
 }
+
+// C1.4: a remote enrolment seeds the image-pinned catalogue (Claude present) so the
+// sleeping bridge is placeable before its first discovery; a local one gets nothing.
+@(test)
+test_remote_bridge_enrolment_seeds_image_catalogue_http :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	graph: app.App_Graph
+	db_path, built := attach_test_graph(t, &graph, "rb-seed")
+	defer _ = os.remove(db_path)
+	if !built do return
+	defer app.shutdown_graph(&graph)
+	alice := hub_test_user_headers(&graph, "alice")
+	box, box_ok := attach_enroll(&graph, alice[:], "cloud-box", remote = true)
+	testing.expect(t, box_ok && attach_commit(&graph, box.bridge_id), "remote enrolment commits")
+	local, local_ok := attach_enroll(&graph, alice[:], "alice-laptop")
+	testing.expect(t, local_ok && attach_commit(&graph, local.bridge_id), "local enrolment commits")
+	if !box_ok || !local_ok do return
+	statuses, err := iface.bridge_provider_status_list(&graph.provider_repo, box.bridge_id)
+	testing.expect_value(t, err.code, domain.Error_Code.None)
+	testing.expect(t, len(statuses) == 1 && statuses[0].provider == "claude" && statuses[0].state == "present", "claude seeded as present")
+	none, _ := iface.bridge_provider_status_list(&graph.provider_repo, local.bridge_id)
+	testing.expect_value(t, len(none), 0)
+	// The app wires lifecycle transitions to re-run placement (C1.4).
+	testing.expect(t, graph.remote_bridges.on_changed != nil && graph.remote_bridges.on_changed_ctx == rawptr(&graph), "on_changed wired")
+	testing.expect(t, graph.task_engine.remote_bridges == &graph.remote_bridge_repo, "placement reads the lifecycle records")
+}

@@ -78,9 +78,12 @@ sync_with_liveness :: proc(svc: ^Service, bridge_id: string, reason: string) -> 
 	}
 	if to == cur.state do return {}
 	if reason == "reconcile" do actor = .System
+	// Quiet: hello and disconnect re-run placement on their own paths (taskv2
+	// on_bridge_hello / bridge_offline_publish); reconcile_all notifies once after
+	// sync_mu is released.
 	_, terr := transition(svc, Transition_Request{
 		owner = cur.owner_user_id, to = to, reason = reason, actor_kind = actor, actor_id = bridge_id,
-		expected_version = cur.state_version,
+		expected_version = cur.state_version, quiet = true,
 	})
 	return terr
 }
@@ -108,6 +111,7 @@ reconcile_all :: proc(svc: ^Service) -> (int, domain.Domain_Error) {
 		after, found, _ := record_for_bridge(svc, r.bridge_id)
 		if found && after.state != before do moved += 1
 	}
+	if moved > 0 && svc.on_changed != nil do svc.on_changed(svc.on_changed_ctx)
 	return moved, {}
 }
 

@@ -198,7 +198,10 @@ recovery_placement_problem :: proc(svc: ^Service, task: domain.Task) -> Recovery
 	facet, found := get_facet(svc, task, task.attempt_no, FACET_PLACEMENT)
 	if !found do return {}
 	for f in failures {
-		if f.reason == "bridge_offline" || (f.bridge_id != "" && recovery_bridge_offline(svc, f.bridge_id)) do continue
+		// A waiting machine clears by itself; a disabled or needs-re-enrolment remote
+		// bridge is the user's (its card), never a recovery task.
+		if placement_reason_remote_user(f.reason) do continue
+		if placement_reason_waits(f.reason) || (f.bridge_id != "" && recovery_bridge_offline(svc, f.bridge_id)) do continue
 		return Recovery_Problem{
 			cause = .Unplaceable, agent_id = f.agent_id, bridge_id = f.bridge_id, detail = f.message, phase = f.phase, since_ms = to_ms(facet.written_at),
 			grace_ms = (RECOVERY_GRANT_GRACE_SECONDS if f.source == "grant" else RECOVERY_GRACE_SECONDS) * 1000,
@@ -260,7 +263,10 @@ recovery_hides_placement :: proc(svc: ^Service, task: domain.Task) -> bool {
 
 // placement_offline: every failure is a machine that is away.
 placement_offline :: proc(svc: ^Service, failures: []Placement_Failure) -> bool {
-	for f in failures do if f.reason != "bridge_offline" && !recovery_bridge_offline(svc, f.bridge_id) do return false
+	for f in failures {
+		if placement_reason_remote_user(f.reason) do return false
+		if !placement_reason_waits(f.reason) && !recovery_bridge_offline(svc, f.bridge_id) do return false
+	}
 	return len(failures) > 0
 }
 

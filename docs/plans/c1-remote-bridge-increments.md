@@ -156,6 +156,7 @@ C1.3 owns the commit-side transition and its test (an attach while in `needs_ree
   - **`draining`:** `placement_problem` returns `remote_bridge_draining` (wait; C5 decides whether to abort the drain).
   - **`disabled`:** `remote_bridge_disabled` (a card offers *Enable remote bridge*; its wording is C6).
   - **`needs_reenroll`:** `remote_needs_reenroll`, with a placement attention card (*Set up again*) and the tasks on that bridge blocked with that reason.
+    - *As built (C1.4):* "blocked" means the matcher grants nothing and the task's placement snapshot carries `remote_needs_reenroll` with the card; no `blocked_on` is written, because a placement failure never writes one (an invariant of `taskv2`, `placement_failures_test.odin`). The reason is also never turned into a recovery task. C4/C6 should key on the placement reason, not a block cause.
 - **Out of scope:** start-and-wait (C4), limits (C5), the UI (C6).
 - **Tests:**
   - a live-RPC caller (agent launch) refuses a sleeping remote bridge with `offline`;

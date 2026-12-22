@@ -8,6 +8,7 @@ import domain "odin_test:hub/domain"
 import bridge_service "odin_test:hub/service/bridge"
 import project_service "odin_test:hub/service/project"
 import remote_bridge_service "odin_test:hub/service/remote_bridge"
+import taskv2 "odin_test:hub/service/taskv2"
 import vault_directory_service "odin_test:hub/service/vault_directory"
 
 // remote_bridge_family_revoked is the bridge service's family-revoked hook.
@@ -56,4 +57,12 @@ reaper_reconcile_remote_bridges :: proc(graph: ^App_Graph) {
 remote_bridge_live :: proc(ctx: rawptr, bridge_id: string) -> bool {
 	graph := (^App_Graph)(ctx)
 	return project_service.bridge_runtime_registry_has_live(&graph.bridge_runtime_registry, bridge_id)
+}
+
+// remote_bridge_placement_changed re-evaluates placement after a lifecycle transition
+// (C1.4): a bridge that went to needs_reenroll/disabled shows its reason and card, one
+// that came back to sleeping lets its tasks wait for it again.
+remote_bridge_placement_changed :: proc(ctx: rawptr) {
+	graph := (^App_Graph)(ctx)
+	if graph != nil do taskv2.on_bridge_placement_changed(&graph.task_engine)
 }
