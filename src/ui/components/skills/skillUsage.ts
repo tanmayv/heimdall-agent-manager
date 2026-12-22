@@ -18,6 +18,7 @@ import type {
   SkillUsageRow,
   SkillUsageSignal,
 } from '../../api/skillCatalog';
+import { isRuntimeTransport, runtimeTransportOr, runtimeTransportTraits } from '../../api/runtimeTransport';
 
 /* ------------------------------------------------------------------ *
  * Ranges and the daily series
@@ -114,10 +115,11 @@ export const QUALITY_TONE: Record<SkillUsageQuality, 'success' | 'info' | 'neutr
   not_tracked: 'neutral',
 };
 
+/** Decided on transport traits, never on names (G9): the structured runtime keeps its label. */
 export function transportLabel(transport: string): string {
-  if (transport === 'pty') return 'terminal';
-  if (transport === 'acp') return 'ACP';
-  return transport || 'terminal';
+  if (transport && !isRuntimeTransport(transport)) return transport;
+  const traits = runtimeTransportTraits(runtimeTransportOr(transport));
+  return traits.structuredChat ? traits.label : 'terminal';
 }
 
 export interface ProviderQuality {

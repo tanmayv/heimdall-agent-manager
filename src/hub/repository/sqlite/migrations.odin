@@ -1047,6 +1047,8 @@ MIGRATION_SKILLS_002_USAGE :: #load("migrations/skills_002_usage.sql", string)
 
 MIGRATION_391_EXTENSION_VERSION_SYNC :: #load("migrations/391_extension_version_sync_0_5_164.sql", string)
 
+MIGRATION_392_EXTENSION_VERSION_SYNC :: #load("migrations/392_extension_version_sync_0_5_165.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1502,6 +1504,7 @@ migration_order :: [?]string {
 	"skills_001_catalog.sql",
 	"skills_002_usage.sql",
 	"391_extension_version_sync_0_5_164.sql",
+	"392_extension_version_sync_0_5_165.sql",
 	"external_agents_002_seats.sql",
 }
 
@@ -2192,6 +2195,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "392_extension_version_sync_0_5_165.sql" do return strings.clone(MIGRATION_392_EXTENSION_VERSION_SYNC)
 	if name == "391_extension_version_sync_0_5_164.sql" do return strings.clone(MIGRATION_391_EXTENSION_VERSION_SYNC)
 	if name == "390_extension_version_sync_0_5_163.sql" do return strings.clone(MIGRATION_390_EXTENSION_VERSION_SYNC)
 	if name == "skills_001_catalog.sql" do return strings.clone(MIGRATION_SKILLS_001_CATALOG)
