@@ -210,7 +210,11 @@ wd_git_remote :: proc(dir: string, args: []string, timeout: time.Duration, input
 	if token != "" do append(&env, strings.concatenate({"HEIMDALL_GIT_TOKEN=", token}, context.temp_allocator))
 	result := bridge_app_exec(argv[:], {cwd = dir, stdin = in_file, env = env[:], timeout = timeout, output_limit = BRIDGE_PROCESS_OUTPUT_LIMIT})
 	code := result.exit_code if result.end == .Exited else -1
-	if token != "" && code != 0 do return remote_git_explain(result.output), code
+	if token != "" && code != 0 {
+		// A rejected token is dropped, so the next call mints a fresh one.
+		if remote_git_rejected_token(result.output) do remote_git_token_forget(repo)
+		return remote_git_explain(result.output), code
+	}
 	return result.output, code
 }
 

@@ -13,6 +13,7 @@ package main
 
 import "base:runtime"
 import "core:fmt"
+import "core:log"
 import "core:os"
 import "core:strconv"
 import "core:strings"
@@ -251,7 +252,12 @@ ct_open :: proc(c: ^CT, t: ^testing.T, uid: bool) -> bool {
 	// git-daemon) cannot run these tests.
 	probe := bridge_app_exec({"/bin/sh", "-c", `exec 2>&1; exec "$@"`, "sh", c.git, "http-backend"}, {cwd = "/", env = {"PATH=/usr/bin:/bin:/usr/local/bin"}, timeout = 10 * time.Second, output_limit = 4096})
 	if strings.contains(probe.output, "not a git command") || !os.exists("/usr/bin/python3") {
-		fmt.eprintln("NOTE: no git http-backend or python3 here: the smart-HTTP credential tests did not run")
+		// Visible in the result (a warning per skipped test), and a hard failure where
+		// the run must exercise them (HEIMDALL_REQUIRE_SMART_HTTP=1).
+		if os.get_env("HEIMDALL_REQUIRE_SMART_HTTP", context.temp_allocator) == "1" {
+			testing.fail_now(t, "git http-backend and python3 are required (HEIMDALL_REQUIRE_SMART_HTTP=1)")
+		}
+		log.warn("SKIPPED: no git http-backend or python3 here: this smart-HTTP credential test did not run")
 		return false
 	}
 	c.saved_path = strings.clone(os.get_env("PATH", context.temp_allocator), h)
@@ -700,7 +706,20 @@ remote_git_workflow_file_push_rejection_gives_the_clear_error :: proc(t: ^testin
 		r := delivery_merge(g, home, spec, "task_c1", clone, workdir)
 		testing.expectf(t, !r.ok && strings.contains(r.detail, REMOTE_GIT_WORKFLOW), "[uid=%v] the clear error: %s", uid, r.detail)
 		testing.expectf(t, strings.contains(ct_server_log(&c.srv), "git-receive-pack auth=ok"), "[uid=%v] the push itself authenticated", uid)
+		// The rejected token is dropped: the next call mints a fresh one (the owner may
+		// have accepted the Workflows permission meanwhile, the C12.5 case).
+		before := ct_request_count()
+		r2 := delivery_merge(g, home, spec, "task_c1", clone, workdir)
+		testing.expectf(t, !r2.ok, "[uid=%v] still refused by the test server", uid)
+		testing.expectf(t, ct_request_count() > before, "[uid=%v] a fresh token after the rejection (%d -> %d requests)", uid, before, ct_request_count())
 	}
+	// The wording names the App permission (true before and after C12.5), not a ban.
+	testing.expect(t, strings.contains(REMOTE_GIT_WORKFLOW, "Workflows permission") && !strings.contains(REMOTE_GIT_WORKFLOW, "cannot push"), REMOTE_GIT_WORKFLOW)
+	// Which failures drop the token.
+	testing.expect(t, remote_git_rejected_token("remote: Invalid username or password.\nfatal: Authentication failed for 'https://github.com/o/r.git/'"))
+	testing.expect(t, remote_git_rejected_token("fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403"))
+	testing.expect(t, remote_git_rejected_token("refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission"))
+	testing.expect(t, !remote_git_rejected_token("! [rejected] main -> main (fetch first)"))
 	// Other push failures are left as git words them.
 	testing.expect_value(t, remote_git_explain("! [rejected] main -> main (fetch first)"), "! [rejected] main -> main (fetch first)")
 }
@@ -770,7 +789,7 @@ remote_git_ui_probe_with_no_active_work_fails_with_the_clear_error_and_never_cal
 		if !uid {
 			// The UI's VCS push and pull from the worktree.
 			_, code, pdetail := vcs_git_push(workdir)
-			testing.expectf(t, code == "push_failed" && strings.contains(pdetail, REMOTE_GIT_NO_WORK), "[uid=%v] VCS push: %s", uid, pdetail)
+			testing.expectf(t, code == "push_failed" && strings.contains(pdetail, REMOTE_GIT_DELIVERY_ONLY), "[uid=%v] VCS push: %s", uid, pdetail)
 			_, scode, sdetail := vcs_git_sync(workdir)
 			testing.expectf(t, scode == "sync_failed" && strings.contains(sdetail, "does not pull"), "[uid=%v] VCS pull: %s", uid, sdetail)
 		}

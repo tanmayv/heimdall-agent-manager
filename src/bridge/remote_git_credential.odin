@@ -40,7 +40,13 @@ REMOTE_GIT_TOKEN_MARGIN :: 5 * time.Minute
 
 REMOTE_GIT_NOT_GITHUB :: "remote bridges support GitHub repositories only"
 REMOTE_GIT_NO_WORK :: "a cloud bridge can reach this repo only while it has work for it"
-REMOTE_GIT_WORKFLOW :: "this change touches GitHub workflow files, which a cloud bridge cannot push"
+// GitHub refuses a workflow-file change when the token lacks the Workflows permission:
+// the App permission is not accepted (yet) for this repository. True before and after
+// C12.5, which asks for workflows: write.
+REMOTE_GIT_WORKFLOW :: "GitHub refused the workflow-file change: the Heimdall GitHub App's Workflows permission is not accepted for this repository; accept it in GitHub, then retry"
+// A fetch or push from a task worktree on a cloud bridge without uid separation: only
+// task delivery (the managed clone) reaches the remote.
+REMOTE_GIT_DELIVERY_ONLY :: "a cloud bridge reaches the remote only through task delivery"
 
 // The GitHub web origin every repo URL is rewritten to. Tests point it at a local
 // smart-HTTP server.
@@ -220,6 +226,29 @@ cached_token :: proc(repo_id: string) -> (string, bool) {
 	c, ok := remote_git_tokens[repo_id]
 	if !ok || time.diff(now, c.expires) <= REMOTE_GIT_TOKEN_MARGIN do return "", false
 	return strings.clone(c.token, context.temp_allocator), true
+}
+
+// remote_git_token_forget drops one repo's cached token (wiped), so the next call mints
+// a fresh one: after GitHub rejected it (revoked, or a permission accepted after it was
+// minted, the C12.5 case).
+remote_git_token_forget :: proc(repo_id: string) {
+	sync.mutex_lock(&remote_git_mu)
+	defer sync.mutex_unlock(&remote_git_mu)
+	if _, ok := remote_git_tokens[repo_id]; !ok do return
+	key, old := delete_key(&remote_git_tokens, repo_id)
+	wipe(old.token)
+	delete(old.token, runtime.heap_allocator())
+	delete(key, runtime.heap_allocator())
+}
+
+// remote_git_rejected_token: git's output says GitHub refused the token (authentication)
+// or the change needs a permission the token lacks (workflow files).
+remote_git_rejected_token :: proc(out: string) -> bool {
+	low := strings.to_lower(out, context.temp_allocator)
+	for m in ([]string{"authentication failed", "invalid username or password", "could not read username", "the requested url returned error: 401", "the requested url returned error: 403", "to create or update workflow", "without `workflows` permission"}) {
+		if strings.contains(low, m) do return true
+	}
+	return false
 }
 
 // remote_git_forget drops every recorded repo and token (tests; a bridge restart does
@@ -438,7 +467,7 @@ remote_git_shared_run :: proc(argv: []string, timeout: time.Duration) -> (out: s
 	}
 	// fetch, push: from a managed clone, to origin only.
 	repo, managed := remote_git_managed_repo(path, repos)
-	if !managed || len(pos) < 1 || pos[0] != "origin" do return refuse(REMOTE_GIT_NO_WORK)
+	if !managed || len(pos) < 1 || pos[0] != "origin" do return refuse(REMOTE_GIT_DELIVERY_ONLY)
 	url, auth, why := remote_git_resolve(repo, shared_origin(path))
 	if why != "" do return refuse(why)
 	net_repo := repo if auth else ""
