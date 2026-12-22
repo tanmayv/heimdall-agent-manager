@@ -1,139 +1,178 @@
 # C4 delivery plan: local-first placement with the remote bridge
 
-*Chain `chain_18f24b0d15a4b5c8` · 2026-12-22 · plan task `task_18f38e40506743bf` · C4 `task_18f344712f312403` · REQ-CLD-3 (amended by P-cloud3), REQ-CLD-10 · P-cloud3 §3 G7/G8, §4.4 · C1 plan rev 3 scope note on C4 · C7a `ensure_started` · reviewed increments, each verified by Spec Reviewer (Fable).*
+*Chain `chain_18f24b0d15a4b5c8` · 2026-12-22 · **rev 2** · plan task `task_18f38e40506743bf` · C4 `task_18f344712f312403` · REQ-CLD-3 (amended by P-cloud3), REQ-CLD-10 · P-cloud3 §3 G7/G8, §4.4 · C1 plan rev 3 scope note on C4 · C7a `ensure_started` · **shared rules: `docs/plans/cloud-shared-rules.md`** (tables, stops and holds, admission, start retries) · reviewed increments, each verified by Spec Reviewer (Fable).*
+
+**Rev 2** answers round 1:
+- `placement_problem` stays free of side effects; one named start site (§3.4);
+- a failed start is never retried automatically, and Retry is defined (§3.5);
+- launch waits for the bridge's first catalogue report, not the hello (§3.3);
+- restart after a drain has a named owner and trigger (shared rules §2, §3.6);
+- tasks with no resolvable placement use `choose_bridge` and the Enable card (§3.2);
+- the pending-start lifecycle is complete, with the 202 callers listed (§3.3);
+- admission covers every remote placement (§3.1);
+- 4.2 is split into 4.2a and 4.2b, and it needs C7a merged.
 
 ## 1. What C4 delivers
-- **Default bridge.** New agent work goes to the user's own (local) bridge when one is online and eligible. Otherwise it goes to the user's remote bridge when that is active (sleeping, starting or connected). With no local bridge at all, the remote bridge is the default for agents **and coordinators**.
-- **Start, then launch.** Work placed on a sleeping remote bridge starts it through C7a's `ensure_started` and launches when the bridge connects. The bridge's live catalogue is checked again after connect.
+- **Default bridge.** New agent work goes to the user's own (local) bridge when one is online, eligible and able to run it. Otherwise it goes to the user's remote bridge when that is active and admitted. With no local bridge at all, the remote bridge is the default for agents **and coordinators**.
+- **Start, then launch.** Work placed on a sleeping remote bridge starts it through `ensure_started`. It launches once the bridge has connected **and reported its catalogue**, checked against that live catalogue.
 - **Sticky.** A running task, or a waiting claim, never moves between bridges.
 - **Coordinators** can live on a remote bridge, even while it sleeps.
-- **Failures** follow P-cloud3 §4.4: disabled, start failed, limit reached, catalogue mismatch. `needs_reenroll` is unchanged from C1.4.
+- **Failures** follow P-cloud3 §4.4 (disabled, start failed, limit, catalogue mismatch); `needs_reenroll` is unchanged from C1.4.
 - **UI.** Create Chain and project launch work for a user whose only bridge is the remote one.
 
 **Not in C4:**
-- the limits themselves (C5 fills the limit hook defined here);
+- the limit, pause and hold logic behind `admission` (C5 fills it; C4 ships the hook allowing everything);
+- the stop paths (C5's `drain`, C6's Stop now);
 - idle sleep of coordinators and agents (C9);
-- Settings, onboarding and "No bridge online" (C6);
+- Settings and onboarding (C6);
 - MCP routing (C7b).
 
 ## 2. Facts from the code
 - **Instance launch never picks a bridge.**
-  - `prepare_instance` takes `bridge_id` from the input, or from a bridge or instance token (`agent_service.odin:431-434`). With none it fails "bridge_id is required" (:435).
-  - It then requires `placement.bridge_eligible`: online, a live WS, and the required features (`placement/eligibility.odin:27-43`; offline maps to `Bridge_Offline`, :68).
-  - `start_begin` re-checks a pinned bridge: "pinned bridge is offline" (`start_begin.odin:176-177`).
-- **Chain creation with a coordinator** (`taskchain_handlers.odin:1490-1574`) takes `bridge_id` verbatim from the body (:1520). It runs `create_instance_stopped` → `prepare_instance` and then `start_begin(if_live=.Refuse, reason=.Chain_Create)` in one unit of work (:1557-1562).
-- **The UI never sends a coordinator bridge.**
-  - `CreateChainModal.tsx:119-126` sends no `bridgeId`, so a chain with a coordinator from that modal is refused today.
-  - `ProjectLaunchModal.tsx` lists non-revoked bridges, online first (:153-165). It auto-selects the first and posts `bridge_id` (:216-225, :327).
-- **Candidate enumeration exists:** `placement.candidates` (`placement/placement.odin:90-140`) walks the owner's bridges, skips ineligible ones, and ranks by `rank_before` (created_at, then id, :142-149). Today it is used only for counting (`agent_service.odin:620-633`).
-- **Bridge kind:**
-  - `bridges.kind` (migration 395) is read only by `is_remote_bridge`.
-  - `domain.Bridge` has no kind, `GET /api/v1/bridges` (`bridge_handlers.odin:130-170`, `write_bridge_json` :3604+) does not emit it, and placement does not read it.
-- **taskv2 dispatch:**
-  - `resolve_placement` takes the task pin, then the fleet row, then the chain directory's bridge, then the coordinator's bridge (`matcher.odin:361-369`).
-  - A new instance is placed only if `placement_problem` returns "" (:669); otherwise the task queues.
-  - `placement_problem` (`placement_failures.odin:52-99`) returns `REASON_REMOTE_SLEEPING` in `.Dispatch` mode. **This is C1.4's interim wait, marked "C4 will start it"** (:96-97). `.Choose` accepts the bridge.
-  - Placement reasons never write `blocked_on`; they surface as fix cards (`fix_card.odin:167-173`).
-- **On hello:** `on_bridge_hello` (`lease.odin:885-952`) re-matches every chain with a Ready or In_Review task, so a task waiting on a starting bridge is dispatched once it connects.
+  - `prepare_instance` takes `bridge_id` from the input or from a bridge or instance token (`agent_service.odin:431-434`). With none it fails "bridge_id is required" (:435).
+  - It then requires `placement.bridge_eligible`: online, a live WS, features (`placement/eligibility.odin:27-43`).
+  - `start_begin` re-checks a pinned bridge (`start_begin.odin:176-177`).
+- **Chain creation with a coordinator** (`taskchain_handlers.odin:1490-1574`) takes `bridge_id` from the body (:1520). It runs `create_instance_stopped` → `prepare_instance`, then `start_begin(if_live=.Refuse, reason=.Chain_Create)` (:1557-1562).
+- **Callers of those routes:**
+  - the UI (`CreateChainModal.tsx`, which sends no bridge, so a coordinator chain is refused today; `ProjectLaunchModal.tsx`, which posts `bridge_id`);
+  - the bridge's agent API, used by ham-ctl (`src/bridge/agent_api.odin:97-112`: create, start, restart, stop) and `src/ctl/hub_mode.odin`;
+  - the MCP tools `instances.create` and `chains.create` (`transport/http/mcp_runtime.odin`, `mcp_control_handlers.odin`).
+- **taskv2:**
+  - `resolve_placement` takes the task pin, then the fleet row, then the chain directory's bridge, then the coordinator's bridge, else `placement_missing` (`matcher.odin:361-369`).
+  - New instances are placed in `pick_instance` only if `placement_problem` returns "" (:622, :669).
+  - **`placement_problem` (`.Dispatch` is the default mode) is called by non-dispatch paths too:**
+    - `bridge_reuse_problem` (`capacity.odin:206`);
+    - `collect_placement_failures` (`placement_failures.odin:206/222/244`), run by `reconcile_placement_in_uow` for unpublished or inactive chains (`matcher.odin:31`) and for every published chain on `on_bridge_placement_changed` (`placement_failures.odin:380-392`);
+    - `recheck.odin:134`, `placement_recovery.odin:79`;
+    - workspace mapping (`workspace_mapping.odin:54/95`).
+  - C1.4's interim wait is `REASON_REMOTE_SLEEPING` in `.Dispatch` (:96-97).
+- **The catalogue does not arrive at hello.**
+  - `on_bridge_hello` runs in the WS upgrade (`bridge_handlers.odin:1999`), and no catalogue data is applied there.
+  - The bridge reports its providers in a later `provider_discovery_report` frame, applied through `provider_service.apply_discovery_report` (`provider_extension_handlers.odin:465-493`).
+  - Before that, a remote bridge has the image seed from `bridge_seed_remote_catalog` (`bridge_handlers.odin:2126-2137`).
+- **On a lifecycle transition,** `on_changed` → `on_bridge_placement_changed` re-runs placement for every published active chain (`app/remote_bridge_lifecycle.odin:67`). This includes `draining → sleeping`.
 - **Sticky today:**
-  - The lease records `bridge_id` at grant (`lease.odin:194`).
-  - Claim ownership overrides a new assignee (`matcher.odin:400-404`).
-  - A waiting claim is tied to its holder instance and that instance's bridge (:617-637).
-  - Inline grants refuse a mismatched pin or fleet row (:829-834).
-  - There is no explicit test that a running lease never moves.
-- **Catalogue before the first connect:** C1.4 seeds the image-pinned catalogue on enrolment (`bridge_seed_remote_catalog`, Claude only).
-- **Limits:** no per-bridge cap on running agents exists. C5 owns the monthly-hours limit, the concurrency cap and "limit reached".
-- **C7a:** `ensure_started(svc, owner, worker) -> Start_Status{Off, Reenroll, Not_Configured, Draining, Ready, Starting, Start_Failed}` never waits. A failed start is not retried for 60 s.
+  - the lease records `bridge_id` at grant (`lease.odin:194`);
+  - claim ownership overrides a new assignee (`matcher.odin:400-404`);
+  - a waiting claim is tied to its holder's bridge (:617-637);
+  - inline grants refuse a mismatched pin or fleet row (:829-834).
+- **C7a** (in review, approved by Spec Reviewer; not yet merged): `ensure_started(svc, owner, worker)` takes no `now`. It answers `Off`, `Reenroll`, `Not_Configured`, `Draining`, `Ready`, `Starting` or `Start_Failed`. A failed start is retried after 60 s by default (`test_start_worker_error_backs_off_then_kicks_again`).
 
 ## 3. Design
 
-### 3.1 Choosing a bridge: `choose_bridge(owner, agent, provider, model)`
-Used when a user's request names **no** bridge: `POST /task-chains` with a coordinator, and `POST /agent-instances`. A request that names a bridge keeps today's behaviour, plus the remote eligibility in §3.2. Bridge and instance tokens are unchanged.
+### 3.1 Admission and start retries
+Per the shared rules §3:
+- **`remote_bridge.admission(owner)`** is consulted for **every new placement on a remote bridge, whatever its state**: in `choose_bridge`, the preview, `start_begin` and the matcher grant path. A refusal is the placement reason `remote_<reason>` (`remote_limit_reached`, `remote_paused`, `remote_user_stop`) with its card. Running work is never touched.
+- **`ensure_started`** gains `retry: Start_Retry` (`.After_Backoff`, `.Never_After_Failure`, `.Now`). It calls `admission` first and answers `Refused(reason)` with no side effect.
+- C4 ships `admission` allowing everything (C5 fills it), plus the `retry` parameter, as a small change to C7a's file. **C7a's test `test_start_worker_error_backs_off_then_kicks_again` pins the default.**
+
+### 3.2 Choosing a bridge: `choose_bridge(owner, agent, provider, model)`
+Used when nothing names a bridge:
+- `POST /task-chains` with a coordinator and no `bridge_id`;
+- `POST /agent-instances` with none;
+- **task dispatch when `resolve_placement` finds nothing** (pin, fleet, directory and coordinator all empty). Before, this was `placement_missing`.
 
 | Situation | Choice |
 |---|---|
-| At least one local bridge that is online, eligible and `launchable` | the best of them by `rank_before` (C4 does not change ranking) |
-| Otherwise, the owner's remote record is sleeping, starting or connected, and the remote bridge is `launchable` by its catalogue (§3.2) | the remote bridge |
-| Remote record `draining` | the remote bridge (the launch waits, like sleeping; the Worker start after the drain ends is C7a's) |
-| Otherwise | refused with a reason: `no_bridge_enable_remote` (no remote record or disabled), `remote_needs_reenroll`, or `no_eligible_bridge` (local bridges exist but none can run this agent and there is no remote bridge) |
+| A local bridge that is online, eligible and `launchable` | the best by `rank_before` |
+| Else the remote record is sleeping, starting, connected or draining, the remote bridge is `launchable` by its recorded catalogue, and `admission` says ok | the remote bridge |
+| Remote active but `admission` says no | refused with `remote_<reason>` and its card |
+| No remote record, or disabled | refused with `no_bridge_enable_remote`; card "No bridge can run this. **Enable remote bridge**" (opens Settings) |
+| Remote `needs_reenroll` | refused with `remote_needs_reenroll` (C1.4's card) |
+| Local bridges exist but none can run it, and no remote bridge | `no_eligible_bridge` (today's text) |
 
-"Local first" therefore applies only when a local bridge is online and able. An offline local bridge does not block the remote one; this is REQ-CLD-3 as amended.
+- **Decision, made visible: a resolved placement is honoured.** A task whose chain resolves to a bridge (task pin, fleet row, directory, or coordinator) waits for **that** bridge when it is offline. It is not sent to the remote bridge. The chain's directory and worktrees live on that bridge, and moving it would split the chain's work across bridges. `choose_bridge` applies only when nothing resolves. This narrows the brief's "own bridge when online, else the remote" to new work without a resolved placement. It is listed for the user under §6.
+- A request that names a bridge keeps today's checks, plus the remote branch in §3.3. Bridge and instance tokens are unchanged.
 
-### 3.2 Remote eligibility for launch (sleeping or starting)
-- `placement.bridge_eligible` gains a remote branch. For a bridge with `kind = remote` whose record is active, being offline is **not** a refusal. The result says `waits_for_start`.
-- Revoked, pending and plan-disabled checks still apply. Disabled and `needs_reenroll` records refuse with their C1.4 reasons.
-- `launchable` uses the bridge's recorded catalogue. That is the image-pinned seed before the first connect, and the last reported one after.
+### 3.3 Instances and coordinators: pending start (4.2a)
+**Remote eligibility.** `placement.bridge_eligible` gains an **explicit option** `allow_remote_waiting`. With it, an offline `kind = remote` bridge with an active record is eligible and marked `waits_for_start`. Only `prepare_instance` for user callers and `start_begin` (reasons `User` and `Chain_Create`) pass it. Reconfiguration, sandbox start, restart, provider failover and matcher launches keep requiring a live connection.
 
-### 3.3 Start, then launch
-**Instances** (`POST /agent-instances`, and the coordinator of a new chain):
-- `create_instance_stopped` is allowed on a waiting remote bridge.
-- `start_begin` on a waiting remote bridge does not refuse. It calls `ensure_started` and records a **pending start** on the instance: the existing stopped instance plus a `pending_start_reason` (new column, migration 397 or the next free number; values `remote_start`). The API answers `202` with `{state: "starting_bridge"}`.
-- **On hello** of that bridge, pending starts are launched through the normal `start_begin`, against the **live** catalogue. A catalogue mismatch clears the pending start and raises a card with the mismatch.
-- **Not started:** the reconcile pass (the reaper, every sweep) clears pending starts whose remote record went back to `sleeping` with `last_error`, or to disabled or `needs_reenroll`, and raises the §3.4 card.
+**Pending start** (column `pending_start_reason`, migration 399 per the shared rules):
 
-**Tasks** (taskv2 dispatch):
-- `placement_problem(.Dispatch)` no longer returns `remote_bridge_sleeping` as a plain wait. Through a new engine seam, `remote_start(ctx, owner) -> Start_Status` (the app wires it to `ensure_started`; taskv2 does not import remote_bridge), it starts the bridge and returns a waiting reason:
+| Event | Behaviour |
+|---|---|
+| `start_begin` (User or Chain_Create) on a waiting remote bridge | `ensure_started(retry = .Now)` for a launch the owner made in the UI; `.Never_After_Failure` for chain creation by MCP or ham-ctl. Records `pending_start_reason = remote_start`. Answers **202** `{instance, pending_start: "remote_start"}` |
+| A second start request while pending | idempotent: the same 202, no second kick |
+| Stop, archive or delete of the instance, or archive or delete of its chain | clears the pending start in the same unit of work. The launcher's CAS (below) then finds nothing |
+| The bridge has connected **and** its first `provider_discovery_report` of this connection has been applied | the hub launches every pending start on that bridge through `start_begin`. It takes each with a CAS that clears `pending_start_reason` only if still set and the instance is still stopped and not archived, so a cleared one is never launched |
+| Catalogue report but the agent is not `launchable` against it | pending start cleared; instance card "Your cloud bridge cannot run this agent: <provider/model> not available" |
+| Launch fails for another reason (vault locked, no Claude login, spawn error) | pending start cleared; instance card with that start error (today's start-error text) |
+| No catalogue report within 60 s of the hello | treated as a launch failure ("Your cloud bridge did not report its agents") |
+| Record back to sleeping with `last_error`, or disabled, needs_reenroll, or admission refused | **pending-start sweep** (reaper, every pass): pending start cleared; card with the reason (start failed + Retry, disabled + Enable, …) |
+| Record `draining`, then `sleeping` with no `last_error` and no hold | the sweep (and the `on_changed` hook) calls `ensure_started(.Never_After_Failure)` for pending starts. **This is the restart after a drain for instances** (shared rules §2) |
 
-  | `Start_Status` | Reason | Waits? | Card |
-  |---|---|---|---|
-  | Starting, Ready-but-not-connected | `remote_bridge_starting` | yes | none |
-  | Draining | `remote_bridge_draining` | yes | none |
-  | Start_Failed | `remote_start_failed` | no | "Your cloud bridge could not start" + **Retry** |
-  | Off | `remote_bridge_disabled` | no | C1.4's card, plus **Enable remote bridge** |
-  | Reenroll | `remote_needs_reenroll` | no | C1.4's card |
-  | Not_Configured | `remote_not_configured` | no | "Cloud bridges are not available on this hub" |
+- **Hook name:** `on_bridge_catalogue_reported(bridge_id)` is a new hook in the `provider_discovery_report` handler. It is called once per connection, tracked in the runtime registry entry.
+- **Where cards show:** instance cards are attention cards on the instance. For a coordinator they appear on the chain's page and in the attention list, the same place today's coordinator start errors appear.
+- **202 callers:** each is changed and tested in 4.2a.
+  - The UI follows the pending state (4.4).
+  - The bridge agent API and ham-ctl print "starting your cloud bridge" and exit 0 with the instance id.
+  - MCP `instances.create` and `chains.create` return the instance with `pending_start`.
 
-- `on_bridge_hello` already re-matches the chain, so the task is dispatched when the bridge connects.
-- **Retry** calls `ensure_started` with `force = true`, which skips the 60 s backoff. This is a small C7a extension: a parameter defaulting to `false`.
-- Placement reasons still never write `blocked_on` (C1.4's rule). "Blocked" in P-cloud3 §4.4 is shown as the task's placement reason and card.
-- `.Choose` is unchanged.
+### 3.4 Task dispatch: one start site (4.2b)
+- **`placement_problem` stays a predicate with no side effects.** For a remote bridge record that is sleeping or starting, it returns `REASON_REMOTE_SLEEPING` in every mode, as C1.4 does today (`.Choose` still accepts).
+- **The single start site is the matcher grant path** (`pick_instance`, `matcher.odin:622/669`). When the placement problem for a ready task of a **published, active** chain is `remote_bridge_sleeping`, the matcher calls the engine seam `remote_start(owner, retry = .Never_After_Failure)` (wired to `ensure_started`) once per pass per owner. It then queues the task with the reason the answer maps to:
 
-### 3.4 Limit hook (C5 fills it)
-- `remote_limit(ctx, owner) -> (ok: bool, reason: string)` is a seam on the engine and on the agent service. It is called before `ensure_started` in both paths. The default is "ok".
-- When C5 says no, the result is the reason `remote_limit_reached` and a card "Remote bridge limit reached" with **Raise limit** and **Wait**. The actions are C5's; until C5 lands the card shows Wait only.
-- C4 tests the hook with a fake.
+  | Answer | Task reason | Card |
+  |---|---|---|
+  | Starting / Ready but not yet reported | `remote_bridge_starting` | none |
+  | Draining | `remote_bridge_draining` | none |
+  | Start_Failed | `remote_start_failed` | "Your cloud bridge could not start" + **Retry** |
+  | Refused(reason) | `remote_<reason>` | per the shared rules |
+  | Off | `remote_bridge_disabled` | C1.4's card + **Enable remote bridge** |
+  | Reenroll | `remote_needs_reenroll` | C1.4's card |
+  | Not_Configured | `remote_not_configured` | "Cloud bridges are not available on this hub" |
 
-### 3.5 Sticky
-- No code moves a granted lease or a waiting claim (§2). C4 adds tests that pin this down, and one guard: a fleet or directory change during a running lease must not re-place it.
-- If a running task's bridge goes down, the task waits for that bridge (today's `bridge_offline` / `agent_not_running` path). For a remote bridge, the hello path brings it back. It is never moved to another bridge.
+- **The grant is made only after the bridge's catalogue report** for this connection; until then the reason stays `remote_bridge_starting`. The report hook re-runs placement for the owner's chains, which grants against the live catalogue. A mismatch shows the reason `remote_catalogue_mismatch` with its card.
+- **Reconcile, recheck, recovery, reuse and workspace-mapping calls never start a bridge.** They only read the reason.
+- **Restart after a drain for tasks:** `draining → sleeping` runs `on_changed` → `on_bridge_placement_changed`, and the next matcher pass reaches the start site (shared rules §2).
 
-### 3.6 Coordinator on a remote bridge
-`create_chain_with_prepared_coordinator`:
-1. Resolves the bridge with `choose_bridge` when the body has none.
-2. Creates the coordinator instance stopped.
-3. Calls `start_begin`. On a waiting remote bridge that records a pending start (§3.3) instead of refusing.
+### 3.5 Retry
+- **Card action** `POST /api/v1/remote-bridge/retry-start`: owner session only, any owner of a failed task or instance card. It runs:
+  1. `clear_hold(.User_Stop)` if set;
+  2. `ensure_started(retry = .Now)`;
+  3. `on_bridge_placement_changed` (re-match).
+- **Tasks:** the grant path picks them up after the bridge reports (§3.4).
+- **Instances whose pending start was already cleared:** the card offers **Start again**, which is the normal instance start route; as an owner UI action it uses `.Now`.
+- **Automatic paths never retry a failure:** dispatch and the sweep use `.Never_After_Failure`. A failed start stays failed, with its card, until the owner retries.
 
-The chain is created at once, and its coordinator starts when the bridge connects (about 25 s cold). The coordinator's bridge then feeds `resolve_placement` for the chain's tasks, as today.
+### 3.6 Sticky
+- No code moves a granted lease or a waiting claim (§2). C4 adds tests and one guard: a fleet or directory change during a running lease must not re-place it.
+- A running task whose bridge goes down waits for that bridge.
+- **Admission never affects running work** (shared rules §3).
 
-### 3.7 UI
-- **`GET /api/v1/bridges`** adds `kind` and, for remote bridges, `remote_state`. Remote bridges are listed even when offline.
-- **Project launch** lists the remote bridge as "Cloud bridge" with its state (connected, sleeping "starts on launch", starting, turned off, needs set-up). Turned off and needs set-up are disabled options. It keeps online-first sorting; a sleeping remote bridge sorts after online local bridges.
-- **Create Chain** still sends no bridge (the hub chooses). It shows a one-line "Runs on:" preview from a new `GET /api/v1/placement/preview?agent_id=` that runs `choose_bridge` without side effects.
-- **On `202 starting_bridge`** both show "Starting your cloud bridge…" and follow the instance state.
+### 3.7 UI (4.4)
+- `GET /api/v1/bridges` adds `kind` and `remote_state`.
+- **Project launch** lists the cloud bridge with its state. Turned off and needs-set-up are disabled options; a sleeping one is labelled "starts on launch".
+- **Create Chain** sends no bridge. It shows "Runs on: …" from `GET /api/v1/placement/preview?agent_id=`, which runs `choose_bridge` and `admission` with no side effects.
+- On 202, both show "Starting your cloud bridge…" and follow the pending state and its card.
 
 ## 4. Increments
-| # | Task | Scope (files) | Tests (named) | Depends · stop |
+| # | Task | Scope | Tests (named) | Depends · stop |
 |---|---|---|---|---|
-| **4.1** | **Choose and accept the remote bridge** | `domain.Bridge.kind`; `bridge_list` JSON `kind`/`remote_state`; `placement/eligibility.odin` remote branch (`waits_for_start`, recorded catalogue); `service/agent` `choose_bridge` and its use in `prepare_instance` for user callers with no bridge; refusal reasons; `GET /placement/preview` | `own online eligible bridge is chosen even when the remote is connected` · `own bridge offline → remote chosen` · `own bridge online but cannot run the agent (provider/model/disabled) → remote chosen` · `no local bridge → remote chosen while sleeping, starting or connected` · `no remote and no local → no_bridge_enable_remote` · `remote disabled / needs_reenroll → their reasons` · `a named bridge keeps today's checks; a named sleeping remote bridge is accepted` · `bridge and instance tokens unchanged` · `revoked or plan-disabled remote bridge refused` · `remote launchable by the image-pinned catalogue before first connect` · `preview has no side effects (no transition, no Worker call)` | C1.4, C7a. Stop and ask if `bridge_eligible`'s callers that must keep requiring a live connection (reconfiguration, sandbox start) cannot be kept apart cleanly. |
-| **4.2** | **Start, then launch; tasks and coordinators** | pending start column + migration; `start_begin` remote branch (`ensure_started`, 202); hello launches pending starts against the live catalogue; reaper clears dead pending starts; taskv2 `remote_start` seam replaces the interim sleeping wait; reasons and cards in §3.3 with Retry (`ensure_started(force)`); `create_chain_with_prepared_coordinator` uses `choose_bridge`; app wiring | `instance on a sleeping remote bridge: start kicked once, 202 starting_bridge, launched on hello` · `pending start re-checks the live catalogue; a mismatch raises the card and does not launch` · `start failure clears the pending start and raises remote_start_failed with Retry` · `Retry skips the backoff and kicks again` · `task on a sleeping remote bridge: dispatch starts it and the task is granted after hello` · `start_failed / off / reenroll / not_configured → their reason and card, never blocked_on` · `draining waits and dispatches after the next start` · `a chain with a coordinator is created and run by a user whose only bridge is the remote one` (fake Worker + fake bridge hello, end to end in the hub) · `concurrent dispatches and launches kick one Worker start` | 4.1. Stop and ask if a pending start cannot live on the instance row without changing instance state semantics other code relies on. |
-| **4.3** | **Sticky tasks and the limit hook** | `remote_limit` seam (engine + agent service, default ok); `remote_limit_reached` reason and card; the re-placement guard | `a running task stays on the remote bridge when the local bridge comes online` · `a running task stays on the local bridge when it goes offline (waits; never moves to the remote)` · `a waiting claim keeps its bridge across a directory or fleet change` · `limit hook says no → remote_limit_reached card, no Worker start` · `limit hook says ok → unchanged` | 4.2. Stop and ask if stickiness needs a change to lease ownership rules rather than tests and the one guard. |
-| **4.4** | **UI: project launch and Create Chain** | `ProjectLaunchModal.tsx` (remote option, states, 202 handling); `CreateChainModal.tsx` ("Runs on:" preview, 202 handling); `bridgeSupport.ts` types; screenshots | `launch modal lists the cloud bridge with its state; turned-off and needs-set-up are disabled` · `local online bridge is preselected over a sleeping cloud bridge` · `Create Chain shows the preview and creates a chain with no bridge chosen` · `starting_bridge shows the starting state` · screenshots of each state | 4.2. Stop and ask if the preview route is not wanted (alternative: the modal reads `GET /bridges` and mirrors §3.1 in the client). |
+| **4.1** | **Choose and admit the remote bridge** | `admission` hook (allows everything) and `ensure_started(retry)` in `service/remote_bridge/start.odin`; `domain.Bridge.kind`; `kind`/`remote_state` in `GET /bridges`; `allow_remote_waiting` option in `bridge_eligible`; `choose_bridge` (instances, chains, and the empty `resolve_placement` fallback); refusal reasons and the Enable card; `GET /placement/preview` | `own online eligible bridge is chosen even when the remote is connected` · `own bridge offline → remote chosen for new work with no resolved placement` · `a chain that resolves to an offline local bridge waits for it and is not sent to the remote` · `own bridge online but cannot run the agent → remote chosen` · `no local bridge → remote chosen while sleeping, starting, connected or draining` · `no remote and no local → no_bridge_enable_remote with the Enable card (tasks and instances)` · `connected remote bridge and admission says no → remote_limit_reached, nothing placed` · `a running task is not affected by admission` · `remote disabled / needs_reenroll → their reasons` · `bridge_eligible without the option still requires a live connection (reconfiguration, sandbox, restart)` · `a named sleeping remote bridge is accepted; bridge and instance tokens unchanged` · `remote launchable by the image seed before the first connect` · `preview has no side effects` · `ensure_started default retry is unchanged (C7a test passes)` and `Never_After_Failure does not kick after the backoff; Now kicks at once` | C1.4, **C7a merged**. Stop and ask if keeping `bridge_eligible`'s other callers on the live-connection rule needs more than the explicit option. |
+| **4.2a** | **Instances and coordinators: pending start** | migration 399; `start_begin` remote branch (User, Chain_Create only), 202; `on_bridge_catalogue_reported` hook and the launcher with CAS; pending-start sweep (clearing and restart after drain); instance cards; `create_chain_with_prepared_coordinator` via `choose_bridge`; 202 handling in the bridge agent API, ham-ctl and the MCP `instances.create` / `chains.create` tools | `instance on a sleeping remote bridge: one kick, 202, launched after the catalogue report (not at hello)` · `hello before the report: nothing launches until the report` · `catalogue mismatch clears the pending start and raises the card` · `launch failure for another reason (no Claude login) raises the start-error card` · `no report within 60 s raises the card` · `stop, archive or delete while pending: cleared, and a later report does not launch it` · `a second start while pending is the same 202` · `restart, failover, reconfiguration and matcher launches still refuse an offline remote bridge` · `start failure: the sweep clears it and raises Retry; no automatic re-kick` · `draining then sleeping: the sweep starts the bridge again and the instance launches` · `a hold (user_stop) blocks the sweep's restart` · `coordinator card shows on the chain` · `a chain with a coordinator is created and run by a user whose only bridge is the remote one` (fake Worker, fake hello and report) · `ham-ctl and both MCP tools handle 202` | 4.1. Stop and ask if a pending start cannot live on the instance row without changing state semantics other code relies on. |
+| **4.2b** | **Task dispatch: start site, reasons, cards, Retry** | matcher start site (published active chains only) via the engine seam `remote_start`; reason/card table; grant after the catalogue report; Retry route and card actions | `a placement snapshot reconcile does not start the bridge` · `an unpublished or inactive chain does not start the bridge` · `recheck, recovery, reuse and workspace mapping never start it` · `task on a sleeping remote bridge: dispatch starts it once; granted after the catalogue report against the live catalogue` · `a failed start is not kicked again by later matcher passes until Retry` · `Retry kicks at once and re-matches` · `off / reenroll / not_configured / refused → their reason and card, never blocked_on` · `draining waits; on draining → sleeping the next matcher pass starts it` · `a hold (user_stop) blocks the restart until the owner starts it` · `concurrent dispatches kick one Worker start` | 4.2a. Stop and ask if the grant cannot wait for the catalogue report without a new lease state. |
+| **4.3** | **Sticky tasks** | the re-placement guard; tests | `a running task stays on the remote bridge when the local bridge comes online` · `a running task stays on the local bridge when it goes offline (waits; never moves)` · `a waiting claim keeps its bridge across a directory or fleet change` | 4.2b. Stop and ask if stickiness needs a change to lease ownership rules. |
+| **4.4** | **UI: project launch and Create Chain** | `ProjectLaunchModal.tsx`, `CreateChainModal.tsx`, `bridgeSupport.ts`, 202 handling, Retry and Enable card actions; screenshots | `launch modal lists the cloud bridge with its state; turned-off and needs-set-up are disabled` · `local online bridge is preselected over a sleeping cloud bridge` · `Create Chain shows the preview and creates a chain with no bridge chosen` · `202 shows the starting state, then the card on failure` · screenshots | 4.2a, 4.2b. Stop and ask if the preview route is not wanted. |
 
-**Dependencies:** 4.1 → 4.2 → 4.3, and 4.2 → 4.4. C4.2 extends C7a with `force` and reuses its single start path.
+**Dependencies:** 4.1 → 4.2a → 4.2b → 4.3, and 4.2a + 4.2b → 4.4. C4 needs C7a merged. C5 fills `admission` and adds `drain` and the holds.
 
 **C4's acceptance mapping:**
 
-| Acceptance item | Increment |
+| Acceptance item | Increments |
 |---|---|
-| decision table (online/offline/ineligible/limit) | 4.1, 4.3 |
-| started on demand, launches on connect | 4.2 |
+| decision table (online/offline/ineligible/limit) | 4.1 |
+| started on demand, launches on connect | 4.2a, 4.2b |
 | running tasks never move | 4.3 |
-| remote-only user creates and runs a chain with a coordinator | 4.2 (hub), 4.4 (UI) |
-| §4.4 failures produce their blocks and cards | 4.2, 4.3 |
+| remote-only user creates and runs a chain with a coordinator | 4.2a, 4.4 |
+| §4.4 failures produce their reasons and cards | 4.1, 4.2a, 4.2b |
 
-The C1 plan rev 3 scope note on C4 is covered: (a) coordinator on a sleeping remote bridge, 4.2; (b) the remote bridge when the user has no bridge, with the Enable card, 4.1/4.2; (c) the interim sleeping wait replaced by start-and-wait, 4.2.
+The C1 plan rev 3 scope note on C4 is covered: (a) coordinator on a sleeping remote bridge, 4.2a; (b) the remote bridge when the user has no bridge, with the Enable card, 4.1; (c) the interim sleeping wait replaced by start-and-wait, 4.2b.
 
 ## 5. Risks
-- **`bridge_eligible` is shared:** reconfiguration and sandbox start must keep requiring a live connection. 4.1 adds the remote branch behind an explicit option, not by default, and has a stop condition.
-- **Pending start vs. instance states:** 4.2 adds a column rather than a new state, to avoid touching state consumers. It has a stop condition.
-- **First call latency:** a cold start is about 25 s (C0). The UI shows "Starting your cloud bridge…"; nothing blocks a request thread.
+- **`bridge_eligible` is shared:** an explicit option, with a test that the other callers keep the live-connection rule.
+- **Catalogue report timing:** a bridge that never reports is bounded by the 60 s fallback.
+- **First-call latency** is about 25 s cold (C0); nothing blocks a request thread.
+
+## 6. For the user (via the coordinator)
+- **A resolved placement is honoured.** A chain tied to your own bridge waits for it while it is offline; it does not move to the cloud bridge. The cloud bridge takes work that is not tied to a bridge, and all work when you have no bridge of your own.
