@@ -23,8 +23,9 @@ C6.1 creates only the marker columns. Its other tables come from C3.3 (398) and 
 - C1's allowed table is unchanged.
 
 **Stopping a container with no connection.** `remote_bridge.stop_unconnected(svc, owner, reason)` (C5.2) is the second and only other stop path. It is for a container that still runs while its record is `sleeping`, is held while `starting` past the start deadline, or is `needs_reenroll`. It calls `worker_stop` with **no state transition**, writes an audit row (`reason = stop:<reason>`), and sets `stop_requested_at`. C5's monitor retries it and closes the run (C5 plan §3.1). Reasons: `orphan` (running with no connection for 10 min), `held` (a hold is set), `paused`, `limit_reached`, `reenroll` (the record is `needs_reenroll`).
-- Only C5's monitor calls it.
-- A `disabled` record with a running container is not stopped this way: the monitor retries C1's `worker_destroy` instead (C1 left that retry to C5).
+- Only C5's monitor calls it, and never for a record with an unexpired enrol marker: C6.1's cancel, takeover and expiry pass own a ceremony's container.
+
+**One owner for the destroy retry: C6.1's expiry pass** (C6 plan §3.3). It retries `worker_destroy` on each sweep while `destroy_pending` (`disabled` with a destroy `last_error`), and clears it on success. C5's monitor makes no Worker call for a `disabled` record. It only meters the container and closes its run (C5 plan §3.2).
 
 **Stop while not connected.** `drain` also accepts a `sleeping`, `starting` or `draining` record: it sets the hold only.
 - **Audited:** with no transition to carry it, the hold write adds its own audit row (`reason = hold:<kind>`, actor), inserted by C5.2's `set_hold` alongside the column (C5.1 adds the column).
