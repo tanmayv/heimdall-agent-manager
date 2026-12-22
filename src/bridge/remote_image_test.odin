@@ -12,6 +12,7 @@ import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:time"
 import contracts "odin_test:contracts"
 
 // The Dockerfile installs the ACP adapter the bridge pins, at the path the bridge uses.
@@ -100,4 +101,24 @@ remote_image_claude_home_op_and_command :: proc(t: ^testing.T) {
 		entry, has := projects[r]
 		testing.expectf(t, has && entry.(json.Object)["hasTrustDialogAccepted"].(json.Boolean) == true, "%s trusted", r)
 	}
+}
+
+// C3.5b review: provider extension install and uninstall are refused under agent uid
+// separation (no step runs: they would act in the bridge's home while the CLI is box's).
+@(test)
+remote_image_extension_install_is_refused_under_uid_separation :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	made, err := os.make_directory_temp("/tmp", "hext-*", context.temp_allocator)
+	if !testing.expect(t, err == nil) do return
+	defer os.remove_all(made)
+	marker := strings.concatenate({made, "/ran"}, context.temp_allocator)
+	argv := []string{"/bin/sh", "-c", strings.concatenate({"touch ", marker}, context.temp_allocator)}
+	bridge_remote_uid_set_for_test(remote_uid_layout_default(), true)
+	_, why, ok := bridge_extension_install_step(argv, time.time_add(time.now(), 5 * time.Second))
+	bridge_remote_uid_set_for_test({}, false)
+	testing.expect(t, !ok && why == BRIDGE_EXTENSION_REMOTE_REFUSAL, "refused")
+	testing.expect(t, !os.exists(marker), "nothing ran")
+	// A local bridge still runs the step.
+	_, _, lok := bridge_extension_install_step(argv, time.time_add(time.now(), 5 * time.Second))
+	testing.expect(t, lok && os.exists(marker), "a local bridge runs it")
 }

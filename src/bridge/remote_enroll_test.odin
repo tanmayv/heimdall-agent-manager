@@ -6,6 +6,7 @@ package main
 // real bridge_unseal_decrypt_and_verify, and the standing wrap is a real ECDH wrap.
 
 import "base:runtime"
+import "core:c"
 import "core:crypto"
 import "core:crypto/ecdh"
 import "core:crypto/ecdsa"
@@ -886,44 +887,86 @@ test_remote_first_boot_does_not_retry_a_definitive_vault_wrap_refusal :: proc(t:
 }
 
 // Review round 1, minor: before the re-exec every descriptor but the boot fd is
-// close-on-exec (the enroll-only runtime's socket must not reach the new image).
+// close-on-exec (the enroll-only runtime's socket must not reach the new image). In a
+// forked child: marking descriptors in the shared test process would touch other tests'.
 @(test)
 test_remote_reexec_marks_every_descriptor_but_the_boot_fd_close_on_exec :: proc(t: ^testing.T) {
-	fds: [2]posix.FD
-	if !testing.expect(t, posix.pipe(&fds) == .OK, "pipe") do return
-	defer {posix.close(fds[0]); posix.close(fds[1])}
-	for fd in fds {
-		flags := posix.fcntl(fd, .GETFD)
-		posix.fcntl(fd, .SETFD, flags & ~i32(posix.FD_CLOEXEC))
+	pid := posix.fork()
+	if pid == 0 {
+		fds: [2]posix.FD
+		if posix.pipe(&fds) != .OK do posix._exit(20)
+		for fd in fds do posix.fcntl(fd, .SETFD, posix.fcntl(fd, .GETFD) & ~i32(posix.FD_CLOEXEC))
+		_ = remote_reexec_cloexec_except(fds[1])
+		if posix.fcntl(fds[0], .GETFD) & i32(posix.FD_CLOEXEC) == 0 do posix._exit(21)
+		if posix.fcntl(fds[1], .GETFD) & i32(posix.FD_CLOEXEC) != 0 do posix._exit(22)
+		posix._exit(0)
 	}
-	_ = remote_reexec_cloexec_except(fds[1])
-	testing.expectf(t, posix.fcntl(fds[0], .GETFD) & i32(posix.FD_CLOEXEC) != 0, "fd %d is close-on-exec", fds[0])
-	testing.expectf(t, posix.fcntl(fds[1], .GETFD) & i32(posix.FD_CLOEXEC) == 0, "the kept fd %d is not", fds[1])
+	status: c.int
+	for posix.waitpid(pid, &status, {}) < 0 && posix.errno() == .EINTR {}
+	testing.expect(t, posix.WIFEXITED(status), "the child exited")
+	testing.expect_value(t, int(posix.WEXITSTATUS(status)), 0)
 }
 
 // C3.5b: the re-exec's boot values survive another thread closing "its" fd 3 between
 // the pipe and execve (the enroll-only runtime keeps running until execve; fd 3 there
-// is one of its descriptors). Deterministic: fd 3 is held by a stand-in owner, which
-// closes it right after the pipe is made, as the runtime's socket thread did.
+// is one of its descriptors). Deterministic and isolated: a FORKED child (its own
+// descriptor table; the test process's fd 3 is never touched) puts a stand-in owner on
+// fd 3, makes the boot pipe, closes fd 3 as that owner would, reads the pipe and sends
+// what it read to the parent. Only system calls run in the child.
+re_boot_pipe_in_child :: proc(t: ^testing.T, payload: string, nofile: int = 0) -> (got: string, child_fd: int, exit: int) {
+	result: [2]posix.FD
+	if !testing.expect(t, posix.pipe(&result) == .OK, "result pipe") do return "", -1, -1
+	pid := posix.fork()
+	if pid == 0 {
+		posix.close(result[0])
+		if nofile > 0 {
+			rl := posix.rlimit{rlim_cur = posix.rlim_t(nofile), rlim_max = posix.rlim_t(nofile)}
+			if posix.setrlimit(.NOFILE, &rl) != .OK do posix._exit(20)
+		}
+		owner := posix.open("/dev/null", {})
+		if owner < 0 do posix._exit(21)
+		if owner != 3 {if posix.dup2(owner, 3) < 0 do posix._exit(22); posix.close(owner)}
+		fd, ok, _ := remote_reexec_boot_pipe(transmute([]byte)payload)
+		if !ok do posix._exit(23)
+		posix.close(3) // the runtime thread closes its own fd 3
+		header := [2]u8{u8(int(fd) >> 8), u8(int(fd) & 0xff)}
+		posix.write(result[1], &header[0], 2)
+		buf: [1024]u8
+		for {
+			n := posix.read(fd, raw_data(buf[:]), len(buf))
+			if n <= 0 do break
+			posix.write(result[1], raw_data(buf[:]), uint(n))
+		}
+		posix._exit(0)
+	}
+	posix.close(result[1])
+	data, _ := uid_helper_read_all(result[0], 64 * 1024)
+	posix.close(result[0])
+	status: c.int
+	for posix.waitpid(pid, &status, {}) < 0 && posix.errno() == .EINTR {}
+	exit = int(posix.WEXITSTATUS(status)) if posix.WIFEXITED(status) else -1
+	if len(data) < 2 do return "", -1, exit
+	return string(data[2:]), int(data[0]) << 8 | int(data[1]), exit
+}
+
+RE_BOOT_PAYLOAD :: "HEIMDALL_REMOTE_OWNER=u\nHEIMDALL_HUB_URL=https://hub.example:443\nHEIMDALL_STATE_URL=https://w.example:443/v1/c/u/state\nHEIMDALL_STATE_TOKEN=tok\n"
+
 @(test)
 test_remote_reexec_boot_values_survive_a_runtime_thread_closing_fd_3 :: proc(t: ^testing.T) {
-	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
-	// Park whatever fd 3 is in the test runner, and put a stand-in owner's file there.
-	saved := posix.FD(posix.fcntl(posix.FD(3), .DUPFD_CLOEXEC, 100))
-	defer if saved >= 0 {posix.dup2(saved, 3); posix.close(saved)}
-	owner := posix.open("/dev/null", {})
-	if !testing.expect(t, owner >= 0) do return
-	if owner != 3 {posix.dup2(owner, 3); posix.close(owner)}
-	payload := "HEIMDALL_REMOTE_OWNER=u\nHEIMDALL_HUB_URL=https://hub.example:443\nHEIMDALL_STATE_URL=https://w.example:443/v1/c/u/state\nHEIMDALL_STATE_TOKEN=tok\n"
-	fd, ok := remote_reexec_boot_pipe(transmute([]byte)payload)
-	if !testing.expect(t, ok, "boot pipe") do return
-	posix.close(3) // the runtime thread closes its own fd 3
-	testing.expectf(t, fd != 3 && remote_boot_fd_valid(int(fd)), "the boot fd %d is a high descriptor", fd)
-	buf: [512]u8
-	n := posix.read(fd, raw_data(buf[:]), len(buf))
-	posix.close(fd)
-	testing.expect_value(t, string(buf[:max(0, int(n))]), payload)
-	_, decoded := remote_boot_decode(buf[:max(0, int(n))], context.temp_allocator)
+	got, fd, exit := re_boot_pipe_in_child(t, RE_BOOT_PAYLOAD)
+	testing.expect_value(t, exit, 0)
+	testing.expectf(t, fd >= REMOTE_BOOT_FD_REEXEC_MIN && remote_boot_fd_valid(fd), "the boot fd %d is a fresh high descriptor", fd)
+	testing.expect_value(t, got, RE_BOOT_PAYLOAD)
+	_, decoded := remote_boot_decode(transmute([]byte)got, context.temp_allocator)
 	testing.expect(t, decoded, "the new image decodes the boot values")
-	testing.expect(t, posix.fcntl(fd, .GETFD) < 0, "closed")
+}
+
+// C3.5b review: a hard RLIMIT_NOFILE of 1000 or less (F_DUPFD 1000 is EINVAL) still
+// gets the values through, on a fresh descriptor from 64.
+@(test)
+test_remote_reexec_boot_pipe_under_a_low_nofile_limit :: proc(t: ^testing.T) {
+	got, fd, exit := re_boot_pipe_in_child(t, RE_BOOT_PAYLOAD, nofile = 256)
+	testing.expect_value(t, exit, 0)
+	testing.expectf(t, fd >= REMOTE_BOOT_FD_REEXEC_FLOOR && fd < 256 && remote_boot_fd_valid(fd), "the boot fd %d is fresh, from 64", fd)
+	testing.expect_value(t, got, RE_BOOT_PAYLOAD)
 }

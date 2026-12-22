@@ -17,6 +17,9 @@
 #   start      a later start (no PAIR_*): restore + vault-wrap unlock, no device online
 #   stop       pm stop (SIGTERM, 30 s like the DO's drain deadline): drain, save, exit
 #   test       the plan 3.5 named tests in order (fresh state); writes .run/results.json
+#   test-repeat N   `test` N times in a row (default 5), each from a fresh hub; prints one
+#              line per run and exits non-zero if any run failed (.run/repeat-<i>.log)
+#   models     the UI's model refresh on the running bridge (provider_models_discover)
 #   ceremony   C6.2: a fresh hub with a throwaway enrol-ticket key (.run/ticket-key.pem)
 #              and the REAL Worker code under node (local-worker.mjs, podman as the
 #              container), then the Enable ceremony tests (ceremony-e2e.mjs: the panel's
@@ -233,6 +236,14 @@ case ${1:-} in
 	stop) cmd_stop ;;
 	down) cmd_down ;;
 	test) bash "$here/local-tests.sh" ;;
+	test-repeat)
+		n=${2:-5} failed=0
+		for i in $(seq 1 "$n"); do
+			if bash "$here/local-tests.sh" > "$run/repeat-$i.log" 2>&1; then r=ok; else r=FAILED; failed=1; fi
+			echo "run $i/$n $r: $(grep -E '^bundle ' "$run/repeat-$i.log" | tail -1)"
+		done
+		exit $failed ;;
+	models) HEIMDALL_LOCAL_UI_ORIGIN=${UI_ORIGIN:-http://127.0.0.1:15173} node_ts "$here/remote-approver.mjs" models --api "http://127.0.0.1:$PROXY_PORT" ;;
 	ceremony) cmd_ceremony ;;
 	*) sed -n '2,38p' "${BASH_SOURCE[0]}"; exit 2 ;;
 esac

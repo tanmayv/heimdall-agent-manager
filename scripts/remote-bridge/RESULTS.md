@@ -55,7 +55,11 @@ Raw numbers are in `.run/results.json` (gitignored).
 
   New item of the same kind:
   - `bridge fs sandbox root: /home/heimdall` (the UI file browser root is the bridge's home, not box's).
-- **Fixed in C3.5b: provider probes now run as box.** Provider CLI probes (`--version`, `plugin list --json`) and extension installs no longer run as heimdall with the bridge's HOME. They run as box through the uid helper (op `provider_cli`: a root-owned CLI, box's fixed env, at most 30 s), so they read and write box's provider config, the one the agents use. A provider profile's own env, such as a config dir, is not carried under uid separation. The `node`/`npm --version` checks still run as the bridge; they write nothing.
+- **Fixed in C3.5b: provider CLIs never run as the bridge under uid separation.**
+  - **Probes** (`--version`, `plugin list --json`) run as box through the uid helper (op `provider_cli`: a root-owned CLI, box's fixed env, at most 30 s). The verified real path is executed, while argv[0] stays the invoked name. They therefore read and write box's provider config, which is the one the agents use. A provider profile's own env, such as a config dir, is not carried.
+  - **Model discovery** (`provider_models_discover`) runs no probe and reports `unsupported`; the hub keeps the catalogue's models. `local-tests.sh` refreshes models once and then checks that `/home/heimdall/.claude.json` was still not written.
+  - **Extension install and uninstall** are refused with a clear message (`unsupported_on_cloud_bridge`); no step runs.
+  - The `node`/`npm --version` checks still run as the bridge; they write nothing.
 ## For E8 (before a deployed image)
 
 - **amd64 image.** Emulated amd64 containers run (`--platform linux/amd64`), but the bundle needs an amd64 builder with Odin and the native libraries.
@@ -63,6 +67,7 @@ Raw numbers are in `.run/results.json` (gitignored).
 - **A real hub lease in the container.** The clone test's lease is synthesized (below).
 - **Cloudflare's runtime.** Its seccomp and kernel-keyring behaviour, where `add_key` must be allowed.
 - **The keyring after a stop.** Does the unlocked keyring stay in the per-uid kernel keyring after a stop on a shared-kernel runtime? Under podman it outlives the container.
+- **File descriptor limit.** The first-boot re-exec hands the boot values on a fresh descriptor at 1000 or above. That needs a soft RLIMIT_NOFILE above 1000; the bridge raises a lower soft limit toward the hard limit. If the hard limit is 1000 or less, it falls back to a fresh descriptor from 64 and logs the cause. Record the Cloudflare container's nofile limits.
 
 ## Not covered
 

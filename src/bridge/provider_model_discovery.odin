@@ -539,7 +539,12 @@ bridge_models_refresh_worker :: proc(th: ^thread.Thread) {
 	}
 	models := make([dynamic]Bridge_Discovered_Model)
 	state := "error"
-	if env_ok {
+	if bridge_remote_uid_active() {
+		// Uid-separated remote mode (C3.5b): the probe would run the provider CLI as the
+		// bridge's uid with the bridge's HOME (and it writes there). It is not run; the
+		// hub keeps the catalogue's models for this bridge and any earlier snapshot stays.
+		state = "unsupported"
+	} else if env_ok {
 		delete(models)
 		models,state = bridge_models_probe(job.provider, job.path if bridge_provider_path_executable(job.path) else "", min(remaining, BRIDGE_MODEL_PROBE_TIMEOUT), job.working_dir,env,profile_tokenize_args(job.profile.config.launch_args))
 	}

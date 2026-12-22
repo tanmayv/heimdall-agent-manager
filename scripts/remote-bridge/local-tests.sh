@@ -68,6 +68,12 @@ for i in 1 2 3; do
 	else
 		ko "stop/start unlock (start $i): hub $vault"
 	fi
+	if (( i == 1 )); then
+		# The UI's model refresh (provider_models_discover): under uid separation the
+		# bridge runs no provider CLI for it (C3.5b), so the bridge's home stays clean.
+		m=$(lr models 2>&1 || true); echo "models refresh: $m"
+		logs=$(pm logs c35-bridge 2>&1)
+	fi
 	if claude_home_ok "$logs"; then
 		ok "claude home has onboarding and trust after every boot (start $i: /home/box/.claude.json uid 1001; no /home/heimdall/.claude.json)"
 	else

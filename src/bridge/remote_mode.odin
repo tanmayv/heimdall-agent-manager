@@ -42,12 +42,16 @@ REMOTE_BOOT_MAX_BYTES :: 16 * 1024
 // on a descriptor at or above this number, never on fd 3: the enroll-only runtime's
 // threads still run until execve, and one of them may own (read, or close) whatever
 // descriptor number 3 is in that process.
+// The re-exec asks for >= REMOTE_BOOT_FD_REEXEC_MIN; when RLIMIT_NOFILE cannot reach
+// it, a descriptor >= REMOTE_BOOT_FD_REEXEC_FLOOR (still a FRESH one: F_DUPFD returns a
+// free number, which no thread owns; only dup2 onto a used number was the problem).
 REMOTE_BOOT_FD_REEXEC_MIN :: 1000
+REMOTE_BOOT_FD_REEXEC_FLOOR :: 64
 REMOTE_BOOT_FD_REEXEC_LIMIT :: 4096
 
-// remote_boot_fd_valid: fd 3 (remote-entry's fork) or a re-exec's high descriptor.
+// remote_boot_fd_valid: fd 3 (remote-entry's fork) or a re-exec's fresh descriptor.
 remote_boot_fd_valid :: proc(fd: int) -> bool {
-	return fd == REMOTE_BOOT_FD || (fd >= REMOTE_BOOT_FD_REEXEC_MIN && fd < REMOTE_BOOT_FD_REEXEC_LIMIT)
+	return fd == REMOTE_BOOT_FD || (fd >= REMOTE_BOOT_FD_REEXEC_FLOOR && fd < REMOTE_BOOT_FD_REEXEC_LIMIT)
 }
 
 Remote_Boot :: struct {

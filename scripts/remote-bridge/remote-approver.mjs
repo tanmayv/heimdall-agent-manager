@@ -164,6 +164,20 @@ async function enable({ api }) {
   return `enable: marker recorded, expires ${r.data.expires_at}`;
 }
 
+// models: the UI's "refresh models" on the remote bridge (POST .../providers/discover
+// {stage: "models"}), which sends provider_models_discover to the bridge. Prints the
+// HTTP status and each provider's models_state (C3.5b: the container must not run a
+// provider CLI as the bridge for it).
+async function models({ api }) {
+  const list = await http(api, 'GET', '/api/v1/bridges');
+  const rows = Array.isArray(list.data) ? list.data : (list.data?.bridges ?? []);
+  const bridge = rows.find((b) => b.kind === 'remote') ?? rows[0];
+  if (!bridge?.bridge_id) throw new Error(`no bridge (${list.status})`);
+  const r = await http(api, 'POST', `/api/v1/bridges/${bridge.bridge_id}/providers/discover`, { stage: 'models' });
+  const states = (r.data?.providers ?? []).map((p) => `${p.provider}=${p.models_state}`).join(' ');
+  return `models ${r.status} ${states || '(no providers)'}`;
+}
+
 async function owner({ api }) {
   const me = await http(api, 'GET', '/api/v1/me');
   if (!me.data?.user_id) throw new Error(`cannot resolve the hub user (${me.status})`);
@@ -173,8 +187,8 @@ async function owner({ api }) {
 if (process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])) {
   try {
     const a = parse(process.argv.slice(2));
-    const run = { draw, approve, owner, recovery: ensureRecoveryKey, enable }[a.verb];
-    if (!run) throw new Error(`unknown verb ${a.verb} (draw | approve | owner | recovery | enable)`);
+    const run = { draw, approve, owner, recovery: ensureRecoveryKey, enable, models }[a.verb];
+    if (!run) throw new Error(`unknown verb ${a.verb} (draw | approve | owner | recovery | enable | models)`);
     console.log(await run(a));
   } catch (err) {
     console.error(`remote-approver: ${err?.message || err}`);

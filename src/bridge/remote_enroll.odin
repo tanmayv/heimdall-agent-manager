@@ -373,7 +373,8 @@ bridge_remote_reexec :: proc(args: []string) -> int {
 	argv := make([dynamic]string, context.temp_allocator)
 	append(&argv, exe)
 	for a in args[1:] do append(&argv, a)
-	boot_fd, piped := remote_reexec_boot_pipe(payload)
+	boot_fd, piped, note := remote_reexec_boot_pipe(payload)
+	if note != "" do fmt.eprintln("bridge remote first boot:", note)
 	if !piped do return 9
 	// The new image reads the values from boot_fd (remote_entry_child_env set fd 3).
 	for &e in child_env do if strings.has_prefix(e, REMOTE_BOOT_FD_ENV + "=") {
@@ -458,9 +459,15 @@ REMOTE_REEXEC_FD_LIMIT :: 4096
 // closed that descriptor under its owner, which then closed (or read) "its" fd 3, and
 // the new image found the boot pipe empty or gone. A fresh high descriptor is owned by
 // nobody else: descriptors are allocated lowest-first.
-remote_reexec_boot_pipe :: proc(payload: []byte) -> (fd: posix.FD, ok: bool) {
+//
+// F_DUPFD with a minimum of 1000 fails (EINVAL) when the soft RLIMIT_NOFILE is 1000 or
+// less: the soft limit is then raised toward the hard limit (at most 4096) and the
+// call retried; if the hard limit is too low as well, a fresh descriptor >= 64 is used.
+// note names what happened (a fixed string, "" for the usual case); the caller logs it.
+// Only system calls: safe in a forked child (the tests run it there).
+remote_reexec_boot_pipe :: proc(payload: []byte) -> (fd: posix.FD, ok: bool, note: string) {
 	fds: [2]posix.FD
-	if posix.pipe(&fds) != .OK do return -1, false
+	if posix.pipe(&fds) != .OK do return -1, false, "pipe failed"
 	written := 0
 	for written < len(payload) {
 		n := posix.write(fds[1], raw_data(payload[written:]), uint(len(payload)) - uint(written))
@@ -471,14 +478,28 @@ remote_reexec_boot_pipe :: proc(payload: []byte) -> (fd: posix.FD, ok: bool) {
 		written += int(n)
 	}
 	posix.close(fds[1])
-	if written != len(payload) {posix.close(fds[0]); return -1, false}
+	if written != len(payload) {posix.close(fds[0]); return -1, false, "pipe write failed"}
 	high := posix.FD(posix.fcntl(fds[0], .DUPFD, c.int(REMOTE_BOOT_FD_REEXEC_MIN)))
+	if high < 0 {
+		rl: posix.rlimit
+		if posix.getrlimit(.NOFILE, &rl) == .OK && rl.rlim_max > posix.rlim_t(REMOTE_BOOT_FD_REEXEC_MIN) {
+			rl.rlim_cur = min(rl.rlim_max, posix.rlim_t(REMOTE_BOOT_FD_REEXEC_LIMIT))
+			if posix.setrlimit(.NOFILE, &rl) == .OK {
+				high = posix.FD(posix.fcntl(fds[0], .DUPFD, c.int(REMOTE_BOOT_FD_REEXEC_MIN)))
+				note = "RLIMIT_NOFILE soft limit was at most 1000: raised toward the hard limit for the boot descriptor"
+			}
+		}
+		if high < 0 {
+			high = posix.FD(posix.fcntl(fds[0], .DUPFD, c.int(REMOTE_BOOT_FD_REEXEC_FLOOR)))
+			note = "RLIMIT_NOFILE hard limit is at most 1000: the boot values use a fresh descriptor from 64"
+		}
+	}
 	posix.close(fds[0])
 	if high < 0 || !remote_boot_fd_valid(int(high)) {
 		if high >= 0 do posix.close(high)
-		return -1, false
+		return -1, false, "no fresh descriptor between 64 and 4095 (RLIMIT_NOFILE too low)"
 	}
-	return high, true
+	return high, true, note
 }
 
 // remote_reexec_cloexec_except marks every descriptor above stderr but keep

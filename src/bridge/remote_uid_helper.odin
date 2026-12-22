@@ -37,7 +37,8 @@
 //                  box's home, so it reads and writes box's provider config, which is
 //                  what the agents use). The CLI must be a root-owned regular file that
 //                  neither group nor others can write, in a root-owned directory; at
-//                  most 16 plain arguments; at most 30 s.
+//                  most 16 plain arguments; at most 30 s. The verified real path is
+//                  executed; argv[0] is the path the bridge invoked.
 //   claude_home    <this ham-bridge> claude-home --home <box home> --trust <root>...:
 //                  the agents' Claude home (onboarding and trust, C3.3/C3.5) written as
 //                  box; every trust root is inside box's home or the agents dir
@@ -712,8 +713,10 @@ uid_helper_provider_cli_ok :: proc(args: []string) -> (exe: string, why: string)
 uid_helper_op_provider_cli :: proc(h: ^Uid_Helper, req: Uid_Helper_Request) -> Uid_Helper_Response {
 	exe, why := uid_helper_provider_cli_ok(req.args)
 	if why != "" do return refuse(why)
+	// exec the verified real path, but argv[0] stays the name the bridge invoked (a CLI
+	// reached through a symlink, such as npm's claude link, may dispatch on it).
 	argv := make([dynamic]string, context.temp_allocator)
-	append(&argv, exe)
+	append(&argv, req.args[0])
 	append(&argv, ..req.args[1:])
 	note(h, "provider_cli", h.box_root, argv[:])
 	timeout := clamp(req.timeout_ms, 1, UID_HELPER_PROVIDER_CLI_MAX_MS) if req.timeout_ms > 0 else UID_HELPER_PROVIDER_CLI_MAX_MS
