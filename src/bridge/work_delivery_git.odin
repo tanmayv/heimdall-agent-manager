@@ -36,6 +36,14 @@ wd_git_process_errors :: proc(_: rawptr, argv: []string, timeout: time.Duration,
 }
 
 wd_git_process_run :: proc(argv: []string, timeout: time.Duration, input: string, exact := false, join_stderr := false) -> (string, int) {
+	// A uid-separated remote bridge never runs git in box's repositories itself: the
+	// command runs as box through the uid helper, or in the bridge's mirror (C3.4).
+	if bridge_remote_uid_active() do return bridge_remote_git_run(argv, timeout, input, exact, join_stderr)
+	// Remote mode without uid separation: clone, fetch, push, ls-remote and pull go
+	// through wd_git_remote with the repo's token (C12.3). Local bridges: unchanged.
+	if bridge_remote_mode_active() {
+		if out, code, handled := remote_git_shared_run(argv, timeout); handled do return out, code
+	}
 	git := bridge_runtime_find_on_path("git")
 	defer delete(git)
 	if git=="" do return "",-1

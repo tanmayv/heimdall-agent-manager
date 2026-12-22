@@ -138,6 +138,47 @@ Bridge_Runtime_Connection :: struct {
 	metadata_recorded: bool,
 	metadata_omission: bool,
 	metadata_features: string,
+	// Remote bridges (C4.2a, plan rev 3 §3.3): the wall-clock time (unix ms) this
+	// connection was admitted, and whether its first provider_discovery_report has been
+	// applied (atomic). A new connection starts unseen, so each connect waits for its
+	// own report before pending starts launch on it.
+	hello_at_ms:    i64,
+	catalogue_seen: bool,
+	// When the hub last asked this connection for a fresh catalogue report (unix ms,
+	// atomic): the hello, then any re-request. The 60 s report bound runs from it.
+	catalogue_asked_at_ms: i64,
+}
+
+// bridge_runtime_registry_catalogue_state answers the live connection's catalogue
+// gate: its generation (0 = no live connection), whether its report was applied, and
+// when the hub last asked it for one (unix ms: the hello, or a later re-request).
+bridge_runtime_registry_catalogue_state :: proc(r: ^Bridge_Runtime_Registry, id: string) -> (generation: int, seen: bool, asked_at_ms: i64) {
+	c := bridge_runtime_connection_acquire(r, id)
+	if c == nil do return 0, false, 0
+	defer bridge_runtime_connection_release(r, c)
+	asked := sync.atomic_load(&c.catalogue_asked_at_ms)
+	if asked == 0 do asked = sync.atomic_load(&c.hello_at_ms)
+	return c.generation, sync.atomic_load(&c.catalogue_seen), asked
+}
+
+// bridge_runtime_registry_mark_catalogue_asked records a fresh catalogue request on
+// the connection of this generation at at_ms (0 = now). False: that connection is gone.
+bridge_runtime_registry_mark_catalogue_asked :: proc(r: ^Bridge_Runtime_Registry, id: string, generation: int, at_ms: i64 = 0) -> bool {
+	c := bridge_runtime_connection_acquire(r, id, generation)
+	if c == nil do return false
+	defer bridge_runtime_connection_release(r, c)
+	sync.atomic_store(&c.catalogue_asked_at_ms, at_ms if at_ms > 0 else bridge_runtime_wall_ms())
+	return true
+}
+
+// bridge_runtime_registry_mark_catalogue_seen records that the connection of this
+// generation applied its catalogue report (false: that connection is gone).
+bridge_runtime_registry_mark_catalogue_seen :: proc(r: ^Bridge_Runtime_Registry, id: string, generation: int) -> bool {
+	c := bridge_runtime_connection_acquire(r, id, generation)
+	if c == nil do return false
+	defer bridge_runtime_connection_release(r, c)
+	sync.atomic_store(&c.catalogue_seen, true)
+	return true
 }
 
 // bridge_runtime_connection_set_metadata records the metadata contract this
@@ -410,7 +451,7 @@ bridge_runtime_registry_accept_live :: proc(r: ^Bridge_Runtime_Registry, bridge_
 	heap := runtime.default_allocator()
 	c := new(Bridge_Runtime_Connection, heap)
 	r.next_generation += 1 // process-wide epoch; never resets when an ID is removed
-	c^ = Bridge_Runtime_Connection{bridge_id = strings.clone(bridge_id, heap), owner_id = strings.clone(owner, heap), generation = r.next_generation, references = 1, path_validation_adapter_registered = adapter, path_validation_url = strings.clone(url, heap), instances = make(map[string]Runtime_Instance_State, heap)}
+	c^ = Bridge_Runtime_Connection{bridge_id = strings.clone(bridge_id, heap), owner_id = strings.clone(owner, heap), generation = r.next_generation, references = 1, path_validation_adapter_registered = adapter, path_validation_url = strings.clone(url, heap), instances = make(map[string]Runtime_Instance_State, heap), hello_at_ms = bridge_runtime_wall_ms()}
 	c.tx_bytes = metrics.with(fleet_metrics.bridge_ws_bytes, bridge_id, "tx")
 	c.rx_bytes = metrics.with(fleet_metrics.bridge_ws_bytes, bridge_id, "rx")
 	if r.connections == nil do r.connections = make(map[string]^Bridge_Runtime_Connection, heap)

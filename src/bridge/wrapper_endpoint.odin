@@ -65,6 +65,12 @@ bridge_local_endpoint_start_unix :: proc(config: Bridge_Local_Endpoint_Config) -
 	// Replaces a stale socket file; 0600 owner-only local Bridge socket on Unix.
 	fd, ok := local_socket.listen(path, 16)
 	if !ok do return false
+	// Uid-separated remote mode (C3.4): agents (box) run ham-ctl, so the socket is 0660
+	// in heimdall:box's agents dir; who is calling is still decided per process.
+	if bridge_remote_uid_active() && !bridge_remote_uid_share_socket(path) {
+		local_socket.close(fd)
+		return false
+	}
 	if !bridge_os_socket_close_on_exec(i64(fd)) {
 		local_socket.close(fd)
 		return false

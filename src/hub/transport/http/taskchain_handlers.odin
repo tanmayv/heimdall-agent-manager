@@ -1531,6 +1531,11 @@ create_task_chain_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	chain = updated
 	publish_chain_changed(h, string(chain.owner_user_id), string(chain.chain_id), "created")
 	b := strings.builder_make(); write_chain_json(&b, chain)
+	// C4.2a: the coordinator waits for the remote bridge to start and report: 202.
+	if ticket.pending_start != "" {
+		write_pending_start_member(&b, ticket.pending_start)
+		return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 202)
+	}
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 201)
 }
 
@@ -1573,6 +1578,8 @@ create_chain_with_prepared_coordinator :: proc(h: ^Taskchain_Handlers, auth_ctx:
 
 // Common command negotiation preserves launch_agent for older bridges.
 taskchain_send_prepared_coordinator :: proc(h: ^Taskchain_Handlers, ticket: ^agent_service.Start_Ticket) -> domain.Domain_Error {
+	// C4.2a: a pending start sends nothing; it kicks the remote bridge (post-commit).
+	if ticket.pending_start != "" do return agent_service.start_send(h.agents, ticket)
 	body := agent_service.start_launch_json(h.agents, ticket^)
 	defer delete(body)
 	entry := agent_service.Start_Run_Entry{bridge_id=ticket.instance.bridge_id, deliver=contracts.START_DELIVER_LAUNCH, launch_json=body}

@@ -62,6 +62,8 @@ Service :: struct {
 	// Admission (admission.odin): nil answers ok (C4.1); tests install a refusal.
 	admission_check: Admission_Check,
 	admission_ctx:   rawptr,
+	hold_clear:      Hold_Clear, // nil: clear_hold is a no-op (until C5.2)
+	hold_clear_ctx:  rawptr,
 	// Worker status reads (status.odin): owner -> the times (unix ms) of its reads in
 	// the last minute. Heap-owned (requests run on per-request arenas), guarded by
 	// status_mu.

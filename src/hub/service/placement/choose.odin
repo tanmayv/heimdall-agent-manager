@@ -147,6 +147,36 @@ admission_reason :: proc(why: string) -> string {
 	return REASON_REMOTE_ADMISSION_REFUSED
 }
 
+// admission_refusal is the refused Choice for an admission reason (start_begin's
+// synchronous refusal and the pending-start cards use the same sentence).
+admission_refusal :: proc(why: string) -> Choice {
+	return refused(admission_reason(why), admission_sentence(why), "")
+}
+
+// Pending starts (C4.2a, plan rev 3 §3.3): the reasons a start on a remote bridge is
+// refused or its pending start is cleared, and the card actions they carry.
+REASON_REMOTE_NOT_CONFIGURED :: "remote_not_configured"
+REASON_REMOTE_START_FAILED :: "remote_start_failed"
+REASON_REMOTE_CATALOGUE_MISSING :: "remote_catalogue_missing"
+REASON_REMOTE_CATALOGUE_MISMATCH :: "remote_catalogue_mismatch"
+REASON_REMOTE_LAUNCH_FAILED :: "remote_launch_failed"
+// Retry: POST /api/v1/remote-bridge/retry-start (4.2b wires the route and the button).
+ACTION_RETRY_REMOTE_START :: "retry_remote_start"
+// Start again: the normal instance start route.
+ACTION_START_INSTANCE :: "start_instance"
+
+// remote_status_refusal is the refused Choice for a remote start answer that is not a
+// wait. kind names the remote_bridge.Start_Status_Kind ("off", "reenroll",
+// "not_configured", "start_failed"); this package does not import remote_bridge.
+remote_status_refusal :: proc(kind: string) -> Choice {
+	switch kind {
+	case "off":            return refused(REASON_REMOTE_DISABLED, "Your cloud bridge is turned off. Enable remote bridge.", ACTION_ENABLE_REMOTE_BRIDGE)
+	case "reenroll":       return refused(REASON_REMOTE_REENROLL, "Your cloud bridge must be set up again.", "")
+	case "not_configured": return refused(REASON_REMOTE_NOT_CONFIGURED, "Cloud bridges are not available on this hub.", "")
+	}
+	return refused(REASON_REMOTE_START_FAILED, "Your cloud bridge could not start.", ACTION_RETRY_REMOTE_START)
+}
+
 @(private = "file")
 admission_sentence :: proc(why: string) -> string {
 	switch why {

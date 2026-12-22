@@ -1797,9 +1797,26 @@ ctl_agentmode_chat_set_title_params :: proc(title: string, args: []string) -> st
 }
 
 ctl_agent_call :: proc(endpoint, token, method, params_json: string) {
-	response, ok := ctl_agent_local_call(endpoint, token, method, params_json)
-	if !ok { fmt.println(`{"ok":false,"message":"local Bridge endpoint is not reachable"}`); os.exit(1) }
-	fmt.println(response)
+	out, notice, ok := ctl_agent_call_lines(endpoint, token, method, params_json)
+	if !ok { fmt.println(out); os.exit(1) }
+	fmt.println(out)
+	if notice != "" do fmt.eprintln(notice)
+}
+
+// ctl_agent_call_lines is what ctl_agent_call prints: the response (stdout) and the
+// pending-start notice (stderr, "" when none). ok=false: the bridge was unreachable.
+ctl_agent_call_lines :: proc(endpoint, token, method, params_json: string) -> (out, notice: string, ok: bool) {
+	response, reached := ctl_agent_local_call(endpoint, token, method, params_json)
+	if !reached do return `{"ok":false,"message":"local Bridge endpoint is not reachable"}`, "", false
+	return response, ctl_pending_start_notice(response), true
+}
+
+// ctl_pending_start_notice (C4.2a): the Hub answered 202 with pending_start: the
+// instance exists and launches once the cloud bridge has started and reported. Not an
+// error: the command exits 0 and the response carries the instance id.
+ctl_pending_start_notice :: proc(response: string) -> string {
+	if !strings.contains(response, `"pending_start":"remote_start"`) do return ""
+	return "ham-ctl: starting your cloud bridge; the agent launches when it is ready"
 }
 
 // ctl_instance_lifecycle_params builds the start|stop|restart params. For stop,

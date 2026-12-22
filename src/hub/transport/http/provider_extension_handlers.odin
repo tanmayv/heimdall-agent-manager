@@ -472,6 +472,8 @@ bridge_extension_frame :: proc(
 	if command_id == "" && frame_type == "provider_discovery_report" {
 		command_id = json_string(text, "request_id")
 	}
+	// C4.2a: the remote bridge's connect catalogue request (remote_bridge_connect.odin).
+	if handled, rb_err := remote_connect_discover_frame(h, bridge_id, frame_type, command_id, text); handled do return rb_err
 	if frame_type == "provider_discovery_report" && strings.has_prefix(command_id, ACP_REDETECT_COMMAND_PREFIX) {
 		return provider_acp_redetect_report(h, bridge_id, command_id, text)
 	}

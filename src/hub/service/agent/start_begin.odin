@@ -12,6 +12,7 @@ import iface "odin_test:hub/repository/iface"
 import placement "odin_test:hub/service/placement"
 import project_service "odin_test:hub/service/project"
 import providergroup "odin_test:hub/service/providergroup"
+import remote_bridge_service "odin_test:hub/service/remote_bridge"
 import dbt "odin_test:hub/platform/dbtelemetry"
 
 START_REF_MAX_BYTES :: 128
@@ -39,6 +40,9 @@ Start_Request :: struct {
 	// preferred_entry: a person's one-shot pick of a group entry to launch on
 	// (REQ-AGYQ-9; user Start/Restart only). Never saved on the instance.
 	preferred_entry: Maybe(contracts.Provider_Group_Entry),
+	// pending_out (C4.2a): start() sets it to the ticket's pending_start, so a route can
+	// answer 202 for a launch that waits for a remote bridge.
+	pending_out: ^string,
 }
 
 Start_Ticket :: struct {
@@ -47,6 +51,14 @@ Start_Ticket :: struct {
 	reservation: int,
 	reserved, kept_live, reused: bool,
 	allocator: mem.Allocator,
+	// C4.2a (pending_start.odin): the launch waits for a remote bridge to connect and
+	// report its catalogue. pending_start is PENDING_START_REMOTE (a constant, never
+	// freed); nothing was reserved and no command is sent. pending_kick: this call
+	// recorded the pending start, so the caller kicks the bridge after its commit
+	// (a repeated start while pending answers the same without a second kick).
+	pending_start: string,
+	pending_kick: bool,
+	pending_retry: remote_bridge_service.Start_Retry,
 }
 
 start_ticket_destroy :: proc(t: ^Start_Ticket) {
@@ -126,7 +138,9 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 			if req.if_live == .Keep do return start_ticket_for_row(service, inst, req.ref, true, false), {}
 			return {}, domain.domain_error(.Conflict, "instance is already running", `{"code":"already_running"}`)
 		}
-		if fact.state == .Unknown && fact.reason != .never_started {
+		// A remote bridge that is not live cannot answer for the old process; a start
+		// that waits for it (C4.2a) re-checks when it launches.
+		if fact.state == .Unknown && fact.reason != .never_started && !start_remote_not_live(service, inst, req.reason) {
 			// Only the Bridge wake (which probes with for_launch) gets the
 			// distinct refusal. Every other caller keeps Bridge_Busy: they probe
 			// without the launch-only check and map Bridge_Busy themselves
@@ -173,6 +187,11 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	if !bridge_ok do return {}, bridge_err
 	defer domain.bridge_destroy(&bridge)
 	if bridge.owner_user_id != inst.owner_user_id do return {}, domain.domain_error(.Not_Found, "bridge not found")
+	// C4.2a: a user's start (or a new chain's coordinator) on a remote bridge that is
+	// not live and reported is admitted, then recorded as a pending start.
+	decision, retry, decide_err := start_remote_decide(service, auth, bridge, req.reason)
+	if decide_err.code != .None do return {}, decide_err
+	if decision == .Pending do return start_pending_ticket(service, inst, retry)
 	ps := agent_placement(service)
 	if eligible, reason := placement.bridge_eligible(&ps, bridge, {owner=string(bridge.owner_user_id)}); !eligible do return {}, agent_placement_error(&ps, bridge, reason, "pinned bridge is offline")
 	// REQ-SBX-2: a sandbox-mode instance needs a bridge that can sandbox. Fail
@@ -291,7 +310,7 @@ start_cancel :: proc(service: ^Agent_Service, t: ^Start_Ticket) {
 }
 
 start_settle :: proc(service: ^Agent_Service, t: ^Start_Ticket, sent: bool) {
-	if t.kept_live || t.reused do return
+	if t.kept_live || t.reused || t.pending_start != "" do return
 	// A send error does not prove the Bridge missed the request or that its
 	// child exited. Don't overwrite status, including a concurrent ready report.
 	if !sent { start_cancel(service, t) } else { t.reserved = false }
@@ -299,6 +318,11 @@ start_settle :: proc(service: ^Agent_Service, t: ^Start_Ticket, sent: bool) {
 
 start_send :: proc(service: ^Agent_Service, t: ^Start_Ticket) -> domain.Domain_Error {
 	if t.kept_live || t.reused do return {}
+	// A pending start sends nothing: it kicks the remote bridge (after the commit).
+	if t.pending_start != "" {
+		pending_start_kick(service, t^)
+		return {}
+	}
 	err := validate_frozen_runtime_transport(service, t.instance)
 	sent := false
 	if err.code == .None {
@@ -351,6 +375,7 @@ start :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id
 		}
 	}
 	if send_err := start_send(service, &ticket); send_err.code != .None do return {}, false, false, send_err
+	if req.pending_out != nil do req.pending_out^ = ticket.pending_start
 	inst = ticket.instance
 	ticket.instance = {}
 	return inst, ticket.kept_live, true, {}
@@ -359,12 +384,18 @@ start :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id
 // Manual start is a relaunch when a child already exists. The Bridge holds
 // its per-instance lock across closing the old child and spawning the new
 // one. Release the Hub lifecycle lock before waiting: start-success needs it.
-start_instance_confirmed :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, reason: Start_Reason, guard_ctx: rawptr = nil, guard: proc(ctx: rawptr) -> domain.Domain_Error = nil, relaunch := true, preferred_entry: Maybe(contracts.Provider_Group_Entry) = nil) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
+start_instance_confirmed :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, reason: Start_Reason, guard_ctx: rawptr = nil, guard: proc(ctx: rawptr) -> domain.Domain_Error = nil, relaunch := true, preferred_entry: Maybe(contracts.Provider_Group_Entry) = nil, pending_out: ^string = nil) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
 	lock_tok := dbt.timed_lock(&service.reconfiguration_mutex, .Reconfig)
 	ticket, begin_err := start_begin(service, auth, instance_id, {if_live = .Relaunch if relaunch else .Refuse, reason = reason, guard = guard, guard_ctx = guard_ctx, preferred_entry = preferred_entry})
 	dbt.timed_unlock(&service.reconfiguration_mutex, .Reconfig, lock_tok)
 	if begin_err.code != .None do return {}, false, begin_err
 	defer start_ticket_destroy(&ticket)
+	// C4.2a: the launch waits for the remote bridge; answer now (202), never wait.
+	if ticket.pending_start != "" {
+		pending_start_kick(service, ticket)
+		if pending_out != nil do pending_out^ = ticket.pending_start
+		return domain.agent_instance_clone(ticket.instance), true, {}
+	}
 	body := start_launch_json(service, ticket)
 	defer delete(body)
 	if len(body) == 0 || body[len(body)-1] != '}' {

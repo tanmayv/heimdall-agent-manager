@@ -1291,6 +1291,10 @@ bridge_taskv2_is_checkout_root :: proc(dir: string) -> bool {
 // bridge_taskv2_exclude_worktrees keeps `.heimdall/` out of the main checkout's
 // status (worktrees live inside the repository directory).
 bridge_taskv2_exclude_worktrees :: proc(repo: string) {
+	// Uid-separated remote mode (C3.4): the path comes from git run as box, so box
+	// picks it (a symlink to a bridge file would make the bridge append to its own
+	// file), and the bridge cannot write box's tree anyway. Nothing is written.
+	if bridge_remote_uid_active() do return
 	out, ok := vcs_run([]string{"git", "-C", repo, "rev-parse", "--git-path", "info/exclude"})
 	defer if len(out) > 0 do delete(out)
 	if !ok do return
@@ -1382,7 +1386,7 @@ bridge_taskv2_ensure_pack_worktree :: proc(pack_json: string) -> bool {
 	if workdir == "" && repo == "" {
 		// No repo and no folder: the scratch folder TASK.md names.
 		if scratch := delivery_scratch_path(delivery_home(), jsonx.extract_string(pack_json, "task_id", "", true, context.temp_allocator)); scratch != "" {
-			_ = bridge_make_directory_all(scratch)
+			_ = delivery_make_dirs(scratch)
 		}
 		return true
 	}

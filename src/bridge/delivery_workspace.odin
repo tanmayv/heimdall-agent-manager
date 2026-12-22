@@ -33,6 +33,8 @@ DELIVERY_CLONE_TIMEOUT :: 10 * time.Minute
 DELIVERY_NETWORK_TIMEOUT :: 2 * time.Minute
 
 delivery_home :: proc() -> string {
+	// Uid-separated remote mode (C3.4): clones and worktrees are box's.
+	if bridge_remote_uid_active() do return remote_uid_box_delivery_home()
 	if v := os.get_env("HEIMDALL_DELIVERY_HOME", context.temp_allocator); strings.trim_space(v) != "" {
 		return strings.trim_right(v, "/")
 	}
@@ -92,6 +94,7 @@ delivery_links_read :: proc(home: string) -> map[string]string {
 }
 
 delivery_links_write :: proc(home, repo_id, path: string) -> bool {
+	if bridge_remote_mode_active() do return false // a cloud bridge uses its managed clones only
 	if !delivery_id_ok(repo_id) || !filepath.is_abs(path) do return false
 	links := delivery_links_read(home)
 	links[repo_id] = path
@@ -118,6 +121,11 @@ delivery_clone_matches :: proc(g: WD_Git, path: string, spec: Delivery_Repo_Spec
 // is none). It keeps local paths: a repo record
 // may live on this machine's disk.
 delivery_origin_url :: proc(g: WD_Git, clone: string) -> string {
+	// Uid-separated remote mode (C3.4): box can rewrite its clone's config; the origin
+	// is the bridge's mirror's.
+	if bridge_remote_uid_active() {
+		if mirror, ok := remote_git_mirror_for(clone); ok && os.is_dir(mirror) do return remote_git_mirror_url(mirror)
+	}
 	out, code := wd_git_call(g, clone, {"config", "--get", "remote.origin.url"})
 	if code != 0 do return ""
 	return strings.trim_space(out)
@@ -157,6 +165,12 @@ delivery_origin_absolute :: proc(g: WD_Git, clone: string) -> string {
 // chain directory the hub suggested, else Heimdall's managed bare clone
 // (exists=false when it still has to be cloned).
 delivery_resolve_clone :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Spec, hint: string) -> (path: string, exists: bool) {
+	if bridge_remote_mode_active() {
+		// A cloud bridge has no clones of yours: only the managed clone (box's with
+		// uid separation). Its network git names the repo by that path (C12.3).
+		managed := delivery_managed_clone_path(home, spec.repo_id)
+		return managed, os.is_dir(managed)
+	}
 	links := delivery_links_read(home)
 	if linked, ok := links[spec.repo_id]; ok && delivery_clone_matches(g, linked, spec, true) do return linked, true
 	if hint != "" && delivery_clone_matches(g, hint, spec, delivery_hint_is_the_repo(hint, spec)) do return hint, true
@@ -336,34 +350,45 @@ delivery_fetch_dest :: proc(g: WD_Git, clone, dest: string) -> (tip: string, ori
 	return tip, true, ""
 }
 
-// delivery_mark_task writes the task id into the worktree's private Git
-// directory: invisible to git status, readable by doctor later.
-delivery_mark_task :: proc(g: WD_Git, workdir, task: string) {
+// delivery_marker_path is where a worktree's marker (heimdall-task, -base, -dest)
+// lives: its private Git directory, invisible to git status. In uid-separated remote
+// mode it is the bridge's own marks dir keyed by the workdir the bridge names
+// (remote_uid_marker_path): never a path that git, run as box in box's worktree,
+// reports. ok is false when workdir is not a worktree (or not box's, remote).
+delivery_marker_path :: proc(g: WD_Git, workdir, name: string) -> (path: string, ok: bool) {
+	if bridge_remote_uid_active() do return remote_uid_marker_path(workdir, name)
 	out, code := wd_git_call(g, workdir, {"rev-parse", "--absolute-git-dir"})
-	if code != 0 do return
-	_ = os.write_entire_file(strings.concatenate({strings.trim_space(out), "/heimdall-task"}, context.temp_allocator), transmute([]byte)task)
+	if code != 0 do return "", false
+	return strings.concatenate({strings.trim_space(out), "/", name}, context.temp_allocator), true
 }
 
-// delivery_mark_base records the commit a new task branch starts from in the
-// worktree's private Git directory, so submit can count the task's own commits
-// and files (taskv2 checkouts keep theirs in heimdall-work-bases instead).
+// delivery_mark_task writes the task id beside the worktree (delivery_marker_path):
+// invisible to git status, readable by doctor later.
+delivery_mark_task :: proc(g: WD_Git, workdir, task: string) {
+	path, ok := delivery_marker_path(g, workdir, "heimdall-task")
+	if !ok do return
+	_ = delivery_marker_write(path, task)
+}
+
+// delivery_mark_base records the commit a new task branch starts from beside the
+// worktree, so submit can count the task's own commits and files (taskv2 checkouts
+// keep theirs in heimdall-work-bases instead).
 // An existing record is kept: the base never moves for a branch.
 delivery_mark_base :: proc(g: WD_Git, workdir, base: string) {
 	if !wd_sha(base) do return
-	out, code := wd_git_call(g, workdir, {"rev-parse", "--absolute-git-dir"})
-	if code != 0 do return
-	path := strings.concatenate({strings.trim_space(out), "/heimdall-base"}, context.temp_allocator)
-	if os.exists(path) do return
-	_ = os.write_entire_file(path, transmute([]byte)base)
+	path, ok := delivery_marker_path(g, workdir, "heimdall-base")
+	if !ok do return
+	if _, exists := delivery_marker_read(path); exists do return
+	_ = delivery_marker_write(path, base)
 }
 
 // delivery_mark_dest records the destination branch the worktree delivers
 // into (rewritten on every ensure: the destination may change before start).
 delivery_mark_dest :: proc(g: WD_Git, workdir, dest: string) {
 	if dest == "" || strings.contains_any(dest, "\n\x00") do return
-	out, code := wd_git_call(g, workdir, {"rev-parse", "--absolute-git-dir"})
-	if code != 0 do return
-	_ = os.write_entire_file(strings.concatenate({strings.trim_space(out), "/heimdall-dest"}, context.temp_allocator), transmute([]byte)dest)
+	path, ok := delivery_marker_path(g, workdir, "heimdall-dest")
+	if !ok do return
+	_ = delivery_marker_write(path, dest)
 }
 
 // delivery_worktree_base is where a delivery worktree's own work starts: the
@@ -373,30 +398,35 @@ delivery_mark_dest :: proc(g: WD_Git, workdir, dest: string) {
 // Falls back to the base recorded when the branch was made; "" when workdir
 // is not a delivery worktree.
 delivery_worktree_base :: proc(g: WD_Git, workdir: string) -> string {
-	out, code := wd_git_call(g, workdir, {"rev-parse", "--absolute-git-dir"})
-	if code != 0 do return ""
-	git_dir := strings.trim_space(out)
-	if dest_raw, derr := os.read_entire_file(strings.concatenate({git_dir, "/heimdall-dest"}, context.temp_allocator), context.temp_allocator); derr == nil {
-		if tip := delivery_dest_tip(g, workdir, strings.trim_space(string(dest_raw))); tip != "" {
-			mb, mcode := wd_git_call(g, workdir, {"merge-base", tip, "HEAD"})
-			if mcode == 0 && wd_sha(strings.trim_space(mb)) do return strings.clone(strings.trim_space(mb), context.temp_allocator)
+	if dest_path, ok := delivery_marker_path(g, workdir, "heimdall-dest"); ok {
+		if dest_raw, found := delivery_marker_read(dest_path); found {
+			// Only a branch name the bridge would have written goes into a git argv.
+			if dest := strings.trim_space(dest_raw); wd_fetch_branch(dest) {
+				if tip := delivery_dest_tip(g, workdir, dest); tip != "" {
+					mb, mcode := wd_git_call(g, workdir, {"merge-base", tip, "HEAD"})
+					if mcode == 0 && wd_sha(strings.trim_space(mb)) do return strings.clone(strings.trim_space(mb), context.temp_allocator)
+				}
+			}
 		}
 	}
-	data, err := os.read_entire_file(strings.concatenate({git_dir, "/heimdall-base"}, context.temp_allocator), context.temp_allocator)
-	if err != nil do return ""
-	base := strings.trim_space(string(data))
+	base_path, ok := delivery_marker_path(g, workdir, "heimdall-base")
+	if !ok do return ""
+	data, found := delivery_marker_read(base_path)
+	if !found do return ""
+	base := strings.trim_space(data)
 	return base if wd_sha(base) else ""
 }
 
 // delivery_ensure_worktree makes workdir a worktree of spec.branch, cloning
 // and fetching as needed. Safe to repeat: an existing worktree is kept.
 delivery_ensure_worktree :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Spec, task, clone, workdir: string) -> (base: string, ok: bool, detail: string) {
+	remote_git_note_work(spec.repo_id, spec.clone_url) // the hub gave this bridge work for the repo (C12.3)
 	if bridge_taskv2_is_checkout_root(workdir) do return "", true, ""
 	if !os.is_dir(clone) {
 		if spec.clone_url == "" {
 			return "", false, fmt.tprintf("repo %s has no remote and is not linked on this machine: run ham-ctl repo link %s <folder>", spec.name, spec.repo_id)
 		}
-		_ = bridge_make_directory_all(delivery_parent(clone))
+		_ = delivery_make_dirs(delivery_parent(clone))
 		out, code := wd_git_call_errors(g, delivery_parent(clone), {"clone", "--bare", "--quiet", "--", spec.clone_url, filepath.base(clone)}, DELIVERY_CLONE_TIMEOUT)
 		if code != 0 {
 			_ = os.remove_all(clone)
@@ -413,7 +443,7 @@ delivery_ensure_worktree :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Sp
 	if fetch_detail != "" do return "", false, fetch_detail
 	base = tip if has_origin else delivery_rev(g, clone, strings.concatenate({"refs/heads/", dest}, context.temp_allocator))
 	if base == "" do return "", false, strings.concatenate({"destination branch ", dest, " not found"}, context.temp_allocator)
-	_ = bridge_make_directory_all(delivery_parent(workdir))
+	_ = delivery_make_dirs(delivery_parent(workdir))
 	_, _ = wd_git_call(g, clone, {"worktree", "prune"})
 	args: []string
 	new_branch := !delivery_branch_exists(g, clone, spec.branch)
@@ -524,6 +554,7 @@ delivery_git_with :: proc(g: WD_Git, path: string, pre: []string, args: ..string
 // a merge commit. Without head (an older hub) the task branch is merged.
 delivery_merge :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Spec, task, clone, workdir: string, head := "") -> Bridge_Taskv2_Merge_Result {
 	r := Bridge_Taskv2_Merge_Result{files = make([dynamic]string, context.temp_allocator)}
+	remote_git_note_work(spec.repo_id, spec.clone_url) // the hub's merge for this repo: work, after Done (C12.3)
 	ident := delivery_identity_args(g, clone)
 	if bridge_taskv2_is_checkout_root(workdir) {
 		if dirty, dok := bridge_taskv2_git_dirty(workdir); dok && dirty {
@@ -567,7 +598,7 @@ delivery_merge :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Spec, task, 
 			break
 		}
 		temp := fmt.tprintf("%s/tmp/merge-%s-%d", home, task, time.to_unix_nanoseconds(time.now()))
-		_ = bridge_make_directory_all(delivery_parent(temp))
+		_ = delivery_make_dirs(delivery_parent(temp))
 		if out, code := wd_git_call_errors(g, clone, {"worktree", "add", "--quiet", "--detach", temp, target}); code != 0 {
 			r.detail = strings.concatenate({"could not create a merge worktree: ", strings.trim_space(out)}, context.temp_allocator)
 			return r
@@ -674,7 +705,7 @@ delivery_merge_command :: proc(conn: ^ws.Connection, command_id, text: string) -
 		_ = bridge_hub_send(conn, out)
 		return true
 	}
-	receipt_dir := strings.concatenate({delivery_home(), "/merge-results"}, context.temp_allocator)
+	receipt_dir := strings.concatenate({delivery_bridge_home(), "/merge-results"}, context.temp_allocator)
 	receipt_path := strings.concatenate({receipt_dir, "/", command_id, ".json"}, context.temp_allocator)
 	if stored, err := os.read_entire_file(receipt_path, context.temp_allocator); err == nil {
 		_ = bridge_hub_send(conn, string(stored))

@@ -191,6 +191,45 @@ ensure_started :: proc(svc: ^Service, owner: domain.User_ID, worker: ^Worker_Cli
 	}
 }
 
+// start_preview answers what ensure_started(retry) would answer now, with NO side
+// effect: no transition, no kick (C4.2a: start_begin decides a synchronous refusal
+// inside its unit of work and kicks only after the commit). A sleeping record that
+// would be kicked answers Starting.
+start_preview :: proc(svc: ^Service, owner: domain.User_ID, worker: ^Worker_Client, retry := Start_Retry.After_Backoff) -> (Start_Status, domain.Domain_Error) {
+	adm, aerr := admission(svc, owner)
+	if aerr.code != .None do return {}, aerr
+	if !adm.ok do return {kind = .Refused, failure = adm.reason}, {}
+	cur, found, err := iface.remote_bridge_get(svc.repo, owner)
+	if err.code != .None do return {}, err
+	if !found do return {kind = .Off}, {}
+	#partial switch cur.state {
+	case .Disabled:
+		return {kind = .Off}, {}
+	case .Needs_Reenroll:
+		return {kind = .Reenroll}, {}
+	}
+	if worker == nil || !worker.enabled do return {kind = .Not_Configured}, {}
+	#partial switch cur.state {
+	case .Draining:
+		return {kind = .Draining}, {}
+	case .Connected:
+		return {kind = .Ready}, {}
+	case .Starting:
+		return {kind = .Starting}, {}
+	}
+	if cur.last_error != "" {
+		switch retry {
+		case .After_Backoff:
+			age, ok := record_age_ms(svc, cur)
+			if !ok || age < START_BACKOFF_MS do return {kind = .Start_Failed, failure = start_failure_of(cur.last_error)}, {}
+		case .Never_After_Failure:
+			return {kind = .Start_Failed, failure = start_failure_of(cur.last_error)}, {}
+		case .Now:
+		}
+	}
+	return {kind = .Starting}, {}
+}
+
 // start_failure_of maps a stored last_error to a fixed failure kind (anything else,
 // e.g. text from an older hub, reads as unavailable).
 @(private = "file")

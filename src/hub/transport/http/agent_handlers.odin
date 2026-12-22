@@ -273,11 +273,17 @@ create_agent_instance_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		}
 		input.bridge_id = auth_ctx.bridge_id
 	}
-	inst, created, err := agent_service.create_instance(h.agents, auth_ctx, input)
+	pending := ""
+	inst, created, err := agent_service.create_instance(h.agents, auth_ctx, input, &pending)
 	if !created do return respond_error(err, req.request_id)
 	publish_instance_created(h.event_bus, inst)
 	publish_implicit_chain_created(h.event_bus, input.chain_id, inst)
 	b := strings.builder_make(); write_agent_instance_json(&b, inst)
+	// C4.2a: the launch waits for the remote bridge to start and report: 202.
+	if pending != "" {
+		write_pending_start_member(&b, pending)
+		return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 202)
+	}
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 201)
 }
 
@@ -395,11 +401,26 @@ start_agent_instance_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if !ok do return auth_resp
 	preferred, perr := preferred_entry_from_body(req.body)
 	if perr.code != .None do return respond_error(perr, req.request_id)
-	inst, started, err := agent_service.start_instance_confirmed(h.agents, auth_ctx, path_part(req.path, 4), .User_Start, preferred_entry = preferred)
+	pending := ""
+	inst, started, err := agent_service.start_instance_confirmed(h.agents, auth_ctx, path_part(req.path, 4), .User_Start, preferred_entry = preferred, pending_out = &pending)
 	if !started do return respond_error(err, req.request_id)
 	publish_instance_changed(h.event_bus, inst, "status_changed")
 	b := strings.builder_make(); write_agent_instance_json(&b, inst)
+	if pending != "" do write_pending_start_member(&b, pending)
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 202)
+}
+
+// write_pending_start_member adds "pending_start" to the JSON object just written to
+// b (C4.2a: {...instance, "pending_start":"remote_start"}).
+write_pending_start_member :: proc(b: ^strings.Builder, pending: string) {
+	if pending == "" || strings.builder_len(b^) == 0 do return
+	text := strings.to_string(b^)
+	if text[len(text) - 1] != '}' do return
+	strings.pop_byte(b)
+	if len(text) > 1 && text[len(text) - 2] != '{' do strings.write_byte(b, ',')
+	strings.write_string(b, `"pending_start":"`)
+	write_handler_json_string(b, pending)
+	strings.write_string(b, `"}`)
 }
 
 // preferred_entry_from_body reads a Start/Restart body's optional
