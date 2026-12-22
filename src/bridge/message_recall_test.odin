@@ -342,6 +342,110 @@ message_recall_skips_short_messages_before_any_lookup :: proc(t: ^testing.T) {
 	testing.expect(t, !recall_message_substantive("please continue, thanks"))
 }
 
+MESSAGE_WORK_TASK :: "task_18f3968b4981dbbb"
+MESSAGE_WORK_OTHER_PROJECT :: "task_18f3968b4981dbbc"
+MESSAGE_WORK_OTHER_OWNER :: "task_18f3968b4981dbbd"
+MESSAGE_WORK_COMMENT :: "cmt_18f3968b4981dbbe"
+MESSAGE_WORK_FOREIGN_MSG :: "msg_18f3968b4981dbbf"
+MESSAGE_WORK_COMMENT_OTHER_PROJECT :: "cmt_18f3968b4981dbc0"
+// Three useful terms (watermark, quorum, replicas) that every fixture row
+// carries, so the unchanged message-time evidence gate admits them lexically.
+MESSAGE_WORK_QUERY :: "did you get any reference of the watermark quorum replicas?"
+
+message_recall_work_fixture :: proc(state: ^Task_Chain_Search_State) -> bool {
+	text :: "Watermark check quorum needs three replicas before compaction"
+	rows := make([dynamic]Task_Chain_Search_Document, context.temp_allocator)
+	append(&rows, ..[]Task_Chain_Search_Document{
+		{kind="task-chain",id="chain_other",owner_user_id="owner",project_id="proj_a",title="Storage hardening"},
+		{kind="task",id=MESSAGE_WORK_TASK,task_id=MESSAGE_WORK_TASK,owner_user_id="owner",chain_id="chain_other",project_id="proj_a",
+		 title="Design the watermark check quorum",description=text,updated_at="2026-12-01T00:00:00Z"},
+		{kind="handoff",id=MESSAGE_WORK_TASK,task_id=MESSAGE_WORK_TASK,attempt_no=1,owner_user_id="owner",chain_id="chain_other",project_id="proj_a",
+		 description="Watermark check quorum shipped: quorum of three replicas, checked on every compaction",updated_at="2026-12-01T00:00:00Z"},
+		{kind="decision",id=MESSAGE_WORK_TASK,task_id=MESSAGE_WORK_TASK,attempt_no=1,part=1,owner_user_id="owner",chain_id="chain_other",project_id="proj_a",
+		 description="Watermark check quorum is three because two replicas split",updated_at="2026-12-01T00:00:00Z"},
+		{kind="comment",id=MESSAGE_WORK_COMMENT,task_id=MESSAGE_WORK_TASK,owner_user_id="owner",chain_id="chain_other",project_id="proj_a",
+		 description="Watermark check quorum flaked once when one of the replicas lagged",updated_at="2026-12-01T00:00:00Z"},
+		// Same text everywhere a hint must never reach.
+		{kind="task-chain",id="chain_b",owner_user_id="owner",project_id="proj_b",title="Other project"},
+		{kind="task",id=MESSAGE_WORK_OTHER_PROJECT,task_id=MESSAGE_WORK_OTHER_PROJECT,owner_user_id="owner",chain_id="chain_b",project_id="proj_b",
+		 title="Design the watermark check quorum",description=text,updated_at="2026-12-02T00:00:00Z"},
+		{kind="comment",id=MESSAGE_WORK_COMMENT_OTHER_PROJECT,task_id=MESSAGE_WORK_OTHER_PROJECT,owner_user_id="owner",chain_id="chain_b",project_id="proj_b",
+		 description="Watermark check quorum flaked once when one of the replicas lagged",updated_at="2026-12-02T00:00:00Z"},
+		{kind="task",id=MESSAGE_WORK_OTHER_OWNER,task_id=MESSAGE_WORK_OTHER_OWNER,owner_user_id="intruder",chain_id="chain_other",project_id="proj_a",
+		 title="Design the watermark check quorum",description=text,updated_at="2026-12-02T00:00:00Z"},
+		{kind="message",id=MESSAGE_WORK_FOREIGN_MSG,owner_user_id="owner",conversation_id="chat_other",project_id="proj_a",
+		 description="Watermark check quorum: three replicas before compaction",updated_at="2026-12-01T00:00:00Z"},
+	})
+	// Unrelated rows keep BM25 IDF meaningful for the shared terms above.
+	for i in 0..<40 {
+		append(&rows, Task_Chain_Search_Document{kind="memory", id=fmt.tprintf("mem_%016x", i), owner_user_id="owner",
+			title=fmt.tprintf("Filler note %d", i), description="Rotate the deploy keys and prune old artifacts"})
+	}
+	return prompt_test_add(state, rows[:])
+}
+
+message_recall_work_ids :: proc(state: ^Task_Chain_Search_State, audience: Recall_Audience) -> (ids: map[string]bool, status: Recall_Delivery_Status) {
+	trace: Recall_Delivery_Trace
+	hits := recall_message_query(state, "owner", MESSAGE_WORK_QUERY, "", "", audience,
+		state.vault_generation, time.tick_add(time.tick_now(), RECALL_MESSAGE_BUDGET), &trace)
+	defer task_chain_search_hits_destroy(hits)
+	ids = make(map[string]bool, context.temp_allocator)
+	for hit in hits do ids[strings.clone(hit.id, context.temp_allocator)] = true
+	return ids, trace.status
+}
+
+@(test)
+message_recall_includes_project_task_work_from_other_chains :: proc(t: ^testing.T) {
+	state: Task_Chain_Search_State
+	defer task_chain_search_set_vault_locked(&state, true)
+	if !testing.expect(t, message_recall_work_fixture(&state)) do return
+	audience := Recall_Audience{project_id="proj_a", conversation_id="chat_here", chain_id="chain_here"}
+	ids, status := message_recall_work_ids(&state, audience)
+	testing.expect_value(t, status, Recall_Delivery_Status.Ready)
+	testing.expectf(t, ids[MESSAGE_WORK_TASK], "task from another chain of the project: %v", ids)
+	testing.expectf(t, ids[MESSAGE_WORK_TASK + ":1:handoff:0"], "its handoff: %v", ids)
+	testing.expectf(t, ids[MESSAGE_WORK_TASK + ":1:decision:1"], "its decision: %v", ids)
+	testing.expectf(t, ids[MESSAGE_WORK_COMMENT], "its comment: %v", ids)
+	testing.expectf(t, !ids[MESSAGE_WORK_OTHER_PROJECT] && !ids[MESSAGE_WORK_COMMENT_OTHER_PROJECT], "other-project work leaked: %v", ids)
+	testing.expectf(t, !ids[MESSAGE_WORK_OTHER_OWNER], "another owner's task leaked: %v", ids)
+	testing.expectf(t, !ids[MESSAGE_WORK_FOREIGN_MSG], "chat from another conversation leaked: %v", ids)
+
+	// The rendered hint labels task work and cites fetchable IDs, capped.
+	block := test_message_recall(&state, "owner", MESSAGE_WORK_QUERY, "", "", audience)
+	testing.expect_value(t, strings.count(block, "\n- "), RECALL_MESSAGE_ITEMS)
+	for line in strings.split_lines(block, context.temp_allocator) {
+		if !strings.has_prefix(line, "- [") do continue
+		ok := strings.has_prefix(line, "- [task " + MESSAGE_WORK_TASK + "] Design the watermark check quorum") ||
+			strings.has_prefix(line, "- [handoff " + MESSAGE_WORK_TASK + ":1:handoff:0] ") ||
+			strings.has_prefix(line, "- [decision " + MESSAGE_WORK_TASK + ":1:decision:1] ") ||
+			strings.has_prefix(line, "- [comment " + MESSAGE_WORK_COMMENT + " on " + MESSAGE_WORK_TASK + "] ")
+		testing.expectf(t, ok, "unexpected hint line %q", line)
+	}
+	// Per-conversation dedup covers task work too: the remaining item comes
+	// next, then nothing.
+	second := test_message_recall(&state, "owner", MESSAGE_WORK_QUERY, "", "", audience)
+	testing.expect_value(t, strings.count(second, "\n- "), 1)
+	testing.expect_value(t, test_message_recall(&state, "owner", MESSAGE_WORK_QUERY, "", "", audience), "")
+}
+
+@(test)
+message_recall_task_work_fails_closed_without_project :: proc(t: ^testing.T) {
+	state: Task_Chain_Search_State
+	defer task_chain_search_set_vault_locked(&state, true)
+	if !testing.expect(t, message_recall_work_fixture(&state)) do return
+	ids, status := message_recall_work_ids(&state, {conversation_id="chat_here"})
+	testing.expect_value(t, status, Recall_Delivery_Status.Ready)
+	testing.expectf(t, len(ids) == 0, "no project: no task work from any project: %v", ids)
+	// The other project's viewer sees only its own project's work.
+	ids, status = message_recall_work_ids(&state, {project_id="proj_b", conversation_id="chat_b"})
+	testing.expect_value(t, status, Recall_Delivery_Status.Ready)
+	testing.expectf(t, ids[MESSAGE_WORK_OTHER_PROJECT] && ids[MESSAGE_WORK_COMMENT_OTHER_PROJECT], "proj_b work: %v", ids)
+	testing.expectf(t, !ids[MESSAGE_WORK_TASK] && !ids[MESSAGE_WORK_COMMENT], "proj_a work leaked to proj_b: %v", ids)
+	filter := recall_message_filter("owner", "", "", {conversation_id="chat_here"})
+	testing.expect_value(t, filter.kinds, RECALL_MESSAGE_KINDS)
+	testing.expect_value(t, filter.work_projects, "")
+}
+
 @(test)
 message_recall_tells_already_sent_from_no_hint :: proc(t: ^testing.T) {
 	state: Task_Chain_Search_State
