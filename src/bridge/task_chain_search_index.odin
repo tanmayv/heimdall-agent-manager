@@ -402,11 +402,6 @@ Task_Chain_Search_Filter :: struct {
 	// The owner's own palette: owner-scoped messages and topic sections are not
 	// narrowed to one conversation, project or template. Never set for an agent.
 	owner_view: bool,
-	// When set, task-chain work (every kind except topic sections and
-	// messages, which keep the viewer and conversation filters above) must
-	// belong to one of these projects. Lets one query mix audience-scoped
-	// topics and chat with project-scoped task work.
-	work_projects: string,
 }
 
 task_chain_search_index_query :: proc(index: ^Task_Chain_Search_Index, query, project_id, status: string, limit: int) -> ([]Task_Chain_Search_Hit, bool) {
@@ -501,9 +496,6 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
       AND (d.kind <> 'topic-section' OR (?23 <> 0 AND ?3 <> '') OR ((d.project_id = '' OR d.project_id = ?16)
         AND (d.template_id = '' OR d.template_id = ?17)))
       AND (d.kind <> 'message' OR (?18 <> '' AND d.conversation_id = ?18) OR (?23 <> 0 AND ?3 <> '' AND ?18 = ''))
-      AND (?24 = '' OR d.kind IN ('topic-section','message')
-        OR instr(',' || ?24 || ',', ',' || coalesce(nullif(chain.project_id,''),d.project_id) || ',') > 0
-        OR EXISTS (SELECT 1 FROM json_each(d.project_ids_json) WHERE instr(',' || ?24 || ',', ',' || value || ',') > 0))
       AND (?19 = '' OR d.id <> ?19)
       AND (d.kind <> 'message' OR ?20 = '' OR d.updated_at < ?20)
       AND (?21 != 0 OR (d.chain_status <> 'archived' AND COALESCE(chain.status, '') <> 'archived'))
@@ -530,7 +522,6 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
 	}
 
 	if arm == .Citation && !task_chain_search_bind_text(stmt, 22, citation_kind) do return nil, false
-	if !task_chain_search_bind_text(stmt, 24, filter.work_projects) do return nil, false
 
 	for value, i in ([?]string{filter.viewer_project, filter.viewer_template, filter.conversation, filter.omit_id, filter.before_at}) {
 		if !task_chain_search_bind_text(stmt, 16 + i, value) do return nil, false
