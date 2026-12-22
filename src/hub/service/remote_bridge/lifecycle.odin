@@ -108,11 +108,29 @@ reconcile_all :: proc(svc: ^Service) -> (int, domain.Domain_Error) {
 		if r.bridge_id == "" do continue
 		before := r.state
 		if serr := sync_with_liveness(svc, r.bridge_id, "reconcile"); serr.code != .None do continue
+		expire_start(svc, r.bridge_id)
 		after, found, _ := record_for_bridge(svc, r.bridge_id)
 		if found && after.state != before do moved += 1
 	}
 	if moved > 0 && svc.on_changed != nil do svc.on_changed(svc.on_changed_ctx)
 	return moved, {}
+}
+
+// expire_start moves a starting record back to sleeping (last_error start_timeout) when
+// no kick is in flight for it, it has no live connection, and it has been starting for
+// longer than REMOTE_START_TIMEOUT (C7a). After a hub restart the in-flight set is
+// empty, so a start the old process never finished is moved back here.
+@(private = "file")
+expire_start :: proc(svc: ^Service, bridge_id: string) {
+	sync.mutex_lock(&svc.sync_mu)
+	defer sync.mutex_unlock(&svc.sync_mu)
+	cur, found, err := record_for_bridge(svc, bridge_id)
+	if err.code != .None || !found || !start_deadline_passed(svc, cur) do return
+	if svc.live != nil && svc.live(svc.live_ctx, bridge_id) do return
+	_, _ = transition(svc, Transition_Request{
+		owner = cur.owner_user_id, to = .Sleeping, reason = START_FAILURE_TIMEOUT, actor_kind = .System,
+		actor_id = bridge_id, last_error = START_FAILURE_TIMEOUT, expected_version = cur.state_version, quiet = true,
+	})
 }
 
 // mark_needs_reenroll moves the record naming bridge_id to needs_reenroll from any

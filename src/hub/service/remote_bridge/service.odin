@@ -53,6 +53,12 @@ Service :: struct {
 	// bridge, C1.4). Must not run inside a unit of work: transitions never do.
 	on_changed:     proc(ctx: rawptr),
 	on_changed_ctx: rawptr,
+	// Start on demand (start.odin): owner -> the state_version its in-flight kick wrote
+	// (0 while reserved). Heap-owned, guarded by start_mu.
+	start_mu:        sync.Mutex,
+	in_flight:       map[string]i64,
+	start_spawn:     Start_Spawn, // nil: a new thread per kick
+	start_spawn_ctx: rawptr,
 }
 
 with_on_changed :: proc(svc: ^Service, hook: proc(ctx: rawptr), ctx: rawptr) {
