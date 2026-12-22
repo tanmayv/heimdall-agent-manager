@@ -170,6 +170,9 @@ export interface BridgeCodeInfo {
   code_challenge: string;
   pair_salt: string;
   pair_hub_origin?: string;
+  /** C11.3: present only for a remote (cloud) bridge, with its persistent wrap key. */
+  bridge_device_kind?: 'remote_bridge';
+  bridge_wrap_public_key?: string;
   [k: string]: unknown;
 }
 
@@ -239,7 +242,8 @@ export async function postRecoveryKey(body: RecoveryKeyBody, signed: VaultSigner
 export interface BridgeApprovalBody {
   pair_lookup: string;
   approve: boolean;
-  vault_approval?: { expected_version: number; statement: string; signature: unknown };
+  /** `wrap`: a remote bridge's standing keyring wrap (C11.5); absent for a local bridge. */
+  vault_approval?: { expected_version: number; statement: string; signature: unknown; wrap?: unknown };
   /** Reuse this existing bridge identity. Mutually exclusive with `new_bridge_label`. */
   target_bridge_id?: string;
   new_bridge_label?: string;

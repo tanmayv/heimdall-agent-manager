@@ -5,12 +5,13 @@
 
 import { deviceIdFor, deviceSubject, fingerprintFor, labelB64, labelFromB64, signDeviceText, type DeviceIdentity } from './deviceIdentity.ts';
 import { nextLogSlot, parseStatement, remainingApprovers, wrapRecipients, type VerifiedChain, type VerifiedDevice } from './vaultDirectoryVerify.ts';
-import { pairApproveMac, pairBridgePayload, pairKeyMac, verifyPairKeyMac, type PairKeys } from './vaultPairing.ts';
+import { pairApproveMac, pairBridgePayload, pairKeyMac, pairRemoteBridgePayload, verifyPairKeyMac, type PairKeys } from './vaultPairing.ts';
 import { epochCommitHex, sealKeyringWrap, type SignedKeyringWrap } from './vaultKeyringWrap.ts';
 import { genesisKeyringBytes, nextEpochKeyringBytes } from './vaultKeyringSession.ts';
 import { vaultIdFor } from './vaultKeyring.ts';
 import {
   SIGN_ALG_ECDSA_P256_SHA256,
+  WRAP_ALG_ECDH_P256_HKDF_AES,
   deviceKindFromId,
   kindPolicy,
   signAlgFromId,
@@ -188,6 +189,66 @@ export async function buildBridgeApproval(approver: DeviceIdentity, chain: Verif
     epoch: String(chain.currentEpoch), epoch_commit: chain.commits.get(chain.currentEpoch) ?? '',
   });
   return { subjectDeviceId: subjectId, statement, vault_approval: { expected_version: chain.version, statement, signature: await sig(approver, statement) } };
+}
+
+/**
+ * Hub-blind pairing for a REMOTE bridge (C11.5, P-cloud3 §4.1). This browser drew the
+ * code itself and handed it to the cloud Worker, never to the hub; the bridge derived
+ * the same keys and MACed identity key | enrollment ECDH key | PERSISTENT wrap key |
+ * PKCE challenge. Verified BEFORE anything is signed or sealed: a wrap key or identity
+ * key the hub substituted fails here. Returns the verified keys the approval names.
+ */
+export async function checkRemoteBridgeCodeInfo(info: BridgeCodeInfo, keys: PairKeys, expect: { pairSalt: string; hubOrigin: string }): Promise<{ identityPub: string; ecdhPub: string; wrapPub: string }> {
+  if (info.kind !== 'bridge' || info.is_bridge_enrollment !== true || info.bridge_device_kind !== 'remote_bridge') throw new FlowRefused('Not a remote bridge pairing request');
+  // The salt and origin are the ones this browser drew; a request answering for other
+  // ones is someone else's.
+  if (info.pair_salt !== expect.pairSalt || info.pair_hub_origin !== expect.hubOrigin) throw new FlowRefused('The server answered for a different pairing request. Nothing was approved.');
+  const identityPub = String(info.bridge_identity_public_key ?? '');
+  const ecdhPub = String(info.bridge_public_key ?? '');
+  const wrapPub = String(info.bridge_wrap_public_key ?? '');
+  const onRecord = String((info.hub_observed as Record<string, unknown> | undefined)?.bridge_public_key_on_record ?? '');
+  if (onRecord !== ecdhPub) throw new FlowRefused('The server reported two different bridge keys');
+  if (wrapPub === ecdhPub || wrapPub === identityPub) throw new FlowRefused('The server sent a malformed remote bridge request');
+  let payload: string;
+  try {
+    payload = pairRemoteBridgePayload(identityPub, ecdhPub, wrapPub, String(info.code_challenge ?? ''));
+  } catch {
+    throw new FlowRefused('The server sent a malformed remote bridge request');
+  }
+  if (!(await verifyPairKeyMac(keys, 'remote_bridge', payload, info.pair_key_mac))) {
+    throw new FlowRefused('The pairing check failed: the server changed the remote bridge\'s keys, or this is not the bridge you started. Nothing was approved.');
+  }
+  return { identityPub, ecdhPub, wrapPub };
+}
+
+/**
+ * Approval statement + standing keyring wrap for a REMOTE bridge (`vault_approval` on
+ * /device/approve). Unlike a local bridge it is a wrap recipient: subject_ecdh_pub is
+ * its verified wrap key, and the current keyring is sealed to that key at the version
+ * the approval creates, so it can unlock at boot with no device online. `verified` must
+ * come from checkRemoteBridgeCodeInfo.
+ */
+export async function buildRemoteBridgeApproval(
+  approver: DeviceIdentity,
+  chain: VerifiedChain,
+  verified: { identityPub: string; wrapPub: string },
+  label: string,
+  keyringBytes: Uint8Array,
+  now = Date.now(),
+) {
+  requireApprover(chain, approver);
+  const subjectId = await deviceIdFor(verified.identityPub);
+  if (chain.trusted.has(subjectId)) throw new FlowRefused('This bridge identity is already approved');
+  if (chain.everApproved.has(subjectId)) throw new FlowRefused('This bridge identity was approved before and cannot be approved again');
+  const wrap = await sealKeyringWrap(approver, chain.userId, { device_id: subjectId, ecdh_public_key: verified.wrapPub, wrap_alg: WRAP_ALG_ECDH_P256_HKDF_AES }, chain.version + 1, keyringBytes);
+  if (wrap.json.current_epoch !== chain.currentEpoch) throw new FlowRefused('Keyring is not at the signed current epoch');
+  const statement = statementCanonical({
+    type: 'approve', user_id: chain.userId, ...nextLogSlot(chain), issuer_device_id: approver.deviceId, issued_at_ms: String(now),
+    subject_device_id: subjectId, subject_kind: 'remote_bridge', subject_sign_pub: verified.identityPub, subject_ecdh_pub: verified.wrapPub,
+    subject_sign_alg: SIGN_ALG_ECDSA_P256_SHA256, subject_wrap_alg: WRAP_ALG_ECDH_P256_HKDF_AES, subject_label_b64: labelB64(label || 'cloud bridge'),
+    epoch: String(chain.currentEpoch), epoch_commit: chain.commits.get(chain.currentEpoch) ?? '', wrap_sha256: wrap.sha,
+  });
+  return { subjectDeviceId: subjectId, statement, vault_approval: { expected_version: chain.version, statement, signature: await sig(approver, statement), wrap: wrap.json } };
 }
 
 /**
