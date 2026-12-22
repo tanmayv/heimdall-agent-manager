@@ -336,6 +336,36 @@ test_fetch_accepts_recall_citation_ids :: proc(t: ^testing.T) {
 	}
 	_, xcok, xcerr := task_fetch(&fx.svc, task, "cmt_18f3968b4981c003")
 	testing.expect(t, !xcok && xcerr.code == .Not_Found, "cross-chain comment stays hidden")
+	// Hiccup citations: task_<id>:event:<event_id>:<signal> and task_<id>:scope:<decision_id>:<signal>.
+	evs, _ := iface.taskchain_list_events_by_task(&fx.repo, task.task_id, "u1")
+	sib_evs, _ := iface.taskchain_list_events_by_task(&fx.repo, sibling.task_id, "u1")
+	testing.expect(t, len(evs) > 0 && len(sib_evs) > 0, "seeded events")
+	if len(evs) > 0 && len(sib_evs) > 0 {
+		ev_ref := fmt.tprintf("task_18f3968b4981dbbb:event:%d:retry", evs[0].event_id)
+		raw_ev, eok, eerr := task_fetch(&fx.svc, task, ev_ref)
+		testing.expect(t, eok && strings.contains(raw_ev, fmt.tprintf(`"ref":"%s"`, ev_ref)) && strings.contains(raw_ev, `"signal":"retry"`) &&
+			strings.contains(raw_ev, fmt.tprintf(`"event_id":%d`, evs[0].event_id)) && strings.contains(raw_ev, `"task_id":"task_18f3968b4981dbbb"`), fmt.tprintf("event hiccup: %s %s", eerr.message, raw_ev))
+		// A real event id that belongs to another task does not resolve under this task's citation.
+		_, wok, werr := task_fetch(&fx.svc, task, fmt.tprintf("task_18f3968b4981dbbb:event:%d:retry", sib_evs[0].event_id))
+		testing.expect(t, !wok && werr.code == .Not_Found, "event must belong to the cited task")
+		raw_sev, seok, _ := task_fetch(&fx.svc, task, fmt.tprintf("task_18f3968b4981aaaa:event:%d:review_rework", sib_evs[0].event_id))
+		testing.expect(t, seok && strings.contains(raw_sev, `"task_id":"task_18f3968b4981aaaa"`), "sibling event hiccup")
+	}
+	_, xeok, xeerr := task_fetch(&fx.svc, task, "task_18f3968b4981ffff:event:1:retry")
+	testing.expect(t, !xeok && xeerr.code == .Validation_Failed && strings.contains(xeerr.message, "outside this task's chain"), "cross-chain event hiccup")
+	// Schema allows exclude only for terminal tasks; the lookup is by id, so include rows suffice.
+	scope, scok, scerr := iface.taskchain_append_work_scope_decision(&fx.repo, domain.Work_Scope_Decision{chain_id = chain.chain_id, owner_user_id = "u1", item = {kind = "task", id = string(task.task_id)}, action = "include", reason = "out of scope", actor_kind = "user", actor_id = "u1", created_at = now})
+	testing.expect(t, scok, fmt.tprintf("seed scope decision: %s", scerr.message))
+	sib_scope, sscok, _ := iface.taskchain_append_work_scope_decision(&fx.repo, domain.Work_Scope_Decision{chain_id = chain.chain_id, owner_user_id = "u1", item = {kind = "task", id = string(sibling.task_id)}, action = "include", reason = "sib", actor_kind = "user", actor_id = "u1", created_at = now})
+	testing.expect(t, sscok, "seed sibling scope decision")
+	if scok && sscok {
+		sc_ref := fmt.tprintf("task_18f3968b4981dbbb:scope:%d:excluded", scope.decision_id)
+		raw_sc, sok2, serr2 := task_fetch(&fx.svc, task, sc_ref)
+		testing.expect(t, sok2 && strings.contains(raw_sc, `"kind":"scope_decision"`) && strings.contains(raw_sc, `"action":"include"`) &&
+			strings.contains(raw_sc, `"signal":"excluded"`) && strings.contains(raw_sc, fmt.tprintf(`"decision_id":%d`, scope.decision_id)), fmt.tprintf("scope hiccup: %s %s", serr2.message, raw_sc))
+		_, wsok, wserr := task_fetch(&fx.svc, task, fmt.tprintf("task_18f3968b4981dbbb:scope:%d:excluded", sib_scope.decision_id))
+		testing.expect(t, !wsok && wserr.code == .Not_Found, "scope decision must name the cited task")
+	}
 	// Missing facet / attempt.
 	_, mok, merr := task_fetch(&fx.svc, task, "task_18f3968b4981dbbb:7:handoff:0")
 	testing.expect(t, !mok && merr.code == .Not_Found, "missing attempt")
@@ -354,6 +384,13 @@ test_fetch_accepts_recall_citation_ids :: proc(t: ^testing.T) {
 		"task_",
 		"cmt_",
 		"cmt_a:b",
+		"task_18f3968b4981dbbb:event:x:retry",
+		"task_18f3968b4981dbbb:event:0:retry",
+		"task_18f3968b4981dbbb:event:12:Retry",
+		"task_18f3968b4981dbbb:event:12:",
+		"task_18f3968b4981dbbb:scope:12:re-try",
+		"task_18f3968b4981dbbb:scope:1234567890123456789:x",
+		"task_18f3968b4981dbbb:event:12:retry:1",
 	}) {
 		_, bok, berr := task_fetch(&fx.svc, task, ref)
 		testing.expect(t, !bok && berr.code == .Validation_Failed && (strings.contains(berr.message, "citation ref is") || strings.contains(berr.message, "recall citation id")), fmt.tprintf("malformed %s: %v %s", ref, berr.code, berr.message))

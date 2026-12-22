@@ -279,9 +279,12 @@ validate_artifacts_facet_json :: proc(raw_in: string) -> (string, bool, domain.D
 
 // fetch_ref resolves `#<event_id>`, `output:<task_id>`, `facet:<task>:<attempt>:<kind>`,
 // a recall citation id (`task_<id>`, `task_<id>#<attempt>`,
-// `task_<id>:<attempt>:handoff|decision|dead_end:<part>`, `cmt_<id>`),
+// `task_<id>:<attempt>:handoff|decision|dead_end:<part>`, hiccup
+// `task_<id>:event|scope:<n>:<signal>`, `cmt_<id>`),
 // `dir:<directory_id>:<rev>:<path>`, or `<path>[@<rev>]` for a task the caller may read.
 // Every task-derived ref resolves only to this task or a same-owner task in its chain.
+// A path made only of [A-Za-z0-9_:#] that starts with task_ or cmt_ is read as a
+// citation; fetch such a file with the dir:<directory_id>:<rev>:<path> form.
 fetch_ref :: proc(svc: ^Service, task: domain.Task, ref: string) -> (string, bool, domain.Domain_Error) {
 	r := strings.trim_space(ref)
 	if r == "" do return "", false, domain.domain_error(.Validation_Failed, "ref is required")
@@ -290,17 +293,7 @@ fetch_ref :: proc(svc: ^Service, task: domain.Task, ref: string) -> (string, boo
 		evs, err := iface.taskchain_list_events_by_task(svc.repo, task.task_id, task.owner_user_id)
 		if err.code != .None do return "", false, err
 		for e in evs {
-			if fmt.tprintf("%d", e.event_id) == want {
-				o := json_begin()
-				json_int(&o, "event_id", e.event_id)
-				json_str(&o, "task_id", string(e.task_id))
-				json_str(&o, "kind", e.kind)
-				json_str(&o, "actor_kind", e.actor_kind)
-				json_str(&o, "actor_id", e.actor_id)
-				json_int(&o, "ts_ms", e.ts_ms)
-				json_raw(&o, "payload", e.payload_json)
-				return json_end(&o), true, domain.Domain_Error{}
-			}
+			if fmt.tprintf("%d", e.event_id) == want do return fetch_event_json(e, {})
 		}
 		// Also search other tasks in the same chain if not found on this task
 		if chain_tasks, terr := iface.taskchain_list_tasks_by_chain(svc.repo, task.chain_id, task.owner_user_id); terr.code == .None {
@@ -309,17 +302,7 @@ fetch_ref :: proc(svc: ^Service, task: domain.Task, ref: string) -> (string, boo
 				cevs, cerr := iface.taskchain_list_events_by_task(svc.repo, ct.task_id, task.owner_user_id)
 				if cerr.code != .None do continue
 				for e in cevs {
-					if fmt.tprintf("%d", e.event_id) == want {
-						o := json_begin()
-						json_int(&o, "event_id", e.event_id)
-						json_str(&o, "task_id", string(e.task_id))
-						json_str(&o, "kind", e.kind)
-						json_str(&o, "actor_kind", e.actor_kind)
-						json_str(&o, "actor_id", e.actor_id)
-						json_int(&o, "ts_ms", e.ts_ms)
-						json_raw(&o, "payload", e.payload_json)
-						return json_end(&o), true, domain.Domain_Error{}
-					}
+					if fmt.tprintf("%d", e.event_id) == want do return fetch_event_json(e, {})
 				}
 			}
 		}
@@ -391,6 +374,35 @@ fetch_ref :: proc(svc: ^Service, task: domain.Task, ref: string) -> (string, boo
 			return json_end(&o), true, domain.Domain_Error{}
 		case .Comment:
 			return fetch_comment_json(svc, task, cite)
+		case .Event:
+			target, terr := fetch_ref_target(svc, task, cite.task_id, CITATION_OTHER_TASK)
+			if terr.code != .None do return "", false, terr
+			evs, eerr := iface.taskchain_list_events_by_task(svc.repo, target.task_id, target.owner_user_id)
+			if eerr.code != .None do return "", false, eerr
+			for e in evs do if e.event_id == cite.number && e.task_id == target.task_id do return fetch_event_json(e, cite)
+			return "", false, domain.domain_error(.Not_Found, "event not found on the cited task")
+		case .Scope:
+			target, terr := fetch_ref_target(svc, task, cite.task_id, CITATION_OTHER_TASK)
+			if terr.code != .None do return "", false, terr
+			decisions, derr := iface.taskchain_list_work_scope_decisions(svc.repo, target.chain_id, target.owner_user_id)
+			if derr.code != .None do return "", false, derr
+			for d in decisions {
+				if d.decision_id != cite.number || d.item.kind != "task" || d.item.id != string(target.task_id) do continue
+				o := json_begin()
+				json_str(&o, "ref", cite.ref)
+				json_str(&o, "kind", "scope_decision")
+				json_str(&o, "signal", cite.signal)
+				json_str(&o, "task_id", string(target.task_id))
+				json_str(&o, "chain_id", string(d.chain_id))
+				json_int(&o, "decision_id", d.decision_id)
+				json_str(&o, "action", d.action)
+				json_str(&o, "reason", d.reason)
+				json_str(&o, "actor_kind", d.actor_kind)
+				json_str(&o, "actor_id", d.actor_id)
+				json_str(&o, "created_at", d.created_at)
+				return json_end(&o), true, domain.Domain_Error{}
+			}
+			return "", false, domain.domain_error(.Not_Found, "scope decision not found for the cited task")
 		}
 	}
 	if strings.has_prefix(r, "dir:") {
@@ -412,7 +424,7 @@ fetch_ref :: proc(svc: ^Service, task: domain.Task, ref: string) -> (string, boo
 	}
 	dirs, derr := iface.taskchain_list_directories_by_chain(svc.repo, task.chain_id, task.owner_user_id)
 	if derr.code != .None || len(dirs) == 0 || rev == "" {
-		return "", false, domain.domain_error(.Validation_Failed, "ref must be #<event_id>, output:<task_id>, facet:<task>:<attempt>:<kind>, a recall citation id (task_<id>, task_<id>#<attempt>, task_<id>:<attempt>:<handoff|decision|dead_end>:<part>, cmt_<id>), or <path>[@<rev>] on a chain with a VCS directory and commit")
+		return "", false, domain.domain_error(.Validation_Failed, "ref must be #<event_id>, output:<task_id>, facet:<task>:<attempt>:<kind>, a recall citation id (task_<id>, task_<id>#<attempt>, task_<id>:<attempt>:<handoff|decision|dead_end>:<part>, task_<id>:<event|scope>:<n>:<signal>, cmt_<id>), or <path>[@<rev>] on a chain with a VCS directory and commit")
 	}
 	dir_id := dirs[0].directory_id
 	if task.bridge_id != "" {
@@ -422,12 +434,13 @@ fetch_ref :: proc(svc: ^Service, task: domain.Task, ref: string) -> (string, boo
 }
 
 CITATION_OTHER_TASK :: "citation names a task outside this task's chain; fetch it with `ham-ctl task fetch <cited-task-id> <ref>`"
-CITATION_REF_FORMS  :: "citation ref is task_<id>, task_<id>#<attempt>, task_<id>:<attempt>:<handoff|decision|dead_end>:<part>, or cmt_<id>"
+CITATION_REF_FORMS  :: "citation ref is task_<id>, task_<id>#<attempt>, task_<id>:<attempt>:<handoff|decision|dead_end>:<part>, task_<id>:<event|scope>:<n>:<signal>, or cmt_<id>"
 
-Citation_Ref_Kind :: enum { Task, Handoff, Comment }
+Citation_Ref_Kind :: enum { Task, Handoff, Comment, Event, Scope }
 
 // A parsed recall citation. decision/dead_end parts live in the attempt's
 // handoff facet, so they resolve to that facet and keep their part number.
+// Hiccups cite a task event (event) or a work-scope decision (scope).
 Citation_Ref :: struct {
 	kind:          Citation_Ref_Kind,
 	ref:           string,
@@ -436,6 +449,8 @@ Citation_Ref :: struct {
 	attempt_no:    int,
 	citation_kind: string, // handoff | decision | dead_end ("" for task_<id>#<attempt>)
 	part:          int,    // -1 when the form carries no part
+	number:        i64,    // hiccup event_id / scope decision_id
+	signal:        string, // hiccup signal, [a-z_]+
 }
 
 // parse_citation_ref recognises recall citation ids. is_cite is false for
@@ -487,6 +502,23 @@ parse_citation_ref :: proc(r: string) -> (cite: Citation_Ref, is_cite: bool, err
 		cite.kind = .Task
 		return
 	case 4:
+		if parts[1] == "event" || parts[1] == "scope" {
+			// Hiccup ids (src/bridge/recall_history.odin): 18-digit ids fit i64.
+			n: i64 = 0
+			digits_ok := len(parts[2]) > 0 && len(parts[2]) <= 18 && parts[2][0] != '0'
+			if digits_ok do for ch in parts[2] {
+				if ch < '0' || ch > '9' { digits_ok = false; break }
+				n = n * 10 + i64(ch - '0')
+			}
+			signal_ok := len(parts[3]) > 0 && len(parts[3]) <= 64
+			for ch in parts[3] do if !(ch >= 'a' && ch <= 'z' || ch == '_') do signal_ok = false
+			if digits_ok && signal_ok {
+				cite.kind = .Event if parts[1] == "event" else .Scope
+				cite.number, cite.signal = n, parts[3]
+				return
+			}
+			return cite, true, domain.domain_error(.Validation_Failed, CITATION_REF_FORMS)
+		}
 		cite.attempt_no = number(parts[1], 1)
 		cite.part = number(parts[3], 0)
 		switch parts[2] {
@@ -510,6 +542,24 @@ fetch_ref_target :: proc(svc: ^Service, task: domain.Task, target_id, other_msg:
 		return {}, domain.domain_error(.Validation_Failed, other_msg)
 	}
 	return other, {}
+}
+
+// `#<event_id>` output, plus ref/signal when reached through a hiccup citation.
+@(private = "file")
+fetch_event_json :: proc(e: domain.Task_Event, cite: Citation_Ref) -> (string, bool, domain.Domain_Error) {
+	o := json_begin()
+	if cite.ref != "" {
+		json_str(&o, "ref", cite.ref)
+		json_str(&o, "signal", cite.signal)
+	}
+	json_int(&o, "event_id", e.event_id)
+	json_str(&o, "task_id", string(e.task_id))
+	json_str(&o, "kind", e.kind)
+	json_str(&o, "actor_kind", e.actor_kind)
+	json_str(&o, "actor_id", e.actor_id)
+	json_int(&o, "ts_ms", e.ts_ms)
+	json_raw(&o, "payload", e.payload_json)
+	return json_end(&o), true, domain.Domain_Error{}
 }
 
 @(private = "file")
