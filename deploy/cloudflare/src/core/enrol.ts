@@ -1,3 +1,4 @@
+import type { Bytes } from './types.ts';
 // POST /v1/enrol (C2.3; plan rev 3 §2.4): the browser hands the Worker a hub-signed
 // one-time ticket and the pairing code S it drew. S and pair_salt live only in this
 // request's memory and go only into the container's start env (per call); they are
@@ -36,7 +37,7 @@ function cors(origin: string): Record<string, string> {
 }
 
 /** Exactly {ticket, code, pair_salt}, all strings in their formats; else null. */
-export function parseEnrolBody(bytes: Uint8Array): { ticket: string; code: string; pair_salt: string } | null {
+export function parseEnrolBody(bytes: Bytes): { ticket: string; code: string; pair_salt: string } | null {
   let v: unknown;
   try {
     v = JSON.parse(new TextDecoder().decode(bytes));
@@ -54,7 +55,7 @@ export function parseEnrolBody(bytes: Uint8Array): { ticket: string; code: strin
 
 export async function handleEnrol(
   method: string, origin: string | null, authorization: string | null,
-  readBody: (cap: number) => Promise<Uint8Array | null>, cfg: EnrolConfig, call: EnrolCall,
+  readBody: (cap: number) => Promise<Bytes | null>, cfg: EnrolConfig, call: EnrolCall,
 ): Promise<OpResult & { headers?: Record<string, string> }> {
   if (isHub(authorization, cfg.hubKey)) return { status: 403, body: { error: 'forbidden' } };
   const allowed = origin !== null && cfg.uiOrigins.includes(origin);

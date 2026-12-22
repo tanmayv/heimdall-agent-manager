@@ -1,0 +1,106 @@
+# Heimdall remote bridges on Cloudflare
+
+One Worker and one Durable Object (DO) per user. Each DO owns that user's Container, which runs the unchanged `ham-bridge`. The hub starts, stops, checks and destroys a user's container. The container keeps its encrypted state in the DO. A browser enrols a new remote bridge with a hub-signed one-time ticket.
+
+Design: `docs/plans/c2-cloudflare-worker-increments.md` (rev 3).
+
+## Routes (the complete list)
+
+| Route | Caller | Credential | Answer |
+|---|---|---|---|
+| `POST /v1/u/<owner>/start` | hub | `Bearer HUB_KEY` | `{state, start_id, boot_verifier}` |
+| `POST /v1/u/<owner>/stop` | hub | `Bearer HUB_KEY` | `{state}` |
+| `POST /v1/u/<owner>/destroy` | hub | `Bearer HUB_KEY` | `{state}` |
+| `GET /v1/u/<owner>/status` | hub | `Bearer HUB_KEY` | `{state, start_id, boot_verifier, enrolled, state_lost, last_restore, generation}` |
+| `GET /v1/c/<owner>/state` | container | `Bearer <state token>` | the decrypted state with `X-Heimdall-Generation` and `X-Heimdall-Next-Generation` |
+| `PUT /v1/c/<owner>/state/<gen>` | container | `Bearer <state token>` | `{generation, repeated}` |
+| `POST /v1/enrol` (+ `OPTIONS`) | browser (UI origin) | hub-signed ticket | `{accepted: true}` |
+
+- Every other path or method answers **403** to the hub key and **401** without a credential.
+- The hub key gets 403 on `/v1/c/...` and `/v1/enrol`.
+- No route exports state to the hub, sets the image or command, or passes environment variables.
+- The container receives only `HEIMDALL_*` variables built by the DO:
+  - `HEIMDALL_REMOTE_OWNER`, `HEIMDALL_HUB_URL`, `HEIMDALL_STATE_URL`;
+  - `HEIMDALL_STATE_TOKEN`, `HEIMDALL_BOOT_TOKEN`, `HEIMDALL_START_ID`, `HEIMDALL_STATE_SECRET`;
+  - on enrolment only, `HEIMDALL_PAIR_CODE` and `HEIMDALL_PAIR_SALT`.
+
+## Configuration
+
+### Secrets (set by `deploy.sh` from files; never in `wrangler.jsonc`, argv or logs)
+
+| Secret | What | Create with |
+|---|---|---|
+| `HUB_KEY` | The hub's bearer key for the four control routes. The hub holds the same value in `HEIMDALL_REMOTE_WORKER_KEY` (or `_FILE`). | `openssl rand -hex 32 > ~/heimdall-secrets/hub.key` |
+| `STATE_KEY` | 32 bytes (64 hex). Per-user state keys are derived from it with HKDF. | `openssl rand -hex 32 > ~/heimdall-secrets/state.key` |
+
+Keep the key files **outside the repository** (for example `umask 077; mkdir -p ~/heimdall-secrets`). `*.key` is gitignored here as a second guard. Losing `state.key` makes every stored state undecryptable (see Rotating secrets).
+
+### Variables (set by `deploy.sh` from arguments)
+
+| Variable | What |
+|---|---|
+| `HUB_URL` | The hub the bridges dial (https). |
+| `WORKER_ORIGIN` | This Worker's public origin. It is also the enrol ticket's audience, so a ticket for another deployment is refused. |
+| `UI_ORIGINS` | Comma-separated UI origins allowed to call `/v1/enrol` (CORS). Only https, plus http for localhost. |
+| `HUB_TICKET_PUBLIC_KEY` | The hub's enrol-ticket public key: the raw uncompressed P-256 point (65 bytes), base64url. See `test/fixtures/enrol_ticket.json` for the format. |
+| `HUB_SILENCE_LIMIT_MS` | Backstop: a container whose hub has been silent this long is stopped (default 6 h). |
+| `DRAIN_DEADLINE_MS` | After a stop, the container's state token stays valid this long for its drain save, then the container is hard-stopped (default 30 s). |
+
+### Hub side
+- `HEIMDALL_REMOTE_WORKER_URL` (or `--remote-worker-url`) is this Worker's origin.
+- `HEIMDALL_REMOTE_WORKER_KEY` or `HEIMDALL_REMOTE_WORKER_KEY_FILE` is the `HUB_KEY` value.
+
+## The image
+
+The container image (`ham-bridge` plus the remote-bridge entrypoint) is built by C3. `deploy.sh` takes either:
+- `--image <registry tag>`, an image already pushed to `registry.cloudflare.com`; or
+- `--image-dir <dir>`, a directory with a `Dockerfile`. wrangler builds and pushes it, then the Worker is deployed pinned to the **pushed registry tag**. With podman, a locally built digest differs from the pushed one (C0 change 11).
+
+Without Docker, `scripts/docker-podman` is used as wrangler's Docker binary. It drops `--provenance` and `--load`, which podman rejects.
+
+## Deploy
+
+```sh
+npm ci
+./deploy.sh --account <cloudflare account id> \
+  --image registry.cloudflare.com/<account>/heimdall-remote-bridge:<tag> \
+  --hub-url https://hub.example --worker-origin https://heimdall-remote-bridge.<you>.workers.dev \
+  --ui-origins https://app.example --ticket-public-key <b64url point> \
+  --hub-key-file ~/heimdall-secrets/hub.key --state-key-file ~/heimdall-secrets/state.key
+```
+
+Check first without an account login or upload: add `--dry-run`. It validates every argument, writes the same pinned config and runs `wrangler deploy --dry-run` against it.
+
+Every value is validated before anything runs: origins are `https://host[:port]` (UI origins may also be `http://localhost`), the ticket key is base64url, `--name` is lower-case letters, digits and dashes.
+
+**Order and partial failure.** The script deploys the Worker, then sets `HUB_KEY`, then `STATE_KEY`. Until both secrets exist the Worker is safe but useless: every control call gets 401 (no hub key) and a container start fails without starting anything (no state key). If a step fails, fix the cause and re-run `deploy.sh` with the same arguments; every step is repeatable. With `--image-dir`, a failed build or push prints wrangler's output and stops before the secrets.
+
+The script refuses to run without every argument, and it asks you to **type the account id** to confirm. Pass `--confirm <account id>` only for unattended runs. You need a wrangler login (`npx wrangler login`) for that account. Log out afterwards (`npx wrangler logout`) on shared machines.
+
+## Tear down
+
+```sh
+./teardown.sh --account <cloudflare account id> [--name heimdall-remote-bridge]
+```
+
+This deletes the Worker, which takes its Durable Objects with it: **every user's remote bridge state and enrolment**. It also deletes the container application and every tag of the image repository. It asks for the typed account id.
+
+- **Exact names only.** The container application and the image repository are both named after the Worker (`wrangler.jsonc` sets the container `name`; `deploy.sh --name` renames both). Teardown selects them from `wrangler containers list --json` and `wrangler containers images list --json` by exact name, so another deployment such as `heimdall-remote-bridge-staging` is never touched. An image you pushed yourself under another repository name is not removed.
+- **Re-runnable.** A Worker that is already gone does not stop the cleanup. Any failed step (including a failed list, for example when not logged in) is reported and the script exits non-zero at the end; fix the cause and run it again.
+
+## Rotating secrets
+- **`HUB_KEY`:** put the new value on the Worker (`npx wrangler secret put HUB_KEY`), then restart the hub with the same value. Control calls fail between the two steps, and the hub retries 5xx only.
+- **`STATE_KEY`:** **do not rotate casually.** Every stored state becomes undecryptable: status reports `state_lost`, and each user must set up their remote bridge again. Treat it as a reset.
+
+## Checks (no Cloudflare account needed)
+
+```sh
+npm test               # node --test test/*_test.ts (control, state, enrol, scripts)
+npm run typecheck      # tsc --noEmit over src/ and test/, incl. the adapter src/index.ts
+npm run build:check    # wrangler deploy --dry-run: bundles the Worker, uploads nothing
+```
+
+`npm test` also runs `deploy.sh --dry-run` with the real wrangler. The script tests run in a new session without a terminal, so they never wait for a typed confirmation.
+
+## Known follow-up
+`wrangler` 4.176 warns that the containers' default ("legacy") scheduling is deprecated in favour of Durable Object scheduling. Moving needs code changes and a replacement application. The C0 measurements and this code use the default scheduling. The move is tracked as a follow-up before production; it is not done here.

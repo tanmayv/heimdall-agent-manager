@@ -3,8 +3,17 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test test/*_test.ts"
+    "test": "node --test test/*_test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build:check": "wrangler deploy --dry-run --outdir .wrangler-dry-run"
   },
-  "dependencies": { "@cloudflare/containers": "0.3.7" },
-  "devDependencies": { "wrangler": "4.176.1", "@cloudflare/workers-types": "4.20260702.1" }
+  "dependencies": {
+    "@cloudflare/containers": "0.3.7"
+  },
+  "devDependencies": {
+    "wrangler": "4.176.1",
+    "@cloudflare/workers-types": "4.20260702.1",
+    "typescript": "5.9.3",
+    "@types/node": "22.20.8"
+  }
 }

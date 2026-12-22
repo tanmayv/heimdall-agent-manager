@@ -35,4 +35,4 @@ export function memStorage(): MemStorage {
   return s;
 }
 
-export const TEST_STATE_KEY = new Uint8Array(32).fill(7);
+export const TEST_STATE_KEY: Uint8Array<ArrayBuffer> = new Uint8Array(32).fill(7);

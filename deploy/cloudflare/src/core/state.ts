@@ -16,7 +16,7 @@
 // pointers written last, so a failed PUT leaves cur/prev untouched.
 
 import { macHex, open, seal, type OwnerKeys } from './crypto.ts';
-import type { Random, Storage } from './types.ts';
+import type { Bytes, Random, Storage } from './types.ts';
 
 export const CHUNK_BYTES = 512 * 1024;
 export const STATE_CAP_BYTES = 8 * 1024 * 1024;
@@ -27,7 +27,7 @@ export const STATE_KEYS = ['hi_at_enrol', 'cur', 'prev', 'good', 'enrolled', 'st
 export interface StateResult {
   status: number;
   body: Record<string, unknown>;
-  bytes?: Uint8Array;
+  bytes?: Bytes;
   headers?: Record<string, string>;
 }
 
@@ -54,7 +54,7 @@ export class StateStore {
     this.random = random;
   }
 
-  private nonce(): Uint8Array {
+  private nonce(): Bytes {
     return this.random.bytes(12);
   }
 
@@ -63,7 +63,7 @@ export class StateStore {
   }
 
   /** The plaintext of generation g if it is complete, else null. */
-  private async load(g: number, s: Storage = this.storage): Promise<{ bytes: Uint8Array; mac: string } | null> {
+  private async load(g: number, s: Storage = this.storage): Promise<{ bytes: Bytes; mac: string } | null> {
     if (g <= 0) return null;
     const raw = await open(this.keys, await s.get(`g/${g}/m`), `${this.owner}|${g}|manifest`);
     if (!raw) return null;
@@ -93,7 +93,7 @@ export class StateStore {
   }
 
   /** PUT /v1/c/<owner>/state/<gen>: commit generation gen (must be hi + 1). */
-  async put(gen: number, body: Uint8Array): Promise<StateResult> {
+  async put(gen: number, body: Bytes): Promise<StateResult> {
     if (body.length > STATE_CAP_BYTES) return { status: 413, body: { error: 'too_large', cap: STATE_CAP_BYTES } };
     if (!Number.isSafeInteger(gen) || gen < 1) return { status: 400, body: { error: 'bad_generation' } };
     const hi = await this.num('hi');
@@ -169,7 +169,7 @@ export class StateStore {
   }
 
   /** The 32-byte state secret (C3's split key), drawn once and stored sealed. */
-  async secret(): Promise<Uint8Array> {
+  async secret(): Promise<Bytes> {
     const aad = `${this.owner}|secret`;
     const have = await open(this.keys, await this.storage.get('secret'), aad);
     if (have && have.length === 32) return have;

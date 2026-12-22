@@ -1,3 +1,4 @@
+import type { Bytes } from './types.ts';
 // Routing for the hub control plane (C2.1). The hub's credential reaches exactly four
 // operations; every other path or method gets 403 with the hub key and 401 without.
 // There is deliberately no route that exports state, sets the image or command, or
@@ -83,10 +84,10 @@ export function routeState(method: string, pathname: string, authorization: stri
   return { kind: 'refuse', status: 404, error: 'not_found' };
 }
 
-export type StateCall = (owner: string, op: StateOp, token: string, gen: number, body: Uint8Array) => Promise<StateResult>;
+export type StateCall = (owner: string, op: StateOp, token: string, gen: number, body: Bytes) => Promise<StateResult>;
 
 /** Reads the request body, at most `cap` bytes; null when it is larger. */
-export type BodyReader = (cap: number) => Promise<Uint8Array | null>;
+export type BodyReader = (cap: number) => Promise<Bytes | null>;
 
 /**
  * All of the Worker's request handling: state routes for the container, control
