@@ -567,6 +567,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		graph.bridge_update_catalog.release_get = bridge_service.bridge_catalog_http_get
 	}
 	graph.agents = agent_service.new_agent_service_with_runtime(&graph.repos.agents, &graph.repos.bridges, &graph.repos.projects, &graph.repos.content, &graph.repos.taskchains, bridge_command_sink, &graph.bridge_runtime_registry, &graph.clock, &graph.ids)
+	graph.agents.remote_bridges = &graph.remote_bridges // C4.1 (initialised above)
 	graph.agents.delivery_repos = &graph.repos.delivery_records
 	graph.agents.event_bus = &graph.event_bus
 	graph.agents.entitlements = billing_service.entitlement_lookup(&graph.billing)
@@ -902,6 +903,9 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.providers.bridges = &graph.repos.bridges
 	graph.bot_command_sink = bridge_command_sink
 	graph.placement=placement.new_service(&graph.repos.bridges,&graph.repos.agents,&graph.providers,&graph.bridge_runtime_registry,billing_service.entitlement_lookup(&graph.billing))
+	// C4.1: remote lifecycle records + admission (placement must not import remote_bridge).
+	graph.placement.remote_bridges = graph.remote_bridges.repo
+	graph.placement.admission, graph.placement.admission_ctx = agent_service.remote_admission, &graph.remote_bridges
  graph.placement_handlers={auth=&graph.auth,placement=&graph.placement}
 	graph.provider_group_repo = sqlite.new_provider_group_repository(&graph.sqlite_provider_groups, &graph.db)
 	graph.provider_groups = providergroup.new_service(&graph.provider_group_repo, &graph.placement, &graph.clock, &graph.ids)
@@ -1251,6 +1255,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/bots/me/placement", rawptr(&graph.bot_handlers), http.bot_placement_handler)
 	http.router_add(&graph.router, "PUT", "/api/v1/bots/me/placement", rawptr(&graph.bot_handlers), http.bot_placement_handler)
 	http.router_add(&graph.router,"GET","/api/v1/placement/candidates",rawptr(&graph.placement_handlers),http.placement_candidates_handler)
+	http.router_add(&graph.router,"GET","/api/v1/placement/preview",rawptr(&graph.placement_handlers),http.placement_preview_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bots/me/placement/options", rawptr(&graph.bot_handlers), http.bot_placement_options_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bots/me/deliveries", rawptr(&graph.bot_handlers), http.bot_deliveries_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bots/me/channels/telegram/pairing", rawptr(&graph.bot_handlers), http.bot_pairing_handler)

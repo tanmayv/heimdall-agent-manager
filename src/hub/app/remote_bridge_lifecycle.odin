@@ -70,6 +70,9 @@ remote_bridge_placement_changed :: proc(ctx: rawptr) {
 // remote_bridge_ensure_started is the start-on-demand entry point for MCP routing
 // (C7b) and task leases (C4): it answers the owner's remote bridge status and, for a
 // sleeping one, kicks one Worker start on a background thread (C7a). It never waits.
-remote_bridge_ensure_started :: proc(graph: ^App_Graph, owner: domain.User_ID) -> (remote_bridge_service.Start_Status, domain.Domain_Error) {
-	return remote_bridge_service.ensure_started(&graph.remote_bridges, owner, &graph.remote_worker)
+// retry picks what a failed start means to the caller (shared rules §3): the default
+// After_Backoff for MCP routing, Never_After_Failure for automatic paths, Now for an
+// owner's UI action.
+remote_bridge_ensure_started :: proc(graph: ^App_Graph, owner: domain.User_ID, retry := remote_bridge_service.Start_Retry.After_Backoff) -> (remote_bridge_service.Start_Status, domain.Domain_Error) {
+	return remote_bridge_service.ensure_started(&graph.remote_bridges, owner, &graph.remote_worker, retry)
 }

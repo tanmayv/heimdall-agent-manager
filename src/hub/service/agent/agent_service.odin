@@ -15,6 +15,7 @@ import domain "odin_test:hub/domain"
 import libvcs "odin_test:lib/vcs"
 import iface "odin_test:hub/repository/iface"
 import placement "odin_test:hub/service/placement"
+import remote_bridge_service "odin_test:hub/service/remote_bridge"
 import provider_service "odin_test:hub/service/provider"
 import providergroup "odin_test:hub/service/providergroup"
 import fleet_settings "odin_test:hub/service/fleet_settings"
@@ -26,6 +27,9 @@ import jsonx "odin_test:lib/jsonx"
 
 Agent_Service :: struct {
 	entitlements: domain.Entitlement_Lookup,
+	// The remote-bridge lifecycle (C4.1): placement reads it for kind=remote bridges
+	// and choose_bridge. nil: every bridge stays on the live-connection rule.
+	remote_bridges: ^remote_bridge_service.Service,
 	// A project with no folder launches in a checkout of its primary repo.
 	delivery_repos: ^iface.Delivery_Records_Repository,
 	reconfiguration_mutex: sync.Mutex,
@@ -432,12 +436,27 @@ prepare_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	if bridge_id == "" && auth.bridge_id != "" {
 		bridge_id = auth.bridge_id
 	}
-	if bridge_id == "" do return domain.Agent_Instance{}, 0, false, domain.domain_error(.Validation_Failed, "bridge_id is required; choose the bridge to run this agent on")
+	// A request a user made: their browser session or OIDC token, or an MCP call
+	// through their grant. Hub-internal launches (.Internal_User without an MCP grant:
+	// the matcher's JIT launch, the bots supervisor, automations) are NOT user callers:
+	// they keep the live-connection rule and never use choose_bridge (plan rev 3 §3.3).
+	user_caller := contracts.is_user_auth(auth) && (auth.kind != .Internal_User || auth.mcp_grant_id != "")
+	ps:=agent_placement(service)
+	if bridge_id == "" {
+		// C4.1: nothing names a bridge. A user (UI, MCP) gets choose_bridge: an own
+		// bridge first, the remote bridge otherwise, or a refusal with its card.
+		if !user_caller do return domain.Agent_Instance{}, 0, false, domain.domain_error(.Validation_Failed, "bridge_id is required; choose the bridge to run this agent on")
+		choice, cerr := placement.choose_bridge(&ps, string(owner), agent.agent_id, input.provider, input.model)
+		if cerr.code != .None do return {}, 0, false, cerr
+		if !placement.choice_ok(choice) do return {}, 0, false, placement.choice_error(choice)
+		bridge_id = choice.bridge_id
+	}
 	bridge, bridge_ok, bridge_err := iface.bridge_get_bridge(service.bridges, bridge_id)
 	if !bridge_ok do return domain.Agent_Instance{}, 0, false, bridge_err
 	if bridge.owner_user_id != owner || bridge.owner_user_id != agent.owner_user_id do return domain.Agent_Instance{}, 0, false, domain.domain_error(.Not_Found, "bridge not found")
-	ps:=agent_placement(service)
- if eligible,reason:=placement.bridge_eligible(&ps,bridge,{owner=string(owner)}); !eligible do return {},0,false,agent_placement_error(&ps,bridge,reason,"bridge is offline")
+	// A user may create an instance on a sleeping remote bridge (it is started when the
+	// instance starts, 4.2a); bridge and instance tokens keep the live-connection rule.
+ if eligible,reason:=placement.bridge_eligible(&ps,bridge,{owner=string(owner),allow_remote_waiting=user_caller}); !eligible do return {},0,false,agent_placement_error(&ps,bridge,reason,"bridge is offline")
 	// A new managed instance takes the Fleet default (launch_runtime.odin).
 	if input.fleet_scope == "chain" {
 		runtime, e := new_instance_runtime(service, owner, input.chain_id, bridge.bridge_id, agent.agent_id, {input.provider, input.provider_profile, input.model, input.provider_group_id, input.provider_group_strategy})
@@ -1956,7 +1975,19 @@ validate_provider_model_intersection :: proc(service: ^Agent_Service, bridge_id,
 agent_placement :: proc(service: ^Agent_Service) -> placement.Service {
  ps:=new(provider_service.Provider_Service,context.temp_allocator)
  ps^={repo=service.providers,bridges=service.bridges}
- return placement.Service{bridges=service.bridges,agents=service.agents,providers=ps,registry=service.bridge_runtime_registry,entitlements=service.entitlements}
+ out := placement.Service{bridges=service.bridges,agents=service.agents,providers=ps,registry=service.bridge_runtime_registry,entitlements=service.entitlements}
+ if service.remote_bridges != nil {
+  out.remote_bridges = service.remote_bridges.repo
+  out.admission, out.admission_ctx = remote_admission, service.remote_bridges
+ }
+ return out
+}
+
+// remote_admission adapts remote_bridge.admission to placement's seam (C4.1).
+remote_admission :: proc(ctx: rawptr, owner: string) -> (bool, string) {
+	a, err := remote_bridge_service.admission((^remote_bridge_service.Service)(ctx), domain.User_ID(owner))
+	if err.code != .None do return false, "" // fail closed: an unknown refusal
+	return a.ok, a.reason
 }
 
 

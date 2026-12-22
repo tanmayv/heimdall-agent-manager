@@ -470,3 +470,92 @@ test_start_hello_alone_clears_last_error :: proc(t: ^testing.T) {
 		start_env_destroy(e)
 	}
 }
+
+// ---- C4.1: retry modes and admission (shared rules §3) -----------------------------
+
+@(private = "file")
+fail_once :: proc(t: ^testing.T, e: ^Start_Env) {
+	e.fake.start_status = 503
+	testing.expect_value(t, ensure(t, e).kind, Start_Status_Kind.Starting)
+	run_start_job(take_job(e))
+	testing.expect_value(t, record(e).last_error, "unavailable")
+	e.fake.start_status = 200
+}
+
+@(test)
+test_start_never_after_failure_does_not_kick_after_the_backoff_and_now_kicks_at_once :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := start_env(t)
+	defer start_env_destroy(e)
+	fail_once(t, e)
+	// Long past the backoff: Never_After_Failure still answers Start_Failed, no kick.
+	e.f.now = "2026-12-22T09:00:00Z"
+	n := len(audit(e.f))
+	st, err := ensure_started(&e.f.svc, OWNER, &e.w, .Never_After_Failure)
+	testing.expect_value(t, err.code, domain.Error_Code.None)
+	testing.expect(t, st.kind == .Start_Failed && st.failure == "unavailable", st.failure)
+	testing.expect_value(t, len(e.cap.jobs), 0)
+	testing.expect_value(t, len(audit(e.f)), n)
+	// Now, within the backoff window of a fresh failure: kicks at once.
+	e.f.now = "2026-12-22T08:00:30Z"
+	st, err = ensure_started(&e.f.svc, OWNER, &e.w, .Now)
+	testing.expect_value(t, st.kind, Start_Status_Kind.Starting)
+	testing.expect_value(t, len(e.cap.jobs), 1)
+	testing.expect_value(t, record(e).last_error, "")
+	run_start_job(take_job(e))
+}
+
+@(test)
+test_start_now_kicks_within_the_backoff_after_a_fresh_failure :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := start_env(t)
+	defer start_env_destroy(e)
+	fail_once(t, e)
+	// The default refuses inside the window; Now does not.
+	testing.expect_value(t, ensure(t, e).kind, Start_Status_Kind.Start_Failed)
+	calls := e.fake.calls[.Start] // the failed start's attempts (the client retries a 503)
+	st, _ := ensure_started(&e.f.svc, OWNER, &e.w, .Now)
+	testing.expect_value(t, st.kind, Start_Status_Kind.Starting)
+	testing.expect_value(t, len(e.cap.jobs), 1)
+	run_start_job(take_job(e))
+	testing.expect_value(t, e.fake.calls[.Start], calls + 1)
+}
+
+@(private = "file")
+refuse_limit :: proc(ctx: rawptr, owner: domain.User_ID) -> Admission {return {ok = false, reason = ADMISSION_LIMIT_REACHED}}
+
+@(test)
+test_start_admission_refusal_answers_refused_with_no_side_effect :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := start_env(t)
+	defer start_env_destroy(e)
+	with_admission_check(&e.f.svc, refuse_limit, nil)
+	for retry in Start_Retry {
+		n := len(audit(e.f))
+		before := record(e)
+		st, err := ensure_started(&e.f.svc, OWNER, &e.w, retry)
+		testing.expect_value(t, err.code, domain.Error_Code.None)
+		testing.expect(t, st.kind == .Refused && st.failure == ADMISSION_LIMIT_REACHED, st.failure)
+		testing.expect_value(t, record(e).state_version, before.state_version)
+		testing.expect_value(t, len(audit(e.f)), n)
+		testing.expect_value(t, len(e.cap.jobs), 0)
+	}
+	testing.expect_value(t, e.fake.calls[.Start], 0)
+}
+
+@(test)
+test_clear_hold_is_a_no_op_until_c5_2 :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := start_env(t)
+	defer start_env_destroy(e)
+	before := record(e)
+	n := len(audit(e.f))
+	for kind in Hold_Kind {
+		cleared, err := clear_hold(&e.f.svc, OWNER, kind)
+		testing.expect(t, !cleared && err.code == .None, "nothing to clear")
+	}
+	testing.expect_value(t, record(e).state_version, before.state_version)
+	testing.expect_value(t, len(audit(e.f)), n)
+	a, _ := admission(&e.f.svc, OWNER)
+	testing.expect(t, a.ok, "C4.1 admits everything")
+}

@@ -48,6 +48,10 @@ Bridge :: struct {
 	// observes ok:true (REQ-EA-2), never from a bridge self-report — and a pending
 	// bridge that misses the deadline is rolled back (REQ-EA-3).
 	enrollment_pending_until: string,
+	// kind is bridges.kind: "local" or "remote" (a remote bridge runs in the cloud;
+	// its lifecycle lives in remote_bridges). Read-only here: set_bridge_kind in the
+	// remote-bridge repository writes it (C1). "" on a struct not read from the store.
+	kind: string,
 }
 
 // bridge_is_pending reports whether a bridge is still awaiting its vault key and
@@ -88,6 +92,7 @@ bridge_destroy :: proc(b: ^Bridge) {
 	if len(b.update_error) > 0 do delete(b.update_error)
 	if len(b.vault_status) > 0 do delete(b.vault_status)
 	if len(b.enrollment_pending_until) > 0 do delete(b.enrollment_pending_until)
+	if len(b.kind) > 0 do delete(b.kind)
 	b^ = Bridge{}
 }
 

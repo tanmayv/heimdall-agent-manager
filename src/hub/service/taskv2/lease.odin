@@ -23,6 +23,9 @@ import jsonx "odin_test:lib/jsonx"
 // directory there — it carries the ≤ 1 live work lease per directory rule.
 Placement :: struct {
 	runtime_error: domain.Domain_Error,
+	// Set when nothing resolved and choose_bridge refused (C4.1): placement_problem
+	// reports this reason and sentence instead of placement_missing.
+	choose_reason, choose_message: string,
 	provider_profile:string,
 	bridge_id:    string,
 	directory_id: string,
