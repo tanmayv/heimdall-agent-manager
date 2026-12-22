@@ -24,6 +24,7 @@ import local_socket "odin_test:lib/local_socket"
 import agent_runtime "odin_test:lib/agent_runtime"
 import contracts "odin_test:contracts"
 import "base:runtime"
+import "core:crypto"
 import crypto_hash "core:crypto/hash"
 import "core:encoding/hex"
 import "core:fmt"
@@ -482,6 +483,9 @@ bridge_pty_host_build_spawn_for_profile :: proc(instance_id, run_dir: string, pr
 	copy(spawn_env[:], env_pairs)
 	delete(env_pairs)
 	append(&spawn_env, [2]string{strings.clone("HEIMDALL_STARTUP_KEY"), bridge_local_hash_token(agent_token)})
+	// C3.3 remote mode: the owner's sealed Claude credential, refetched for THIS launch
+	// (If-None-Match) and set in this agent's env only. No-op on a local bridge.
+	bridge_remote_provider_credential_into_spawn(&spawn_env, profile.name)
 	// The agent never inherits this bridge's own secrets or [bridge].agent_env_deny.
 	removals := bridge_agent_env_removals(bridge_agent_env_inherited(), spawn_env[:], bridge_config.agent_env_deny)
 	append(&spawn_env, ..removals)
@@ -522,7 +526,11 @@ bridge_pty_host_spawn_request_delete :: proc(req: Pty_Host_Spawn_Request) {
 	for a in req.argv do delete(a)
 	if req.argv != nil do delete(req.argv)
 	if req.cwd != "" do delete(req.cwd)
-	for kv in req.env { delete(kv[0]); delete(kv[1]) }
+	// Values are wiped before they are freed: a launch env can carry a credential (C3.3).
+	for kv in req.env {
+		if len(kv[1]) > 0 do crypto.zero_explicit(raw_data(kv[1]), len(kv[1]))
+		delete(kv[0]); delete(kv[1])
+	}
 	if req.env != nil do delete(req.env)
 	if req.detect != "" do delete(req.detect)
 	if req.display_name != "" do delete(req.display_name)

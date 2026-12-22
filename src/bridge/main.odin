@@ -351,6 +351,8 @@ main :: proc() {
 	// Remote mode (C3.2): unlock from the standing wrap, hub half and state secret (no
 	// device online), against the pinned root; a failure is reported and ends the start.
 	bridge_remote_unlock_or_exit()
+	// Remote mode (C3.3): the Claude home's onboarding and trust, every boot (the blob never holds it).
+	bridge_remote_provider_home_bootstrap()
 	bridge_hub_runtime_start()
 	bridge_task_chain_search_start()
 	// Agents reach the shared browser through the CDP proxy on their port.

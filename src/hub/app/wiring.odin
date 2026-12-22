@@ -3,6 +3,7 @@ package app
 
 import apps_service "odin_test:hub/service/apps"
 import remote_bridge_service "odin_test:hub/service/remote_bridge"
+import provider_credential_service "odin_test:hub/service/provider_credential"
 import webhooks "odin_test:hub/service/webhooks"
 
 import "core:fmt"
@@ -156,6 +157,10 @@ App_Graph :: struct {
 	sqlite_remote_bridge: sqlite.Remote_Bridge_Repo_SQLite,
 	remote_bridge_repo: iface.Remote_Bridge_Repository,
 	remote_bridges: remote_bridge_service.Service,
+	// C3.3: the owner's sealed provider credential (migration 398; ciphertext only).
+	sqlite_provider_credential: sqlite.Provider_Credential_Repo_SQLite,
+	provider_credential_repo: iface.Provider_Credential_Repository,
+	provider_credentials: provider_credential_service.Service,
 	// Disabled (with a reason naming the settings) unless the Worker URL and key are set.
 	remote_worker: remote_bridge_service.Worker_Client,
 	sandbox_events: sandbox_events_service.Service,
@@ -203,6 +208,8 @@ App_Graph :: struct {
 	forge_handlers: http.Forge_Handlers,
 	// C12.2: POST /api/v1/bridge/git-token (cloud bridges' repo-scoped GitHub tokens).
 	bridge_git_token_handlers: http.Bridge_Git_Token_Handlers,
+	// C3.3: GET/PUT /api/v1/bridge/self/provider-credential.
+	bridge_provider_credential_handlers: http.Bridge_Provider_Credential_Handlers,
 	remote_bridge_report_handlers: http.Remote_Bridge_Report_Handlers,
 	task_prose_handlers: http.Task_Prose_Handlers,
 	search_handlers: http.Search_Handlers,
@@ -509,6 +516,8 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.sandbox_access_repo = sqlite.new_sandbox_access_repository(&graph.sqlite_sandbox_access, &graph.db)
 	graph.remote_bridge_repo = sqlite.new_remote_bridge_repository(&graph.sqlite_remote_bridge, &graph.db)
 	graph.remote_bridges = remote_bridge_service.new_service(&graph.remote_bridge_repo, &graph.clock, &graph.event_bus)
+	graph.provider_credential_repo = sqlite.new_provider_credential_repository(&graph.sqlite_provider_credential, &graph.db)
+	graph.provider_credentials = provider_credential_service.new_service(&graph.provider_credential_repo, &graph.clock)
 	remote_bridge_service.with_live_check(&graph.remote_bridges, remote_bridge_live, graph)
 	remote_bridge_service.with_on_changed(&graph.remote_bridges, remote_bridge_placement_changed, graph)
 	graph.remote_worker = remote_bridge_service.new_worker_client(config.remote_worker_url, config.remote_worker_key)
@@ -1575,6 +1584,10 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/bridge/self/vault-wrap", rawptr(&graph.bridge_handlers), http.bridge_vault_unlock_handler)
 	graph.bridge_git_token_handlers = http.Bridge_Git_Token_Handlers{bridges = &graph.bridge_handlers, forge = &graph.forge_handlers, rate_per_hour = remote_git_token_rate()}
 	http.router_add(&graph.router, "POST", "/api/v1/bridge/git-token", rawptr(&graph.bridge_git_token_handlers), http.bridge_git_token_handler)
+	// C3.3: the sealed Claude credential of the owner's cloud bridge (bridge token; remote bridge the active record names).
+	graph.bridge_provider_credential_handlers = http.Bridge_Provider_Credential_Handlers{bridges = &graph.bridge_handlers, credentials = &graph.provider_credentials}
+	http.router_add(&graph.router, "GET", "/api/v1/bridge/self/provider-credential", rawptr(&graph.bridge_provider_credential_handlers), http.bridge_provider_credential_get_handler)
+	http.router_add(&graph.router, "PUT", "/api/v1/bridge/self/provider-credential", rawptr(&graph.bridge_provider_credential_handlers), http.bridge_provider_credential_put_handler)
 	// C3.2: undecryptable-state report from a cloud container (unauthenticated; the boot token is checked).
 	graph.remote_bridge_report_handlers = http.Remote_Bridge_Report_Handlers{remote_bridges = &graph.remote_bridges, worker = &graph.remote_worker}
 	http.router_add(&graph.router, "POST", "/api/v1/remote-bridge/report", rawptr(&graph.remote_bridge_report_handlers), http.remote_bridge_report_handler)

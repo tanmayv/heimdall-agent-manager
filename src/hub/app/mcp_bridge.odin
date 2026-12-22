@@ -73,6 +73,7 @@ MCP_HINT_OFF :: "your cloud bridge is turned off; turn it on in Settings"
 MCP_HINT_REENROLL :: "your cloud bridge must be set up again in Settings"
 MCP_HINT_NOT_CONFIGURED :: "cloud bridges are not available on this hub"
 MCP_HINT_START_FAILED :: "your cloud bridge could not start; retry in a minute"
+MCP_HINT_REFUSED :: "your cloud bridge cannot start now (paused, stopped or at its limit); see Settings"
 
 mcp_bridge_hint :: proc(kind:remote_bridge_service.Start_Status_Kind)->string {
 	switch kind {
@@ -83,6 +84,7 @@ mcp_bridge_hint :: proc(kind:remote_bridge_service.Start_Status_Kind)->string {
 	case .Ready:          return MCP_HINT_NOT_READY // connected, but not eligible above
 	case .Starting:       return MCP_HINT_STARTING
 	case .Start_Failed:   return MCP_HINT_START_FAILED
+	case .Refused:        return MCP_HINT_REFUSED // admission said no (C4.1)
 	}
 	return ""
 }
