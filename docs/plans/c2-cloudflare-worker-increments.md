@@ -1,8 +1,10 @@
 # C2 delivery plan: Cloudflare Worker + Durable Object, in reviewed increments
 
-*Chain `chain_18f24b0d15a4b5c8` · 2026-12-22 · **rev 2** · task C2 (`task_18f34470d55b8a9c`) · REQ-CLD-1/2, P-cloud3 §4.1 items 4–6 and §4.3, C0 changes 3, 4, 5, 7 and 10 · each increment is verified by Spec Reviewer (Fable), following the user's increment approach.*
+*Chain `chain_18f24b0d15a4b5c8` · 2026-12-22 · **rev 3** · task C2 (`task_18f34470d55b8a9c`) · REQ-CLD-1/2, P-cloud3 §4.1 items 4–6 and §4.3, C0 changes 3, 4, 5, 7 and 10 · each increment is verified by Spec Reviewer (Fable), following the user's increment approach.*
 
 **Rev 2** answers Spec Reviewer round 1: the route and credential contract is closed (§2.1); S is never stored (§2.4); the hub origin is a deploy var and the ticket has an audience (§2.4); the generation rules cover atomic commit, retry, numbering after fallback and chunk binding (§2.3); drain ordering (§2.2); `state_lost` is defined (§2.3); the state secret has tests; tests are named per increment, with real stop conditions (§3); a per-owner key and a run-time backstop.
+
+**Rev 3** answers round 2: `state_lost` is a stored flag scoped to the current enrolment, so a re-enrolment never trips it (§2.3); the DO keeps the boot verifier for the life of the start and returns it on every start and in status (§2.1–§2.2); the silence-limit contract for C5, a numeric drain deadline with a hard stop (§2.2); GET with no state yet (§2.3).
 
 ## 1. What C2 delivers
 Product code for the per-user cloud side, in **`deploy/cloudflare/`**: one Worker and one Durable Object (DO) per user, which owns that user's Container.
@@ -22,7 +24,7 @@ Product code for the per-user cloud side, in **`deploy/cloudflare/`**: one Worke
 | `POST /v1/u/<owner>/start` | hub | `Bearer HUB_KEY` | `{state, start_id, boot_verifier}` |
 | `POST /v1/u/<owner>/stop` | hub | `Bearer HUB_KEY` | `{state}` |
 | `POST /v1/u/<owner>/destroy` | hub | `Bearer HUB_KEY` | `{state}` |
-| `GET /v1/u/<owner>/status` | hub | `Bearer HUB_KEY` | `{state, start_id, enrolled, state_lost, last_restore, generation}` |
+| `GET /v1/u/<owner>/status` | hub | `Bearer HUB_KEY` | `{state, start_id, boot_verifier, enrolled, state_lost, last_restore, generation}` |
 | `GET /v1/c/<owner>/state` | container | `Bearer <state token>` | encrypted-at-rest blob, decrypted for the container + `X-Heimdall-Generation`, `X-Heimdall-Next-Generation` |
 | `PUT /v1/c/<owner>/state/<gen>` | container | `Bearer <state token>` | `{generation, repeated}` |
 | `POST /v1/enrol` (+ `OPTIONS`) | browser | signed ticket | `{accepted: true}` |
@@ -31,16 +33,16 @@ Product code for the per-user cloud side, in **`deploy/cloudflare/`**: one Worke
 - Anything else returns **403 with the hub key** and **401 without a valid credential**. The hub key on `/v1/c/...` or `/v1/enrol` returns 403. A state token on `/v1/u/...` returns 401. There is no route that exports state to the hub, sets the image or command, or passes arbitrary environment variables.
 - **Two independent tokens per start**, both 32 random bytes, both minted by the DO:
   - **state token** → `HEIMDALL_STATE_TOKEN`. It gates the state routes only. It never appears in any response, log or error. In DO storage it is kept only as `SHA-256(token)`.
-  - **boot token** → `HEIMDALL_BOOT_TOKEN`. It is for C3's undecryptable-state report to the hub. The hub receives only `boot_verifier = SHA-256(boot token)` from `start`. The verifier is useless on any Worker route. The DO stores neither the boot token nor its verifier after the start returns.
-- **Agreement with C1.2 and C3** (recorded on both tasks): C1.2 parses exactly the schemas above. C3 presents the boot token to the hub, and the hub checks it against the verifier of the current `start_id`.
+  - **boot token** → `HEIMDALL_BOOT_TOKEN`. It is for C3's undecryptable-state report to the hub. The hub receives only `boot_verifier = SHA-256(boot token)`. The DO never stores the boot token. It **keeps the verifier for the life of that start** and returns it on every `start` and in `status`, next to `start_id`; it is cleared with the tokens. So the hub always gets it, even when the first start response was lost or the container was started by enrolment (§2.4). The verifier is not a secret towards the hub and opens no Worker route.
+- **Agreement with C1.2 and C3** (recorded on both tasks): C1.2 parses exactly the schemas above, including `boot_verifier` in status. C3 presents the boot token to the hub, and the hub checks it against the verifier of the current `start_id`.
 - The state secret (§2.3) and S never appear in any response.
 
 ### 2.2 Start, stop, drain, keep-alive
-- **start**: if the container is `running` or `starting`, start is idempotent. It returns the current `start_id` and the stored verifier is **not** re-sent (`boot_verifier: null`), so the hub records the verifier from the first start only. If `draining`, start returns **503 `draining`** (retryable; C1.2 retries 5xx). If `stopped`, the DO mints both tokens and starts the container with the env passed per call (`startAndWaitForPorts({startOptions: {envVars}})`). It never sets the class-level `envVars`, so nothing from a start lingers on the instance.
-- **stop**: sends SIGTERM and moves to `draining`. The state token **stays valid while draining**, so the bridge's drain save (C0 change 3) lands. It is cleared when the DO observes the exit (`onStop`) or at the drain deadline (stop grace + 10 s; C0 measured 3.0–3.4 s), whichever comes first. Then the state is `stopped`.
+- **start**: if the container is `running` or `starting`, start is idempotent. It returns the current `start_id` and the same `boot_verifier`. If `draining`, start returns **503 `draining`** (retryable; C1.2 retries 5xx). If `stopped`, the DO mints both tokens and starts the container with the env passed per call (`startAndWaitForPorts({startOptions: {envVars}})`). It never sets the class-level `envVars`, so nothing from a start lingers on the instance.
+- **stop**: sends SIGTERM and moves to `draining`. The state token **stays valid while draining**, so the bridge's drain save (C0 change 3) lands. It is cleared when the DO observes the exit (`onStop`) or at the drain deadline, whichever comes first. The deadline is `DRAIN_DEADLINE_MS` (a var, default 30 000 ms; C0 measured a 3.0–3.4 s stop). **At the deadline the DO hard-stops the container (SIGKILL) and then clears the tokens.** Operations on one DO are serialized, so a save is either committed whole before that point or refused; it is never half-accepted. Then the state is `stopped`.
 - **Cloudflare rollout restarts** stop the old container through the same `onStop` path. A new start waits until that exit is observed (503 `draining` until then), so the old container's drain save is accepted before the token rotates.
 - **destroy**: a hard stop (SIGKILL), then it deletes **our keys only**, never `storage.deleteAll()` (C0 change 5). It deletes the state, the state secret, the token hashes, the enrolment flags and the nonces, and **keeps `hi`** so generation numbers are never reused. The record returns to never-enrolled.
-- **Keep-alive (C0 change 4):** the hub decides idleness (C5). `onActivityExpired` renews unless the hub has been silent (no `start`/`status`) for longer than `HUB_SILENCE_LIMIT` (a var, default 6 h). In that case it stops the container. This is a backstop against a hub outage leaving containers running and billing.
+- **Keep-alive (C0 change 4):** the hub decides idleness (C5). `onActivityExpired` renews unless the hub has been silent (no `start`/`status`) for longer than `HUB_SILENCE_LIMIT` (a var, default 6 h). In that case it stops the container. This is a backstop against a hub outage leaving containers running and billing. **Contract for C5:** while the hub wants a bridge running, it calls `status` at least once per `HUB_SILENCE_LIMIT`. The container's own state requests deliberately do not count, or a hub outage would never trip the backstop.
 
 ### 2.3 State store
 - **Encryption:** per-owner key `K_owner = HKDF-SHA256(STATE_KEY, salt = "heimdall-cf-state-v1", info = owner)`. AES-256-GCM, a fresh random 96-bit nonce per chunk. Each key encrypts at most `16 chunks × saves`, far below the random-nonce bound. `STATE_KEY` is a Worker secret.
@@ -51,9 +53,9 @@ Product code for the per-user cloud side, in **`deploy/cloudflare/`**: one Worke
   - A PUT must be `gen = hi + 1`. It commits and becomes `current`. `previous` becomes the **last good** generation (the last committed or last served one), and every other generation is deleted in the same transaction.
   - **Idempotent repeat:** `gen = hi` with the same `mac` as the stored current gives `200 {generation, repeated: true}`. This covers a retried PUT whose response was lost.
   - Anything else gives `409 {current: hi}`: an older generation, a skipped one, or `gen = hi` with a different `mac`.
-- **Restore (GET):** serves the newest complete generation of `current` and `previous`. It returns `X-Heimdall-Generation` (the one served) and `X-Heimdall-Next-Generation = hi + 1`, so after a fallback the bridge's next PUT is `hi + 1`, never the served number + 1. A fallback is recorded as `last_restore: fallback` in status.
+- **Restore (GET):** serves the newest complete generation of `current` and `previous`. It returns `X-Heimdall-Generation` (the one served) and `X-Heimdall-Next-Generation = hi + 1`, so after a fallback the bridge's next PUT is `hi + 1`, never the served number + 1. A fallback is recorded as `last_restore: fallback` in status. If the owner is enrolled and no generation exists yet, GET returns **404 `no_state`** with `X-Heimdall-Next-Generation`. **Note for C3:** a boot with no state and no `HEIMDALL_PAIR_*` env (a crash between enrolment and the first save) must be reported to the hub like undecryptable state. The DO alone cannot see that case, because it is not `state_lost`.
   - **Safety of fallback:** the DO never serves an older generation while a newer complete one exists. A fallback after corruption can only replay a spent refresh token, which the hub's reuse detection turns into a family revoke and `needs_reenroll`. That failure is safe and is documented.
-- **state_lost:** `enrolled && hi > 0 && neither current nor previous is complete`. A newly enrolled owner with no PUT yet is **not** lost. Once set it is **sticky** across start and stop, and it is cleared only by destroy or a new enrolment. The hub also treats `enrolled: false` for a record it believes enrolled as lost (C4/C5), which covers a wiped DO.
+- **state_lost** is a **stored flag**, scoped to the current enrolment. Enrolment records `hi_at_enrol = hi`. The flag is set when a restore or a status check finds `hi > hi_at_enrol` (a generation of this enrolment was committed) and neither `current` nor `previous` is complete. So a newly enrolled or re-enrolled owner with no PUT yet is **not** lost, whatever `hi` is. Once set it is **sticky** across start and stop. Only destroy or a new enrolment clears it. The hub also treats `enrolled: false` for a record it believes enrolled as lost (C4/C5), which covers a wiped DO.
 - **State secret** (for C3's split key): 32 random bytes, drawn **once at enrolment**, stored only sealed under `K_owner`, and given to the container as `HEIMDALL_STATE_SECRET` on every start. It is not part of the state blob and never in any response. Destroy deletes it, and a re-enrolment redraws it.
 
 ### 2.4 Browser enrolment
@@ -75,14 +77,15 @@ Each increment lists its files, test file and named cases, what it leaves out, a
 ### C2.1 Control plane (`task_18f34470d55b8a9c`, narrowed)
 - **Files:** `deploy/cloudflare/{package.json, tsconfig.json}`, `src/core/{types,auth,router,bridge,env}.ts`, `src/index.ts` (adapter), `test/control_test.ts`.
 - **Scope:** the closed route table for the four hub ops (§2.1), hub auth, owner-id validation, start/stop/destroy/status with the two tokens and `start_id`, drain ordering, idempotent start, the env builder, the `onActivityExpired` backstop. The state routes exist only as 401/403 stubs.
+- **Rev 3 delta:** C2.1 is in review at `3a46cf3f7`, which predates rev 3. The kept verifier (§2.1) and the hard stop at the drain deadline (§2.2) land in C2.1's next round, or as the first commit of C2.2 if C2.1 is approved as is. C1.2 (in review) reads `boot_verifier` from status in its next round, or in C1.3.
 - **Tests (`test/control_test.ts`):**
   - `hub key gets 403 on every non-hub route and method`
   - `missing or wrong key gets 401`, `state token on hub routes gets 401`
   - `hub key on /v1/c and /v1/enrol gets 403`
   - `owner ids outside the allowed alphabet are refused`
-  - `start mints both tokens and rotates them on the next start`, `start while running is idempotent and re-sends no verifier`, `start while draining returns 503`
+  - `start mints both tokens and rotates them on the next start`, `start while running returns the same start_id and verifier`, `start while draining returns 503`
   - `start response has a verifier, and no value in it opens a state route`
-  - `stop keeps the state token until exit, then clears it`, `drain deadline clears the token`
+  - `stop keeps the state token until exit, then clears it`, `at the drain deadline the container is hard-stopped, then the token is cleared`, `status carries the verifier until the start ends`
   - `env holds only HEIMDALL_ names and nothing from the request body`, `env is passed per call, never set on the class`
   - `destroy deletes only our keys and keeps hi`
   - `activity expiry renews while the hub is active and stops after HUB_SILENCE_LIMIT`
@@ -99,7 +102,7 @@ Each increment lists its files, test file and named cases, what it leaves out, a
   - `failure injected mid-write keeps current and previous`, `413 over the cap writes nothing`
   - `previous survives one put`, `corrupt current falls back to previous and reports fallback`, `next put after a fallback is hi+1`
   - `reordered, missing, extra or cross-generation chunks are rejected`
-  - `never enrolled is not state_lost`, `enrolled without a put is not state_lost`, `enrolled with both generations corrupt is state_lost`, `state_lost is sticky across start and stop`, `destroy clears state_lost and keeps hi`
+  - `never enrolled is not state_lost`, `enrolled without a put is not state_lost`, `enrolled with both generations corrupt is state_lost` (stored flag), `state_lost is sticky across start and stop`, `destroy clears state_lost and keeps hi`, `get with no state yet returns 404 no_state with the next generation`
   - `state secret is drawn once, stable across restarts, stored only sealed, never in any response or the blob, deleted by destroy`
   - `state token required; an old token refused after a restart; a put during drain accepted; a put after exit refused`
   - `two owners' keys differ` (HKDF)
@@ -118,7 +121,7 @@ Each increment lists its files, test file and named cases, what it leaves out, a
   - `S is absent from responses, error bodies and logs`
   - `the second start has no HEIMDALL_PAIR_ env`
   - `enrol while a container is active gets 409`
-  - `re-enrol replaces generations and the state secret, keeps hi, clears state_lost`
+  - `re-enrol replaces generations and the state secret, keeps hi, clears state_lost`, `re-enrolled owner with hi > 0 and no put is not state_lost`, `after enrol, hub start and status return the verifier of the enrol-started container`
   - `nonces are pruned after exp`
   - `CORS: a pinned origin is allowed, others get no CORS headers and are refused`
 - **Out of scope:** minting tickets and the browser flow (C6).
@@ -126,7 +129,7 @@ Each increment lists its files, test file and named cases, what it leaves out, a
 
 ### C2.4 Deploy and teardown (`task_18f3852428773702`)
 - **Files:** `deploy/cloudflare/{wrangler.jsonc, deploy.sh, teardown.sh, README.md}`.
-- **Scope:** `wrangler.jsonc` (class, SQLite-backed DO, `standard-1`, an image tag var, the vars `HUB_URL`, `WORKER_ORIGIN`, `UI_ORIGINS`, `HUB_TICKET_PUBLIC_KEY`, `HUB_SILENCE_LIMIT`). `deploy.sh` uses the podman shim (C0 change 11) and refuses to run without an explicit account and a typed confirmation. `teardown.sh` does the same. `README.md` covers the secrets (`HUB_KEY`, `STATE_KEY`), the vars, the routes table and rotating `HUB_KEY`.
+- **Scope:** `wrangler.jsonc` (class, SQLite-backed DO, `standard-1`, an image tag var, the vars `HUB_URL`, `WORKER_ORIGIN`, `UI_ORIGINS`, `HUB_TICKET_PUBLIC_KEY`, `HUB_SILENCE_LIMIT`, `DRAIN_DEADLINE_MS`). `deploy.sh` uses the podman shim (C0 change 11) and refuses to run without an explicit account and a typed confirmation. `teardown.sh` does the same. `README.md` covers the secrets (`HUB_KEY`, `STATE_KEY`), the vars, the routes table and rotating `HUB_KEY`.
 - **Tests:** `wrangler deploy --dry-run` builds; `test/scripts_test.ts`: `deploy.sh and teardown.sh refuse without --account and confirmation`; the docs are reviewed.
 - **Out of scope:** any real deploy (C7.2/C10).
 - **Stop and ask** if the dry run needs a Cloudflare login. **No deploy.**
