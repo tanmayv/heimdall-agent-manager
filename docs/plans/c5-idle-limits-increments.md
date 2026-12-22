@@ -1,88 +1,148 @@
 # C5 delivery plan: idle stop, limits, usage metering and the kill switch
 
-*Chain `chain_18f24b0d15a4b5c8` · 2026-12-22 · plan task `task_18f38eb839955335` · C5 `task_18f3447151a9ac09` · REQ-CLD-4/5 · P-cloud2 rev 3 §5 and §7, P-cloud3 §4.4 · C1 lifecycle, C7a `ensure_started`, C4 plan `remote_limit` hook, C6 plan `remote_bridge_settings` and `GET /remote-bridge/usage` · reviewed increments, each verified by Spec Reviewer (Fable).*
+*Chain `chain_18f24b0d15a4b5c8` · 2026-12-22 · **rev 2** · plan task `task_18f38eb839955335` · C5 `task_18f3447151a9ac09` · REQ-CLD-4/5 · P-cloud2 rev 3 §5 and §7, P-cloud3 §4.4 · C1 and C2 rev 3 plans · **shared rules: `docs/plans/cloud-shared-rules.md`** (tables, `drain` and holds, admission, start retries, Worker status reads) · reviewed increments, each verified by Spec Reviewer (Fable).*
+
+**Rev 2** answers round 1:
+- metering follows what runs, read from Worker status, not only hub transitions (§3.1);
+- a Worker status monitor keeps the bridge inside the Worker's silence limit and handles `state_lost` (§3.2);
+- the limit and the pause live in `admission`, inside `ensure_started`, and on every remote placement (shared rules §3);
+- complete idle signals and an atomic idle decision (§3.3);
+- a concurrency cap that counts leases, not instances (§3.5);
+- one owner for stops and holds (shared rules §2);
+- kill switch details;
+- the minor points.
 
 ## 1. What C5 delivers
-- **Idle stop:** a connected remote bridge with no work for `idle_stop_minutes` (default 5) is drained and stopped by the hub. Idle costs $0.
-- **Max-uptime backstop:** no start runs longer than 12 h without a stop.
-- **Usage metering** from the lifecycle audit: hours per owner per calendar month (UTC), counted from the move to `starting` until the move back to `sleeping`, `disabled` or `needs_reenroll`.
-- **Monthly hour limit** (default 10 h): enforced before every start and every remote placement. A bridge that reaches it while running is drained; its tasks wait with "Remote bridge limit reached" and the options **Raise limit** and **Wait**.
-- **Concurrency cap** (default 2 agents) on the remote bridge.
+- **Idle stop:** a connected remote bridge with no work for `idle_stop_minutes` (default 5) is drained and stopped. Idle costs $0.
+- **Metering** of the hours a container actually runs, per owner per calendar month (UTC).
+- **Monthly hour limit** (default 10 h), **pause** and **holds**, all enforced through `admission`, so no start path and no remote placement can bypass them.
+- **Concurrency cap** (default 3) on agents holding active leases on the remote bridge.
 - **80% alert:** once per owner per month.
-- **Kill switch:** an operator switch that refuses every new remote start on this hub and drains the running remote bridges. **Assumption, for the reviewer and the user:** "account-wide" is read as the hub operator's switch across all accounts. A user's own off switch already exists as Disable and Stop now (C6).
+- **Kill switch:** the hub operator's pause of all cloud bridges. *Asked of the user; a per-account switch would be a per-owner `paused` hold with the same mechanics.*
+- **Worker status monitor:** keepalive, `state_lost`, and containers the hub did not start.
+- **`remote_bridge.drain`:** the single stop path (shared rules §2), also used by C6's Stop now.
 
-**Not in C5:**
-- the settings UI and the usage display (C6.5);
-- MCP routing (C7b; C5 exposes the idle hook it will feed);
-- coordinator and agent sleep (C9). Until C9, a running coordinator keeps its bridge busy.
+**Not in C5:** the settings and usage UI (C6.5); MCP routing (C7b feeds the MCP busy hook); coordinator sleep (C9).
 
 ## 2. Facts from the code
-- **Lifecycle** (`service/remote_bridge`):
-  - `transition` writes one audit row per move with `at` (`service.odin:98-120`).
-  - `remote_bridge_list_transitions(repo, owner, limit)` reads them (`iface/remote_bridge_repo.odin:74-77`).
-  - `reconcile_all` runs from the reaper at startup and every sweep (`app/remote_bridge_lifecycle.odin:48`; default interval 20 s, `app/reaper.odin:33`).
-  - Worker `stop` signals the container; the bridge drains on SIGTERM (C3 §3.7), disconnects, and `sync_with_liveness` moves the record to `sleeping`.
-  - `connected → draining` is an allowed transition (actor hub or user).
-- **C7a:** `ensure_started` is the single start path (kick per owner, 60 s backoff, 240 s start deadline).
-- **C4 plan:** `remote_limit(ctx, owner) -> (ok, reason)` is called before `ensure_started` on both the launch and dispatch paths, and its result shows as `remote_limit_reached` with a card.
-- **C6 plan:**
-  - `remote_bridge_settings (idle_stop_minutes, monthly_hour_limit, concurrency_cap, alert_percent)` is written by `PUT /remote-bridge/settings`.
-  - C5 serves `GET /remote-bridge/usage`.
+- **Lifecycle:**
+  - `transition` writes one audit row per move (`service.odin:98-120`).
+  - `remote_bridge_list_transitions(repo, owner, limit)` has **no time range** (`iface/remote_bridge_repo.odin:74-77`).
+  - `reconcile_all` runs from the reaper every 20 s (`app/reaper.odin:33`).
+- **"Sleeping" means no connection, not a stopped container** (C1 plan rev 3: "the Worker status owns that"). Containers also start without a hub start: the Worker's `/v1/enrol` (C2 rev 3 §2.4, C6 Enable), and a Cloudflare rollout restart ("hello without our start", C1 plan §3).
+- **Worker:**
+  - it stops a container whose hub has been silent for `HUB_SILENCE_LIMIT_MS` (6 h); `status` counts as hub activity (C2 rev 3 §2.2, test `activity expiry renews while the hub is active`);
+  - `status` returns `state`, `start_id`, `boot_verifier`, `enrolled`, `state_lost`, `last_restore` and `generation`;
+  - **no hub code calls `worker_status` today** (`worker_client.odin`).
 - **Busy signals available:**
-  - `active_instance_count_for_bridge` counts instances whose runtime is expected active (`agent_service.odin:603-610`);
-  - taskv2 leases record `bridge_id` at grant (`lease.odin:194`).
-- **Budgets** (`service/budgets`) are operator quotas with the hub's refusal shape. The monthly limit here is a user's own setting, so C5 does not use them.
-- **The Worker backstop** stops a container whose hub has been silent for `HUB_SILENCE_LIMIT_MS` (6 h).
+  - taskv2 leases record `bridge_id` at grant (`lease.odin:194`);
+  - `active_instance_count_for_bridge` counts every instance expected active, coordinators included (`agent_service.odin:603-610`);
+  - shell sessions stream per bridge (`/shells/*/stream`);
+  - C4's pending starts (`pending_start_reason`);
+  - C6.3's login in progress (one per owner).
+- **No admin-session mechanism exists** in `transport/http`.
 
 ## 3. Design
 
-### 3.1 Idle stop (reaper pass)
-- A new `idle_sweep(svc, deps, now)` runs after `reconcile_all` on every reaper sweep. For each `connected` record:
-  - **busy** = any instance on the bridge expected active, or any taskv2 work lease with that `bridge_id` in an active phase, or `last_mcp_at` within the window (a hook C7b sets; unset today).
-  - When busy, the record's `last_busy_at` is set to now. This is a new column (migration: next free number), and it is also set on the move to `connected`.
-  - When not busy and `now - last_busy_at ≥ idle_stop_minutes`: CAS `connected → draining` (actor hub, reason `idle`), then `worker_stop`. The bridge drains (C3) and its disconnect moves the record to `sleeping`.
-  - A `worker_stop` failure is logged with a fixed kind. The next sweep retries while the record is still `draining` and the bridge still live. The Worker's silence backstop remains.
-- **Max uptime:** a record `connected` or `draining` since its move to `starting` more than 12 h ago is drained the same way, with reason `max_uptime`.
-- New work arriving while `draining` waits (C4: `remote_bridge_draining`) and starts the bridge again after it sleeps.
+### 3.1 Metering: container runs
+- **Table:** `remote_bridge_runs (owner_user_id, run_id, started_at, ended_at NULL, start_kind, end_kind)`, indexed `(owner_user_id, started_at)`. It is migration 400 (shared rules §1).
+- **A run opens** when the hub first sees the container running with no open run:
+  - a move into `starting`;
+  - a move into `connected` from `sleeping`, `disabled` or `needs_reenroll` (this covers an enrol-started container and a rollout restart);
+  - a status read answering `running`.
+- **A run closes only** when a status read answers not running, or a `destroy` succeeds.
 
-### 3.2 Usage metering
-- `usage_hours(owner, month)` is computed from the audit rows: open intervals at each move into `starting`, closed at each move into `sleeping`, `disabled` or `needs_reenroll`.
-  - An interval still open counts up to now.
-  - Intervals are split at month boundaries (UTC).
-- `remote_bridge_usage (owner_user_id, month, seconds, alerted_80, updated_at)` caches the total. It is recomputed on every transition and every sweep for active records, so `GET /remote-bridge/usage` is a single row read.
-- **Answer of `GET /remote-bridge/usage`:** `{month, hours, limit_hours, percent, running_agents, concurrency_cap, alerted}`.
+  A disconnect (`sleeping`) does **not** close it: a container that is still running after a network drop keeps counting until status says it stopped. The monitor (§3.2) also stops it.
+- **A failed start** (`starting → sleeping` with `last_error`) closes its run at the time of the failure **only if** status confirms nothing runs. Then it counts its starting seconds (up to 240 s). This is a decision: it is billed, and it is bounded because automatic paths never retry a failure (shared rules §3).
+- **Usage:** `usage_seconds(owner, month)` sums the overlap of runs with the month, using a **time-ranged read** (`started_at < month_end AND (ended_at IS NULL OR ended_at > month_start)`), never the transition list.
+- **`GET /remote-bridge/usage`:** `{month, hours, limit_hours, percent, active_leases, concurrency_cap, alerted}` for C6.5.
 
-### 3.3 Monthly limit
-- `remote_limit(owner)` answers no when `usage_hours(current month) ≥ monthly_hour_limit`. It is wired into C4's hook (launch and dispatch) and called by `POST /remote-bridge/start` (C6) before `ensure_started`.
-- **Reached while running:** the sweep drains the bridge (reason `limit_reached`), and every task waiting on it shows `remote_limit_reached` with **Raise limit** (opens Settings) and **Wait** (dismisses until the next month or until the limit is raised).
-  - Running agents are stopped by the drain. Their work is pushed or reported by C3.6, so the tasks are not lost.
-- **Raising the limit** (`PUT /remote-bridge/settings`) re-runs placement (`on_bridge_placement_changed`), so waiting tasks dispatch.
+### 3.2 Worker status monitor
+- **When:** every sweep, for each owner whose record is `starting`, `connected` or `draining`, or who has an open run.
+- **Rate:** through the shared reader (shared rules §4), at most once per 5 minutes per owner. That is far inside the 6 h silence limit, and the reads are the keepalive.
 
-### 3.4 Concurrency cap
-- Placement on the remote bridge (C4's launch and dispatch paths) refuses a new instance when `active_instance_count_for_bridge ≥ concurrency_cap`. The reason is `remote_concurrency_cap`: the task waits, with no card; it is a normal queue.
-- Existing instances are never stopped for the cap.
-- The cap counts on the remote bridge only; local bridges are unchanged.
+| Status answer | Action |
+|---|---|
+| `state_lost: true` | `mark_needs_reenroll(bridge, "state_lost")` (audited; C1.4's card) |
+| not running, open run | close the run |
+| running, record `sleeping` for more than 10 min (connection lost, container alive) | `drain(owner, .Orphan)`; the run keeps counting until status says stopped |
+| running while `paused`, or the owner's hold or limit says no | `drain` with that reason |
 
-### 3.5 80% alert
-- When usage first crosses `alert_percent` (default 80) in a month, the hub raises one attention card for the owner ("Your cloud bridge has used 8 of 10 hours this month") and sets `alerted_80`.
-- No second card that month. Raising the limit re-arms it if usage is below the new threshold.
+### 3.3 Idle stop
+**Busy** means any of:
+- a taskv2 lease with this `bridge_id` in an **active work or review phase** (waiting claims do not count);
+- a C4 pending start or a grant being sent to this bridge;
+- an open shell stream on it;
+- a Claude login in progress (C6.3);
+- an MCP request within the window (the hook C7b sets).
 
-### 3.6 Kill switch (operator)
-- `HEIMDALL_REMOTE_BRIDGES_PAUSED` (config, read at start) and an admin route `POST /api/v1/admin/remote-bridges/pause {paused}` (admin session only, audited). The value is stored in a hub settings row, so a restart keeps it.
-- When paused:
-  - `ensure_started` answers `Not_Configured` with failure kind `paused`. C4 shows "Cloud bridges are paused on this hub".
-  - The sweep drains every connected remote bridge (reason `paused`).
-- Unpausing re-runs placement.
+**Instances alone do not count**, so an idle coordinator does not keep the bridge up. That is the answer for C10 now, not after C9:
+- the drain stops idle instances (the coordinator included);
+- the coordinator is woken on its next notice by the existing wake path; `on_bridge_hello` re-sends unconfirmed wake grants after the bridge restarts;
+- C9 later makes that sleep deliberate.
+
+**Atomic decision:**
+1. When not busy for `idle_stop_minutes` (from `last_busy_at`), `drain` does CAS `connected → draining`. From then, placement refuses the bridge (C4: `remote_bridge_draining`).
+2. It **re-checks busy**. If a lease or pending start landed between the check and the CAS, it moves `draining → connected` (C1 gives this to C5) and does not stop.
+3. Only then does it call `worker_stop`.
+
+**Max uptime:** 12 h from the run's start, even when busy. It drains with reason `max_uptime`, and C3.6 pushes the WIP.
+
+**Stop failure:** `worker_stop` is retried on each sweep for up to 10 min. Then the record keeps `last_error = stop_failed`, an owner card says so, and the monitor **stops polling** that owner. The Worker's 6 h silence limit then stops the container: the final backstop.
+
+### 3.4 Limit, pause, holds: `admission` (shared rules §3)
+C5 fills `admission(owner)`:
+- `paused` (the operator switch);
+- the owner's `hold_reason` (`user_stop`, `limit`, `paused`);
+- `usage ≥ monthly_hour_limit` → `limit_reached`.
+
+**Where it applies:**
+- Every `ensure_started` caller is covered by the call inside it: C4, C6's start route and Claude login, C7b, Retry.
+- Every new remote placement is covered whatever the record's state, because C4 calls `admission` in `choose_bridge`, the preview, `start_begin` and the grant path.
+- **C6's `POST /remote-bridge/enable` calls `admission`** (ignoring `user_stop`) and refuses while paused or over the limit. An enrol start is not exempt.
+
+**Reaching the limit while running:**
+1. `drain(owner, .Limit_Reached)` sets hold `limit`.
+2. The drain's WIP push (C3.6) is the checkpoint.
+3. Tasks show C4's `remote_limit_reached` card with **Raise limit** and **Wait**.
+
+If C3.6 is not merged when 5.3 lands, the limit refuses new work only and does not drain running agents (stop condition).
+
+**Ending the limit hold** (shared rules §2): `clear_hold(.Limit)` when the limit is raised above usage or at the month rollover, then placement re-runs.
+
+**Wait** is the card service's existing dismissal of that card. It returns on the next limit event or the next month.
+
+### 3.5 Concurrency cap
+- **Counted:** agents holding an active work or review lease on the remote bridge. Coordinators and waiting claims are excluded.
+- **Default 3:** a worker, a reviewer and one more.
+- **Atomic:** the check runs inside the grant's write unit of work (SQLite serialises writers), so two dispatches at cap − 1 cannot both pass.
+- A queued task shows the reason `remote_concurrency_cap` with an informational card ("Waiting for a free slot on your cloud bridge: 3 of 3 in use").
+- Existing leases are never stopped for the cap.
+
+### 3.6 80% alert
+- When usage first crosses `alert_percent` in a month, the hub raises one attention card and sets `alerted_at` on the month's settings state.
+- Raising the limit re-arms it.
+
+### 3.7 Kill switch (operator)
+- **Setting it:** a hub CLI command on the hub host, `ham-hub remote-bridges pause|resume`, writes the `hub_remote_bridge_switch` row (migration 401). There is no HTTP admin route; the hub has no admin-session mechanism, and none is added.
+- `HEIMDALL_REMOTE_BRIDGES_PAUSED=1` **forces** paused: the CLI cannot resume while it is set, and says so. Otherwise the row decides, read on every sweep.
+- **When paused:**
+  - `admission` refuses every owner (`paused`, a distinct `Refused` reason, not `Not_Configured`);
+  - C6's Enable is refused;
+  - the sweep drains every connected remote bridge, including one that connects later: a `starting` record whose container connects, or a hello from a container the hub did not start.
+
+  Every action is audited.
+- **Resume** clears `paused` holds and re-runs placement.
 
 ## 4. Increments
-| # | Task | Scope | Tests (named, timer tests use the fixture clock) | Depends · stop |
+| # | Task | Scope | Tests (named; timer tests use the fixture clock) | Depends · stop |
 |---|---|---|---|---|
-| **5.1** | **Usage metering and the usage route** | `service/remote_bridge/usage.odin` (intervals from the audit, month split, cache table); migration; `GET /remote-bridge/usage`; recompute on transition and sweep | `usage matches start/stop timestamps (one start, two starts, an open interval)` · `an interval across a month boundary is split` · `disabled and needs_reenroll close the interval` · `a start that failed (starting → sleeping) counts its starting time` · `usage route returns the cached row for the owner only` | C1, C7a, C6.1 (settings table; if not merged, 5.1 creates it from the C6 plan's schema and C6.1 reuses it). |
-| **5.2** | **Idle stop and max uptime** | `idle_sweep` after `reconcile_all`; `last_busy_at` column; busy signals (instances, leases, MCP hook); `connected → draining` + `worker_stop`; retry on stop failure | `idle for 5 min (no instance, no lease) → draining and one Worker stop` · `an active instance or lease keeps it connected and refreshes last_busy_at` · `idle_stop_minutes from settings is honoured` · `stop failure is retried on the next sweep, not looped` · `max uptime drains after 12 h even when busy` · `draining → sleeping on disconnect (existing sync)` · `the MCP hook keeps it busy when set` | 5.1. Stop and ask if a running coordinator (until C9) makes idle stop never fire in the C10 scenario. |
-| **5.3** | **Monthly limit, concurrency cap and the 80% alert** | `remote_limit` wired into C4's hook and `POST /remote-bridge/start`; drain on reaching the limit; `remote_limit_reached` card actions; `remote_concurrency_cap` reason; alert card; re-placement on a settings change | `limit reached refuses the next start (no Worker call) with the card` · `limit reached while running drains the bridge and tasks show Raise limit / Wait` · `raising the limit dispatches waiting tasks` · `concurrency cap queues the third agent and launches it when one ends` · `the cap never stops a running instance` · `80% alert raised once per month; re-armed by a raise` | 5.2, C4.2 (the hook's call sites). Stop and ask if C4.2 has not landed the hook (5.3 would then add the call sites itself). |
-| **5.4** | **Kill switch** | config + admin route + settings row; `ensure_started` paused branch; sweep drains | `paused refuses every new start (no Worker call), for every owner` · `paused drains connected remote bridges` · `pause survives a hub restart` · `only an admin session can pause; the change is audited` · `unpause re-runs placement` | 5.2. |
+| **5.1** | **Runs, metering, usage route, settings table** | migration 400 (runs, settings, `last_busy_at`, `hold_reason`); run open and close rules; time-ranged usage; `GET /remote-bridge/usage` | `usage matches start/stop timestamps` · `an enrol-started container is metered from its hello` · `a reconnect without a hub start is metered` · `a disconnect does not close the run while the container runs` · `a run across a month boundary is split` · `a failed start counts its starting seconds only when status confirms nothing runs` · `usage is right with more transitions than one page` · `usage route returns the owner's month only` | C1, C7a, C3.2 (status reader). |
+| **5.2** | **Status monitor, idle stop, `drain`, max uptime** | monitor (§3.2); `drain` with holds and `clear_hold`; idle busy signals; atomic CAS then re-check; max uptime; stop retry bound | `a connected bridge is polled within the silence limit` · `state_lost moves the record to needs_reenroll` · `a container running after a disconnect is drained after 10 min` · `idle 5 min (no active lease, shell, login, pending start) → draining then one Worker stop` · `an idle coordinator does not keep the bridge up` · `an open terminal or a login in progress keeps the bridge up` · `a lease granted during the idle decision is not drained (draining → connected)` · `drain sets the hold for user_stop, limit and paused, not for idle` · `max uptime drains after 12 h even when busy` · `stop failure is retried for 10 min, then a card and polling stops` · `a drained coordinator is woken by its next notice after the restart` | 5.1, C4.2a (pending start), C6.3 or a stub for the login signal. Stop and ask if a drained coordinator is not woken by its next notice. |
+| **5.3** | **Admission: limit and holds; cap; alert** | `admission` implementation; limit drain and hold; `clear_hold` on raise and month rollover; cap in the grant unit of work; cap card; alert | `no caller of ensure_started starts over the limit` (C4, C6 start, login, Retry, C7b stub) · `placement on a connected bridge over the limit is refused` · `a running task is not stopped by the limit until the drain` · `limit reached while running drains, holds, and tasks show Raise limit / Wait` · `raising the limit clears the hold and dispatches waiting tasks` · `coordinator, worker and reviewer on the remote bridge complete a task at the default cap` · `two concurrent dispatches at cap − 1 launch one` · `80% alert once per month; re-armed by a raise` | 5.2, C4.2b. Stop and ask if C3.6 is not merged (then the limit refuses new work only). |
+| **5.4** | **Kill switch** | migration 401 row; CLI command; env force; admission `paused`; sweep drain of all, including later hellos; enable refusal | `paused refuses every start, for every owner` · `enable is refused while paused` · `paused: a hello from a container the hub did not start is drained` · `pause during starting stops the container when it connects` · `env-forced pause cannot be resumed by the CLI` · `pause survives a restart` · `resume clears paused holds and re-runs placement` | 5.2. Stop if the user chooses a per-account switch (then a per-owner hold with the same tests). |
 
-**Dependencies:** 5.1 → 5.2 → 5.3, and 5.2 → 5.4. C6.5 depends on 5.1 (the usage route) and 5.3 (the limit card actions).
+**Dependencies:** 5.1 → 5.2 → 5.3, and 5.2 → 5.4. C6.1 depends on 5.1 (tables) and 5.2 (`drain`); C6.5 on 5.3.
 
 **C5's acceptance mapping:**
 
@@ -93,6 +153,6 @@
 | kill switch refuses new starts | 5.4 |
 
 ## 5. Risks
-- **Coordinators before C9** keep a remote bridge busy, so idle stop may not fire for a chain with a running coordinator. 5.2 states it; C9 fixes it.
-- **The kill switch meaning** is assumed to be operator-wide (§1). If the user meant a per-account switch, 5.4 becomes a per-owner flag with the same tests.
-- **Usage from audit rows** depends on every lifecycle move being audited, which C1's trigger guarantees.
+- **The coordinator wake after a drain** relies on the existing wake path before C9; 5.2 has a stop condition.
+- **Status reads cost Worker calls:** 1 per 5 min per active owner, inside the shared limiter.
+- **The kill-switch meaning** is with the user.
