@@ -1,0 +1,485 @@
+# External agents in task chains: low-level design
+
+Status: design accepted for implementation, 2026-12-19. Phase 1 (external instances) is in
+progress on `claude/project-thread-66z8iq`. Product plan and mock UI:
+https://claude.ai/artifact/4hEt4caRvVB1L4diEWQnti.
+
+An **external agent** is an agent that works a chain from outside Heimdall: a Claude cloud
+session, or any MCP client. Heimdall tracks its role, claims, pushes and inbox, but never
+launches, nudges or stops its process. External agents always work by pulling.
+
+## 1. Goals and non-goals
+
+Goals
+
+1. An external agent is a first-class chain participant: coordinator, worker or reviewer.
+2. Bridge agents keep working unchanged; one chain can mix both kinds.
+3. Every task records its last pushed branch and head, from either kind of agent, and whether
+   Heimdall verified it.
+4. Takeover works for any agent, in every direction (bridge to cloud, cloud to bridge, bridge to
+   bridge, cloud to cloud). The old bridge instance is always stopped. Work resumes from the last
+   push; unpushed work is recorded as left behind.
+5. The coordinator (bridge or external) can take over or reassign any worker or reviewer, and can
+   assign the work to a bridge agent. Only the owner can take over the coordinator.
+6. An external agent's chat is the agent's normal chat: full history, editable conversation link,
+   take over, assign to another agent.
+
+Non-goals: review approval through MCP; token and cost accounting for external sessions; any way
+for Heimdall to push a notice into an external session.
+
+## 2. Invariants
+
+These are the properties the code and tests must keep. Each has an enforcement point.
+
+| # | Invariant | Enforced by |
+| --- | --- | --- |
+| X1 | An external instance has `bridge_id = ''` and `runtime_status = 'external'`, for its whole life. | DB triggers `agent_instance_external_*` (section 4.3); `domain.agent_instance_is_external` |
+| X2 | No bridge command is ever built for an external instance: no launch, wake, notify, stop or probe. | Agent service lifecycle refusals (`external_runtime`), `stop_instance_in_uow`, content notify, liveness short-circuit (section 6) |
+| X3 | Each external instance has exactly one `agent_instance_external` row, written in the same transaction as the instance row. | `external_agent_create` savepoint; trigger X3 rejects an orphan side row |
+| X4 | At most one attached external instance per (owner, agent, chain). | Partial unique index `agent_instance_external_one_attached` |
+| X5 | Detach is final. A detached instance is never reattached; a new session attaches a new instance. | Trigger on `state` |
+| X6 | Conversation links are https only, at most 2048 bytes, and every change is kept. | `domain.external_ref_validate`, CHECK constraints, `agent_instance_external_links` |
+| X7 | Elapsed time never revokes a claim. "Quiet" is a display state only. | No timer reads `last_seen_at` for authority |
+| X8 | Every write is owner-scoped and revision-checked. | Repository `WHERE owner_user_id=? AND revision=?`; service ownership check |
+| X9 | Takeover is one unit of work: claims, role, review leases, stop effect and events commit together, or none do. | `takeover_in_uow` (phase 4) |
+
+## 3. Identity model
+
+```text
+durable agent (agt_...)          the identity tasks are assigned to; owns the inbox
+  ├── bridge instance (inst_...) bridge_id = brg_..., runtime_status in pty/acp lifecycle
+  └── external instance (inst_...) bridge_id = '', runtime_status = 'external'
+          └── agent_instance_external row: kind, label, conversation_url, connection, state
+```
+
+* The external instance reuses `agent_instances` so every existing reference (chain members,
+  lease holders, reviewers, chat conversations, search) works unchanged.
+* `runtime_transport` keeps its `('pty','acp')` CHECK and is meaningless for an external instance.
+  Code must test `agent_instance_is_external`, never compare transport strings.
+* `run_count` stays 0. Liveness code already treats run_count 0 as "never started"; the
+  explicit `external_runtime` reason (section 6.2) makes the intent visible.
+
+### 3.1 External kinds
+
+| Kind | Meaning | Link |
+| --- | --- | --- |
+| `claude_cloud` | A Claude Code cloud session | The session's claude.ai URL |
+| `mcp_client` | Any other MCP client | Whatever https page shows the conversation |
+
+### 3.2 States
+
+```text
+            attach                     detach / takeover-away / connection revoked
+ (none) ───────────► attached ─────────────────────────────────────────────► detached (final)
+                        │  update link, touch last_seen (revision++ on link change only)
+                        └────────────────────────────┘
+```
+
+Display state is derived, not stored: `active` (last_seen within 30 minutes), `quiet` (older),
+`detached`.
+
+## 4. Data model
+
+### 4.1 `agent_instance_external`
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `agent_instance_id` | TEXT PK | references `agent_instances`, cascade delete |
+| `owner_user_id` | TEXT | must equal the instance's owner (trigger) |
+| `agent_id`, `chain_id` | TEXT | copied from the instance; used by the X4 index |
+| `external_kind` | TEXT | `claude_cloud` or `mcp_client` |
+| `label` | TEXT | 1 to 200 bytes |
+| `conversation_url` | TEXT | `https://` prefix, at most 2048 bytes |
+| `mcp_connection_id` | TEXT | the MCP connection that attached it; '' for UI or bridge-made links |
+| `state` | TEXT | `attached` or `detached` |
+| `detached_reason` | TEXT | `user`, `takeover`, `connection_revoked`, `client` |
+| `revision` | INTEGER | starts at 1; +1 on link or label change and on detach |
+| `last_seen_at` | TEXT | RFC 3339; touched by any call from the attaching connection |
+| `created_at`, `updated_at`, `detached_at` | TEXT | |
+
+### 4.2 `agent_instance_external_links`
+
+Append-only history: `link_id` (autoincrement), `agent_instance_id`, `owner_user_id`,
+`conversation_url`, `label`, `changed_by` (`user`, `mcp:<connection>`, `system`), `changed_at`.
+The first row is written by attach.
+
+### 4.3 Triggers (migration `external_agents_001.sql`)
+
+1. `agent_instance_external_insert_guard`: an insert into `agent_instances` with
+   `runtime_status='external'` must have `bridge_id=''`.
+2. `agent_instance_external_update_guard`: an update of a row whose `OLD.runtime_status='external'`
+   cannot change `runtime_status` or `bridge_id`; an update of a non-external row cannot set
+   `runtime_status='external'`.
+3. `agent_instance_external_side_guard`: a side row is rejected unless its instance exists, is
+   external, and has the same owner, agent and chain.
+4. `agent_instance_external_detach_final`: `state` cannot go from `detached` back to `attached`.
+
+Triggers are the last line of defence: services validate first and return typed errors; a trigger
+abort means a bug and surfaces as `internal_error`.
+
+### 4.4 Later phases (not in phase 1)
+
+* `task_push_points` (phase 2): per task and attempt, `repo_id`, `remote_url`, `branch`,
+  `head_sha` (full OID), counts, `reported_by`, `verification` (`verified_forge`,
+  `verified_bridge`, `reported`, `mismatch`), `pr_id`, timestamps. Append-only.
+* `task_chain_fleet.placement` (phase 2): `bridge` (default) or `external`.
+* Task events (phase 2 to 4): `push_reported`, `push_verified`, `push_mismatch`,
+  `claim_taken_over`, `takeover_left_behind`; lease release outcome `taken_over`.
+
+## 5. Contracts and repository
+
+### 5.1 Domain (`src/hub/domain/agent_external.odin`)
+
+```odin
+RUNTIME_STATUS_EXTERNAL :: "external"
+External_Kind  :: enum { claude_cloud, mcp_client }
+External_State :: enum { attached, detached }
+Agent_Instance_External :: struct { agent_instance_id, owner_user_id, agent_id, chain_id,
+    kind, label, conversation_url, mcp_connection_id, state, detached_reason,
+    last_seen_at, created_at, updated_at, detached_at: string, revision: int }
+agent_instance_is_external :: proc(inst: Agent_Instance) -> bool
+external_ref_validate      :: proc(kind, label, url: string) -> Domain_Error
+```
+
+Error details carry a stable `code` for clients:
+
+| Code | HTTP | When |
+| --- | --- | --- |
+| `external_runtime` | 409 | start, restart, stop, reconfigure, pane or launch on an external instance |
+| `external_ref_invalid` | 422 | bad kind, empty or long label, non-https or long link |
+| `external_already_attached` | 409 | X4 would be broken |
+| `external_detached` | 409 | edit or claim on a detached instance |
+| `revision_conflict` | 409 | stale `expected_revision` |
+
+### 5.2 Repository (`iface.External_Agent_Repository`)
+
+| Proc | Semantics |
+| --- | --- |
+| `create(inst, ext, changed_by)` | One savepoint: insert the instance row (external shape), the side row, the first link row. Unique violation maps to `external_already_attached`. |
+| `get(owner, instance_id)` | Side row, owner-scoped. `Not_Found` for another owner's row. |
+| `list_by_chain(owner, chain_id)` | Side rows for the chain, attached first. |
+| `update_link(owner, instance_id, expected_revision, label, url, changed_by, now)` | Revision-checked update plus a link history row, one savepoint. |
+| `list_links(owner, instance_id)` | History, newest first. |
+| `touch(owner, instance_id, now)` | Sets `last_seen_at` on an attached row; no revision change. |
+| `detach(owner, instance_id, expected_revision, reason, now)` | attached to detached, revision+1. A second detach returns `external_detached`. |
+
+## 6. Service behaviour
+
+### 6.1 Attach (agent service)
+
+`attach_external_instance(auth, {agent_id, chain_id, kind, label, conversation_url, member_role,
+mcp_connection_id})`
+
+1. Owner from auth; agent owned and active; chain owned, not cancelled or archived.
+2. `external_ref_validate`.
+3. Build the instance: `bridge_id=''`, `runtime_status='external'`, `startup_status='external'`,
+   `activity_status='unknown'`, `display_name=label`, `run_count=0`, new `inst_` and `chat_` ids.
+4. `externals.create` (X3, X4).
+5. Ensure the conversation (same helper bridge instances use), so the agent has an inbox.
+6. Save the chain member with `member_role` (`worker` by default; `coordinator` only through the
+   takeover path in phase 5).
+
+### 6.2 Refusals and inert paths (X2)
+
+| Path | Behaviour for an external instance |
+| --- | --- |
+| `start_instance`, `restart_instance`, `relaunch_instance`, `reconfigure_instance` | `external_runtime` before any lock-protected work |
+| `stop_instance`, `stop_instance_confirmed` | `external_runtime`; detach is the external equivalent |
+| `get_instance_pane` | `external_runtime` (the UI shows the chat instead) |
+| `agent_liveness` | `{state = Unknown, reason = external_runtime}` without a probe |
+| `taskv2.stop_instance_in_uow` | Records nothing and emits no stop effect; returns success (nothing to stop) |
+| `content.notify_agent_message_checked` | Returns delivered-by-storage: the message is durable and the agent reads it on its next pull |
+| Matcher placement, wakes, coordinator wake | Inert because `bridge_id=''` is never online; a regression test locks this in |
+
+### 6.3 Pull, inbox and claims (phases 1b and 2)
+
+Implemented in phase 1b (first slice):
+
+- Scope `mcp:claims` is appended to `vault.CONTROL_SCOPE_CAPABILITIES` (append-only, so existing
+  signed grants keep their meaning). The consent page lists it as "Work on chains as an external agent".
+- `instances.attach_external`, `instances.update_external`, `instances.detach_external` and the
+  read `instances.get_external`. Writes take a `request_id` and replay through `mcp_mutation_receipts`;
+  an attach writes the instance, side row, inbox conversation and chain membership in one unit of work.
+- **Sealing.** `label` and `conversation_url` are checked as plaintext at the MCP boundary, then sealed
+  by the device or hosted keyring (`seal_resource`, `vault.CONTROL_SEAL_EXTERNAL`) before the Hub
+  stores them, exactly like an app's name. The instance's `display_name` holds the sealed label, so
+  every existing reader opens it like any sealed display name. The Hub accepts either a `vault:v2:`
+  envelope or validated plaintext (UI and tests); the column checks allow both.
+- `instances.get_external` returns only plain fields (kind, state, revision, ids, `last_seen_at`), so it
+  needs no decrypting party; it is where a caller reads `expected_revision`, and a revision conflict
+  also names the current revision.
+- `mcp_connection_id` is the calling grant; the link history records `mcp:<grant>` as the editor.
+
+Implemented in phase 1b (second slice), the inbox:
+
+- `inbox.read(agent_instance_id, unread_only = true, limit <= 100, cursor)` lists the agent's
+  conversation oldest first as `inbox_message` records (`vault.CONTROL_FIELDS_INBOX_MESSAGE`; only
+  `body` is sealed). The device or hosted keyring opens the bodies like any read. The unread incoming
+  messages it returned are marked read, and `last_seen_at` touched, only after the opened result
+  passed `control_result_ok`; a failed read leaves them unread (at least once, never lost).
+  `unread_only = false` pages the whole conversation, including what the agent sent;
+  `next_cursor` is the last `created_at`.
+- `inbox.send(request_id, agent_instance_id, body)` seals the body (`seal_message`, as
+  `chains.message`) and stores it as an `agent_to_user` message from the external instance in its
+  own conversation (`content.send_external_agent_message`, which takes the owner's auth, never an
+  instance token, and checks the instance is the owner's, external and not detached). The receipt
+  and the message commit together; a reused `request_id` replays before anything is sealed.
+- Both refuse unless the instance is attached and its `mcp_connection_id` is the calling grant
+  (`conflict: external_not_bound`, `conflict: external_detached`).
+
+Implemented in phase 1b (third slice), the owner's view:
+
+- REST, a person's session only (`src/contracts/external_agent.odin`):
+  `GET /api/v1/agent-instances/{id}/external`, `PATCH` the same path with
+  `{expected_revision, label, conversation_url}`, and `POST .../external/detach {expected_revision}`
+  (reason `user`). Label and link are returned as stored; the browser opens them with its keyring and
+  seals an edit before sending it, so an edit needs an unlocked device.
+- UI: the runtime state `external` (RuntimeChip, tone info, label "External"); no composer runtime
+  button and no start/stop menu for an external agent; `ExternalAgentPanel` above the composer shows
+  the kind, the last check-in, "Open conversation" (https links only, new tab), "Edit link" and
+  "Detach" (asks once). Debug ids `conversation-external-*` (docs/ui-debug-ids.md).
+
+Still to come (claims):
+`claims.next`, `claims.get`, `claims.heartbeat`,
+`claims.report_push`, `claims.submit`, `claims.handoff`, `claims.block`.
+Claims reuse `grant_in_uow`, `heartbeat_in_uow` and `release_in_uow` with an external holder; the
+holder must be attached and bound to the calling connection.
+
+### 6.4 Takeover (phases 4 and 5)
+
+`agents.takeover(chain_id, from_instance_id, expected_holder_revision, mode = take_over | assign,
+to = {agent_id?, bridge_id? | external_ref?}, scope = all | task(task_id) | coordinator)`
+
+One unit of work:
+
+1. Authority: owner, or the chain coordinator for a worker or reviewer. Only the owner can take
+   the coordinator role.
+2. Bridge holder: queue `taskv2_push_task_branch` for each held task (best effort, 30 s, after
+   commit, before the stop is flushed).
+3. Resume point per task: newest verified push point, else newest reported (flagged), else base.
+4. `takeover_left_behind` events from the holder's last heartbeat and submit facts.
+5. Release old claims with outcome `taken_over`; grant to the target with `resume_from`.
+   Move pending review leases; move the coordinator member row if held.
+6. Old bridge instance: `stop_instance_in_uow(reason = taken_over)`; the stop is recorded even if
+   the bridge is offline and is flushed on reconnect. Worktrees are kept. Old external instance:
+   `detach(reason = takeover)`.
+7. Notices to both inboxes and the coordinator. The old holder's next call gets `lease_lost`.
+
+Mode `assign` changes the task's assignee (or reviewer, or coordinator role) to the target agent
+and posts a handoff note with the old conversation link and last push to the new agent's inbox.
+
+## 7. Failure modes
+
+| Failure | Result |
+| --- | --- |
+| Crash between instance insert and side row | Impossible: one savepoint (X3). |
+| Two clients attach the same agent to the same chain | Second gets `external_already_attached` (X4). |
+| Client edits the link with a stale revision | `revision_conflict`; client re-reads. |
+| A bridge command builder receives an external instance by mistake | `bridge_id=''` makes send fail with `bridge_offline`; tests assert the explicit refusal comes first. |
+| A save path tries to turn an external row into a bridge row | Trigger aborts; surfaces as an internal error with no partial write. |
+| External session ends without detaching | Instance shows `quiet`; claims stay (X7); owner or coordinator takes over. |
+| MCP connection revoked | Phase 1b: its attached instances are detached with reason `connection_revoked`; claims stay until takeover. |
+
+## 8. Test plan
+
+| Layer | Tests |
+| --- | --- |
+| Domain | `external_ref_validate` table test; `agent_instance_is_external` |
+| SQLite | create, get, owner isolation, X4 unique, revision conflict, link history, detach final, triggers X1 and X3 reject bad rows, migration crash-repair probe |
+| Agent service | attach happy path (instance, side row, conversation, member); refusals for start, restart, stop, reconfigure, pane; archived agent and foreign chain refused |
+| Liveness | external instance answers `external_runtime` with no probe |
+| taskv2 | `stop_instance_in_uow` emits no stop effect for an external instance |
+| Content | notify for an external instance stores and returns success, no bridge command |
+| MCP (1b) | scope gating, owner isolation, revision conflicts, connection binding |
+| Takeover (4, 5) | the four directions, race on `expected_holder_revision`, offline bridge stop, left-behind events, coordinator authority |
+
+## 9. Phases
+
+1. **External instances** (this change, part a): domain, migration, repository, attach, link edit,
+   detach, refusals and inert paths, tests. Part b: MCP tools for attach, link, detach and inbox,
+   scope `mcp:claims`, UI badge, chat header actions.
+2. Claims and push points.
+3. Push verification (forge `push` webhook, GitHub branch head via `httpc`, bridge
+   `taskv2_verify_remote_ref`) and PR tools.
+4. Task, worker and reviewer takeover and reassign.
+5. Coordinator takeover in both directions.
+
+## 10. Running Ninjy entirely from cloud agents (status and plan, 2026-12-22)
+
+The goal: a cloud agent (a Claude cloud session or any MCP client) does everything a person does in
+Ninjy, over the `heimdall-control` MCP server, without a terminal. This section records what exists
+on main, what PR 66 adds, and what is still missing. Tool names come from
+`src/hub/transport/http/mcp_tools.json`; scopes from `vault.CONTROL_SCOPE_CAPABILITIES` and
+`docs/mcp-capabilities.md`.
+
+### 10.1 Status by capability
+
+| Capability | On main today | PR 66 adds | Missing |
+| --- | --- | --- | --- |
+| Task chains | `chains.create/list/get/update/configure`, `events.wait` | an external agent can join a chain as worker or reviewer (`instances.attach_external`) | the external agent cannot take the coordinator role (phase 5) |
+| Tasks | `tasks.create/update/control/list/get/comment` | | an external agent cannot claim, heartbeat, submit or hand off a task (claims, phase 2) |
+| Memories | `memories.list/get/create/update/archive` (new memories are pending until a person approves them) | | |
+| Agents and runtimes | `agents.*`, `instances.create/start/stop/reconfigure/operations`, `fleet.*`, `bridges.list`, `providers.list` | `instances.attach/update/detach/get_external` | |
+| Projects | `projects.list/get/create/update/archive` | | |
+| Knowledge | `topics.list/get/create/append/edit/pin` (scopes `mcp:topics:read/write`) | | none in the code; the tools are hidden from a connection whose grant lacks those scopes |
+| Skills, apps, issues, artifacts | `skills.*`, `apps.*`, `issues.*`, `artifacts.*` | | |
+| Automations | none: Actions (scheduled, event and webhook triggers) exist only in the UI, `ham-ctl automations` and `/api/v1/agent-actions/automations/*` | | `automations.list/get/create/update/runs` and webhook tools |
+| Messages | `chains.message` sends to a chain's coordinator as the user | `inbox.read` / `inbox.send` for an attached external agent's own conversation | reading any other conversation, and messaging an agent other than the coordinator |
+| Claims and push tracking | none | none | phase 2 (claims) and phase 3 (push verification, PR tools) are not started |
+| Takeover | none | none | phases 4 and 5 |
+
+### 10.2 Setup for a cloud agent
+
+1. Keep at least one Bridge enrolled and online. The Hub never runs agents itself: `chains.create`,
+   `instances.*` and every task worker launch on a Bridge.
+2. Pick how sealed text is opened. In device mode (the default), an approved device must be unlocked
+   and online while the cloud agent works: a browser tab or a Bridge serves as the decrypting party.
+   Hosted mode lets the Hub's hosted keyring do it, and needs explicit consent on the consent page.
+3. Add the Hub's MCP endpoint (`https://<hub>/api/v1/mcp`) as a custom connector in the cloud
+   agent's client, sign in, and on the consent page tick every permission the agent needs. For full
+   use: tasks, agents, instances (read and control), chain messaging, memories, projects, issues,
+   artifacts, apps, topics, skills and `mcp:claims`.
+4. A connection never gains permissions later. To add one (for example topics, which an older
+   connection does not list), disconnect it in Settings → Devices → AI connections and connect again.
+5. For an external worker (PR 66): call `instances.attach_external` with the agent, the chain and the
+   session's conversation link, then poll `inbox.read` between steps and reply with `inbox.send`.
+
+### 10.3 Limitations (by design)
+
+- Cloud agents are never woken. They pull: `events.wait` holds a call for at most about 25 s, and
+  `inbox.read` returns what is waiting.
+- No approval authority over MCP: review verdicts on the user's behalf, required user gates,
+  memory approval, permission-mode escalation, app grants and secret values, deletes of apps and
+  volumes, Bridge enrollment and vault/device approval stay with a person in the UI.
+- `chains.message` appears as the user, not as the cloud agent.
+- A cloud agent's own code runs in its own sandbox. Heimdall sees its work only through what it
+  reports, and from phase 3 through pushes it verifies; until then pushes are not tracked.
+- Device mode needs an unlocked device online; with none, sealed reads and writes fail with
+  `decryption_unavailable`.
+
+### 10.4 Superseded
+
+The build order that stood here assumed a Bridge stays online and that cloud agents add MCP-only
+tools for claims. Section 11 replaces it.
+
+## 11. Bridge-less agents: one runtime path for cloud and Bridge agents (plan, 2026-12-22)
+
+Requirement (Tanmay, 2026-12-22): Ninjy must be usable with no agent running on a local machine,
+coordinators included. Claude project threads and subagents each play a Ninjy role (coordinator,
+worker, reviewer). Each runs a command in its own environment with a token, which polls its
+messages and notifications. The design reuses the existing tooling and shares the Bridge agents'
+path wherever it can.
+
+### 11.1 What a Bridge agent uses today, and what replaces the Bridge
+
+| Piece | Bridge agent today | Bridge-less agent |
+| --- | --- | --- |
+| Identity | `agent_instances` row with a `bridge_id` | the same row, external (`bridge_id=''`, `runtime_status='external'`, PR 66) |
+| CLI | `./bin/ham-ctl` in agent mode, talking JSONL to the local Bridge | the same `ham-ctl` binary in **direct mode**, talking HTTPS to the Hub |
+| Routing | `bridge_agent_route` (`src/bridge/agent_api.odin`): one pure table, method to Hub route | the same table, moved to a shared package (e.g. `src/lib/agentroute`) and used by both |
+| Hub auth | bridge token + `X-Heimdall-Instance-Token` (`hit_...`) resolve to `Auth_Context{kind=.Instance_Token}` | a **seat credential** bound to the external instance resolves to the same `.Instance_Token` context with `bridge_id=''` |
+| Hub handlers | `/api/v1/agent-actions/*` (chat, lease, task, memory, artifact, topic, automations, ...) | unchanged: the same handlers, the same ownership checks |
+| Bridge-local ops | `.Local` routes (`lease.next` adds the git `vcs_base`, `task.branch.register_path`, `bridge.list`) | done by `ham-ctl` itself in the agent's own checkout |
+| Vault | delegated keyring: the Bridge seals and opens for the agent | the user's **remote bridge** (Cloudflare chain, section 11.6) seals and opens, through the same device jobs MCP uses (C7: local bridge first, then remote, started on demand) |
+| Wake notices | the Bridge types a one-line notice into the PTY | the same payload-free notice is queued as an event in the instance's existing event inbox; `ham-ctl events next --wait 30s` returns it |
+| Bootstrap | the Bridge fetches the content-addressed manifest and writes AGENTS.md/CLAUDE.md, skills, memories | `ham-ctl bootstrap --dir <dir>` fetches the same manifest through an instance-authorized route and writes the same files |
+| Work and review | `lease next/heartbeat/submit/handoff/block`, `review post` | the same commands, held by the external instance |
+| Merge-back | the directory's Bridge merges the task branch | the forge (pull request merge) for Bridge-less chains; a Bridge if the chain has one |
+
+### 11.2 How a thread joins
+
+1. The owner (UI) or the cloud coordinator (MCP or `ham-ctl`) creates a seat: an external instance
+   of a durable agent in a chain, with a role. This is `instances.attach_external` from PR 66,
+   extended to return a one-time **join code** (shown once, short-lived, hashed at rest).
+2. In the thread's environment: install `ham-ctl` (release binary from GitHub), then
+   `ham-ctl join --hub https://<hub> --code <join code>`. This exchanges the code for a seat credential
+   (stored in the sandbox, refreshable, revoked on detach or takeover) and runs `ham-ctl bootstrap`.
+3. The thread works with the commands Bridge agents already use: `ham-ctl chat read|send`,
+   `ham-ctl lease next`, `ham-ctl task ...`, `ham-ctl review post`, `ham-ctl memory propose`, and
+   waits with `ham-ctl events next --wait 30s` (or `ham-ctl watch`, a loop that prints one line per
+   notice). Notices still carry no payload: on a notice it runs `chat read` or `lease next`.
+
+A coordinator thread is the same with role `coordinator`: `chains.create` gains a Bridge-less
+coordinator option that creates the coordinator seat instead of launching on a Bridge.
+
+### 11.3 What changes in PR 66
+
+Keep: the external instance model, the side table and link history, the refusal guards, attach,
+link edit, detach, the REST routes and the chat UI. Keep `inbox.read`/`inbox.send` as the MCP-only
+path for clients that cannot run a command.
+
+Change, in later PRs (PR 66 can merge as is):
+- Binding: today an external instance is bound to the MCP connection that attached it. Add the seat
+  credential as a second binding, so an instance attached by the owner or a coordinator can be held
+  by a thread that has no MCP connection.
+- Drop the MCP-only `claims.*` tools from the earlier plan: claims use `ham-ctl lease` through
+  direct mode, the same code Bridge agents run.
+
+### 11.4 Build order
+
+1. Merge PR 66.
+2. Seat credentials and direct-mode auth: join code, seat credential, the Hub resolving it to an
+   `.Instance_Token` context for external instances only, revocation on detach.
+3. `ham-ctl` direct mode: share the route table and implement the `.Local` ops in `ham-ctl`. Seal and
+   open go to the Hub as device jobs, served by the remote bridge once C7 lands.
+4. Notices into the event inbox for external instances, and `ham-ctl watch`.
+5. Bootstrap over direct mode (`ham-ctl join` runs it).
+6. Leases for external holders: `lease next/claim/heartbeat/submit/handoff/block` and reviews,
+   without stop or relaunch effects (Bridge-only side effects are skipped).
+7. Bridge-less coordinator in `chains.create` and in solo mode.
+8. Bridge-less merge-back and push verification through the forge (phase 3 of section 9).
+9. MCP gaps for MCP-only clients: `automations.*`, conversation read and send.
+10. Takeover between Bridge and Bridge-less holders (phases 4 and 5).
+
+### 11.5 Limits
+
+- The thread's environment must reach the Hub over HTTPS (its network allowlist must include the
+  Hub host) and fetch `ham-ctl` from GitHub releases.
+- Sealed text needs a party that can open it. Without a local device that is the user's remote
+  bridge (section 11.6), so sealed chat and task text wait on C7 and C11. Hub hosted decryption works
+  meanwhile with owner consent, but C8 plans to retire it.
+- Threads are never woken: they poll with `events next --wait`, at most one long-poll per call.
+- Running and testing code happens in the thread's own sandbox. Heimdall does not see it until a
+  push, which phase 3 verifies.
+- Human gates stay human: required approvals, memory approval, permission escalation, app secrets,
+  deletes, vault and device approval.
+
+### 11.6 The remote bridge (Cloudflare chain) and what this plan depends on
+
+Chain `chain_18f24b0d15a4b5c8` ("Cloudflare short-lived bridges", active, read 2026-12-22) builds an
+on-demand **remote bridge** per user: the unchanged `ham-bridge` in one Cloudflare Container, with a
+Worker and one Durable Object per user, asleep and free when idle. Plan P-cloud3 (approved
+2026-12-22) makes it usable with only a browser and no local bridge at any step. This plan uses it
+for decryption instead of a separate path.
+
+What it covers:
+- The remote bridge is a vault device of kind `remote_bridge` with a standing epoch wrap and a split
+  wrap key (Cloudflare half plus a hub-released half), so it unlocks at boot with no device online.
+  The hub process and database never decrypt (REQ-CLD-11).
+- The Hub starts and stops it through the Worker, with idle stop after 5 minutes (REQ-CLD-2, -4).
+- It runs Claude agents and coordinators when no local bridge exists, logged in with a subscription
+  token or an API key set up from the browser (REQ-CLD-3, -9, -10), plus a sealed Git token (C12).
+- C7: MCP device jobs go to a local bridge first, then the remote bridge, started on demand.
+  C8: hosted MCP grants migrate and hub hosted decryption is deprecated (needs user sign-off).
+
+State on 2026-12-22: C0 spike, C11.1 to C11.3 and the P-cloud3 plan are done. C11.4 (wrap fetch
+and hub half) is in progress with changes requested. C1, C2 and C12 are ready. C3 to C6, C9, C10 and
+C11.5 are in backlog. C7 and C8 are deferred until after that milestone (user decision D2).
+
+What the cloud agents work depends on:
+- **Decryption:** C11 (unlock with no device), C1 and C2 (start on demand) and C7 (device jobs reach
+  the remote bridge). Until C7, sealed text for cloud agents needs hosted decryption consent.
+  `inbox.read` and `inbox.send` in PR 66 already run as device jobs, so they move to the remote
+  bridge with C7 and need no change.
+- **Two ways to run with no local machine:** agents launched on the remote bridge (the Cloudflare
+  chain's own path, a full Bridge agent) and Claude threads holding external seats (this plan). They
+  share the Hub routes, leases, inbox and decryption. A thread is the better fit when the work
+  should happen in the thread's own sandbox. The remote bridge fits when Heimdall should run the
+  agent.
+- **Merge-back:** with a remote bridge online, its git and Git token (C12) can merge-back for
+  Bridge-less chains, so step 8 can use it before forge verification exists.
+- **Bridge-less coordinator (step 7):** the Cloudflare chain places coordinators on the remote
+  bridge, so a thread coordinator is only needed when the user wants the coordinator to be a thread.
+
+Order change: steps 2 to 6 do not wait on the Cloudflare chain. Sealed text through direct mode
+waits on C7, or uses hosted consent until then. Nothing in this plan changes that chain.

@@ -46,6 +46,7 @@ force_reset_release :: proc(service: ^Agent_Service, instance_id: string) {
 }
 
 force_stop_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
+	if e := refuse_external_id(service, instance_id); e.code != .None do return {}, false, e
 	if !force_reset_claim(service, instance_id) do return {}, false, domain.domain_error(.Conflict, "a force stop or force restart is already in progress")
 	defer force_reset_release(service, instance_id)
 	return force_reset_claimed(service, auth, instance_id, user_stop = true)
@@ -56,6 +57,7 @@ force_stop_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Contex
 // is already gone, so the current row is returned with the error and Start
 // remains available.
 force_restart_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
+	if e := refuse_external_id(service, instance_id); e.code != .None do return {}, false, e
 	if !force_reset_claim(service, instance_id) do return {}, false, domain.domain_error(.Conflict, "a force stop or force restart is already in progress")
 	defer force_reset_release(service, instance_id)
 	stopped, reset, reset_err := force_reset_claimed(service, auth, instance_id, user_stop = false)

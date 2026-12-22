@@ -98,6 +98,8 @@ start_begin :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, insta
 }
 
 start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, req: Start_Request) -> (t: Start_Ticket, err: domain.Domain_Error) {
+	// Every start path, confirmed or not, refuses an external runtime first (X2).
+	if e := refuse_external_id(service, instance_id); e.code != .None do return {}, e
 	if req.guard != nil {
 		if guard_err := req.guard(req.guard_ctx); guard_err.code != .None do return {}, guard_err
 	}
@@ -304,6 +306,8 @@ start_send :: proc(service: ^Agent_Service, t: ^Start_Ticket) -> domain.Domain_E
 
 start :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, req: Start_Request) -> (inst: domain.Agent_Instance, kept_live: bool, ok: bool, err: domain.Domain_Error) {
 	req := req
+	// X2: an external agent runs outside Heimdall; no start, restart or relaunch.
+	if e := refuse_external_id(service, instance_id); e.code != .None do return {}, false, false, e
 	obs_row: domain.Agent_Instance
 	defer domain.agent_instance_destroy(&obs_row)
 	if (req.require_live || req.if_live != .Relaunch) && (req.process_fact == nil || req.expected == nil) {

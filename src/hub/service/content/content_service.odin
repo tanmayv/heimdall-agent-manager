@@ -310,6 +310,15 @@ send_agent_message :: proc(s:^Content_Service, auth:contracts.Auth_Context, inst
 
 send_agent_message_with_id :: proc(s: ^Content_Service, auth: contracts.Auth_Context, instance_id: string, input: Message_Input, message_id: string, expected: ^domain.Agent_Instance = nil, proof: Reply_Source_Proof = {}, replayed: ^bool = nil) -> (domain.Chat_Message, bool, domain.Domain_Error) {
 	if auth.kind != .Instance_Token || auth.agent_instance_id == "" || auth.agent_instance_id != instance_id do return {}, false, domain.domain_error(.Forbidden, "instance token is required")
+	return save_agent_message_as(s, auth, instance_id, input, message_id, expected, proof, replayed)
+}
+
+// save_agent_message_as stores input as a message the instance wrote to its
+// own conversation. Callers have already proved who the writer is: an instance
+// token (send_agent_message_with_id) or an owned external agent
+// (send_external_agent_message).
+@(private)
+save_agent_message_as :: proc(s: ^Content_Service, auth: contracts.Auth_Context, instance_id: string, input: Message_Input, message_id: string, expected: ^domain.Agent_Instance = nil, proof: Reply_Source_Proof = {}, replayed: ^bool = nil) -> (domain.Chat_Message, bool, domain.Domain_Error) {
 	c, ok, err := get_conversation_by_instance(s, auth, instance_id)
 	if !ok do return {}, false, err
 	if msg_ok, msg_err := validate_initial_message_for_owner(s, c.owner_user_id, input); !msg_ok do return {}, false, msg_err
@@ -856,6 +865,9 @@ message_delivery_assignment_matches :: proc(a,b: domain.Agent_Instance) -> bool 
 notify_agent_message_checked :: proc(s:^Content_Service, c:domain.Chat_Conversation, direction,sender_instance_id,message_id:string, sender_display_name:string="", expected:^domain.Agent_Instance=nil, created_at:string="")->(bool,domain.Domain_Error) {
 	if s==nil || s.agents==nil || s.bridge_command_sink.send_runtime_command==nil do return false,domain.domain_error(.Bridge_Offline,"message delivery unavailable")
 	inst,ok,_:=iface.agent_get_instance(s.agents,c.agent_instance_id)
+	// X2: an external agent pulls its inbox. The message is already durable;
+	// there is nothing to type anywhere, and that is a delivery, not a failure.
+	if ok && domain.agent_instance_is_external(inst) do return true,{}
 	if !ok || inst.bridge_id=="" do return false,domain.domain_error(.Bridge_Offline,"message delivery unavailable")
 	// A stop fences delivery only while it applies to this run (stopping or a
 	// user stop). stop_reason alone is history: it survives until the next run

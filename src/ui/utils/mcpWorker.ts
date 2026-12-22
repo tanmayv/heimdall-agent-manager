@@ -41,6 +41,11 @@ export function mcpJobScopeAllowed(scope: string, tool: string | undefined, oper
   if (['apps.create', 'apps.update'].includes(tool)) return operation === 'seal_resource' && scope.split(' ').includes('mcp:apps:write');
   // Only a skill's sealed title/description/body is relayed; usage and installs never become jobs.
   if (['skills.list', 'skills.get'].includes(tool)) return operation === 'read' && scope.split(' ').includes('mcp:skills:read');
+  // External agents seal only the label and conversation link (vault.CONTROL_SEAL_EXTERNAL).
+  if (['instances.attach_external', 'instances.update_external'].includes(tool)) return operation === 'seal_resource' && scope.split(' ').includes('mcp:claims');
+  // An external agent's inbox: messages are opened for reading, a reply is sealed (vault.control_job_scope_ok).
+  if (tool === 'inbox.read') return operation === 'read' && scope.split(' ').includes('mcp:claims');
+  if (tool === 'inbox.send') return operation === 'seal_message' && scope.split(' ').includes('mcp:claims');
   if (['agents.list', 'agents.get'].includes(tool)) return operation === 'read' && scope.split(' ').includes('mcp:agents:read');
   if (['bridges.list', 'providers.list', 'instances.list', 'instances.get'].includes(tool)) return operation === 'read' && scope.split(' ').includes('mcp:instances:read');
   if (['agents.create', 'agents.update', 'agents.archive'].includes(tool)) return operation === 'seal_agent' && scope.split(' ').includes('mcp:agents:write');
@@ -78,9 +83,11 @@ const catalogFields: Record<string, { fields: string[]; text: string[] }> = {
   bridge: { fields: ['bridge_id', 'label', 'status', 'machine_os', 'machine_arch', 'version', 'plan_disabled', 'enrollment_pending', 'eligible', 'created_at', 'last_seen_at'], text: ['label'] },
   app: { fields: ['app_id', 'name', 'name_error', 'description', 'description_error'], text: ['name', 'description'] },
   skill: { fields: ['slug', 'title', 'title_error', 'description', 'description_error', 'body', 'body_error'], text: ['title', 'description', 'body'] },
+  // inbox.read (external agents): only the body is sealed (vault CONTROL_FIELDS_INBOX_MESSAGE).
+  inbox_message: { fields: ['message_id', 'conversation_id', 'direction', 'sender_agent_instance_id', 'body', 'message_type', 'created_at', 'read_at'], text: ['body'] },
   provider: { fields: ['bridge_id', 'provider', 'provider_profile', 'display_name', 'label', 'enabled', 'profile_state', 'detection_state', 'models_state', 'models_source', 'models_checked_at', 'eligible', 'models', 'models_next_cursor'], text: ['display_name', 'label'] },
 };
-const catalogToolKinds: Record<string, string> = { ...resourceToolKinds, 'agents.list': 'agent', 'agents.get': 'agent', 'instances.list': 'instance', 'instances.get': 'instance', 'bridges.list': 'bridge', 'providers.list': 'provider', 'apps.list': 'app', 'apps.get': 'app', 'skills.list': 'skill', 'skills.get': 'skill' };
+const catalogToolKinds: Record<string, string> = { ...resourceToolKinds, 'agents.list': 'agent', 'agents.get': 'agent', 'instances.list': 'instance', 'instances.get': 'instance', 'bridges.list': 'bridge', 'providers.list': 'provider', 'apps.list': 'app', 'apps.get': 'app', 'skills.list': 'skill', 'skills.get': 'skill', 'inbox.read': 'inbox_message' };
 async function readable(raw: Record<string, unknown>, fields: string[], textFields: string[], keyring: VaultKeyring, owner: string, allowSystem = false): Promise<Record<string, unknown>> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || (raw.owner_user_id !== undefined && raw.owner_user_id !== owner && !(allowSystem && raw.owner_user_id === 'system' && raw.read_only === true))) throw new Error('MCP record owner mismatch');
   const out: Record<string, unknown> = {};

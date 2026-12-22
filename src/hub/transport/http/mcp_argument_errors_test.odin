@@ -26,6 +26,11 @@ mcp_argument_sample :: proc(tool,field:string)->json.Value {
 	case "sections": return json.Array{json.String(mq_http_seal("sample section"))}
 	case "header", "review_text", "sealed_key", "freshness": return json.String(mq_http_seal("sample token"))
 	}
+	if tool=="instances.attach_external" || tool=="instances.update_external" || tool=="instances.detach_external" do switch field {
+	case "expected_revision":return json.Integer(1)
+	case "kind":return json.String("claude_cloud")
+	case "conversation_url":return json.String("https://claude.ai/code/session_a")
+	}
 	switch field {
 	case "expected_revision":return json.String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	case "acceptance":return json.Array{json.String("ok")}
