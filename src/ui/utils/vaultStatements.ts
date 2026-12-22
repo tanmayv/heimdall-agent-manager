@@ -25,10 +25,21 @@ export function wrapAlgFromId(id: unknown): WrapAlg | null {
   return id === WRAP_ALG_ECDH_P256_HKDF_AES ? WRAP_ALG_ECDH_P256_HKDF_AES : null;
 }
 
-export type DeviceKind = 'browser' | 'bridge' | 'recovery';
+/**
+ * `remote_bridge`: a hosted bridge (ham-bridge in a per-user cloud container) that must
+ * unlock with no device online, so unlike a local `bridge` it holds a standing keyring
+ * wrap to a persistent wrap key. It still never approves and is never a root.
+ * Twin of src/lib/vault/statement.odin Device_Kind.
+ */
+export type DeviceKind = 'browser' | 'bridge' | 'recovery' | 'remote_bridge';
 
 export function deviceKindFromId(id: unknown): DeviceKind | null {
-  return id === 'browser' || id === 'bridge' || id === 'recovery' ? id : null;
+  return id === 'browser' || id === 'bridge' || id === 'recovery' || id === 'remote_bridge' ? id : null;
+}
+
+/** Kinds that act as a bridge (run agents, carry a hub bridge id, prove a bridge chain). */
+export function isBridgeKind(kind: unknown): kind is 'bridge' | 'remote_bridge' {
+  return kind === 'bridge' || kind === 'remote_bridge';
 }
 
 export interface KindPolicy {
@@ -42,12 +53,16 @@ export interface KindPolicy {
 
 const NO_POLICY: KindPolicy = Object.freeze({ canApprove: false, countsAsApprover: false, receivesWrap: false });
 
-/** The ONE place that decides what a device kind may do. Bridges never approve. */
+const REMOTE_BRIDGE_POLICY: KindPolicy = Object.freeze({ canApprove: false, countsAsApprover: false, receivesWrap: true });
+
+/** The ONE place that decides what a device kind may do. Bridges never approve; a remote bridge only receives a wrap. */
 export function kindPolicy(kind: unknown): KindPolicy {
   switch (deviceKindFromId(kind)) {
     case 'browser':
     case 'recovery':
       return { canApprove: true, countsAsApprover: true, receivesWrap: true };
+    case 'remote_bridge':
+      return REMOTE_BRIDGE_POLICY;
     default:
       return NO_POLICY;
   }

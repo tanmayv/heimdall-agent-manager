@@ -33,6 +33,7 @@ import {
   signAlgFromId,
   signatureObjectText,
   statementCanonical,
+  isBridgeKind,
   verifySignature,
   wrapAlgFromId,
   type DeviceKind,
@@ -365,7 +366,7 @@ export async function verifyDirectory(dir: VaultDirectory, userId: string, pins:
     }
   }
   const hints = Array.isArray(dir.retired_hints) ? dir.retired_hints : [];
-  const retiredHints = [...new Set(hints.filter((id) => typeof id === 'string' && trustedOut.get(id)?.kind === 'bridge'))];
+  const retiredHints = [...new Set(hints.filter((id) => typeof id === 'string' && isBridgeKind(trustedOut.get(id)?.kind)))];
 
   const chain: VerifiedChain = {
     userId,
@@ -407,7 +408,7 @@ export function nextLogSlot(chain: VerifiedChain): { seq: string; prev_hash: str
   return { seq: String(chain.version + 1), prev_hash: chain.headHash };
 }
 
-/** Devices that receive a hub-stored keyring wrap (browsers, recovery). Never bridges. */
+/** Devices that receive a hub-stored keyring wrap (browsers, recovery, remote bridges). Never a local bridge. */
 export function wrapRecipients(chain: VerifiedChain): VerifiedDevice[] {
   return [...chain.trusted.values()].filter((d) => kindPolicy(d.kind).receivesWrap);
 }
@@ -492,7 +493,7 @@ export function issuerChain(chain: VerifiedChain, deviceId: string): ChainProofL
 /** Build the proof for unsealing `bridgeDeviceId` with the chain's keyring. */
 export function buildBridgeChainProof(chain: VerifiedChain, bridgeDeviceId: string): BridgeChainProof {
   const bridge = chain.trusted.get(bridgeDeviceId);
-  if (!bridge || bridge.kind !== 'bridge') fail('the bridge identity is not chain-approved');
+  if (!bridge || !isBridgeKind(bridge.kind)) fail('the bridge identity is not chain-approved');
   if (chain.retiredHints.includes(bridgeDeviceId)) fail('the bridge identity was retired; it is not given keys');
   const carriers: ChainProofEpoch[] = [];
   for (let e = 1; e <= chain.currentEpoch; e++) {
@@ -530,6 +531,11 @@ export interface BridgeProofContext {
   bridgeIdentityPub: string;
   /** The root pinned at enrollment; null only for the FIRST (enrollment) unseal. */
   pinnedRootSignPub: string | null;
+  /**
+   * The kind this bridge enrolled as (default 'bridge'). The subject approval must name
+   * exactly this kind, as in src/lib/vault/bridge_chain.odin bridge_chain_verify.
+   */
+  expectedKind?: 'bridge' | 'remote_bridge';
   /** The opened keyring's vault id: must be the proof root's (a reset vault's keyring never passes). */
   keyringVaultId: string;
 }
@@ -567,6 +573,7 @@ function hexEqual(a: string, b: string): boolean {
  * failure.
  */
 export async function verifyBridgeChainProof(proof: BridgeChainProof, keyringCommits: Array<{ epoch: number; commit: string }>, ctx: BridgeProofContext): Promise<string> {
+  if (!isBridgeKind(ctx.expectedKind ?? 'bridge')) fail('chain proof expected kind');
   if (!proof || proof.v !== 2 || proof.user_id !== ctx.ownerUserId) fail('chain proof version/user');
   if (ctx.pinnedRootSignPub !== null && proof.root_sign_pub !== ctx.pinnedRootSignPub) fail('chain proof root differs from the pinned root');
   if (!signAlgFromId(proof.root_sign_alg) || proof.root_device_id !== await deviceIdFor(proof.root_sign_pub)) fail('chain proof root');
@@ -600,7 +607,7 @@ export async function verifyBridgeChainProof(proof: BridgeChainProof, keyringCom
   const sa = proof.subject_approval;
   const approver = await verifyLinks(sa?.issuer_chain ?? [], root, proof.user_id);
   const s = parseStatement(sa?.statement);
-  if (!s || s.type !== 'approve' || s.user_id !== proof.user_id || s.issuer_device_id !== approver.id || s.subject_kind !== 'bridge'
+  if (!s || s.type !== 'approve' || s.user_id !== proof.user_id || s.issuer_device_id !== approver.id || s.subject_kind !== (ctx.expectedKind ?? 'bridge')
     || s.subject_sign_pub !== ctx.bridgeIdentityPub || s.subject_device_id !== await deviceIdFor(ctx.bridgeIdentityPub)) fail('chain proof bridge approval');
   if (!DECIMAL_RE.test(s.seq) || Number(s.seq) <= approver.seq) fail('chain proof bridge approval order');
   if (!(await verifySignature(approver.alg, approver.pub, utf8.encode(sa.statement), sa.signature))) fail('chain proof bridge approval signature');
@@ -616,7 +623,7 @@ export async function verifyBridgeChainProof(proof: BridgeChainProof, keyringCom
 export function trustedBridgeById(chain: VerifiedChain, bridgeId: string, identityPub = ''): VerifiedDevice | null {
   const wanted = identityPub.trim().toLowerCase();
   for (const d of chain.trusted.values()) {
-    if (d.kind !== 'bridge' || d.row.bridge_id !== bridgeId || chain.retiredHints.includes(d.device_id)) continue;
+    if (!isBridgeKind(d.kind) || d.row.bridge_id !== bridgeId || chain.retiredHints.includes(d.device_id)) continue;
     if (!wanted || d.sign_public_key === wanted) return d;
   }
   return null;
