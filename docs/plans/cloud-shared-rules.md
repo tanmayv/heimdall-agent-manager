@@ -10,7 +10,7 @@ One owner per table, and one reserved number. The owner creates the table; every
 | 397 | C3.2 | `remote_bridges.start_id`, `remote_bridges.boot_verifier` |
 | 398 | C3.3 | `provider_credentials` (C6.1 and C6.3 use it) |
 | 399 | C4.2a | `agent_instances.pending_start_reason` |
-| 400 | C5.1 | `remote_bridge_runs` (metered container runs, indexed by owner and time), `remote_bridge_settings`, `remote_bridges.last_busy_at`, `remote_bridges.hold_reason` (C6.5's settings routes read and write the settings) |
+| 400 | C5.1 | `remote_bridge_runs` (metered container runs, indexed by owner and time), `remote_bridge_settings`, `remote_bridges.last_busy_at`, `remote_bridges.hold_reason`, `remote_bridges.stop_requested_at`, `remote_bridges.stop_failed_at` (C6.5's settings routes call C5's `settings_put`). One open run per owner (unique partial index) |
 | 401 | C5.4 | `hub_remote_bridge_switch` (the operator pause row) |
 | 402 | C6.1 | `remote_bridges.enrol_nonce`, `remote_bridges.enrol_expires_at` (the Enable ceremony marker) |
 
@@ -18,14 +18,16 @@ C6.1 creates only the marker columns. Its other tables come from C3.3 (398) and 
 
 ## 2. Stopping and restarting
 **One owner for stops.** `remote_bridge.drain(svc, owner, reason, actor)` in `service/remote_bridge` (built in C5.2) is the only path that moves `connected → draining` and calls `worker_stop`. Reasons: `idle`, `max_uptime`, `limit_reached`, `paused`, `user_stop`.
+
+**Stopping a container with no connection.** `remote_bridge.stop_unconnected(svc, owner, reason)` (C5.2) is the second and only other stop path, for a record that is `sleeping` while its container still runs, or is held while `starting` past the start deadline. It calls `worker_stop` with **no state transition**, writes an audit row (`reason = stop:<reason>`), and sets `stop_requested_at`. C5's monitor retries it and closes the run (C5 plan §3.1). Reasons: `orphan` (running with no connection for 10 min), `held` (a hold is set), `paused`, `limit_reached`.
 - C5's sweep calls it for idle, max uptime, limit and pause.
 - C6's **Stop now** route calls it with `user_stop`.
 - C1's allowed table is unchanged.
 
 **Stop while not connected.** `drain` also accepts a `sleeping`, `starting` or `draining` record: it sets the hold only.
-- **Audited:** with no transition to carry it, the hold write adds its own audit row (`reason = hold:<kind>`, actor), inserted by C5.1's `set_hold` alongside the column.
+- **Audited:** with no transition to carry it, the hold write adds its own audit row (`reason = hold:<kind>`, actor), inserted by C5.2's `set_hold` alongside the column (C5.1 adds the column).
 - **`draining`:** the hold is set, and the drain already under way finishes. Nothing restarts it, because the hold blocks `ensure_started`.
-- **`starting`, or a `sleeping` record whose container still runs** (a lost connection): C5's monitor stops it. A held, non-connected container gets `worker_stop` directly (C5.2's stop path for non-connected records); a starting one is drained when it connects.
+- **`starting`, or a `sleeping` record whose container still runs** (a lost connection): C5's monitor stops it. A `sleeping` one gets `stop_unconnected`. A `starting` one is drained when it connects, or gets `stop_unconnected` once C7a's start deadline moves it back to `sleeping`.
 
 **Holds.** A stop that must not be undone by start on demand sets `remote_bridges.hold_reason` in the same transition:
 
@@ -44,7 +46,10 @@ C6.1 creates only the marker columns. Its other tables come from C3.3 (398) and 
 | `limit` | C5.3: a settings change that raises the limit above usage, and the month rollover in C5's sweep | `clear_hold(owner, .Limit)` |
 | `paused` | C5.4: the operator's unpause, for every owner holding `paused` | `clear_hold(owner, .Paused)` |
 
-**Before C5.1:** C4.1 ships `clear_hold` as a no-op and `admission` allowing everything; C5.1 makes both real.
+**Before C5.2:** C4.1 ships `clear_hold` as a no-op and `admission` allowing everything.
+- **C5.2** makes holds real: `drain`, `set_hold`, `clear_hold`, and the hold check in `admission`, all in one increment, so no hold is ever set without being read.
+- **C5.3** adds the usage limit to `admission`.
+- **C5.4** adds the operator pause.
 
 **Readers:** holds are read only through `admission` (§3). C4's pending-start sweep and its matcher grant path both call `ensure_started`, which calls `admission` first, so both honour every hold. C4.2a and C4.2b each test it.
 
