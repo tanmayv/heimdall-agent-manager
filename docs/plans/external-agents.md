@@ -380,7 +380,7 @@ path wherever it can.
 | Hub auth | bridge token + `X-Heimdall-Instance-Token` (`hit_...`) resolve to `Auth_Context{kind=.Instance_Token}` | a **seat credential** bound to the external instance resolves to the same `.Instance_Token` context with `bridge_id=''` |
 | Hub handlers | `/api/v1/agent-actions/*` (chat, lease, task, memory, artifact, topic, automations, ...) | unchanged: the same handlers, the same ownership checks |
 | Bridge-local ops | `.Local` routes (`lease.next` adds the git `vcs_base`, `task.branch.register_path`, `bridge.list`) | done by `ham-ctl` itself in the agent's own checkout |
-| Vault | delegated keyring: the Bridge seals and opens for the agent | delegated keyring served by the Hub's hosted keyring (owner consent, as MCP hosted mode), or a device relay job |
+| Vault | delegated keyring: the Bridge seals and opens for the agent | the user's **remote bridge** (Cloudflare chain, section 11.6) seals and opens, through the same device jobs MCP uses (C7: local bridge first, then remote, started on demand) |
 | Wake notices | the Bridge types a one-line notice into the PTY | the same payload-free notice is queued as an event in the instance's existing event inbox; `ham-ctl events next --wait 30s` returns it |
 | Bootstrap | the Bridge fetches the content-addressed manifest and writes AGENTS.md/CLAUDE.md, skills, memories | `ham-ctl bootstrap --dir <dir>` fetches the same manifest through an instance-authorized route and writes the same files |
 | Work and review | `lease next/heartbeat/submit/handoff/block`, `review post` | the same commands, held by the external instance |
@@ -420,8 +420,8 @@ Change, in later PRs (PR 66 can merge as is):
 1. Merge PR 66.
 2. Seat credentials and direct-mode auth: join code, seat credential, the Hub resolving it to an
    `.Instance_Token` context for external instances only, revocation on detach.
-3. `ham-ctl` direct mode: share the route table, implement the `.Local` ops in `ham-ctl`, and the
-   Hub-delegated keyring.
+3. `ham-ctl` direct mode: share the route table and implement the `.Local` ops in `ham-ctl`. Seal and
+   open go to the Hub as device jobs, served by the remote bridge once C7 lands.
 4. Notices into the event inbox for external instances, and `ham-ctl watch`.
 5. Bootstrap over direct mode (`ham-ctl join` runs it).
 6. Leases for external holders: `lease next/claim/heartbeat/submit/handoff/block` and reviews,
@@ -435,10 +435,51 @@ Change, in later PRs (PR 66 can merge as is):
 
 - The thread's environment must reach the Hub over HTTPS (its network allowlist must include the
   Hub host) and fetch `ham-ctl` from GitHub releases.
-- Sealed text needs a party that can open it. Fully Bridge-less use means the owner consents to
-  hosted decryption; otherwise an online device must serve relay jobs.
+- Sealed text needs a party that can open it. Without a local device that is the user's remote
+  bridge (section 11.6), so sealed chat and task text wait on C7 and C11. Hub hosted decryption works
+  meanwhile with owner consent, but C8 plans to retire it.
 - Threads are never woken: they poll with `events next --wait`, at most one long-poll per call.
 - Running and testing code happens in the thread's own sandbox. Heimdall does not see it until a
   push, which phase 3 verifies.
 - Human gates stay human: required approvals, memory approval, permission escalation, app secrets,
   deletes, vault and device approval.
+
+### 11.6 The remote bridge (Cloudflare chain) and what this plan depends on
+
+Chain `chain_18f24b0d15a4b5c8` ("Cloudflare short-lived bridges", active, read 2026-12-22) builds an
+on-demand **remote bridge** per user: the unchanged `ham-bridge` in one Cloudflare Container, with a
+Worker and one Durable Object per user, asleep and free when idle. Plan P-cloud3 (approved
+2026-12-22) makes it usable with only a browser and no local bridge at any step. This plan uses it
+for decryption instead of a separate path.
+
+What it covers:
+- The remote bridge is a vault device of kind `remote_bridge` with a standing epoch wrap and a split
+  wrap key (Cloudflare half plus a hub-released half), so it unlocks at boot with no device online.
+  The hub process and database never decrypt (REQ-CLD-11).
+- The Hub starts and stops it through the Worker, with idle stop after 5 minutes (REQ-CLD-2, -4).
+- It runs Claude agents and coordinators when no local bridge exists, logged in with a subscription
+  token or an API key set up from the browser (REQ-CLD-3, -9, -10), plus a sealed Git token (C12).
+- C7: MCP device jobs go to a local bridge first, then the remote bridge, started on demand.
+  C8: hosted MCP grants migrate and hub hosted decryption is deprecated (needs user sign-off).
+
+State on 2026-12-22: C0 spike, C11.1 to C11.3 and the P-cloud3 plan are done. C11.4 (wrap fetch
+and hub half) is in progress with changes requested. C1, C2 and C12 are ready. C3 to C6, C9, C10 and
+C11.5 are in backlog. C7 and C8 are deferred until after that milestone (user decision D2).
+
+What the cloud agents work depends on:
+- **Decryption:** C11 (unlock with no device), C1 and C2 (start on demand) and C7 (device jobs reach
+  the remote bridge). Until C7, sealed text for cloud agents needs hosted decryption consent.
+  `inbox.read` and `inbox.send` in PR 66 already run as device jobs, so they move to the remote
+  bridge with C7 and need no change.
+- **Two ways to run with no local machine:** agents launched on the remote bridge (the Cloudflare
+  chain's own path, a full Bridge agent) and Claude threads holding external seats (this plan). They
+  share the Hub routes, leases, inbox and decryption. A thread is the better fit when the work
+  should happen in the thread's own sandbox. The remote bridge fits when Heimdall should run the
+  agent.
+- **Merge-back:** with a remote bridge online, its git and Git token (C12) can merge-back for
+  Bridge-less chains, so step 8 can use it before forge verification exists.
+- **Bridge-less coordinator (step 7):** the Cloudflare chain places coordinators on the remote
+  bridge, so a thread coordinator is only needed when the user wants the coordinator to be a thread.
+
+Order change: steps 2 to 6 do not wait on the Cloudflare chain. Sealed text through direct mode
+waits on C7, or uses hosted consent until then. Nothing in this plan changes that chain.
