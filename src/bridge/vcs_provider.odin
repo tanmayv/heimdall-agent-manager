@@ -183,6 +183,13 @@ vcs_run_capture :: proc(args: []string, timeout: time.Duration = VCS_LOCAL_TIMEO
 	if len(args) == 0 do return "", "", false
 	// Uid-separated remote mode (C3.4): git in box's tree runs as box via the helper.
 	if bridge_remote_uid_active() do return bridge_remote_vcs_run(args, timeout)
+	// Remote mode without uid separation: network git goes through wd_git_remote (C12.3).
+	if bridge_remote_mode_active() && args[0] == "git" {
+		if text, code, handled := remote_git_shared_run(args, timeout); handled {
+			if code == 0 do return strings.clone(text), "", true
+			return "", strings.clone(text), false
+		}
+	}
 	out, err_out, ok, _ = vcs_process_runner(args, timeout)
 	return
 }

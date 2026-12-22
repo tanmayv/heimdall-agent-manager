@@ -65,7 +65,35 @@ into the cloud bridge's saved state. It is held in the bridge's memory and passe
 only to the single `git` process that needs it.
 
 A contents-only token cannot push changes to `.github/workflows/*`. GitHub requires a
-separate permission for that, and this hub does not ask for it.
+separate permission for that, and this hub does not ask for it. A task whose merge
+changes a workflow file fails with "this change touches GitHub workflow files, which a
+cloud bridge cannot push"; push that change from your own machine instead.
+
+## How the cloud bridge uses the token
+
+- **Only for work the hub gave it.** The bridge remembers each repository it was given
+  work for (a task's lease, or the merge of a Done task) together with the hub's URL
+  for it. Only that URL, rewritten to `https://github.com/<owner>/<name>.git` (an SSH
+  URL such as `git@github.com:owner/repo.git` is rewritten too), ever gets the token.
+  Nothing in a clone's own Git config picks the repository or the URL.
+- **Clear errors before Git runs.** A repository that is not on github.com fails with
+  "remote bridges support GitHub repositories only". The branch picker, refresh and
+  doctor probes, and the VCS push and pull buttons, for a repository the bridge has no
+  work for (for example after it restarted), fail with "a cloud bridge can reach this
+  repo only while it has work for it", and the bridge does not ask the hub.
+- **In memory, reused.** The bridge keeps each token in memory and reuses it until
+  5 minutes before it expires, then asks again. A restart forgets it.
+- **One Git process.** The token reaches Git only as an environment variable of the one
+  `git` process that talks to GitHub, through a credential helper keyed to that exact
+  URL. Git's command line never contains it. That process ignores your global and
+  system Git config, drops every credential helper, proxy and SSH command the
+  repository's config names, and allows only HTTPS. With agent uid separation it runs
+  as the bridge's user in the bridge's own mirror of the repository; agents cannot
+  read its environment or change its config. Without uid separation (agents share the
+  bridge's user) it runs in the bridge's clone with the same overrides, but an agent
+  there can still read the token (see above).
+- **Local bridges are unchanged.** They run Git exactly as before, with your own
+  credentials, and never ask the hub for a token.
 
 ## Errors
 

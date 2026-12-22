@@ -48,3 +48,7 @@ bridge_remote_uid_start :: proc() {}
 remote_git_mirror_for :: proc(clone: string) -> (string, bool) {return "", false}
 
 remote_git_mirror_url :: proc(mirror: string) -> string {return ""}
+
+remote_git_shared_run :: proc(argv: []string, timeout: time.Duration) -> (out: string, code: int, handled: bool) {return "", 0, false}
+
+remote_git_note_work :: proc(repo_id, clone_url: string) {}

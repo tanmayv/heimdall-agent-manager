@@ -16,8 +16,10 @@
 //   ls-remote  answered by the bridge against the mirror's URL
 //
 // wd_git_remote is the ONE proc that runs git as the bridge uid in remote mode: in a
-// mirror (or no repository), with global/system config off, hooks off, no credential
-// helper, no ssh command. C12.3 adds the GitHub credential there.
+// mirror (or no repository), with global/system config off, hooks off, no inherited
+// credential helper, no ssh command. It is also the only place the GitHub credential
+// is added (C12.3, remote_git_credential.odin): the network calls name the repo, and
+// its URL comes from the work the hub gave this bridge, never from a repo's config.
 package main
 
 import "core:crypto/sha2"
@@ -152,17 +154,36 @@ remote_git_percent_decode :: proc(s: string) -> (string, bool) {
 	return string(out[:]), true
 }
 
-// wd_git_remote: the one place a uid-separated remote bridge runs git as its own uid.
-// dir is a bridge-owned mirror (or the mirrors directory, for a URL-only ls-remote);
-// anything inside box's home is refused before any process starts, and so is any
-// argument naming a local repository in box's home (a clone, fetch, push or ls-remote
-// source given as a path or file:// URL).
-wd_git_remote :: proc(dir: string, args: []string, timeout: time.Duration, input := "") -> (string, int) {
-	if bridge_remote_box_path(dir) || !remote_uid_path_under(dir, remote_uid_mirrors_dir()) {
+// wd_git_remote: the one place a remote bridge runs git as its own uid against a
+// remote. With uid separation dir is a bridge-owned mirror (or the mirrors directory,
+// for a URL-only ls-remote); anything inside box's home is refused before any process
+// starts, and so is any argument naming a local repository in box's home (a clone,
+// fetch, push or ls-remote source given as a path or file:// URL). Without it (agents
+// share the bridge's uid) dir is a managed clone (or the clones directory).
+//
+// repo (C12.3): the call reaches that repo's remote and carries its token. The URL it
+// uses must be one of args, exactly the one recorded for the repo's work; the token
+// comes from memory or the hub and goes only into this git's environment.
+wd_git_remote :: proc(dir: string, args: []string, timeout: time.Duration, input := "", repo := "") -> (string, int) {
+	if !remote_git_dir_ok(dir) {
 		return "fatal: the bridge runs git only in its own mirrors", -1
 	}
 	for a in args {
 		if remote_git_url_in_box(a, dir) do return "fatal: the bridge never runs git against a repository in box's home", -1
+	}
+	credential: []string
+	token := ""
+	if repo != "" {
+		url, auth, why := remote_git_resolve(repo, "")
+		if why != "" do return refused(why)
+		if auth {
+			named := false
+			for a in args do if a == url do named = true
+			if !named do return refused("the bridge names the repo's URL explicitly")
+			t, terr := remote_git_token(repo)
+			if terr != "" do return refused(terr)
+			token, credential = t, remote_git_credential_args(url)
+		}
 	}
 	sync.mutex_lock(&remote_git_bridge_exec_hook_mu)
 	hook := remote_git_bridge_exec_hook
@@ -174,18 +195,29 @@ wd_git_remote :: proc(dir: string, args: []string, timeout: time.Duration, input
 	argv := make([dynamic]string, context.temp_allocator)
 	append(&argv, "/bin/sh", "-c", `exec 2>&1; exec "$@"`, "sh", git)
 	for s in REMOTE_GIT_BRIDGE_HARDENING do append(&argv, "-c", s)
+	append(&argv, ..credential)
 	append(&argv, ..args)
 	in_file, input_dir, ok := wd_git_input(input)
 	if !ok do return "", -1
 	defer wd_git_input_close(in_file, input_dir)
 	path := os.get_env("PATH", context.temp_allocator)
-	env := []string{
+	env := make([dynamic]string, context.temp_allocator)
+	append(&env,
 		fmt.tprintf("PATH=%s", path if path != "" else "/usr/local/bin:/usr/bin:/bin"),
-		fmt.tprintf("HOME=%s", bridge_remote_uid_layout.bridge_home),
+		strings.concatenate({"HOME=", remote_git_home()}, context.temp_allocator),
 		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "SSH_ASKPASS=", "LC_ALL=C",
-	}
-	result := bridge_app_exec(argv[:], {cwd = dir, stdin = in_file, env = env, timeout = timeout, output_limit = BRIDGE_PROCESS_OUTPUT_LIMIT})
-	return result.output, result.exit_code if result.end == .Exited else -1
+	)
+	if token != "" do append(&env, strings.concatenate({"HEIMDALL_GIT_TOKEN=", token}, context.temp_allocator))
+	result := bridge_app_exec(argv[:], {cwd = dir, stdin = in_file, env = env[:], timeout = timeout, output_limit = BRIDGE_PROCESS_OUTPUT_LIMIT})
+	code := result.exit_code if result.end == .Exited else -1
+	if token != "" && code != 0 do return remote_git_explain(result.output), code
+	return result.output, code
+}
+
+// remote_git_mirror_repo: the repo id a mirror is named after (mirrors/<id>.git).
+remote_git_mirror_repo :: proc(mirror: string) -> string {
+	name := filepath.base(mirror)
+	return name[:len(name) - 4] if strings.has_suffix(name, ".git") else ""
 }
 
 // remote_git_mirror_for: the mirror of a managed clone (<box delivery>/repos/<id>.git).
@@ -344,18 +376,22 @@ split_options :: proc(args: []string) -> (opts: []string, positional: []string) 
 remote_git_clone :: proc(parent: string, args: []string) -> (string, int) {
 	_, pos := split_options(args)
 	if len(pos) != 2 do return refused("unsupported clone")
-	url, name := pos[0], pos[1]
-	if remote_git_url_in_box(url, remote_uid_mirrors_dir()) do return refused("the bridge never clones a repository in box's home")
+	given, name := pos[0], pos[1]
+	if remote_git_url_in_box(given, remote_uid_mirrors_dir()) do return refused("the bridge never clones a repository in box's home")
 	clone := strings.concatenate({strings.trim_right(parent, "/"), "/", name}, context.temp_allocator)
 	if !bridge_remote_box_path(clone) do return refused("clones live in box's home")
 	mirror, mok := remote_git_mirror_for(clone)
 	if !mok do return refused("not a managed clone")
+	repo := remote_git_mirror_repo(mirror)
+	url, auth, why := remote_git_resolve(repo, given)
+	if why != "" do return refused(why)
+	net_repo := repo if auth else ""
 	if !remote_git_ensure_mirrors_dir() do return refused("cannot create the mirrors directory")
 	if os.is_dir(mirror) {
 		_, _ = wd_git_remote(mirror, {"config", "remote.origin.url", url}, 10 * time.Second)
-		if out, code := wd_git_remote(mirror, {"fetch", "--quiet", "--prune", "--no-tags", url, "+refs/heads/*:refs/heads/*"}, DELIVERY_CLONE_TIMEOUT); code != 0 do return out, code
+		if out, code := wd_git_remote(mirror, {"fetch", "--quiet", "--prune", "--no-tags", url, "+refs/heads/*:refs/heads/*"}, DELIVERY_CLONE_TIMEOUT, repo = net_repo); code != 0 do return out, code
 	} else {
-		if out, code := wd_git_remote(remote_uid_mirrors_dir(), {"clone", "--bare", "--quiet", "--", url, mirror}, DELIVERY_CLONE_TIMEOUT); code != 0 {
+		if out, code := wd_git_remote(remote_uid_mirrors_dir(), {"clone", "--bare", "--quiet", "--", url, mirror}, DELIVERY_CLONE_TIMEOUT, repo = net_repo); code != 0 {
 			_ = os.remove_all(mirror)
 			return out, code
 		}
@@ -380,9 +416,10 @@ remote_git_fetch :: proc(clone: string, globals, args: []string, timeout: time.D
 	if len(pos) < 1 || pos[0] != "origin" do return refused("a cloud bridge fetches only origin, through its mirror")
 	mirror, mok := remote_git_mirror_for(clone)
 	if !mok || !os.is_dir(mirror) do return refused("a cloud bridge reaches the remote only through task delivery, from a managed clone and its mirror")
-	url := remote_git_mirror_url(mirror)
-	if url == "" do return refused("the mirror has no origin")
-	if out, code := wd_git_remote(mirror, {"fetch", "--quiet", "--prune", "--no-tags", url, "+refs/heads/*:refs/heads/*"}, timeout); code != 0 do return out, code
+	repo := remote_git_mirror_repo(mirror)
+	url, auth, why := remote_git_resolve(repo, remote_git_mirror_url(mirror))
+	if why != "" do return refused(why)
+	if out, code := wd_git_remote(mirror, {"fetch", "--quiet", "--prune", "--no-tags", url, "+refs/heads/*:refs/heads/*"}, timeout, repo = repo if auth else ""); code != 0 do return out, code
 	bundle, detail := remote_git_bundle_in(mirror, clone)
 	if detail != "" do return refused(detail)
 	if bundle == "" do return "", 0
@@ -412,15 +449,16 @@ remote_git_push :: proc(clone: string, args: []string, timeout: time.Duration) -
 	for o in opts do if o != "--quiet" && o != "--dry-run" && o != "--porcelain" do return refused("unsupported push option")
 	mirror, mok := remote_git_mirror_for(clone)
 	if !mok || !os.is_dir(mirror) do return refused("a cloud bridge reaches the remote only through task delivery, from a managed clone and its mirror")
-	url := remote_git_mirror_url(mirror)
-	if url == "" do return refused("the mirror has no origin")
+	repo := remote_git_mirror_repo(mirror)
+	url, auth, why := remote_git_resolve(repo, remote_git_mirror_url(mirror))
+	if why != "" do return refused(why)
 	sha, detail := remote_git_bundle_out(mirror, clone, src)
 	if detail != "" do return refused(detail)
 	push := make([dynamic]string, context.temp_allocator)
 	append(&push, "push")
 	append(&push, ..opts)
 	append(&push, url, strings.concatenate({sha, ":", dst}, context.temp_allocator))
-	out, code := wd_git_remote(mirror, push[:], timeout)
+	out, code := wd_git_remote(mirror, push[:], timeout, repo = repo if auth else "")
 	dry := false
 	for o in opts do if o == "--dry-run" do dry = true
 	if code == 0 && !dry {
@@ -437,22 +475,29 @@ remote_git_ls_remote :: proc(path: string, args: []string, timeout: time.Duratio
 	for o in opts do if o != "--heads" && o != "--symref" && o != "--quiet" && o != "-q" do return refused("unsupported ls-remote option")
 	url := pos[0]
 	dir := remote_uid_mirrors_dir()
+	repo := ""
 	if url == "origin" {
 		mirror, mok := remote_git_mirror_for(path)
 		if !mok || !os.is_dir(mirror) do return refused("a cloud bridge reaches the remote only through task delivery, from a managed clone and its mirror")
 		url = remote_git_mirror_url(mirror)
+		repo = remote_git_mirror_repo(mirror)
 		dir = mirror
 	} else if !remote_git_ensure_mirrors_dir() {
 		return refused("cannot create the mirrors directory")
+	} else {
+		repo = remote_git_repo_for_url(url)
 	}
 	if url == "" || strings.has_prefix(url, "-") do return refused("no origin")
 	if remote_git_url_in_box(url, dir) do return refused("the bridge never lists a repository in box's home")
+	resolved, auth, why := remote_git_resolve(repo, url)
+	if why != "" do return refused(why)
+	url = resolved
 	ls := make([dynamic]string, context.temp_allocator)
 	append(&ls, "ls-remote")
 	append(&ls, ..opts)
 	append(&ls, "--", url)
 	append(&ls, ..pos[1:])
-	return wd_git_remote(dir, ls[:], timeout)
+	return wd_git_remote(dir, ls[:], timeout, repo = repo if auth else "")
 }
 
 // bridge_remote_vcs_run: vcs_run's path in uid-separated remote mode (git routed as

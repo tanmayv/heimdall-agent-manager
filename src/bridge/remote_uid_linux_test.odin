@@ -126,12 +126,15 @@ lx_open :: proc(x: ^LX, t: ^testing.T) -> bool {
 	})
 	sync.atomic_store(&bridge_remote_active, true)
 	bridge_remote_uid_set_for_test(l, true)
+	remote_git_local_urls_ok = true // the origin is a local file:// repo, reached without a token (C12.3)
 	return true
 }
 
 @(private = "file")
 lx_close :: proc(x: ^LX) {
 	lx_become_root()
+	remote_git_local_urls_ok = false
+	remote_git_forget()
 	bridge_remote_uid_set_for_test({}, false)
 	sync.atomic_store(&bridge_remote_active, false)
 	if x.helper != nil {

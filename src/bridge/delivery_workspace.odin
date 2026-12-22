@@ -94,7 +94,7 @@ delivery_links_read :: proc(home: string) -> map[string]string {
 }
 
 delivery_links_write :: proc(home, repo_id, path: string) -> bool {
-	if bridge_remote_uid_active() do return false // a cloud bridge uses its managed clones only
+	if bridge_remote_mode_active() do return false // a cloud bridge uses its managed clones only
 	if !delivery_id_ok(repo_id) || !filepath.is_abs(path) do return false
 	links := delivery_links_read(home)
 	links[repo_id] = path
@@ -165,8 +165,9 @@ delivery_origin_absolute :: proc(g: WD_Git, clone: string) -> string {
 // chain directory the hub suggested, else Heimdall's managed bare clone
 // (exists=false when it still has to be cloned).
 delivery_resolve_clone :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Spec, hint: string) -> (path: string, exists: bool) {
-	if bridge_remote_uid_active() {
-		// A cloud bridge has no clones of yours: only the managed clone (box's).
+	if bridge_remote_mode_active() {
+		// A cloud bridge has no clones of yours: only the managed clone (box's with
+		// uid separation). Its network git names the repo by that path (C12.3).
 		managed := delivery_managed_clone_path(home, spec.repo_id)
 		return managed, os.is_dir(managed)
 	}
@@ -419,6 +420,7 @@ delivery_worktree_base :: proc(g: WD_Git, workdir: string) -> string {
 // delivery_ensure_worktree makes workdir a worktree of spec.branch, cloning
 // and fetching as needed. Safe to repeat: an existing worktree is kept.
 delivery_ensure_worktree :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Spec, task, clone, workdir: string) -> (base: string, ok: bool, detail: string) {
+	remote_git_note_work(spec.repo_id, spec.clone_url) // the hub gave this bridge work for the repo (C12.3)
 	if bridge_taskv2_is_checkout_root(workdir) do return "", true, ""
 	if !os.is_dir(clone) {
 		if spec.clone_url == "" {
@@ -552,6 +554,7 @@ delivery_git_with :: proc(g: WD_Git, path: string, pre: []string, args: ..string
 // a merge commit. Without head (an older hub) the task branch is merged.
 delivery_merge :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Spec, task, clone, workdir: string, head := "") -> Bridge_Taskv2_Merge_Result {
 	r := Bridge_Taskv2_Merge_Result{files = make([dynamic]string, context.temp_allocator)}
+	remote_git_note_work(spec.repo_id, spec.clone_url) // the hub's merge for this repo: work, after Done (C12.3)
 	ident := delivery_identity_args(g, clone)
 	if bridge_taskv2_is_checkout_root(workdir) {
 		if dirty, dok := bridge_taskv2_git_dirty(workdir); dok && dirty {

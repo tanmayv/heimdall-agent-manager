@@ -138,10 +138,13 @@ ut_open :: proc(u: ^UT, t: ^testing.T, allowed_uid := ~u32(0), peer_uid: Uid_Hel
 	sync.mutex_unlock(&remote_git_bridge_exec_hook_mu)
 	sync.atomic_store(&bridge_remote_active, true)
 	bridge_remote_uid_set_for_test(u.layout, true)
+	remote_git_local_urls_ok = true // the origin is a local file:// repo, reached without a token (C12.3)
 	return true
 }
 
 ut_close :: proc(u: ^UT) {
+	remote_git_local_urls_ok = false
+	remote_git_forget()
 	bridge_remote_uid_set_for_test({}, false)
 	sync.atomic_store(&bridge_remote_active, false)
 	sync.mutex_lock(&remote_git_bridge_exec_hook_mu)
@@ -349,7 +352,7 @@ remote_uid_no_git_runner_bypasses_the_routing :: proc(t: ^testing.T) {
 	allowed["work_delivery_git.odin"] = "bridge_remote_git_run"
 	allowed["app_code_exec.odin"] = "bridge_remote_git_direct_allowed"
 	allowed["sandbox_bundle.odin"] = "bridge_remote_git_direct_allowed"
-	allowed["remote_git.odin"] = "remote_uid_path_under(dir, remote_uid_mirrors_dir())"
+	allowed["remote_git.odin"] = "remote_git_dir_ok(dir)"
 	allowed["remote_uid_bridge.odin"] = "remote_entry_start_uid_helper" // root's lookup for the helper's argv
 	src_dir := #directory
 	dir, _ := os.open(src_dir)
