@@ -82,6 +82,10 @@ main :: proc() {
 	if len(os.args) > 1 && os.args[1] == "remote-entry" {
 		os.exit(bridge_remote_entry_command(os.args))
 	}
+	// Remote mode's root uid helper (C3.4): started by remote-entry only.
+	if len(os.args) > 1 && os.args[1] == "uid-helper" {
+		os.exit(bridge_uid_helper_command(os.args))
+	}
 	bridge_strip_parent_session_env()
 	if !bridge_capture_keyring_env_override() {
 		fmt.eprintln("ERROR: could not remove HEIMDALL_VAULT_KEYRING from the environment; refusing to start so no child inherits it")
@@ -104,6 +108,8 @@ main :: proc() {
 		bridge_remote_drain_install()
 		switch bridge_remote_restore_at_start(os.get_env("HOME", context.temp_allocator)) {
 		case .Restored, .First_Boot:
+			// Agent uid separation (C3.4): on when remote-entry (root) started the helper.
+			bridge_remote_uid_start()
 		case .Report_And_Exit:
 			os.exit(4)
 		case .Exit:
@@ -726,6 +732,9 @@ bridge_config_from_args :: proc(args: []string) -> Bridge_Config {
 	// REQ-XM-4: default is enabled, so only the negative flag is wired here.
 	if has_flag(args, "--no-local-proxy") do cfg.local_proxy_enabled = false
 	cfg.local_endpoint_run_dir = option_value(args, "--local-run-dir", cfg.local_endpoint_run_dir)
+	// Uid-separated remote mode (C3.4): agent run dirs and bridge.sock live where box
+	// can read them (heimdall:box 2750), never under the bridge's 0700 home.
+	if bridge_remote_uid_active() do cfg.local_endpoint_run_dir = bridge_remote_uid_layout.agents_dir
 	cfg.data_dir = option_value(args, "--data-dir", cfg.data_dir)
 	// Expand a leading ~ in data_dir. The default (and typical config value) is
 	// "~/.local/share/heimdall", but nothing expanded it before, so a bridge whose

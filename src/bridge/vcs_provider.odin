@@ -181,6 +181,8 @@ vcs_process_runner := bridge_process_run_capture
 
 vcs_run_capture :: proc(args: []string, timeout: time.Duration = VCS_LOCAL_TIMEOUT) -> (out: string, err_out: string, ok: bool) {
 	if len(args) == 0 do return "", "", false
+	// Uid-separated remote mode (C3.4): git in box's tree runs as box via the helper.
+	if bridge_remote_uid_active() do return bridge_remote_vcs_run(args, timeout)
 	out, err_out, ok, _ = vcs_process_runner(args, timeout)
 	return
 }

@@ -127,6 +127,8 @@ bridge_app_env :: proc(extra: []string) -> []string {
 // configuration and credential helpers apply. git's error text is dropped on purpose: it can
 // contain a remote URL with credentials.
 bridge_app_git :: proc(cwd: string, args: []string, config: []Bridge_App_Git_Config = nil, timeout := VCS_LOCAL_TIMEOUT, output_limit := BRIDGE_APP_GIT_OUTPUT_MAX) -> Bridge_App_Exec {
+	// Uid-separated remote mode (C3.4): never as the bridge uid in box's repositories.
+	if !bridge_remote_git_direct_allowed(cwd) do return {end = .Not_Started, exit_code = -1}
 	git := bridge_runtime_find_on_path("git")
 	defer delete(git)
 	if git == "" do return {end = .Not_Started, exit_code = -1}

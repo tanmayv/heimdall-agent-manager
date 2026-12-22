@@ -1382,7 +1382,7 @@ bridge_taskv2_ensure_pack_worktree :: proc(pack_json: string) -> bool {
 	if workdir == "" && repo == "" {
 		// No repo and no folder: the scratch folder TASK.md names.
 		if scratch := delivery_scratch_path(delivery_home(), jsonx.extract_string(pack_json, "task_id", "", true, context.temp_allocator)); scratch != "" {
-			_ = bridge_make_directory_all(scratch)
+			_ = delivery_make_dirs(scratch)
 		}
 		return true
 	}

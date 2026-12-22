@@ -64,6 +64,7 @@ bridge_sandbox_jailed_git_argv :: proc(git, repo: string, args: []string, alloca
 
 // sandbox_jailed_git runs jailed git in the host repo; stdin_path optional.
 sandbox_jailed_git :: proc(repo: string, args: []string, stdin_path := "") -> (out: string, ok: bool) {
+	if !bridge_remote_git_direct_allowed(repo) do return "git in box's tree runs only as box", false
 	git := bridge_runtime_find_on_path("git")
 	defer delete(git)
 	if git == "" do return "git not found", false

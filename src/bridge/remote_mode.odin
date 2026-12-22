@@ -220,8 +220,21 @@ bridge_remote_entry_command :: proc(args: []string) -> int {
 	argv := make([dynamic]string, context.temp_allocator)
 	append(&argv, exe)
 	for a in args[2:] do append(&argv, a)
+	// Agent uid separation (C3.4): as root, start the uid helper (it stays root) and run
+	// the bridge as heimdall. Not root (a local harness): the bridge runs as this user
+	// and says that separation is off.
+	drop: Remote_Entry_Drop
+	if posix.geteuid() == 0 {
+		l := remote_uid_layout_default()
+		if ok, why := remote_entry_start_uid_helper(exe, l); !ok {
+			fmt.eprintln("remote-entry: agent uid separation:", why)
+			return 2
+		}
+		child_env = remote_entry_uid_child_env(child_env, l, context.temp_allocator)
+		drop = {on = true, uid = l.bridge_uid, gid = l.bridge_gid}
+	}
 	remote_entry_install_forwarder()
-	pid, spawn_err := remote_entry_spawn(exe, argv[:], child_env, payload)
+	pid, spawn_err := remote_entry_spawn(exe, argv[:], child_env, payload, drop)
 	for &b in payload do b = 0
 	if spawn_err != "" {
 		fmt.eprintln("remote-entry:", spawn_err)
@@ -237,10 +250,17 @@ Remote_Entry_Spawn :: struct {
 	argv:    []cstring, // nil-terminated
 	env:     []cstring, // nil-terminated
 	payload: []byte,
+	drop:    Remote_Entry_Drop,
 }
 
-remote_entry_prepare :: proc(exe: string, argv, env: []string, payload: []byte, allocator := context.allocator) -> Remote_Entry_Spawn {
-	p := Remote_Entry_Spawn{exe = strings.clone_to_cstring(exe, allocator), payload = payload}
+// Remote_Entry_Drop: the uid and gid the bridge runs as (C3.4), when PID 1 is root.
+Remote_Entry_Drop :: struct {
+	on:       bool,
+	uid, gid: u32,
+}
+
+remote_entry_prepare :: proc(exe: string, argv, env: []string, payload: []byte, allocator := context.allocator, drop := Remote_Entry_Drop{}) -> Remote_Entry_Spawn {
+	p := Remote_Entry_Spawn{exe = strings.clone_to_cstring(exe, allocator), payload = payload, drop = drop}
 	p.argv = make([]cstring, len(argv) + 1, allocator)
 	for a, i in argv do p.argv[i] = strings.clone_to_cstring(a, allocator)
 	p.env = make([]cstring, len(env) + 1, allocator)
@@ -281,6 +301,14 @@ remote_entry_spawn_prepared :: proc(p: Remote_Entry_Spawn) -> (pid: posix.pid_t,
 			if posix.dup2(fds[0], REMOTE_BOOT_FD) == -1 do posix._exit(127)
 			posix.close(fds[0])
 		}
+		if p.drop.on {
+			// Become heimdall for good before exec: groups, gid, then uid, checked.
+			groups := [1]posix.gid_t{posix.gid_t(p.drop.gid)}
+			if uid_helper_setgroups(1, &groups[0]) != 0 do posix._exit(126)
+			if posix.setgid(posix.gid_t(p.drop.gid)) != .OK || posix.setuid(posix.uid_t(p.drop.uid)) != .OK do posix._exit(126)
+			if posix.getuid() != posix.uid_t(p.drop.uid) || posix.geteuid() != posix.uid_t(p.drop.uid) || posix.getegid() != posix.gid_t(p.drop.gid) do posix._exit(126)
+			if posix.setuid(0) == .OK do posix._exit(126)
+		}
 		posix.execve(p.exe, raw_data(p.argv), raw_data(p.env))
 		posix._exit(127)
 	}
@@ -302,8 +330,8 @@ remote_entry_spawn_prepared :: proc(p: Remote_Entry_Spawn) -> (pid: posix.pid_t,
 }
 
 // remote_entry_spawn forks exe with argv and env, the payload readable on fd 3.
-remote_entry_spawn :: proc(exe: string, argv, env: []string, payload: []byte) -> (pid: posix.pid_t, err: string) {
-	p := remote_entry_prepare(exe, argv, env, payload, context.temp_allocator)
+remote_entry_spawn :: proc(exe: string, argv, env: []string, payload: []byte, drop := Remote_Entry_Drop{}) -> (pid: posix.pid_t, err: string) {
+	p := remote_entry_prepare(exe, argv, env, payload, context.temp_allocator, drop)
 	pid_, ok := remote_entry_spawn_prepared(p)
 	if !ok do return 0, "fork failed"
 	return pid_, ""
@@ -589,6 +617,15 @@ remote_drain_stop_work :: proc(ctx: rawptr) {
 
 remote_drain_stop_agents :: proc(ctx: rawptr, grace_ms: int) -> (int, int) {
 	targets, _, _ := bridge_gate_end_sessions(allocator = context.temp_allocator)
+	// C3.4: agents run as box, so the helper quiesces them (as box: SIGTERM, SIGKILL at
+	// the grace); with uid separation on it also sweeps every box process.
+	if bridge_remote_uid_active() {
+		pids := make([]int, len(targets), context.temp_allocator)
+		for t, i in targets do pids[i] = t.id.pid
+		stopped, survivors, ok := bridge_remote_uid_quiesce(pids, grace_ms)
+		if !ok do fmt.eprintln("bridge remote mode: the uid helper did not quiesce the agents")
+		return stopped, survivors
+	}
 	if len(targets) == 0 do return 0, 0
 	r := procs.stop(targets, grace_ms = grace_ms, wait_ms = 1_000)
 	return r.signalled, r.survivors

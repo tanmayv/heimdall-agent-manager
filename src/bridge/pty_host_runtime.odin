@@ -243,6 +243,19 @@ bridge_pty_host_ensure_daemon :: proc() -> (string, bool) {
 	defer delete(breaker_key)
 	if !bridge_dependency_breaker_allow(breaker_key) do return "", false
 
+	// Uid-separated remote mode (C3.4): ham-pty-host runs as box, started by the uid
+	// helper; the bridge holds no process handle for it and only connects.
+	if bridge_remote_uid_active() {
+		up := bridge_remote_uid_pty_ensure(socket)
+		if up && !pty_host_daemon_started {
+			sync.atomic_add(&pty_host_daemon_epoch, 1)
+			sync.atomic_add(&pty_host_daemon_generation, 1)
+		}
+		pty_host_daemon_started = pty_host_daemon_started || up
+		bridge_dependency_breaker_record(breaker_key, up)
+		return (socket if up else ""), up
+	}
+
 	// Already up on this bridge's own socket (this process started it, or a prior
 	// instance of THIS bridge left it running across a restart)?
 	if pty_host_daemon_started && bridge_pty_host_ping(socket) {
