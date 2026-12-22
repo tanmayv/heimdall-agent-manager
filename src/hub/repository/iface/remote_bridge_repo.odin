@@ -32,6 +32,12 @@ Remote_Bridge_Other_Live_Family_Proc :: proc(ctx: rawptr, bridge_id, family_id: 
 // bridge_kind reads bridges.kind ('local' or 'remote'); false when no such bridge.
 Remote_Bridge_Kind_Proc :: proc(ctx: rawptr, bridge_id: string) -> (string, bool, domain.Domain_Error)
 
+// set_start stores a start id and boot verifier (migration 397) under the answer's
+// guard (domain.Remote_Bridge_Start_Guard); false (no error) when the guard no longer
+// holds. Never bumps state_version or updated_at. Clearing happens in transition:
+// a move to disabled or needs_reenroll clears both columns in the same statement.
+Remote_Bridge_Set_Start_Proc :: proc(ctx: rawptr, answer: domain.Remote_Bridge_Start_Answer) -> (bool, domain.Domain_Error)
+
 Remote_Bridge_Repository :: struct {
 	ctx:              rawptr,
 	get:              Remote_Bridge_Get_Proc,
@@ -44,6 +50,7 @@ Remote_Bridge_Repository :: struct {
 	set_bridge_kind:  Remote_Bridge_Set_Kind_Proc,
 	other_live_family: Remote_Bridge_Other_Live_Family_Proc,
 	bridge_kind:       Remote_Bridge_Kind_Proc,
+	set_start:         Remote_Bridge_Set_Start_Proc,
 }
 
 remote_bridge_bridge_kind :: proc(repo: ^Remote_Bridge_Repository, bridge_id: string) -> (string, bool, domain.Domain_Error) {
@@ -99,4 +106,9 @@ remote_bridge_set_bridge_kind :: proc(repo: ^Remote_Bridge_Repository, owner: do
 remote_bridge_other_live_family :: proc(repo: ^Remote_Bridge_Repository, bridge_id, family_id: string) -> (bool, domain.Domain_Error) {
 	if repo == nil || repo.other_live_family == nil do return false, remote_bridge_unconfigured()
 	return repo.other_live_family(repo.ctx, bridge_id, family_id)
+}
+
+remote_bridge_set_start :: proc(repo: ^Remote_Bridge_Repository, answer: domain.Remote_Bridge_Start_Answer) -> (bool, domain.Domain_Error) {
+	if repo == nil || repo.set_start == nil do return false, remote_bridge_unconfigured()
+	return repo.set_start(repo.ctx, answer)
 }

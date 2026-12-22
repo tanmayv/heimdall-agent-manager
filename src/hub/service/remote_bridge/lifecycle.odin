@@ -159,9 +159,10 @@ on_family_revoked :: proc(svc: ^Service, bridge_id, family_id: string) -> domain
 }
 
 // on_state_undecryptable: the service transition for an authenticated report that the
-// bridge's state does not decrypt. Its endpoint and authentication are C3.
-on_state_undecryptable :: proc(svc: ^Service, bridge_id: string) -> domain.Domain_Error {
-	return mark_needs_reenroll(svc, bridge_id, "state_undecryptable")
+// bridge's state does not decrypt (report.odin authenticates it, C3.2). reason is the
+// audited reason: one of the fixed REPORT_REASONS words, never caller text.
+on_state_undecryptable :: proc(svc: ^Service, bridge_id: string, reason := REPORT_REASON_STATE_UNDECRYPTABLE) -> domain.Domain_Error {
+	return mark_needs_reenroll(svc, bridge_id, reason)
 }
 
 // unlock_allowed: GET /api/v1/bridge/self/vault-wrap releases to a REMOTE bridge only
