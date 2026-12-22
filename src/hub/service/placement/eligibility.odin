@@ -14,6 +14,14 @@ REASON_PLAN_DISABLED :: "plan_disabled"
 REASON_OFFLINE :: "offline"
 REASON_NO_LIVE_CONNECTION :: "no_live_connection"
 REASON_MISSING_FEATURE :: "missing_feature"
+// Remote bridges (C1.4 names, shared with taskv2's placement reasons; C4.1).
+REASON_REMOTE_DISABLED :: "remote_bridge_disabled"
+REASON_REMOTE_REENROLL :: "remote_needs_reenroll"
+REASON_REMOTE_DRAINING :: "remote_bridge_draining"
+REASON_REMOTE_UNREADABLE :: "remote_state_unreadable"
+// Not a refusal: bridge_eligible answers (true, REASON_WAITS_FOR_START) for an offline
+// remote bridge with an active record when the caller passed allow_remote_waiting.
+REASON_WAITS_FOR_START :: "waits_for_start"
 
 bridge_has_feature :: proc(b: domain.Bridge, name: string) -> bool {
 	features := jsonx.extract_string_array(b.capabilities_json, "features")
@@ -36,6 +44,26 @@ bridge_eligible :: proc(s: ^Service, b: domain.Bridge, req: Requirements) -> (bo
 		disabled = current.plan_disabled_at != ""
 	}
 	if disabled do return false, REASON_PLAN_DISABLED
+	// A remote bridge is judged by its lifecycle record first (C4.1, plan rev 3 §3.3).
+	if b.kind == "remote" && s.remote_bridges != nil {
+		rec, named, rerr := iface.remote_bridge_find_by_bridge(s.remote_bridges, b.bridge_id)
+		// Fail closed: an unreadable record must not let a disabled bridge through.
+		if rerr.code != .None do return false, REASON_REMOTE_UNREADABLE
+		if named {
+			#partial switch rec.state {
+			case .Disabled:       return false, REASON_REMOTE_DISABLED
+			case .Needs_Reenroll: return false, REASON_REMOTE_REENROLL
+			// Never eligible for a new launch, even while still connected.
+			case .Draining:       return false, REASON_REMOTE_DRAINING
+			}
+			live := b.status == .Online && project.bridge_is_connected(s.registry, b)
+			if req.allow_remote_waiting && !live {
+				// Features come from the capabilities its last connection recorded.
+				for feature in req.features do if !bridge_has_feature(b, feature) do return false, REASON_MISSING_FEATURE
+				return true, REASON_WAITS_FOR_START
+			}
+		}
+	}
 	if b.status != .Online do return false, REASON_OFFLINE
 	if !project.bridge_is_connected(s.registry, b) do return false, REASON_NO_LIVE_CONNECTION
 	for feature in req.features do if !bridge_has_feature(b, feature) do return false, REASON_MISSING_FEATURE

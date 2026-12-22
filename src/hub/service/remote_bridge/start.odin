@@ -4,6 +4,7 @@
 // says now and, for a sleeping record, moves it to starting and kicks ONE Worker start
 // on a background thread.
 //
+//   admission refuses (admission.odin)       Refused(reason)  - (checked first)
 //   record                                   status           side effect
 //   none, disabled                           Off              -
 //   needs_reenroll                           Reenroll         -
@@ -13,6 +14,12 @@
 //   starting                                 Starting         - (no second kick)
 //   sleeping, last_error, < START_BACKOFF    Start_Failed     - (no kick)
 //   sleeping otherwise                       Starting         CAS sleeping->starting, kick
+//
+// The last two rows are the default retry mode, .After_Backoff (C7a's rule). A caller
+// may pass another (shared rules §3): .Never_After_Failure answers Start_Failed for a
+// sleeping record with last_error at ANY age (automatic paths: task dispatch, the
+// pending-start sweep), and .Now kicks whatever last_error says (the owner's Retry,
+// the Start button, a launch the owner makes in the UI).
 //
 // When the kick's Worker call ends:
 //   error   -> CAS starting->sleeping against the version the kick wrote, last_error a
@@ -48,12 +55,21 @@ Start_Status_Kind :: enum u8 {
 	Ready,          // connected
 	Starting,
 	Start_Failed,   // a recent start failed; see failure
+	Refused,        // admission said no; failure holds the ADMISSION_* reason
+}
+
+// Start_Retry: what a failed start (sleeping with last_error) means to this caller.
+Start_Retry :: enum u8 {
+	After_Backoff,       // default: no kick within START_BACKOFF of the failure (C7a)
+	Never_After_Failure, // no kick while last_error is set, at any age
+	Now,                 // kick at once, ignoring last_error
 }
 
 Start_Status :: struct {
 	kind:    Start_Status_Kind,
-	// Start_Failed only: the fixed failure kind stored in last_error
-	// (unavailable | refused | rejected | start_timeout). Never Worker text.
+	// Start_Failed: the fixed failure kind stored in last_error (unavailable |
+	// refused | rejected | start_timeout). Refused: the admission reason
+	// (limit_reached | paused | user_stop). Never Worker text.
 	failure: string,
 }
 
@@ -119,8 +135,11 @@ failure_kind :: proc(err: Worker_Error) -> string {
 
 // ensure_started answers the owner's remote bridge status for a caller that wants it
 // running, and starts a sleeping one (see the table at the top). It never waits for
-// the container.
-ensure_started :: proc(svc: ^Service, owner: domain.User_ID, worker: ^Worker_Client) -> (Start_Status, domain.Domain_Error) {
+// the container. Admission is consulted first: a refusal has no side effect.
+ensure_started :: proc(svc: ^Service, owner: domain.User_ID, worker: ^Worker_Client, retry := Start_Retry.After_Backoff) -> (Start_Status, domain.Domain_Error) {
+	adm, aerr := admission(svc, owner)
+	if aerr.code != .None do return {}, aerr
+	if !adm.ok do return {kind = .Refused, failure = adm.reason}, {}
 	for attempt := 0; ; attempt += 1 {
 		cur, found, err := iface.remote_bridge_get(svc.repo, owner)
 		if err.code != .None do return {}, err
@@ -142,8 +161,14 @@ ensure_started :: proc(svc: ^Service, owner: domain.User_ID, worker: ^Worker_Cli
 		}
 		// Sleeping.
 		if cur.last_error != "" {
-			age, ok := record_age_ms(svc, cur)
-			if !ok || age < START_BACKOFF_MS do return {kind = .Start_Failed, failure = start_failure_of(cur.last_error)}, {}
+			switch retry {
+			case .After_Backoff:
+				age, ok := record_age_ms(svc, cur)
+				if !ok || age < START_BACKOFF_MS do return {kind = .Start_Failed, failure = start_failure_of(cur.last_error)}, {}
+			case .Never_After_Failure:
+				return {kind = .Start_Failed, failure = start_failure_of(cur.last_error)}, {}
+			case .Now:
+			}
 		}
 		// Reserve the owner's single kick slot BEFORE the transition, and do not hold
 		// start_mu across it: transition runs the placement hook, which may come back here.

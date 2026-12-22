@@ -154,7 +154,7 @@ list_bridges_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		if n > 0 do strings.write_byte(&b, ',')
 		in_progress := false
 		for p in pending do if p.bridge_id == bridge.bridge_id { in_progress = true; break }
-		write_bridge_json(&b, bridge, h.agents, h.bridges.catalog, in_progress)
+		write_bridge_json(&b, bridge, h.agents, h.bridges.catalog, in_progress, bridge_remote_state(h, bridge))
 		n += 1
 	}
 	for bridge in pending {
@@ -162,11 +162,21 @@ list_bridges_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		for enrolled in bridges do if enrolled.bridge_id == bridge.bridge_id { already_listed = true; break }
 		if already_listed do continue
 		if n > 0 do strings.write_byte(&b, ',')
-		write_bridge_json(&b, bridge, h.agents, h.bridges.catalog, true)
+		write_bridge_json(&b, bridge, h.agents, h.bridges.catalog, true, bridge_remote_state(h, bridge))
 		n += 1
 	}
 	strings.write_byte(&b, ']')
 	return respond_list(strings.to_string(b), contracts.API_Page{limit = contracts.API_DEFAULT_PAGE_LIMIT, has_more = false}, req.request_id, auth_ctx_server_time(req))
+}
+
+// bridge_remote_state is the lifecycle state of a remote bridge for GET /bridges
+// (C4.1), or "" for a local bridge, an unread record, or a record naming another bridge.
+@(private = "file")
+bridge_remote_state :: proc(h: ^Bridge_Handlers, br: domain.Bridge) -> string {
+	if br.kind != "remote" || h.remote_bridges == nil do return ""
+	rec, named, err := iface.remote_bridge_find_by_bridge(h.remote_bridges.repo, br.bridge_id)
+	if err.code != .None || !named do return ""
+	return domain.remote_bridge_state_string(rec.state)
 }
 
 bridge_detail_handler :: proc(ctx: rawptr, req: Request) -> Response {
@@ -189,7 +199,7 @@ bridge_detail_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	bridge, bridge_ok, err := bridge_service.get_bridge(h.bridges, auth_ctx, bridge_id)
 	if !bridge_ok do return respond_error(err, req.request_id)
 	b := strings.builder_make()
-	write_bridge_json(&b, bridge, h.agents, h.bridges.catalog)
+	write_bridge_json(&b, bridge, h.agents, h.bridges.catalog, remote_state = bridge_remote_state(h, bridge))
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req))
 }
 
@@ -3601,8 +3611,14 @@ suffix_after :: proc(value, prefix: string) -> string {
 	return ""
 }
 
-write_bridge_json :: proc(b: ^strings.Builder, br: domain.Bridge, agents: ^agent_service.Agent_Service, catalog: ^bridge_service.Bridge_Update_Catalog = nil, enrollment_in_progress := false) {
+write_bridge_json :: proc(b: ^strings.Builder, br: domain.Bridge, agents: ^agent_service.Agent_Service, catalog: ^bridge_service.Bridge_Update_Catalog = nil, enrollment_in_progress := false, remote_state := "") {
 	strings.write_string(b, "{\"enrollment_in_progress\":"); strings.write_string(b, "true" if enrollment_in_progress || domain.bridge_is_pending(br) else "false")
+	// C4.1: kind ("local" | "remote") and, for a remote bridge, its lifecycle state
+	// (disabled | sleeping | starting | connected | draining | needs_reenroll; "" when
+	// the caller did not read it or no record names this bridge).
+	strings.write_string(b, ",\"kind\":\""); strings.write_string(b, "remote" if br.kind == "remote" else "local")
+	strings.write_string(b, "\",\"remote_state\":\""); write_handler_json_string(b, remote_state)
+	strings.write_string(b, "\"")
 	strings.write_string(b, ",\"bridge_id\":\""); write_handler_json_string(b, br.bridge_id)
 	strings.write_string(b, "\",\"label\":\""); write_handler_json_string(b, br.label)
 	strings.write_string(b, "\",\"label_is_user_customized\":"); strings.write_string(b, "true" if br.label_is_user_customized else "false")

@@ -44,13 +44,28 @@ placement_reason_waits :: proc(reason: string) -> bool {
 	return reason == "bridge_offline" || reason == REASON_REMOTE_SLEEPING || reason == REASON_REMOTE_DRAINING
 }
 
+// C4.1: choose_bridge's refusals that only the user can fix (enable the cloud
+// bridge; admission refusals: limit, pause, the owner's own stop).
+REASON_NO_BRIDGE_ENABLE_REMOTE :: "no_bridge_enable_remote"
+REASON_REMOTE_LIMIT_REACHED :: "remote_limit_reached"
+REASON_REMOTE_PAUSED :: "remote_paused"
+REASON_REMOTE_USER_STOP :: "remote_user_stop"
+
 placement_reason_remote_user :: proc(reason: string) -> bool {
-	return reason == REASON_REMOTE_DISABLED || reason == REASON_REMOTE_REENROLL
+	switch reason {
+	case REASON_REMOTE_DISABLED, REASON_REMOTE_REENROLL, REASON_NO_BRIDGE_ENABLE_REMOTE,
+	     REASON_REMOTE_LIMIT_REACHED, REASON_REMOTE_PAUSED, REASON_REMOTE_USER_STOP:
+		return true
+	}
+	return false
 }
 
 // Match dispatch and diagnosis share this check. Queue checks belong BEFORE it.
 placement_problem :: proc(svc: ^Service, ctx: ^Match_Context, placement: Placement, resolved: bool, agent_id := "", mode := Placement_Mode.Dispatch) -> (string, string) {
-	if !resolved do return "placement_missing", "no bridge placement can be resolved"
+	if !resolved {
+		if placement.choose_reason != "" do return placement.choose_reason, placement.choose_message
+		return "placement_missing", "no bridge placement can be resolved"
+	}
 	bridge, found, err := iface.bridge_get_bridge(svc.bridges, placement.bridge_id)
 	if err.code != .None || !found do return "bridge_missing", "placement bridge is missing"
 	if bridge.owner_user_id != ctx.chain.owner_user_id do return "bridge_ineligible", "placement bridge is not owned by the chain owner"

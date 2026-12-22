@@ -246,7 +246,9 @@ test_placement_unresolved_and_ineligible_bridge_clear_on_task_edit :: proc(t: ^t
 	seed_agent(fx, "agt_w")
 	seed_fleet(fx, chain, "agt_w")
 	task := publish_task(t, fx, chain, "task_place_eligibility")
-	testing.expect(t, strings.contains(placement_body(fx, string(task.task_id)), `"reason":"placement_missing"`), "no fallback placement")
+	// Nothing resolves and the owner has no bridge at all: choose_bridge's refusal
+	// (C4.1) replaces placement_missing.
+	testing.expect(t, strings.contains(placement_body(fx, string(task.task_id)), `"reason":"no_bridge_enable_remote"`), "no bridge: the Enable card")
 	seed_bridge(fx, "br_1")
 	testing.expect(t, exec_ok(t, fx, "UPDATE bridges SET plan_disabled_at = '2026-01-01T00:00:00Z' WHERE bridge_id = 'br_1';"), "fixture disables bridge through plan-owned column")
 	task = get_task(fx, string(task.task_id))

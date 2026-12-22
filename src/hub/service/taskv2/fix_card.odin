@@ -17,6 +17,7 @@ FIX_OPTION_RETRY  :: "retry"  // answers the block: the hub tries again
 FIX_OPTION_START  :: "start"  // the card's agent.start operation
 FIX_OPTION_OPEN   :: "open"   // the client opens the ticket
 FIX_OPTION_CANCEL :: "cancel" // the client asks, then cancels the ticket
+FIX_OPTION_ENABLE_REMOTE :: "enable_remote_bridge" // the client opens Settings at the cloud bridge (C4.4 wires it)
 
 Fix_Card :: struct {
 	sentence: string,
@@ -168,6 +169,10 @@ fix_card_placement_for :: proc(svc: ^Service, failures: []Placement_Failure) -> 
 	for f in failures {
 		if f.reason == REASON_REMOTE_REENROLL do return {"Its cloud bridge must be set up again.", "", fix_options({})}
 		if f.reason == REASON_REMOTE_DISABLED do return {"Its cloud bridge is turned off.", "", fix_options({})}
+		if f.reason == REASON_NO_BRIDGE_ENABLE_REMOTE do return {"No bridge can run this.", "", fix_options({id = FIX_OPTION_ENABLE_REMOTE, label = "Enable remote bridge"})}
+		if f.reason == REASON_REMOTE_LIMIT_REACHED do return {"Its cloud bridge has reached its usage limit.", "", fix_options({})}
+		if f.reason == REASON_REMOTE_PAUSED do return {"Cloud bridges are paused on this hub.", "", fix_options({})}
+		if f.reason == REASON_REMOTE_USER_STOP do return {"You stopped its cloud bridge.", "", fix_options({})}
 	}
 	return fix_card_placement(placement_offline(svc, failures))
 }

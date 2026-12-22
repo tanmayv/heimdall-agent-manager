@@ -59,6 +59,9 @@ Service :: struct {
 	in_flight:       map[string]i64,
 	start_spawn:     Start_Spawn, // nil: a new thread per kick
 	start_spawn_ctx: rawptr,
+	// Admission (admission.odin): nil answers ok (C4.1); tests install a refusal.
+	admission_check: Admission_Check,
+	admission_ctx:   rawptr,
 }
 
 with_on_changed :: proc(svc: ^Service, hook: proc(ctx: rawptr), ctx: rawptr) {

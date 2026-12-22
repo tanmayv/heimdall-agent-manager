@@ -8,6 +8,7 @@ import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
 import agent "odin_test:hub/service/agent"
+import placement_service "odin_test:hub/service/placement"
 import jsonx "odin_test:lib/jsonx"
 import fleet_settings "odin_test:hub/service/fleet_settings"
 
@@ -364,8 +365,25 @@ resolve_placement :: proc(ctx: ^Match_Context, task: domain.Task, fleet: domain.
 	if bridge_id == "" do bridge_id = strings.trim_space(fleet.bridge_id)
 	if bridge_id == "" && len(ctx.dirs) > 0 do bridge_id = ctx.dirs[0].bridge_id
 	if bridge_id == "" && ctx.has_coordinator do bridge_id = ctx.coordinator.bridge_id
-	if bridge_id == "" do return Placement{}, false
+	if bridge_id == "" do return choose_placement(ctx, fleet)
 	return placement_on_bridge(ctx, fleet, bridge_id), true
+}
+
+// choose_placement: nothing names a bridge (no pin, fleet row, directory or
+// coordinator), so choose_bridge picks one (C4 plan rev 3 §3.2): an own live bridge
+// that can run the agent, else the remote bridge, else a refusal whose reason replaces
+// placement_missing. A resolved placement never comes here, so a chain tied to an
+// offline local bridge waits for it. No side effects (it never starts a bridge).
+@(private = "file")
+choose_placement :: proc(ctx: ^Match_Context, fleet: domain.Task_Chain_Fleet) -> (Placement, bool) {
+	if ctx.service == nil || ctx.service.agent_service == nil do return Placement{}, false
+	ps := agent.agent_placement(ctx.service.agent_service)
+	choice, err := placement_service.choose_bridge(&ps, string(ctx.chain.owner_user_id), fleet.agent_id, "", "")
+	if err.code != .None do return Placement{}, false
+	if !placement_service.choice_ok(choice) do return Placement{choose_reason = choice.reason, choose_message = choice.message}, false
+	p := placement_on_bridge(ctx, fleet, choice.bridge_id)
+	p.chosen = true
+	return p, true
 }
 
 // placement_on_bridge: the fleet row's runtime selection and the chain
