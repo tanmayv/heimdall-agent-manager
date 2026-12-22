@@ -246,7 +246,7 @@ bridge_agent_route :: proc(method, params: string) -> Bridge_Agent_Route {
 	case "agent.review.post":
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "review", "post")}
 	case "agent.task.fetch":
-		// {task_id, ref} with ref "#<event_id>" | "facet:<task>:<attempt>:<kind>".
+		// {task_id, ref} with ref "#<event_id>" | "facet:<task>:<attempt>:<kind>" | recall citation id | ... (hub fetch_ref).
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "task", "fetch")}
 	case "agent.task.readiness":
 		// {task_id}: read-only per-edge readiness (REQ-TV2-3b).

@@ -272,6 +272,102 @@ test_handoff_keeps_attempt_and_block_parks :: proc(t: ^testing.T) {
 	assert_projection_matches_fold(t, fx, chain.chain_id, "u1", "handoff/block")
 }
 
+// REQ-HINT-3: citation ids emitted by recall, TASK.md prior work, user-message
+// hints and chain dead-end lists are fetchable verbatim; facet refs keep
+// working; malformed citations and cross-chain/cross-owner targets fail.
+@(test)
+test_fetch_accepts_recall_citation_ids :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "m2_citations")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	chain := seed_live_chain(t, fx, "chain_cite")
+	task := publish_task(t, fx, chain, "task_18f3968b4981dbbb", `{"goal":"cite goal","assignee":"agt_w"}`)
+	sibling := publish_task(t, fx, chain, "task_18f3968b4981aaaa")
+	handoff := `{"summary":"s","decisions":["d1","d2"],"dead_ends":["x1"]}`
+	saved, serr := save_facet_verbatim(&fx.svc, task, 1, FACET_HANDOFF, handoff, FACET_WRITER_AGENT)
+	testing.expect(t, saved, fmt.tprintf("save: %s", serr.message))
+	saved2, _ := save_facet_verbatim(&fx.svc, sibling, 2, FACET_HANDOFF, `{"summary":"sib"}`, FACET_WRITER_AGENT)
+	testing.expect(t, saved2, "save sibling handoff")
+	other_chain := seed_chain(t, fx, "chain_cite_other", true)
+	outsider := publish_task(t, fx, other_chain, "task_18f3968b4981ffff")
+	_, _ = save_facet_verbatim(&fx.svc, outsider, 1, FACET_HANDOFF, `{"summary":"foreign"}`, FACET_WRITER_AGENT)
+	now := "2026-12-22T00:00:00Z"
+	_, cok, _ := iface.taskchain_save_comment(&fx.repo, domain.Task_Comment{comment_id = "cmt_18f3968b4981c001", task_id = task.task_id, chain_id = chain.chain_id, owner_user_id = "u1", author_agent_instance_id = "inst_w", body = "own comment", created_at = now, updated_at = now})
+	_, cok2, _ := iface.taskchain_save_comment(&fx.repo, domain.Task_Comment{comment_id = "cmt_18f3968b4981c002", task_id = sibling.task_id, chain_id = chain.chain_id, owner_user_id = "u1", author_agent_instance_id = "inst_w", body = "sibling comment", created_at = now, updated_at = now})
+	_, cok3, _ := iface.taskchain_save_comment(&fx.repo, domain.Task_Comment{comment_id = "cmt_18f3968b4981c003", task_id = outsider.task_id, chain_id = other_chain.chain_id, owner_user_id = "u1", author_agent_instance_id = "inst_w", body = "foreign comment", created_at = now, updated_at = now})
+	testing.expect(t, cok && cok2 && cok3, "seed comments")
+
+	// Handoff/decision/dead_end citations (recall, prior work, hints) resolve to the handoff facet.
+	for c in ([]struct{ref, kind: string, part: int}{
+		{"task_18f3968b4981dbbb:1:handoff:0", "handoff", 0},
+		{"task_18f3968b4981dbbb:1:decision:2", "decision", 2},
+		{"task_18f3968b4981dbbb:1:dead_end:1", "dead_end", 1},
+	}) {
+		raw, fok, ferr := task_fetch(&fx.svc, task, c.ref)
+		testing.expect(t, fok, fmt.tprintf("%s: %s", c.ref, ferr.message))
+		testing.expect(t, strings.contains(raw, fmt.tprintf(`"ref":"%s"`, c.ref)) &&
+			strings.contains(raw, `"facet_ref":"facet:task_18f3968b4981dbbb:1:handoff"`) &&
+			strings.contains(raw, fmt.tprintf(`"citation_kind":"%s"`, c.kind)) &&
+			strings.contains(raw, fmt.tprintf(`"part":%d`, c.part)) &&
+			strings.contains(raw, `"kind":"handoff"`) &&
+			strings.contains(raw, `"body":{"summary":"s","decisions":["d1","d2"],"dead_ends":["x1"]}`), fmt.tprintf("%s body: %s", c.ref, raw))
+	}
+	// Chain-summary dead-end citation task_<id>#<attempt>.
+	raw_hash, hok, herr := task_fetch(&fx.svc, task, "task_18f3968b4981dbbb#1")
+	testing.expect(t, hok && strings.contains(raw_hash, `"kind":"handoff"`) && !strings.contains(raw_hash, `"part"`), fmt.tprintf("hash citation: %s %s", herr.message, raw_hash))
+	// Same-chain sibling citation via this task, like facet refs.
+	raw_sib, sok, _ := task_fetch(&fx.svc, task, "task_18f3968b4981aaaa:2:handoff:0")
+	testing.expect(t, sok && strings.contains(raw_sib, `"summary":"sib"`) && strings.contains(raw_sib, `"task_id":"task_18f3968b4981aaaa"`), "sibling handoff citation")
+	// Bare task citation.
+	raw_task, tok, _ := task_fetch(&fx.svc, task, "  task_18f3968b4981dbbb  ")
+	testing.expect(t, tok && strings.contains(raw_task, `"kind":"task"`) && strings.contains(raw_task, `"goal":"cite goal"`) && strings.contains(raw_task, `"chain_id":"chain_cite"`), fmt.tprintf("task citation: %s", raw_task))
+	// Comment citations: this task, then same-chain siblings.
+	raw_c, ccok, _ := task_fetch(&fx.svc, task, "cmt_18f3968b4981c001")
+	testing.expect(t, ccok && strings.contains(raw_c, `"body":"own comment"`) && strings.contains(raw_c, `"kind":"comment"`), "own comment citation")
+	raw_c2, ccok2, _ := task_fetch(&fx.svc, task, "cmt_18f3968b4981c002")
+	testing.expect(t, ccok2 && strings.contains(raw_c2, `"body":"sibling comment"`) && strings.contains(raw_c2, `"task_id":"task_18f3968b4981aaaa"`), "sibling comment citation")
+	// A cited task in another chain is fetchable through that task (the HTTP
+	// layer authorizes the outer task), never through this one.
+	raw_f, fok2, _ := task_fetch(&fx.svc, outsider, "task_18f3968b4981ffff:1:handoff:0")
+	testing.expect(t, fok2 && strings.contains(raw_f, `"summary":"foreign"`), "foreign citation via its own task")
+	for ref in ([]string{"task_18f3968b4981ffff:1:handoff:0", "task_18f3968b4981ffff#1", "task_18f3968b4981ffff"}) {
+		_, xok, xerr := task_fetch(&fx.svc, task, ref)
+		testing.expect(t, !xok && xerr.code == .Validation_Failed && strings.contains(xerr.message, "outside this task's chain"), fmt.tprintf("cross-chain %s: %v %s", ref, xerr.code, xerr.message))
+	}
+	_, xcok, xcerr := task_fetch(&fx.svc, task, "cmt_18f3968b4981c003")
+	testing.expect(t, !xcok && xcerr.code == .Not_Found, "cross-chain comment stays hidden")
+	// Missing facet / attempt.
+	_, mok, merr := task_fetch(&fx.svc, task, "task_18f3968b4981dbbb:7:handoff:0")
+	testing.expect(t, !mok && merr.code == .Not_Found, "missing attempt")
+	// Malformed citations fail validation with the accepted forms listed.
+	for ref in ([]string{
+		"task_18f3968b4981dbbb:1:handoff",
+		"task_18f3968b4981dbbb:0:handoff:0",
+		"task_18f3968b4981dbbb:x:handoff:0",
+		"task_18f3968b4981dbbb:1:output:0",
+		"task_18f3968b4981dbbb:1:decision:-1",
+		"task_18f3968b4981dbbb:1:decision:01",
+		"task_18f3968b4981dbbb:1:handoff:0:9",
+		"task_18f3968b4981dbbb#0",
+		"task_18f3968b4981dbbb#",
+		"task_#1",
+		"task_",
+		"cmt_",
+		"cmt_a:b",
+	}) {
+		_, bok, berr := task_fetch(&fx.svc, task, ref)
+		testing.expect(t, !bok && berr.code == .Validation_Failed && (strings.contains(berr.message, "citation ref is") || strings.contains(berr.message, "recall citation id")), fmt.tprintf("malformed %s: %v %s", ref, berr.code, berr.message))
+	}
+	// Existing facet refs are unchanged.
+	raw_facet, fcok, _ := task_fetch(&fx.svc, task, "facet:task_18f3968b4981dbbb:1:handoff")
+	testing.expect(t, fcok && strings.contains(raw_facet, `"kind":"handoff"`) && !strings.contains(raw_facet, `"ref"`), "facet ref unchanged")
+	_, bfok, bferr := task_fetch(&fx.svc, task, "facet:task_18f3968b4981ffff:1:handoff")
+	testing.expect(t, !bfok && bferr.code == .Validation_Failed && bferr.message == "facet ref names another task", "facet cross-chain unchanged")
+	// Path-like refs with other characters are not citations.
+	_, pok, perr := task_fetch(&fx.svc, task, "task_notes.md")
+	testing.expect(t, !pok && perr.code == .Validation_Failed && strings.contains(perr.message, "<path>[@<rev>]"), "path ref falls through")
+}
+
 @(test)
 test_facets_verbatim_round_trip_and_fetch :: proc(t: ^testing.T) {
 	fx, log, ok := lease_fixture(t, "m2_facets")

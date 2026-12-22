@@ -278,7 +278,10 @@ validate_artifacts_facet_json :: proc(raw_in: string) -> (string, bool, domain.D
 // ---- task.fetch -----------------------------------------------------------------------------
 
 // fetch_ref resolves `#<event_id>`, `output:<task_id>`, `facet:<task>:<attempt>:<kind>`,
+// a recall citation id (`task_<id>`, `task_<id>#<attempt>`,
+// `task_<id>:<attempt>:handoff|decision|dead_end:<part>`, `cmt_<id>`),
 // `dir:<directory_id>:<rev>:<path>`, or `<path>[@<rev>]` for a task the caller may read.
+// Every task-derived ref resolves only to this task or a same-owner task in its chain.
 fetch_ref :: proc(svc: ^Service, task: domain.Task, ref: string) -> (string, bool, domain.Domain_Error) {
 	r := strings.trim_space(ref)
 	if r == "" do return "", false, domain.domain_error(.Validation_Failed, "ref is required")
@@ -359,27 +362,36 @@ fetch_ref :: proc(svc: ^Service, task: domain.Task, ref: string) -> (string, boo
 	if strings.has_prefix(r, "facet:") {
 		parts := strings.split(r, ":", context.temp_allocator)
 		if len(parts) != 4 do return "", false, domain.domain_error(.Validation_Failed, "facet ref is facet:<task_id>:<attempt_no>:<kind>")
-		target := task
-		if parts[1] != string(task.task_id) {
-			other, ook, _ := iface.taskchain_get_task(svc.repo, domain.Task_ID(parts[1]))
-			if !ook || other.chain_id != task.chain_id || other.owner_user_id != task.owner_user_id {
-				return "", false, domain.domain_error(.Validation_Failed, "facet ref names another task")
-			}
-			target = other
-		}
+		target, terr := fetch_ref_target(svc, task, parts[1], "facet ref names another task")
+		if terr.code != .None do return "", false, terr
 		attempt := jsonx.extract_int(fmt.tprintf(`{{"n":%s}}`, parts[2]), "n", -1, true)
 		if attempt < 0 do return "", false, domain.domain_error(.Validation_Failed, "facet attempt_no must be an integer")
-		f, ok := get_facet(svc, target, attempt, parts[3])
-		if !ok do return "", false, domain.domain_error(.Not_Found, "facet not found")
-		o := json_begin()
-		json_str(&o, "task_id", string(target.task_id))
-		json_str(&o, "kind", f.kind)
-		json_int(&o, "attempt_no", i64(f.attempt_no))
-		json_int(&o, "v", i64(f.v))
-		json_str(&o, "writer", f.writer)
-		json_str(&o, "written_at", f.written_at)
-		json_raw(&o, "body", f.body_json)
-		return json_end(&o), true, domain.Domain_Error{}
+		return fetch_facet_json(svc, target, attempt, parts[3], {})
+	}
+	// Citation ids emitted by recall, TASK.md prior work, user-message hints
+	// and chain dead-end lists are fetchable verbatim (REQ-HINT-3).
+	if cite, is_cite, cerr := parse_citation_ref(r); is_cite {
+		if cerr.code != .None do return "", false, cerr
+		switch cite.kind {
+		case .Handoff:
+			target, terr := fetch_ref_target(svc, task, cite.task_id, CITATION_OTHER_TASK)
+			if terr.code != .None do return "", false, terr
+			return fetch_facet_json(svc, target, cite.attempt_no, FACET_HANDOFF, cite)
+		case .Task:
+			target, terr := fetch_ref_target(svc, task, cite.task_id, CITATION_OTHER_TASK)
+			if terr.code != .None do return "", false, terr
+			o := json_begin()
+			json_str(&o, "ref", cite.ref)
+			json_str(&o, "kind", "task")
+			json_str(&o, "task_id", string(target.task_id))
+			json_str(&o, "chain_id", string(target.chain_id))
+			json_str(&o, "title", target.title)
+			json_str(&o, "state", domain.task_state_string(target.state))
+			json_raw(&o, "brief", target.brief_json)
+			return json_end(&o), true, domain.Domain_Error{}
+		case .Comment:
+			return fetch_comment_json(svc, task, cite)
+		}
 	}
 	if strings.has_prefix(r, "dir:") {
 		parts := strings.split_n(r, ":", 4, context.temp_allocator)
@@ -400,13 +412,156 @@ fetch_ref :: proc(svc: ^Service, task: domain.Task, ref: string) -> (string, boo
 	}
 	dirs, derr := iface.taskchain_list_directories_by_chain(svc.repo, task.chain_id, task.owner_user_id)
 	if derr.code != .None || len(dirs) == 0 || rev == "" {
-		return "", false, domain.domain_error(.Validation_Failed, "ref must be #<event_id>, output:<task_id>, facet:<task>:<attempt>:<kind>, or <path>[@<rev>] on a chain with a VCS directory and commit")
+		return "", false, domain.domain_error(.Validation_Failed, "ref must be #<event_id>, output:<task_id>, facet:<task>:<attempt>:<kind>, a recall citation id (task_<id>, task_<id>#<attempt>, task_<id>:<attempt>:<handoff|decision|dead_end>:<part>, cmt_<id>), or <path>[@<rev>] on a chain with a VCS directory and commit")
 	}
 	dir_id := dirs[0].directory_id
 	if task.bridge_id != "" {
 		if resolved := resolve_directory_for_bridge(dirs, task.bridge_id); resolved != "" do dir_id = resolved
 	}
 	return fetch_file_at_commit(svc, task, dir_id, rev, file_path, r)
+}
+
+CITATION_OTHER_TASK :: "citation names a task outside this task's chain; fetch it with `ham-ctl task fetch <cited-task-id> <ref>`"
+CITATION_REF_FORMS  :: "citation ref is task_<id>, task_<id>#<attempt>, task_<id>:<attempt>:<handoff|decision|dead_end>:<part>, or cmt_<id>"
+
+Citation_Ref_Kind :: enum { Task, Handoff, Comment }
+
+// A parsed recall citation. decision/dead_end parts live in the attempt's
+// handoff facet, so they resolve to that facet and keep their part number.
+Citation_Ref :: struct {
+	kind:          Citation_Ref_Kind,
+	ref:           string,
+	task_id:       string,
+	comment_id:    string,
+	attempt_no:    int,
+	citation_kind: string, // handoff | decision | dead_end ("" for task_<id>#<attempt>)
+	part:          int,    // -1 when the form carries no part
+}
+
+// parse_citation_ref recognises recall citation ids. is_cite is false for
+// anything else (paths such as `task_notes.md` keep resolving as paths); a
+// citation-shaped ref with a bad attempt, kind or part fails validation.
+parse_citation_ref :: proc(r: string) -> (cite: Citation_Ref, is_cite: bool, err: domain.Domain_Error) {
+	id_ok :: proc(s, prefix: string) -> bool {
+		if !strings.has_prefix(s, prefix) || len(s) == len(prefix) || len(s) > 128 do return false
+		for ch in s[len(prefix):] {
+			if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '_') do return false
+		}
+		return true
+	}
+	// Positive decimal without sign or leading zeros beyond "0"; min is 0 or 1.
+	number :: proc(s: string, min: int) -> int {
+		if s == "" || len(s) > 9 || (len(s) > 1 && s[0] == '0') do return -1
+		n := 0
+		for ch in s {
+			if ch < '0' || ch > '9' do return -1
+			n = n * 10 + int(ch - '0')
+		}
+		return n if n >= min else -1
+	}
+	if !strings.has_prefix(r, "task_") && !strings.has_prefix(r, "cmt_") do return
+	for ch in r {
+		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '_' || ch == ':' || ch == '#') do return
+	}
+	cite = Citation_Ref{ref = r, part = -1}
+	is_cite = true
+	if strings.has_prefix(r, "cmt_") {
+		if !id_ok(r, "cmt_") do return cite, true, domain.domain_error(.Validation_Failed, CITATION_REF_FORMS)
+		cite.kind, cite.comment_id = .Comment, r
+		return
+	}
+	if hash := strings.index_byte(r, '#'); hash >= 0 {
+		cite.task_id = r[:hash]
+		cite.attempt_no = number(r[hash+1:], 1)
+		if !id_ok(cite.task_id, "task_") || cite.attempt_no < 1 {
+			return cite, true, domain.domain_error(.Validation_Failed, CITATION_REF_FORMS)
+		}
+		cite.kind = .Handoff
+		return
+	}
+	parts := strings.split(r, ":", context.temp_allocator)
+	cite.task_id = parts[0]
+	if !id_ok(cite.task_id, "task_") do return cite, true, domain.domain_error(.Validation_Failed, CITATION_REF_FORMS)
+	switch len(parts) {
+	case 1:
+		cite.kind = .Task
+		return
+	case 4:
+		cite.attempt_no = number(parts[1], 1)
+		cite.part = number(parts[3], 0)
+		switch parts[2] {
+		case "handoff", "decision", "dead_end": cite.citation_kind = parts[2]
+		}
+		if cite.attempt_no >= 1 && cite.part >= 0 && cite.citation_kind != "" {
+			cite.kind = .Handoff
+			return
+		}
+	}
+	return cite, true, domain.domain_error(.Validation_Failed, CITATION_REF_FORMS)
+}
+
+// fetch_ref_target resolves a task named by a ref: this task, or a same-owner
+// task in this task's chain. Anything else fails with other_msg.
+@(private = "file")
+fetch_ref_target :: proc(svc: ^Service, task: domain.Task, target_id, other_msg: string) -> (domain.Task, domain.Domain_Error) {
+	if target_id == string(task.task_id) do return task, {}
+	other, ook, _ := iface.taskchain_get_task(svc.repo, domain.Task_ID(target_id))
+	if !ook || other.chain_id != task.chain_id || other.owner_user_id != task.owner_user_id {
+		return {}, domain.domain_error(.Validation_Failed, other_msg)
+	}
+	return other, {}
+}
+
+@(private = "file")
+fetch_facet_json :: proc(svc: ^Service, target: domain.Task, attempt: int, kind: string, cite: Citation_Ref) -> (string, bool, domain.Domain_Error) {
+	f, ok := get_facet(svc, target, attempt, kind)
+	if !ok do return "", false, domain.domain_error(.Not_Found, "facet not found")
+	o := json_begin()
+	if cite.ref != "" {
+		json_str(&o, "ref", cite.ref)
+		json_str(&o, "facet_ref", fmt.tprintf("facet:%s:%d:%s", target.task_id, attempt, kind))
+		if cite.citation_kind != "" do json_str(&o, "citation_kind", cite.citation_kind)
+		// decision/dead_end part N is body.decisions[N-1] / body.dead_ends[N-1].
+		if cite.part >= 0 do json_int(&o, "part", i64(cite.part))
+	}
+	json_str(&o, "task_id", string(target.task_id))
+	json_str(&o, "kind", f.kind)
+	json_int(&o, "attempt_no", i64(f.attempt_no))
+	json_int(&o, "v", i64(f.v))
+	json_str(&o, "writer", f.writer)
+	json_str(&o, "written_at", f.written_at)
+	json_raw(&o, "body", f.body_json)
+	return json_end(&o), true, domain.Domain_Error{}
+}
+
+// A comment citation resolves on this task first, then on the other tasks of
+// its chain (same owner), like `#<event_id>`.
+@(private = "file")
+fetch_comment_json :: proc(svc: ^Service, task: domain.Task, cite: Citation_Ref) -> (string, bool, domain.Domain_Error) {
+	found :: proc(cite: Citation_Ref, c: domain.Task_Comment) -> (string, bool, domain.Domain_Error) {
+		o := json_begin()
+		json_str(&o, "ref", cite.ref)
+		json_str(&o, "kind", "comment")
+		json_str(&o, "comment_id", c.comment_id)
+		json_str(&o, "task_id", string(c.task_id))
+		json_str(&o, "author_agent_instance_id", c.author_agent_instance_id)
+		json_str(&o, "created_at", c.created_at)
+		json_str(&o, "updated_at", c.updated_at)
+		json_str(&o, "body", c.body)
+		return json_end(&o), true, domain.Domain_Error{}
+	}
+	comments, err := iface.taskchain_list_comments_by_task(svc.repo, task.task_id, task.owner_user_id)
+	if err.code != .None do return "", false, err
+	for c in comments do if c.comment_id == cite.comment_id do return found(cite, c)
+	chain_tasks, terr := iface.taskchain_list_tasks_by_chain(svc.repo, task.chain_id, task.owner_user_id)
+	if terr.code != .None do return "", false, terr
+	for ct in chain_tasks {
+		if ct.task_id == task.task_id || ct.owner_user_id != task.owner_user_id do continue
+		cs, cerr := iface.taskchain_list_comments_by_task(svc.repo, ct.task_id, task.owner_user_id)
+		if cerr.code != .None do continue
+		for c in cs do if c.comment_id == cite.comment_id do return found(cite, c)
+	}
+	return "", false, domain.domain_error(.Not_Found, "comment not found in this task's chain; fetch it with `ham-ctl task fetch <task-id-it-is-on> <cmt_id>`")
 }
 
 @(private = "file")
