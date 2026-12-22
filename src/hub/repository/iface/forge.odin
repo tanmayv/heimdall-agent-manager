@@ -23,7 +23,9 @@ Forge_Repository :: struct {
 	forget_delivery:  proc(ctx: rawptr, delivery_id: string) -> domain.Domain_Error,
 	// C12: the owner's GitHub login (stored at connect) and the token-mint audit.
 	set_github_user:  proc(ctx: rawptr, owner: string, github_user_id: i64, login: string, at: i64) -> domain.Domain_Error,
-	github_user:      proc(ctx: rawptr, owner: string) -> (login: string, found: bool, err: domain.Domain_Error),
+	github_user:      proc(ctx: rawptr, owner: string) -> (login: string, github_user_id: i64, found: bool, err: domain.Domain_Error),
+	// Forget the stored identity (a reconnect whose identity could not be read).
+	clear_github_user: proc(ctx: rawptr, owner: string) -> domain.Domain_Error,
 	record_token_mint: proc(ctx: rawptr, row: Forge_Token_Mint) -> domain.Domain_Error,
 	list_token_mints: proc(ctx: rawptr, owner: string, limit: int) -> ([]Forge_Token_Mint, domain.Domain_Error),
 }

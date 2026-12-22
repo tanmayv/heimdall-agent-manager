@@ -30,6 +30,7 @@ Forge_Repo_Token_Refusal :: enum u8 {
 	Repo_Not_Found,         // no such repo for this owner
 	Not_GitHub,             // the repo is not on github.com
 	Not_Installed,          // the App is not installed on the repo
+	Repo_Moved,             // GitHub answered 301: the repo was renamed or transferred
 	Not_Linked,             // installed, but not on an installation this owner linked
 	Reconnect_GitHub,       // the owner's GitHub login is unknown (connected before C12)
 	No_Push_Permission,     // the owner cannot push to the repo on GitHub
@@ -45,6 +46,7 @@ FORGE_REPO_TOKEN_REASON := [Forge_Repo_Token_Refusal]string {
 	.Repo_Not_Found         = "repo_not_found",
 	.Not_GitHub             = "not_github",
 	.Not_Installed          = "not_installed",
+	.Repo_Moved             = "repo_moved",
 	.Not_Linked             = "not_linked",
 	.Reconnect_GitHub       = "reconnect_github",
 	.No_Push_Permission     = "no_push_permission",
@@ -59,11 +61,16 @@ Forge_Repo_Token :: struct {
 	installation_id: i64,
 }
 
-// forge_github_repo_parts: "github.com/<owner>/<name>" from a normalized remote URL.
+// forge_github_repo_parts: owner and name of a github.com remote, in their original
+// case (the mint's `repositories` list carries the name as GitHub has it).
 forge_github_repo_parts :: proc(remote_url_norm: string) -> (owner, name: string, ok: bool) {
-	key := pr_repo_key(libvcs.normalize_repo_url(remote_url_norm))
-	if !strings.has_prefix(key, "github.com/") do return "", "", false
-	parts := strings.split(key[len("github.com/"):], "/", context.temp_allocator)
+	norm := libvcs.normalize_repo_url(remote_url_norm)
+	i := strings.index(norm, "://")
+	if i < 0 do return "", "", false
+	rest := norm[i + 3:]
+	slash := strings.index_byte(rest, '/')
+	if slash < 0 || strings.to_lower(rest[:slash], context.temp_allocator) != "github.com" do return "", "", false
+	parts := strings.split(rest[slash + 1:], "/", context.temp_allocator)
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" do return "", "", false
 	name = strings.trim_suffix(parts[1], ".git")
 	return parts[0], name, name != ""
@@ -81,14 +88,15 @@ audit :: proc(h: ^Forge_Handlers, owner, bridge_id, repo_id: string, installatio
 
 @(private = "file")
 refuse :: proc(h: ^Forge_Handlers, owner, bridge_id, repo_id: string, installation_id: i64, refusal: Forge_Repo_Token_Refusal) -> (Forge_Repo_Token, Forge_Repo_Token_Refusal) {
-	_ = audit(h, owner, bridge_id, repo_id, installation_id, refusal)
-	fmt.printfln("ham-hub forge_repo_token_refused reason=%s", FORGE_REPO_TOKEN_REASON[refusal])
+	audited := audit(h, owner, bridge_id, repo_id, installation_id, refusal)
+	forge_log(h, fmt.tprintf("ham-hub forge_repo_token_refused reason=%s%s", FORGE_REPO_TOKEN_REASON[refusal], "" if audited else " audit_failed"))
 	return {}, refusal
 }
 
 // forge_github_repo_token mints a contents:write token for one of the owner's repos.
 forge_github_repo_token :: proc(h: ^Forge_Handlers, owner, bridge_id, repo_id: string) -> (Forge_Repo_Token, Forge_Repo_Token_Refusal) {
-	if !forge_github_configured(h.config) || h.config.private_key == "" || h.api.repo_installation == nil || h.api.repo_token == nil || h.api.repo_permission == nil {
+	if !forge_github_configured(h.config) || h.config.private_key == "" || h.api.repo_installation == nil || h.api.repo_token == nil || h.api.repo_permission == nil ||
+	   h.forge == nil || h.forge.list_github == nil || h.forge.github_user == nil || h.forge.record_token_mint == nil {
 		return refuse(h, owner, bridge_id, repo_id, 0, .Not_Configured)
 	}
 	if h.delivery == nil || h.delivery.repo == nil do return refuse(h, owner, bridge_id, repo_id, 0, .Repo_Not_Found)
@@ -108,6 +116,8 @@ forge_github_repo_token :: proc(h: ^Forge_Handlers, owner, bridge_id, repo_id: s
 	installation_id, istatus, iok := h.api.repo_installation(h.config, gh_owner, gh_name, now)
 	if !iok {
 		if istatus == 404 do return refuse(h, owner, bridge_id, repo_id, 0, .Not_Installed)
+		// httpc never follows redirects (safe: a redirect cannot retarget the checks).
+		if istatus == 301 || istatus == 307 || istatus == 308 do return refuse(h, owner, bridge_id, repo_id, 0, .Repo_Moved)
 		return refuse(h, owner, bridge_id, repo_id, 0, .Unavailable)
 	}
 	links, lerr := h.forge.list_github(h.forge.ctx, owner)
@@ -116,18 +126,20 @@ forge_github_repo_token :: proc(h: ^Forge_Handlers, owner, bridge_id, repo_id: s
 	for l in links do if l.installation_id == installation_id do linked = true
 	if !linked do return refuse(h, owner, bridge_id, repo_id, installation_id, .Not_Linked)
 
-	login, has_login, uerr := h.forge.github_user(h.forge.ctx, owner)
+	login, stored_user_id, has_login, uerr := h.forge.github_user(h.forge.ctx, owner)
 	if uerr.code != .None do return refuse(h, owner, bridge_id, repo_id, installation_id, .Unavailable)
 	if !has_login do return refuse(h, owner, bridge_id, repo_id, installation_id, .Reconnect_GitHub)
 	// The installation-wide token (picker cache) only READS the permission here; it is
 	// never handed out.
 	inst_token, tok := forge_installation_token(h, installation_id)
 	if !tok do return refuse(h, owner, bridge_id, repo_id, installation_id, .Unavailable)
-	permission, pstatus, pok := h.api.repo_permission(h.config, inst_token, gh_owner, gh_name, login)
+	permission, perm_user_id, pstatus, pok := h.api.repo_permission(h.config, inst_token, gh_owner, gh_name, login)
 	if !pok {
 		if pstatus == 404 do return refuse(h, owner, bridge_id, repo_id, installation_id, .No_Push_Permission)
 		return refuse(h, owner, bridge_id, repo_id, installation_id, .Unavailable)
 	}
+	// A renamed login may now belong to someone else: the account id must match.
+	if stored_user_id != 0 && perm_user_id != stored_user_id do return refuse(h, owner, bridge_id, repo_id, installation_id, .Reconnect_GitHub)
 	if permission != "admin" && permission != "maintain" && permission != "write" {
 		return refuse(h, owner, bridge_id, repo_id, installation_id, .No_Push_Permission)
 	}
@@ -139,7 +151,7 @@ forge_github_repo_token :: proc(h: ^Forge_Handlers, owner, bridge_id, repo_id: s
 	}
 	// Audit before the token leaves this function; no row, no token.
 	if !audit(h, owner, bridge_id, repo_id, installation_id, .None) {
-		fmt.printfln("ham-hub forge_repo_token_refused reason=%s", FORGE_REPO_TOKEN_REASON[.Audit_Failed])
+		forge_log(h, fmt.tprintf("ham-hub forge_repo_token_refused reason=%s", FORGE_REPO_TOKEN_REASON[.Audit_Failed]))
 		return {}, .Audit_Failed
 	}
 	return Forge_Repo_Token{token = token, expires_at = expires_at, installation_id = installation_id}, .None
@@ -163,16 +175,16 @@ forge_github_repo_installation :: proc(c: Forge_GitHub_Config, owner, name: stri
 }
 
 // GET /repos/{owner}/{name}/collaborators/{login}/permission with an installation token.
-forge_github_repo_permission :: proc(c: Forge_GitHub_Config, token, owner, name, login: string) -> (string, int, bool) {
+forge_github_repo_permission :: proc(c: Forge_GitHub_Config, token, owner, name, login: string) -> (string, i64, int, bool) {
 	base, err := httpc.parse_url(forge_api_base(c))
-	if err != .None do return "", 0, false
+	if err != .None do return "", 0, 0, false
 	res, serr := httpc.send({method = .GET, url = base, path = {"repos", owner, name, "collaborators", login, "permission"},
 		headers = forge_github_headers(token), timeout_ms = 15_000, max_response_bytes = 64 * 1024})
 	defer httpc.response_destroy(&res)
-	if serr != .None || res.status != 200 do return "", res.status, false
-	out: struct { permission: string }
-	if json.unmarshal(transmute([]u8)httpc.text(res), &out, allocator = context.temp_allocator) != nil do return "", res.status, false
-	return out.permission, res.status, true
+	if serr != .None || res.status != 200 do return "", 0, res.status, false
+	out: struct { permission: string, user: struct { id: i64, login: string } }
+	if json.unmarshal(transmute([]u8)httpc.text(res), &out, allocator = context.temp_allocator) != nil do return "", 0, res.status, false
+	return out.permission, out.user.id, res.status, true
 }
 
 FORGE_REPO_TOKEN_PERMISSIONS :: `{"contents":"write"}`

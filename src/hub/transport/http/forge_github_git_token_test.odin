@@ -18,6 +18,8 @@ import sqlite "odin_test:hub/repository/sqlite"
 @(thread_local) gt_mint_names: [dynamic]string
 @(thread_local) gt_mint_installs: [dynamic]i64
 @(thread_local) gt_permission_logins: [dynamic]string
+@(thread_local) gt_permission_user_id: i64
+@(thread_local) gt_logs: [dynamic]string
 
 GT_MINTED :: "ghs_repo_scoped_TOKEN_SECRET"
 
@@ -29,6 +31,9 @@ gt_setup :: proc(t: ^testing.T) -> (^Forge_Fixture, string) {
 	gt_mint_names = make([dynamic]string, context.temp_allocator)
 	gt_mint_installs = make([dynamic]i64, context.temp_allocator)
 	gt_permission_logins = make([dynamic]string, context.temp_allocator)
+	gt_logs = make([dynamic]string, context.temp_allocator)
+	gt_permission_user_id = 7
+	f.h.log = proc(line: string) { append(&gt_logs, strings.clone(line, context.temp_allocator)) }
 	f.h.api.installation_token = proc(c: Forge_GitHub_Config, id: i64, now: i64) -> (string, i64, bool) {
 		return fmt.tprintf("ghs_installation_%d", id), now + 3_600_000, true
 	}
@@ -36,10 +41,10 @@ gt_setup :: proc(t: ^testing.T) -> (^Forge_Fixture, string) {
 		if owner != "acme" || name != "app" || gt_installation_status != 200 do return 0, gt_installation_status if gt_installation_status != 200 else 404, false
 		return gt_installation, 200, true
 	}
-	f.h.api.repo_permission = proc(c: Forge_GitHub_Config, token, owner, name, login: string) -> (string, int, bool) {
+	f.h.api.repo_permission = proc(c: Forge_GitHub_Config, token, owner, name, login: string) -> (string, i64, int, bool) {
 		append(&gt_permission_logins, strings.clone(login, context.temp_allocator))
-		if token != fmt.tprintf("ghs_installation_%d", gt_installation) do return "", 401, false
-		return gt_permission, 200, true
+		if token != fmt.tprintf("ghs_installation_%d", gt_installation) do return "", 0, 401, false
+		return gt_permission, gt_permission_user_id, 200, true
 	}
 	f.h.api.repo_token = proc(c: Forge_GitHub_Config, installation_id: i64, name: string, now: i64) -> (string, string, int, bool) {
 		append(&gt_mint_names, strings.clone(name, context.temp_allocator))
@@ -132,7 +137,7 @@ test_forge_repo_token_refusals_are_audited :: proc(t: ^testing.T) {
 			gt_mint_status = 422
 		case .Unavailable:
 			gt_mint_status = 502
-		case .None, .Not_Configured, .Audit_Failed:
+		case .None, .Not_Configured, .Audit_Failed, .Repo_Moved:
 		}
 		tok, refusal := forge_github_repo_token(&f.h, owner, "brg_remote", target)
 		testing.expectf(t, refusal == c.want, "%s: %v", c.name, refusal)
@@ -175,7 +180,8 @@ test_forge_repo_token_audit_failure_fails_closed :: proc(t: ^testing.T) {
 test_forge_repo_token_github_repo_parts :: proc(t: ^testing.T) {
 	cases := [][3]string{
 		{"https://github.com/acme/app", "acme", "app"},
-		{"https://github.com/Acme/App.git", "acme", "app"},
+		{"https://github.com/Acme/App.git", "Acme", "App"},
+		{"https://GitHub.com/acme/app", "acme", "app"},
 		{"git@github.com:acme/app.git", "acme", "app"},
 		{"https://gitlab.com/acme/app", "", ""},
 		{"https://github.com/acme", "", ""},
@@ -206,9 +212,85 @@ test_forge_github_connect_stores_the_login_never_the_user_token :: proc(t: ^test
 	callback.query = fmt.tprintf("code=good&state=%s", state)
 	done := forge_github_callback_handler(&f.h, callback)
 	testing.expect(t, strings.contains(fg_location(done), "github=connected"), fg_location(done))
-	login, found, err := f.forge.github_user(f.forge.ctx, string(f.wire.owner))
-	testing.expect(t, err.code == .None && found && login == "octo", "the login is stored")
+	login, uid, found, err := f.forge.github_user(f.forge.ctx, string(f.wire.owner))
+	testing.expect(t, err.code == .None && found && login == "octo" && uid == 9001, "the login and account id are stored")
 	// The user token is nowhere in the database.
 	// (abs of the minimum integer raises an error, so exec fails only if such a row exists)
 	testing.expect(t, sqlite.exec(&f.wire.conn, "SELECT CASE WHEN EXISTS(SELECT 1 FROM forge_github_users WHERE login LIKE '%ghu_%' OR owner_user_id LIKE '%ghu_%') THEN abs(-9223372036854775808) END;"), "no user token in forge_github_users")
+}
+
+@(test)
+test_forge_repo_token_absent_from_logs :: proc(t: ^testing.T) {
+	// One successful mint and every refusal path, with the operator log captured.
+	all_logs := make([dynamic]string, context.temp_allocator)
+	setups := []proc(f: ^Forge_Fixture){
+		proc(f: ^Forge_Fixture) {},                                  // success
+		proc(f: ^Forge_Fixture) { gt_installation_status = 404 },    // not installed
+		proc(f: ^Forge_Fixture) { gt_installation_status = 301 },    // moved
+		proc(f: ^Forge_Fixture) { gt_permission = "read" },          // no push
+		proc(f: ^Forge_Fixture) { gt_permission_user_id = 8 },       // renamed login
+		proc(f: ^Forge_Fixture) { gt_mint_status = 422 },            // App permission missing
+		proc(f: ^Forge_Fixture) { gt_mint_status = 500 },            // unavailable
+		proc(f: ^Forge_Fixture) { _ = sqlite.exec(&f.wire.conn, "DROP TABLE forge_git_token_mints;") }, // audit fails
+	}
+	for setup in setups {
+		f, repo_id := gt_setup(t)
+		setup(f)
+		_, _ = forge_github_repo_token(&f.h, string(f.wire.owner), "brg_remote", repo_id)
+		for l in gt_logs do append(&all_logs, l)
+		fg_close(f)
+	}
+	testing.expect(t, len(all_logs) >= 7, "refusals were logged")
+	for l in all_logs {
+		testing.expect(t, !strings.contains(l, GT_MINTED), l)
+		testing.expect(t, !strings.contains(l, "ghs_installation_"), l)
+		testing.expect(t, !strings.contains(l, "ghs_"), l)
+	}
+	joined := strings.join(all_logs[:], "\n", context.temp_allocator)
+	testing.expect(t, strings.contains(joined, "reason=repo_moved") && strings.contains(joined, "audit_failed"), joined)
+}
+
+@(test)
+test_forge_repo_token_renamed_login_needs_reconnect :: proc(t: ^testing.T) {
+	f, repo_id := gt_setup(t)
+	defer fg_close(f)
+	gt_permission_user_id = 8 // GitHub says the login now belongs to another account
+	tok, refusal := forge_github_repo_token(&f.h, string(f.wire.owner), "brg_remote", repo_id)
+	testing.expect_value(t, refusal, Forge_Repo_Token_Refusal.Reconnect_GitHub)
+	testing.expect_value(t, tok.token, "")
+	testing.expect_value(t, len(gt_mint_names), 0)
+}
+
+@(test)
+test_forge_repo_token_keeps_the_repo_name_case :: proc(t: ^testing.T) {
+	f, _ := gt_setup(t)
+	defer fg_close(f)
+	f.h.api.repo_installation = proc(c: Forge_GitHub_Config, owner, name: string, now: i64) -> (i64, int, bool) {
+		if owner != "Acme" || name != "App" do return 0, 404, false
+		return 42, 200, true
+	}
+	repo, _ := f.delivery.create_repo(f.delivery.ctx, {owner_user_id = string(f.wire.owner), name = "App", vcs = "git", remote_url_norm = "https://github.com/Acme/App", default_branch = "main", created_at = 1}, "")
+	_, refusal := forge_github_repo_token(&f.h, string(f.wire.owner), "brg_remote", repo.repo_id)
+	testing.expect_value(t, refusal, Forge_Repo_Token_Refusal.None)
+	testing.expect(t, len(gt_mint_names) == 1 && gt_mint_names[0] == "App", "the mint names the repo as GitHub has it")
+}
+
+@(test)
+test_forge_github_reconnect_with_failing_user_lookup_forgets_the_old_login :: proc(t: ^testing.T) {
+	f := fg_setup(t)
+	defer fg_close(f)
+	info := []Forge_GitHub_Installation_Info{{id = 42, repository_selection = "selected"}}
+	info[0].account.login, info[0].account.type = "acme", "Organization"
+	fg_api_installs = info
+	fg_api_token_ok = true
+	testing.expect(t, f.forge.set_github_user(f.forge.ctx, string(f.wire.owner), 1, "account_a", 1).code == .None)
+	f.h.api.current_user = proc(c: Forge_GitHub_Config, token: string) -> (i64, string, bool) { return 0, "", false } // GET /user fails
+	f.h.log = proc(line: string) {}
+	state := "state-reconnect"
+	testing.expect(t, f.forge.put_state(f.forge.ctx, forge_state_hash(state), string(f.wire.owner), contracts.FORGE_GITHUB, delivery_now_ms() + 60_000).code == .None)
+	callback := wire_cookie_request(f.wire, "GET", "/api/v1/forge/github/callback", "")
+	callback.query = fmt.tprintf("code=good&state=%s", state)
+	_ = forge_github_callback_handler(&f.h, callback)
+	_, _, found, _ := f.forge.github_user(f.forge.ctx, string(f.wire.owner))
+	testing.expect(t, !found, "the old login (account A) is not kept")
 }

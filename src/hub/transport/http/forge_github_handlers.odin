@@ -59,7 +59,7 @@ Forge_GitHub_Api :: struct {
 	// repo-scoped mint's lookups. status is GitHub's HTTP status (0 = no answer).
 	current_user:       proc(c: Forge_GitHub_Config, token: string) -> (id: i64, login: string, ok: bool),
 	repo_installation:  proc(c: Forge_GitHub_Config, owner, name: string, now_ms: i64) -> (installation_id: i64, status: int, ok: bool),
-	repo_permission:    proc(c: Forge_GitHub_Config, token, owner, name, login: string) -> (permission: string, status: int, ok: bool),
+	repo_permission:    proc(c: Forge_GitHub_Config, token, owner, name, login: string) -> (permission: string, user_id: i64, status: int, ok: bool),
 	repo_token:         proc(c: Forge_GitHub_Config, installation_id: i64, name: string, now_ms: i64) -> (token, expires_at: string, status: int, ok: bool),
 }
 
@@ -71,6 +71,13 @@ Forge_Handlers :: struct {
 	api:      Forge_GitHub_Api,
 	now_ms:   proc() -> i64, // tests
 	tokens:   Forge_Token_Cache,
+	// Operator log lines (nil = stdout). A seam so tests can prove no secret is logged.
+	log:      proc(line: string),
+}
+
+forge_log :: proc(h: ^Forge_Handlers, line: string) {
+	if h.log != nil do h.log(line)
+	else do fmt.println(line)
 }
 
 forge_now_ms :: proc(h: ^Forge_Handlers) -> i64 {
@@ -204,14 +211,20 @@ forge_github_callback_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	}
 	// C12: remember who this GitHub user is (login only; the token is not kept), so
 	// the hub can check their push permission before minting a repo token.
+	// If the identity cannot be read or stored, the old one is forgotten: a later mint
+	// answers reconnect_github instead of checking another account's permission.
 	if h.api.current_user != nil && h.forge.set_github_user != nil {
+		stored := false
 		if uid, login, uok := h.api.current_user(h.config, token); uok {
-			if uerr := h.forge.set_github_user(h.forge.ctx, auth.user_id, uid, forge_clip(login, 255), forge_now_ms(h)); uerr.code != .None {
-				fmt.printfln("ham-hub forge_github_connect_rejected reason=user_store")
+			if uerr := h.forge.set_github_user(h.forge.ctx, auth.user_id, uid, forge_clip(login, 255), forge_now_ms(h)); uerr.code == .None {
+				stored = true
+			} else {
+				forge_log(h, "ham-hub forge_github_connect_user_store_failed")
 			}
 		} else {
-			fmt.printfln("ham-hub forge_github_connect_user_unknown")
+			forge_log(h, "ham-hub forge_github_connect_user_unknown")
 		}
+		if !stored && h.forge.clear_github_user != nil do _ = h.forge.clear_github_user(h.forge.ctx, auth.user_id)
 	}
 	installs, lok := h.api.list_installations(h.config, token)
 	if !lok {

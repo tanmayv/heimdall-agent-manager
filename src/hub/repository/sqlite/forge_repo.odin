@@ -11,7 +11,7 @@ new_forge_repository :: proc(conn: ^Conn) -> iface.Forge_Repository {
 	return {ctx = conn, list_github = fg_list_github, link_github = fg_link_github, unlink_github = fg_unlink_github,
 		github_owners = fg_github_owners, drop_github = fg_drop_github, put_state = fg_put_state, take_state = fg_take_state,
 		note_delivery = fg_note_delivery, forget_delivery = fg_forget_delivery,
-		set_github_user = fg_set_github_user, github_user = fg_github_user,
+		set_github_user = fg_set_github_user, github_user = fg_github_user, clear_github_user = fg_clear_github_user,
 		record_token_mint = fg_record_token_mint, list_token_mints = fg_list_token_mints}
 }
 
@@ -136,17 +136,25 @@ ON CONFLICT(owner_user_id) DO UPDATE SET github_user_id=excluded.github_user_id,
 	return err
 }
 
-fg_github_user :: proc(ctx: rawptr, owner: string) -> (string, bool, domain.Domain_Error) {
+fg_github_user :: proc(ctx: rawptr, owner: string) -> (string, i64, bool, domain.Domain_Error) {
 	conn := (^Conn)(ctx)
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
-	stmt, err := wd_prepare(conn, "SELECT login FROM forge_github_users WHERE owner_user_id=?", []WD_Arg{owner})
-	if err.code != .None do return "", false, err
+	stmt, err := wd_prepare(conn, "SELECT login, github_user_id FROM forge_github_users WHERE owner_user_id=?", []WD_Arg{owner})
+	if err.code != .None do return "", 0, false, err
 	defer sqlite3_finalize(stmt)
 	rc := sqlite3_step(stmt)
-	if rc == SQLITE_DONE do return "", false, {}
-	if rc != SQLITE_ROW do return "", false, domain.domain_error(.Internal_Error, "failed to read the GitHub login")
-	return strings.clone(column_text(stmt, 0), context.temp_allocator), true, {}
+	if rc == SQLITE_DONE do return "", 0, false, {}
+	if rc != SQLITE_ROW do return "", 0, false, domain.domain_error(.Internal_Error, "failed to read the GitHub login")
+	return strings.clone(column_text(stmt, 0), context.temp_allocator), sqlite3_column_int64(stmt, 1), true, {}
+}
+
+fg_clear_github_user :: proc(ctx: rawptr, owner: string) -> domain.Domain_Error {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	_, err := wd_exec(conn, "DELETE FROM forge_github_users WHERE owner_user_id=?", owner)
+	return err
 }
 
 fg_record_token_mint :: proc(ctx: rawptr, row: iface.Forge_Token_Mint) -> domain.Domain_Error {
