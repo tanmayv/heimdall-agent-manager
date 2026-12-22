@@ -45,6 +45,12 @@ main :: proc() {
 		return
 	}
 
+	// An agent with no Bridge joins its seat (direct_mode.odin).
+	if cmd[0] == "join" && !has_flag(os.args, "--help") && !has_flag(os.args, "-h") {
+		ctl_join_command(os.args)
+		return
+	}
+
 	// Harness extension hooks run inside the provider's hook processes: dispatch
 	// them before any mode logic so a missing agent context is a silent no-op.
 	if cmd[0] == "extension" || cmd[0] == "extensions" {

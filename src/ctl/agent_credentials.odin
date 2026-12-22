@@ -7,6 +7,8 @@ import agent_runtime "odin_test:lib/agent_runtime"
 // process on that endpoint (a unix: endpoint on Linux/macOS, where no token is
 // issued to agents; see src/bridge/caller_identity.odin).
 ctl_agent_ready :: proc(endpoint, token: string) -> bool {
+	// Direct mode identifies the caller by its seat token, not a local token.
+	if endpoint == CTL_DIRECT_ENDPOINT do return true
 	return agent_runtime.agent_credentials_ready(endpoint, token)
 }
 
