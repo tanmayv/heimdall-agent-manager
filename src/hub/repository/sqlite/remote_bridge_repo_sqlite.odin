@@ -22,6 +22,7 @@ new_remote_bridge_repository :: proc(impl: ^Remote_Bridge_Repo_SQLite, conn: ^Co
 		list_in_states = remote_bridge_list_in_states_sqlite,
 		set_bridge_kind = remote_bridge_set_bridge_kind_sqlite,
 		other_live_family = remote_bridge_other_live_family_sqlite,
+		bridge_kind = remote_bridge_kind_sqlite,
 	}
 }
 
@@ -237,4 +238,19 @@ remote_bridge_other_live_family_sqlite :: proc(ctx: rawptr, bridge_id, family_id
 	if rc == SQLITE_ROW do return true, {}
 	if rc == SQLITE_DONE do return false, {}
 	return false, domain.domain_error(.Internal_Error, "failed to read token families")
+}
+
+remote_bridge_kind_sqlite :: proc(ctx: rawptr, bridge_id: string) -> (string, bool, domain.Domain_Error) {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return "", false, domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	stmt, p_ok := rb_prepare(impl, "SELECT kind FROM bridges WHERE bridge_id = ?;")
+	if !p_ok do return "", false, domain.domain_error(.Internal_Error, "failed to prepare bridge kind read")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, bridge_id)
+	rc := sqlite3_step(stmt)
+	if rc == SQLITE_DONE do return "", false, {}
+	if rc != SQLITE_ROW do return "", false, domain.domain_error(.Internal_Error, "failed to read the bridge kind")
+	return column_text(stmt, 0), true, {}
 }

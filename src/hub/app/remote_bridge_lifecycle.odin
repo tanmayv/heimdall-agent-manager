@@ -40,19 +40,20 @@ remote_bridge_disable :: proc(graph: ^App_Graph, owner: domain.User_ID, actor_id
 	return remote_bridge_service.disable(&graph.remote_bridges, owner, &graph.remote_worker, deps, actor_id)
 }
 
-@(private = "file")
-rb_live :: proc(ctx: rawptr, bridge_id: string) -> bool {
-	graph := (^App_Graph)(ctx)
-	return project_service.bridge_runtime_registry_has_live(&graph.bridge_runtime_registry, bridge_id)
+// reaper_reconcile_remote_bridges converges every active remote-bridge record with
+// liveness: once at startup and on every reaper sweep (a backstop for any hook a
+// crash or race skipped, in both directions).
+reaper_reconcile_remote_bridges :: proc(graph: ^App_Graph) {
+	moved, err := remote_bridge_service.reconcile_all(&graph.remote_bridges)
+	if err.code != .None {
+		fmt.eprintfln("hub: remote bridge reconcile failed: %s", err.message)
+	} else if moved > 0 {
+		fmt.eprintfln("hub: remote bridge reconcile: %d record(s) moved", moved)
+	}
 }
 
-// reaper_reconcile_remote_bridges runs once at startup: a record left starting,
-// connected or draining by a restart, whose bridge has no live connection, -> sleeping.
-reaper_reconcile_remote_bridges :: proc(graph: ^App_Graph) {
-	moved, err := remote_bridge_service.reconcile_at_startup(&graph.remote_bridges, rb_live, graph)
-	if err.code != .None {
-		fmt.eprintfln("hub: remote bridge startup reconcile failed: %s", err.message)
-	} else if moved > 0 {
-		fmt.eprintfln("hub: remote bridge startup reconcile: %d record(s) -> sleeping", moved)
-	}
+// remote_bridge_live is the lifecycle service's liveness source (the runtime registry).
+remote_bridge_live :: proc(ctx: rawptr, bridge_id: string) -> bool {
+	graph := (^App_Graph)(ctx)
+	return project_service.bridge_runtime_registry_has_live(&graph.bridge_runtime_registry, bridge_id)
 }

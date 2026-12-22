@@ -29,6 +29,9 @@ Remote_Bridge_Set_Kind_Proc :: proc(ctx: rawptr, owner: domain.User_ID, bridge_i
 // than family_id (then family_id was superseded, e.g. by a re-enrolment attach).
 Remote_Bridge_Other_Live_Family_Proc :: proc(ctx: rawptr, bridge_id, family_id: string) -> (bool, domain.Domain_Error)
 
+// bridge_kind reads bridges.kind ('local' or 'remote'); false when no such bridge.
+Remote_Bridge_Kind_Proc :: proc(ctx: rawptr, bridge_id: string) -> (string, bool, domain.Domain_Error)
+
 Remote_Bridge_Repository :: struct {
 	ctx:              rawptr,
 	get:              Remote_Bridge_Get_Proc,
@@ -40,6 +43,12 @@ Remote_Bridge_Repository :: struct {
 	list_in_states:   Remote_Bridge_List_In_States_Proc,
 	set_bridge_kind:  Remote_Bridge_Set_Kind_Proc,
 	other_live_family: Remote_Bridge_Other_Live_Family_Proc,
+	bridge_kind:       Remote_Bridge_Kind_Proc,
+}
+
+remote_bridge_bridge_kind :: proc(repo: ^Remote_Bridge_Repository, bridge_id: string) -> (string, bool, domain.Domain_Error) {
+	if repo == nil || repo.bridge_kind == nil do return "", false, remote_bridge_unconfigured()
+	return repo.bridge_kind(repo.ctx, bridge_id)
 }
 
 @(private = "file")

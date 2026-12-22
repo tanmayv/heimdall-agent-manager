@@ -8,6 +8,7 @@
 package remote_bridge
 
 import "core:fmt"
+import "core:sync"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 
@@ -32,15 +33,16 @@ record_for_bridge :: proc(svc: ^Service, bridge_id: string) -> (domain.Remote_Br
 // commit); an active record for ANOTHER bridge is refused (one remote bridge per user).
 on_enrolled :: proc(svc: ^Service, owner: domain.User_ID, bridge_id: string) -> domain.Domain_Error {
 	if bridge_id == "" do return domain.domain_error(.Validation_Failed, "bridge_id is required")
+	cur, err := get(svc, owner)
+	if err.code != .None do return err
+	if is_active(cur.state) && cur.bridge_id != bridge_id {
+		return domain.domain_error(.Conflict, "this account already has an active remote bridge")
+	}
+	// The kind is set only once this bridge is the one the record names (or will).
 	set, kerr := iface.remote_bridge_set_bridge_kind(svc.repo, owner, bridge_id, true)
 	if kerr.code != .None do return kerr
 	if !set do return domain.domain_error(.Not_Found, "no such bridge for this owner")
-	cur, err := get(svc, owner)
-	if err.code != .None do return err
-	if is_active(cur.state) {
-		if cur.bridge_id == bridge_id do return {}
-		return domain.domain_error(.Conflict, "this account already has an active remote bridge")
-	}
+	if is_active(cur.state) do return {}
 	_, terr := transition(svc, Transition_Request{
 		owner = owner, to = .Sleeping, reason = "enrolled", actor_kind = .System, bridge_id = bridge_id,
 		expected_version = cur.state_version,
@@ -48,54 +50,63 @@ on_enrolled :: proc(svc: ^Service, owner: domain.User_ID, bridge_id: string) -> 
 	return terr
 }
 
-// on_hello: the bridge's hello was admitted. sleeping|starting|draining -> connected.
-on_hello :: proc(svc: ^Service, bridge_id: string) -> domain.Domain_Error {
-	cur, found, err := record_for_bridge(svc, bridge_id)
-	if err.code != .None || !found do return err
-	owner := cur.owner_user_id
-	#partial switch cur.state {
-	case .Sleeping, .Starting, .Draining:
-		_, terr := transition(svc, Transition_Request{
-			owner = owner, to = .Connected, reason = "hello", actor_kind = .Bridge, actor_id = bridge_id,
-			expected_version = cur.state_version,
-		})
-		return terr
-	}
-	return {}
-}
-
-// on_disconnect: the bridge's CURRENT connection ended (callers pass only disconnects
-// that won the connection-generation guard). connected|draining -> sleeping.
-on_disconnect :: proc(svc: ^Service, bridge_id: string) -> domain.Domain_Error {
-	cur, found, err := record_for_bridge(svc, bridge_id)
-	if err.code != .None || !found do return err
-	owner := cur.owner_user_id
-	#partial switch cur.state {
-	case .Connected, .Draining:
-		_, terr := transition(svc, Transition_Request{
-			owner = owner, to = .Sleeping, reason = "disconnect", actor_kind = .Bridge, actor_id = bridge_id,
-			expected_version = cur.state_version,
-		})
-		return terr
-	}
-	return {}
-}
-
 Live_Check :: proc(ctx: rawptr, bridge_id: string) -> bool
 
-// reconcile_at_startup moves starting|connected|draining records whose bridge has no
-// live connection to sleeping (system). Returns how many moved.
-reconcile_at_startup :: proc(svc: ^Service, live: Live_Check, live_ctx: rawptr) -> (int, domain.Domain_Error) {
-	rows, err := iface.remote_bridge_list_in_states(svc.repo, []domain.Remote_Bridge_State{.Starting, .Connected, .Draining})
+// sync_with_liveness converges the record naming bridge_id with the bridge's CURRENT
+// liveness (the runtime registry), whatever event prompted the call:
+//   live      and sleeping|starting  -> connected
+//   not live  and connected|draining -> sleeping
+// It is called after every admitted hello and every guarded disconnect, and by the
+// reaper. Because it reads liveness at the time it runs (under sync_mu), the order in
+// which hooks of interleaved connections run does not matter: the last sync after the
+// last registry change wins, and the reaper heals anything a crash skipped.
+// Disabled and needs_reenroll records are never touched.
+sync_with_liveness :: proc(svc: ^Service, bridge_id: string, reason: string) -> domain.Domain_Error {
+	if svc.live == nil || bridge_id == "" do return {}
+	sync.mutex_lock(&svc.sync_mu)
+	defer sync.mutex_unlock(&svc.sync_mu)
+	cur, found, err := record_for_bridge(svc, bridge_id)
+	if err.code != .None || !found do return err
+	live := svc.live(svc.live_ctx, bridge_id)
+	to := cur.state
+	actor := domain.Remote_Bridge_Actor_Kind.Bridge
+	#partial switch cur.state {
+	case .Sleeping, .Starting:
+		if live do to = .Connected
+	case .Connected, .Draining:
+		if !live do to = .Sleeping
+	}
+	if to == cur.state do return {}
+	if reason == "reconcile" do actor = .System
+	_, terr := transition(svc, Transition_Request{
+		owner = cur.owner_user_id, to = to, reason = reason, actor_kind = actor, actor_id = bridge_id,
+		expected_version = cur.state_version,
+	})
+	return terr
+}
+
+// on_hello: an admitted hello committed. Converges with liveness.
+on_hello :: proc(svc: ^Service, bridge_id: string) -> domain.Domain_Error {
+	return sync_with_liveness(svc, bridge_id, "hello")
+}
+
+// on_disconnect: a guarded disconnect committed. Converges with liveness.
+on_disconnect :: proc(svc: ^Service, bridge_id: string) -> domain.Domain_Error {
+	return sync_with_liveness(svc, bridge_id, "disconnect")
+}
+
+// reconcile_all converges every active record with liveness (reaper: at startup and
+// on every sweep). Returns how many moved.
+reconcile_all :: proc(svc: ^Service) -> (int, domain.Domain_Error) {
+	rows, err := iface.remote_bridge_list_in_states(svc.repo, []domain.Remote_Bridge_State{.Sleeping, .Starting, .Connected, .Draining})
 	if err.code != .None do return 0, err
 	moved := 0
 	for r in rows {
-		if r.bridge_id != "" && live != nil && live(live_ctx, r.bridge_id) do continue
-		_, terr := transition(svc, Transition_Request{
-			owner = r.owner_user_id, to = .Sleeping, reason = "startup_reconcile", actor_kind = .System,
-			expected_version = r.state_version,
-		})
-		if terr.code == .None do moved += 1
+		if r.bridge_id == "" do continue
+		before := r.state
+		if serr := sync_with_liveness(svc, r.bridge_id, "reconcile"); serr.code != .None do continue
+		after, found, _ := record_for_bridge(svc, r.bridge_id)
+		if found && after.state != before do moved += 1
 	}
 	return moved, {}
 }
@@ -131,12 +142,24 @@ on_state_undecryptable :: proc(svc: ^Service, bridge_id: string) -> domain.Domai
 	return mark_needs_reenroll(svc, bridge_id, "state_undecryptable")
 }
 
-// unlock_allowed: GET /api/v1/bridge/self/vault-wrap releases only to the bridge the
-// owner's record names, in an active state.
+// unlock_allowed: GET /api/v1/bridge/self/vault-wrap releases to a REMOTE bridge only
+// when the owner's record names it in an active state. Whether a bridge is remote is
+// decided from the bridge itself (bridges.kind or its vault identity kind), never from
+// the record, so a remote bridge the record does not name is refused.
 unlock_allowed :: proc(svc: ^Service, owner: domain.User_ID, bridge_id: string) -> (bool, domain.Domain_Error) {
 	cur, found, err := iface.remote_bridge_get(svc.repo, owner)
 	if err.code != .None || !found do return false, err
 	return cur.bridge_id == bridge_id && bridge_id != "" && is_active(cur.state), {}
+}
+
+// is_remote_bridge decides from the bridge itself: bridges.kind = 'remote', or a vault
+// identity of kind remote_bridge (identity_kind, from the caller; covers an enrolment
+// whose lifecycle update failed before the kind was written).
+is_remote_bridge :: proc(svc: ^Service, bridge_id, identity_kind: string) -> (bool, domain.Domain_Error) {
+	if identity_kind == "remote_bridge" do return true, {}
+	kind, found, err := iface.remote_bridge_bridge_kind(svc.repo, bridge_id)
+	if err.code != .None do return false, err
+	return found && kind == "remote", {}
 }
 
 // Disable_Deps are the hub actions disable needs from other services (seams; this
@@ -149,7 +172,10 @@ Disable_Deps :: struct {
 	retire_identity:  proc(ctx: rawptr, owner: domain.User_ID, bridge_id: string) -> domain.Domain_Error,
 }
 
-// disable switches the owner's remote bridge off. Order: the Worker destroys the
+// disable switches the owner's remote bridge off. If the Worker destroy fails, nothing
+// here retries it: the container is cut off (tokens revoked, unlock refused) and the
+// Worker's own HUB_SILENCE_LIMIT backstop stops it once the hub stops polling it (C2);
+// C5's monitoring owns retrying destroy for disabled records with last_error set. Order: the Worker destroys the
 // container (best effort: a Worker outage must not keep the bridge enabled); the record
 // moves to disabled with the destroy outcome in its audited reason and last_error, so
 // unlock and placement refuse from here on; then the token families are revoked and
@@ -168,12 +194,17 @@ disable :: proc(svc: ^Service, owner: domain.User_ID, worker: ^Worker_Client, de
 			last_error = wres.message // never carries the key (worker_client)
 		}
 	}
-	if cur.state != .Disabled {
+	// A concurrent hello/disconnect can move state_version between the read and the
+	// transition; re-read and retry so it can never keep the bridge enabled.
+	for attempt := 0; cur.state != .Disabled; attempt += 1 {
 		_, terr := transition(svc, Transition_Request{
 			owner = owner, to = .Disabled, reason = reason, actor_kind = .User, actor_id = actor_id,
 			last_error = last_error, expected_version = cur.state_version,
 		})
-		if terr.code != .None do return terr
+		if terr.code == .None do break
+		if terr.code != .Conflict || attempt >= 4 do return terr
+		cur, err = get(svc, owner)
+		if err.code != .None do return err
 	}
 	if cur.bridge_id == "" do return {}
 	if deps.revoke_tokens != nil {

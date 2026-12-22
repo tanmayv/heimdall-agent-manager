@@ -38,16 +38,21 @@ bridge_vault_unlock_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	// dead; this is the second lock).
 	if bridge.revoked_at != "" do return respond_error(domain.domain_error(.Forbidden, "this bridge is revoked"), req.request_id)
 	if plan_err := bridge_service.check_bridge_plan(h.bridges, bridge); plan_err.code != .None do return respond_error(plan_err, req.request_id)
-	// C1.3: a remote bridge whose lifecycle record is disabled or needs_reenroll gets
-	// nothing. Bridges no record names (local bridges) keep the vault's own refusal.
+	// C1.3: a REMOTE bridge (decided from the bridge: its kind or its vault identity)
+	// gets its wrap only when the owner's record names it in an active state. A remote
+	// bridge no record names is refused. Local bridges keep the vault's own refusal.
 	if h.remote_bridges != nil {
-		if _, named, rerr := rb.record_for_bridge(h.remote_bridges, bridge.bridge_id); rerr.code != .None {
-			return respond_error(rerr, req.request_id)
-		} else if named {
+		identity_kind, kerr := vd.bridge_identity_kind(h.vault, string(bridge.owner_user_id), bridge.bridge_id)
+		if kerr.code != .None do return respond_error(kerr, req.request_id)
+		remote, rerr := rb.is_remote_bridge(h.remote_bridges, bridge.bridge_id, identity_kind)
+		if rerr.code != .None do return respond_error(rerr, req.request_id)
+		if remote {
 			allowed, aerr := rb.unlock_allowed(h.remote_bridges, bridge.owner_user_id, bridge.bridge_id)
 			if aerr.code != .None do return respond_error(aerr, req.request_id)
 			if !allowed do return respond_error(domain.domain_error(.Forbidden, "this remote bridge is not active"), req.request_id)
 		}
+	} else {
+		return respond_error(domain.domain_error(.Internal_Error, "remote bridges are not configured"), req.request_id)
 	}
 	unlock, err := vd.release_remote_unlock(h.vault, string(bridge.owner_user_id), bridge.bridge_id)
 	if err.code != .None do return respond_error(err, req.request_id)

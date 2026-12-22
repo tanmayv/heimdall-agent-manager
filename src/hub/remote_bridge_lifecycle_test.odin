@@ -152,3 +152,50 @@ test_remote_bridge_lifecycle_needs_reenroll_and_revoked_family_http :: proc(t: ^
 	testing.expect_value(t, rb.on_state_undecryptable(&graph.remote_bridges, box.bridge_id).code, domain.Error_Code.None)
 	testing.expect_value(t, record(&graph, user_id).state, domain.Remote_Bridge_State.Needs_Reenroll)
 }
+
+// A second remote bridge while one is active: the lifecycle refuses to name it, so it
+// must get no wrap (the gate decides "remote" from the bridge, not the record).
+@(test)
+test_remote_bridge_unnamed_remote_bridge_gets_no_wrap_http :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	graph: app.App_Graph
+	db_path, built := attach_test_graph(t, &graph, "rb-unnamed")
+	defer _ = os.remove(db_path)
+	if !built do return
+	defer app.shutdown_graph(&graph)
+	alice := hub_test_user_headers(&graph, "alice")
+	user_id := vt_user_id(&graph, alice[:])
+	first, first_ok := attach_enroll(&graph, alice[:], "cloud-one", remote = true)
+	testing.expect(t, first_ok && attach_commit(&graph, first.bridge_id), "first remote enrolment commits")
+	second, second_ok := attach_enroll(&graph, alice[:], "cloud-two", remote = true)
+	testing.expect(t, second_ok && second.approve_status == 200, second.approve_body)
+	if !first_ok || !second_ok do return
+	testing.expect(t, attach_commit(&graph, second.bridge_id), "the second enrolment commits (the lifecycle update fails after it)")
+	r := record(&graph, user_id)
+	testing.expect(t, r.bridge_id == first.bridge_id, "the record still names the first bridge")
+	testing.expect_value(t, kind_of(&graph, second.bridge_id), "local") // kind not set for the refused one
+	testing.expectf(t, unlock_status(&graph, second.access_token, "req_rb_unnamed") == 403, "an unnamed remote bridge gets no wrap")
+	testing.expectf(t, unlock_status(&graph, first.access_token, "req_rb_named") == 200, "the named one still does")
+}
+
+// The reaper pass converges a record with liveness (at startup and on every sweep).
+@(test)
+test_remote_bridge_reaper_reconcile_moves_connected_without_connection :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	graph: app.App_Graph
+	db_path, built := attach_test_graph(t, &graph, "rb-reaper")
+	defer _ = os.remove(db_path)
+	if !built do return
+	defer app.shutdown_graph(&graph)
+	alice := hub_test_user_headers(&graph, "alice")
+	user_id := vt_user_id(&graph, alice[:])
+	box, box_ok := attach_enroll(&graph, alice[:], "cloud-box", remote = true)
+	testing.expect(t, box_ok && attach_commit(&graph, box.bridge_id), "remote enrolment commits")
+	if !box_ok do return
+	// Force 'connected' with no live connection (as a crash between commit and hook would leave it).
+	cur := record(&graph, user_id)
+	_, terr := rb.transition(&graph.remote_bridges, rb.Transition_Request{owner = domain.User_ID(user_id), to = .Connected, reason = "test", actor_kind = .System, expected_version = cur.state_version})
+	testing.expect_value(t, terr.code, domain.Error_Code.None)
+	app.reaper_reconcile_remote_bridges(&graph)
+	testing.expect_value(t, record(&graph, user_id).state, domain.Remote_Bridge_State.Sleeping)
+}

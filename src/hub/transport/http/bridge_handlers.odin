@@ -2079,13 +2079,6 @@ bridge_offline_persist :: proc(h: ^Bridge_Handlers, bridge_id: string, guard: Br
 		return {}, false, nil, false
 	}
 	if h.bots != nil do bots.bots_on_bridge_disconnect(h.bots, bridge_id)
-	// Remote-bridge lifecycle (C1.3): after the commit, and only for a disconnect that
-	// passed the guard (the current connection), connected|draining -> sleeping.
-	if h.remote_bridges != nil {
-		if rerr := rb.on_disconnect(h.remote_bridges, bridge_id); rerr.code != .None {
-			fmt.eprintfln("hub: remote bridge %s disconnect not recorded: %s", bridge_id, rerr.message)
-		}
-	}
 	return bridge, changed, cleared, true
 }
 
@@ -2120,6 +2113,17 @@ bridge_offline_publish :: proc(h: ^Bridge_Handlers, bridge_id: string, bridge: d
 	}
 }
 
+Remote_Lifecycle_Event :: enum { Hello, Disconnect }
+
+// bridge_remote_lifecycle_sync converges the remote-bridge record (if any names this
+// bridge) with the registry's current liveness. Call it AFTER the registry reflects
+// the event (hello admitted / connection marked offline). No-op for local bridges.
+bridge_remote_lifecycle_sync :: proc(h: ^Bridge_Handlers, bridge_id: string, event: Remote_Lifecycle_Event) {
+	if h == nil || h.remote_bridges == nil do return
+	err := rb.on_hello(h.remote_bridges, bridge_id) if event == .Hello else rb.on_disconnect(h.remote_bridges, bridge_id)
+	if err.code != .None do fmt.eprintfln("hub: remote bridge %s lifecycle sync failed: %s", bridge_id, err.message)
+}
+
 bridge_ws_disconnect :: proc(
 	h: ^Bridge_Handlers,
 	bridge_id: string,
@@ -2151,6 +2155,9 @@ bridge_ws_disconnect :: proc(
 	if connected_at_ns > 0 do duration_ms = (time.now()._nsec - connected_at_ns) / 1_000_000
 	bridge_ws_log_disconnect(bridge_id, reason, connection_generation, duration_ms, still_current)
 	project_service.bridge_runtime_registry_mark_offline(h.bridge_runtime_registry, bridge_id, connection_generation)
+	// Remote-bridge lifecycle (C1.3): once the registry reflects this disconnect, the
+	// record converges with liveness (a newer live connection keeps it connected).
+	bridge_remote_lifecycle_sync(h, bridge_id, .Disconnect)
 	stream_bridge_disconnected(h, bridge_id, connection_generation)
 	browser_bridge_disconnected(h, bridge_id, connection_generation)
 	// The bridge ends its app streams with this connection; the other ends hear of it.

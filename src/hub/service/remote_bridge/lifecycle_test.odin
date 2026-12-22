@@ -63,8 +63,15 @@ test_lifecycle_enrolment_sets_kind_remote_and_sleeping :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(audit(f)), n)
 	add_bridge(t, f, "brg_other")
 	testing.expect_value(t, on_enrolled(&f.svc, OWNER, "brg_other").code, domain.Error_Code.Conflict)
+	testing.expect_value(t, bridge_kind(f, "brg_other"), "local") // the kind is set only after the conflict check
+	r, _ := is_remote_bridge(&f.svc, "brg_other", "")
+	testing.expect(t, !r, "not remote by kind")
+	r, _ = is_remote_bridge(&f.svc, "brg_other", "remote_bridge")
+	testing.expect(t, r, "remote by its vault identity")
+	r, _ = is_remote_bridge(&f.svc, "brg_r", "")
+	testing.expect(t, r, "remote by kind")
 	// Unknown bridge (or another owner's): refused, nothing written.
-	testing.expect_value(t, on_enrolled(&f.svc, OWNER, "brg_missing").code, domain.Error_Code.Not_Found)
+	testing.expect_value(t, on_enrolled(&f.svc, "usr_other", "brg_missing").code, domain.Error_Code.Not_Found)
 }
 
 @(test)
@@ -74,10 +81,13 @@ test_lifecycle_hello_disconnect_audited_and_local_untouched :: proc(t: ^testing.
 	defer sqlite.close(&f.conn)
 	add_bridge(t, f, "brg_r")
 	_ = on_enrolled(&f.svc, OWNER, "brg_r")
+	live := Live_Set{live = []string{"brg_r"}}
+	with_live_check(&f.svc, live_check, &live)
 	testing.expect_value(t, on_hello(&f.svc, "brg_r").code, domain.Error_Code.None)
 	testing.expect_value(t, state_of(f).state, domain.Remote_Bridge_State.Connected)
 	a := last_audit(f)
 	testing.expect(t, a.from_state == "sleeping" && a.to_state == "connected" && a.reason == "hello" && a.actor_kind == "bridge" && a.actor_id == "brg_r")
+	live.live = nil
 	testing.expect_value(t, on_disconnect(&f.svc, "brg_r").code, domain.Error_Code.None)
 	a = last_audit(f)
 	testing.expect(t, a.from_state == "connected" && a.to_state == "sleeping" && a.reason == "disconnect")
@@ -89,20 +99,40 @@ test_lifecycle_hello_disconnect_audited_and_local_untouched :: proc(t: ^testing.
 	_ = on_hello(&f.svc, "brg_local")
 	_ = on_disconnect(&f.svc, "brg_local")
 	testing.expect_value(t, len(audit(f)), n)
-	// starting and draining also connect on hello.
-	for from in ([]domain.Remote_Bridge_State{.Starting, .Draining}) {
-		cur := state_of(f)
-		if cur.state != .Sleeping {
-			_, _ = transition(&f.svc, Transition_Request{owner = OWNER, to = .Sleeping, reason = "t", actor_kind = .System})
-		}
-		if from == .Draining {
-			_, _ = transition(&f.svc, Transition_Request{owner = OWNER, to = .Connected, reason = "t", actor_kind = .System})
-		}
-		_, terr := transition(&f.svc, Transition_Request{owner = OWNER, to = from, reason = "t", actor_kind = .System})
-		testing.expect_value(t, terr.code, domain.Error_Code.None)
-		_ = on_hello(&f.svc, "brg_r")
-		testing.expectf(t, state_of(f).state == .Connected, "%v -> connected", from)
-	}
+	// starting connects on hello; draining stays draining while live (C5 owns it).
+	_, terr := transition(&f.svc, Transition_Request{owner = OWNER, to = .Starting, reason = "t", actor_kind = .Hub})
+	testing.expect_value(t, terr.code, domain.Error_Code.None)
+	live.live = []string{"brg_r"}
+	_ = on_hello(&f.svc, "brg_r")
+	testing.expect_value(t, state_of(f).state, domain.Remote_Bridge_State.Connected)
+	_, _ = transition(&f.svc, Transition_Request{owner = OWNER, to = .Draining, reason = "t", actor_kind = .Hub})
+	_ = on_hello(&f.svc, "brg_r")
+	testing.expect_value(t, state_of(f).state, domain.Remote_Bridge_State.Draining)
+}
+
+// Interleaved connections: the hooks of a dropped connection A and its replacement B
+// run after their commits in either order; the record converges on current liveness.
+@(test)
+test_lifecycle_hooks_converge_whatever_their_order :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f := fixture(t)
+	defer sqlite.close(&f.conn)
+	add_bridge(t, f, "brg_r")
+	_ = on_enrolled(&f.svc, OWNER, "brg_r")
+	live := Live_Set{live = []string{"brg_r"}}
+	with_live_check(&f.svc, live_check, &live)
+	_ = on_hello(&f.svc, "brg_r") // A connected
+	// (a) A's disconnect committed, then B's hello committed (live again); the hooks
+	// run B-hello first, then A-disconnect: still connected.
+	_ = on_hello(&f.svc, "brg_r")
+	_ = on_disconnect(&f.svc, "brg_r")
+	testing.expect_value(t, state_of(f).state, domain.Remote_Bridge_State.Connected)
+	// (b) B's hello committed, then B dropped (not live); the hooks run B-disconnect
+	// first, then B's delayed hello: sleeping, not connected-without-a-connection.
+	live.live = nil
+	_ = on_disconnect(&f.svc, "brg_r")
+	_ = on_hello(&f.svc, "brg_r")
+	testing.expect_value(t, state_of(f).state, domain.Remote_Bridge_State.Sleeping)
 }
 
 @(private = "file")
@@ -121,6 +151,8 @@ test_lifecycle_startup_reconcile_moves_records_without_connection :: proc(t: ^te
 	context.allocator = context.temp_allocator
 	f := fixture(t)
 	defer sqlite.close(&f.conn)
+	all := Live_Set{live = []string{"brg_0", "brg_1", "brg_2", "brg_3"}}
+	with_live_check(&f.svc, live_check, &all)
 	owners := []domain.User_ID{"usr_a", "usr_b", "usr_c", "usr_d"}
 	states := []domain.Remote_Bridge_State{.Connected, .Draining, .Connected, .Needs_Reenroll}
 	for o, i in owners {
@@ -132,7 +164,8 @@ test_lifecycle_startup_reconcile_moves_records_without_connection :: proc(t: ^te
 		if states[i] == .Needs_Reenroll do _ = mark_needs_reenroll(&f.svc, bid, "t")
 	}
 	live := Live_Set{live = []string{"brg_2"}} // usr_c is really connected
-	moved, err := reconcile_at_startup(&f.svc, live_check, &live)
+	with_live_check(&f.svc, live_check, &live)
+	moved, err := reconcile_all(&f.svc)
 	testing.expect_value(t, err.code, domain.Error_Code.None)
 	testing.expect_value(t, moved, 2)
 	testing.expect_value(t, state_of(f, "usr_a").state, domain.Remote_Bridge_State.Sleeping)
@@ -141,7 +174,12 @@ test_lifecycle_startup_reconcile_moves_records_without_connection :: proc(t: ^te
 	testing.expect_value(t, state_of(f, "usr_d").state, domain.Remote_Bridge_State.Needs_Reenroll)
 	rows, _ := iface.remote_bridge_list_transitions(&f.repo, "usr_a", 0)
 	r := rows[len(rows) - 1]
-	testing.expect(t, r.reason == "startup_reconcile" && r.actor_kind == "system")
+	testing.expect(t, r.reason == "reconcile" && r.actor_kind == "system")
+	// The other direction: a sleeping record whose bridge is live -> connected.
+	live.live = []string{"brg_0", "brg_2"}
+	moved, err = reconcile_all(&f.svc)
+	testing.expect_value(t, moved, 1)
+	testing.expect_value(t, state_of(f, "usr_a").state, domain.Remote_Bridge_State.Connected)
 }
 
 @(test)
@@ -236,6 +274,8 @@ test_lifecycle_disable_destroys_revokes_retires_and_keeps_the_row :: proc(t: ^te
 		f := fixture(t)
 		add_bridge(t, f, "brg_r")
 		_ = on_enrolled(&f.svc, OWNER, "brg_r")
+		live := Live_Set{live = []string{"brg_r"}}
+		with_live_check(&f.svc, live_check, &live)
 		_ = on_hello(&f.svc, "brg_r")
 		wf := Worker_Fake{status = status}
 		w := new_worker_client("https://rb.example.test", "hubkey-0123456789abcdef0123456789abcdef")

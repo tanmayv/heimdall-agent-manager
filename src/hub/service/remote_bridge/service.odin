@@ -12,6 +12,7 @@
 // compare-and-set statement whose audit row a trigger writes.
 package remote_bridge
 
+import "core:sync"
 import domain "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
 import iface "odin_test:hub/repository/iface"
@@ -42,6 +43,17 @@ Service :: struct {
 	repo:  ^iface.Remote_Bridge_Repository,
 	clock: ^platform.Clock,
 	bus:   ^events.User_Event_Bus, // optional
+	// Liveness source for sync_with_liveness (the runtime registry in production;
+	// set with with_live_check). Without one, liveness syncs are no-ops.
+	live:     Live_Check,
+	live_ctx: rawptr,
+	// Serializes liveness syncs so each reads liveness and moves the record as one step.
+	sync_mu:  sync.Mutex,
+}
+
+with_live_check :: proc(svc: ^Service, live: Live_Check, ctx: rawptr) {
+	svc.live = live
+	svc.live_ctx = ctx
 }
 
 new_service :: proc(repo: ^iface.Remote_Bridge_Repository, clock: ^platform.Clock, bus: ^events.User_Event_Bus = nil) -> Service {

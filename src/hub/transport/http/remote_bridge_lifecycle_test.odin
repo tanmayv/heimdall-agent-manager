@@ -22,6 +22,9 @@ test_remote_bridge_record_follows_hello_and_current_disconnect_only :: proc(t: ^
 	impl: sqlite.Remote_Bridge_Repo_SQLite
 	repo := sqlite.new_remote_bridge_repository(&impl, &f.fixture.conn)
 	svc := rb.new_service(&repo, &f.fixture.clock)
+	rb.with_live_check(&svc, proc(ctx: rawptr, bridge_id: string) -> bool {
+		return project.bridge_runtime_registry_has_live((^project.Bridge_Runtime_Registry)(ctx), bridge_id)
+	}, &f.registry)
 	f.handlers.remote_bridges = &svc
 
 	// Local-bridge behaviour first: no record names the bridge, nothing is created.
@@ -42,15 +45,14 @@ test_remote_bridge_record_follows_hello_and_current_disconnect_only :: proc(t: ^
 	cur, _, _ := iface.remote_bridge_get(&repo, owner)
 	testing.expect_value(t, cur.state, domain.Remote_Bridge_State.Connected)
 
-	// The superseded connection's disconnect: refused by the guard, record unchanged.
-	f.generation = stale_generation
-	testing.expect(t, !runtime_persist_test_disconnect(f), "the stale disconnect is not current")
+	// The superseded connection's disconnect (the production path): the record stays
+	// connected because the newer connection is live.
+	bridge_ws_disconnect(&f.handlers, f.fixture.bridge_pin, stale_generation)
 	cur, _, _ = iface.remote_bridge_get(&repo, owner)
 	testing.expect_value(t, cur.state, domain.Remote_Bridge_State.Connected)
 
 	// The current connection's disconnect: connected -> sleeping, audited.
-	f.generation = project.bridge_runtime_registry_generation(&f.registry, f.fixture.bridge_pin)
-	testing.expect(t, runtime_persist_test_disconnect(f), "the current disconnect")
+	bridge_ws_disconnect(&f.handlers, f.fixture.bridge_pin, project.bridge_runtime_registry_generation(&f.registry, f.fixture.bridge_pin))
 	cur, _, _ = iface.remote_bridge_get(&repo, owner)
 	testing.expect_value(t, cur.state, domain.Remote_Bridge_State.Sleeping)
 	audit, _ := iface.remote_bridge_list_transitions(&repo, owner, 0)

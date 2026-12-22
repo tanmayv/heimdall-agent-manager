@@ -52,6 +52,7 @@ bridge_heal_stale_online :: proc(h: ^Bridge_Handlers, bridge_id: string, now_ms,
 	if !committed do return false
 	bridge_offline_notify_terminal(h, bridge_id, cleared, true)
 	bridge_offline_publish(h, bridge_id, bridge, changed, cleared)
+	bridge_remote_lifecycle_sync(h, bridge_id, .Disconnect)
 	return changed
 }
 
