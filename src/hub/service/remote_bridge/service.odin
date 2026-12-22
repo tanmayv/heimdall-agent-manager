@@ -62,6 +62,11 @@ Service :: struct {
 	// Admission (admission.odin): nil answers ok (C4.1); tests install a refusal.
 	admission_check: Admission_Check,
 	admission_ctx:   rawptr,
+	// Worker status reads (status.odin): owner -> the times (unix ms) of its reads in
+	// the last minute. Heap-owned (requests run on per-request arenas), guarded by
+	// status_mu.
+	status_mu:    sync.Mutex,
+	status_reads: map[string][dynamic]i64,
 }
 
 with_on_changed :: proc(svc: ^Service, hook: proc(ctx: rawptr), ctx: rawptr) {

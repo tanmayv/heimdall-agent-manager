@@ -140,10 +140,12 @@ remote_save_after_refresh_publish_never_inside_commit_pair :: proc(t: ^testing.T
 	context.allocator = runtime.heap_allocator()
 	f := cs_setup("rm"); defer cs_teardown(f)
 	saved_active := sync.atomic_load(&bridge_remote_active)
+	saved_ready := sync.atomic_load(&bridge_remote_state_ready)
 	saved_saver := bridge_remote_saver
-	defer {sync.atomic_store(&bridge_remote_active, saved_active); bridge_remote_saver = saved_saver}
+	defer {sync.atomic_store(&bridge_remote_active, saved_active); sync.atomic_store(&bridge_remote_state_ready, saved_ready); bridge_remote_saver = saved_saver}
 	bridge_remote_saver = {}
 	sync.atomic_store(&bridge_remote_active, true)
+	sync.atomic_store(&bridge_remote_state_ready, true) // state restored: saves apply (C3.2 gates them on it)
 	rm_dirty_at_commit = 0
 	f.env.commit_pair = proc(path, refresh_path, api, bridge_id: string, cred: Bridge_Enroll_Credential) -> bool {
 		rm_dirty_at_commit = 2 if remote_state_saver_dirty(&bridge_remote_saver) else 1

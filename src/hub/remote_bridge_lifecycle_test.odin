@@ -6,6 +6,7 @@ package main
 // credentials, re-enable and re-enrolment are attaches to the same bridge_id, and a
 // revoked token family moves the bridge to needs_reenroll.
 
+import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -16,6 +17,7 @@ import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
 import bridge_service "odin_test:hub/service/bridge"
+import mcp "odin_test:hub/service/mcp"
 import rb "odin_test:hub/service/remote_bridge"
 import api_http "odin_test:hub/transport/http"
 import httpc "odin_test:lib/httpc"
@@ -224,4 +226,55 @@ test_remote_bridge_enrolment_seeds_image_catalogue_http :: proc(t: ^testing.T) {
 	// The app wires lifecycle transitions to re-run placement (C1.4).
 	testing.expect(t, graph.remote_bridges.on_changed != nil && graph.remote_bridges.on_changed_ctx == rawptr(&graph), "on_changed wired")
 	testing.expect(t, graph.task_engine.remote_bridges == &graph.remote_bridge_repo, "placement reads the lifecycle records")
+}
+
+// C3.2 (plan row 3.2, review round 1): after the remote bridge's enrolment commit and
+// its hello, the hub lists it as MCP-eligible (catalog bridges.list); still pending,
+// it is not. Production paths: device grant, enrolment commit, admitted hello.
+@(private = "file")
+catalog_bridge_eligible_of :: proc(t: ^testing.T, graph: ^app.App_Graph, user_id, bridge_id: string) -> (eligible, listed: bool) {
+	control := mcp.Control_Service{agents = &graph.agents, bridges = &graph.repos.bridges}
+	data, code := mcp.control_read_catalog(&control, user_id, "bridges.list", {})
+	if !testing.expectf(t, code == "", "bridges.list: %s", code) do return
+	for row in data.records {
+		id, _ := row["bridge_id"].(json.String)
+		if string(id) != bridge_id do continue
+		e, _ := row["eligible"].(json.Boolean)
+		return bool(e), true
+	}
+	return false, false
+}
+
+@(test)
+test_remote_bridge_after_enrolment_commit_and_hello_is_mcp_eligible_http :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	graph: app.App_Graph
+	db_path, built := attach_test_graph(t, &graph, "rb-mcp-eligible")
+	defer _ = os.remove(db_path)
+	if !built do return
+	defer app.shutdown_graph(&graph)
+	alice := hub_test_user_headers(&graph, "alice")
+	user_id := vt_user_id(&graph, alice[:])
+	box, box_ok := attach_enroll(&graph, alice[:], "cloud-box", remote = true)
+	testing.expect(t, box_ok && box.approve_status == 200, box.approve_body)
+	if !box_ok do return
+
+	// Approved but still pending (no commit yet): not eligible (the catalogue may not
+	// list it at all).
+	eligible, listed := catalog_bridge_eligible_of(t, &graph, user_id, box.bridge_id)
+	testing.expect(t, !(listed && eligible), "a pending enrolment is not MCP-eligible")
+
+	// The enrolment commit (the unseal relay's ok:true) and the bridge's admitted hello.
+	if !testing.expect(t, attach_commit(&graph, box.bridge_id), "remote enrolment commits") do return
+	testing.expect_value(t, kind_of(&graph, box.bridge_id), "remote")
+	eligible, _ = catalog_bridge_eligible_of(t, &graph, user_id, box.bridge_id)
+	testing.expect(t, !eligible, "committed but never connected: not eligible yet")
+	row, found, _ := iface.bridge_get_bridge(graph.bridges.repo, box.bridge_id)
+	if !testing.expect(t, found, "bridge row") do return
+	defer domain.bridge_destroy(&row)
+	_, _, admitted, herr := api_http.bridge_admit_hello(&graph.bridge_handlers, row, box.access_token, "cloud-box", "linux", "amd64", `{"protocol_version":2,"capabilities":[]}`, "", "", "", "")
+	if !testing.expectf(t, admitted, "the hello is admitted: %s", herr.message) do return
+	testing.expect_value(t, record(&graph, user_id).state, domain.Remote_Bridge_State.Connected)
+	eligible, listed = catalog_bridge_eligible_of(t, &graph, user_id, box.bridge_id)
+	testing.expect(t, listed && eligible, "after the commit and the hello the remote bridge is MCP-eligible")
 }

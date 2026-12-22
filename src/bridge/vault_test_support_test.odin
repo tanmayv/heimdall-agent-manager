@@ -179,6 +179,7 @@ Test_Unseal_Options :: struct {
 	pair_mac_override:   string, // send this pair_mac instead of the approver's
 	no_pair_mac:         bool,   // send no pair_mac (a first unseal not from the approver)
 	root_scalar:         string, // sign the default proof under this account root (hex scalar)
+	subject_kind:        string, // the approval's subject kind in the default proof ("" = bridge)
 }
 
 // ── chain proof builder (the approving device's side) ───────────────────────
@@ -235,7 +236,7 @@ Test_Chain_Proof :: struct {
 // (log seq 1, introducing epoch 1), one root-signed carrier per keyring epoch (the
 // genesis for epoch 1, a `rotate` op otherwise) and the root's approval of the bridge;
 // every issuer chain is empty. Temp-allocated.
-test_chain_proof :: proc(bridge_id: string, kr: ^vault.Vault_Keyring, root_scalar_hex: string = TEST_ACCOUNT_ROOT_SCALAR) -> string {
+test_chain_proof :: proc(bridge_id: string, kr: ^vault.Vault_Keyring, root_scalar_hex: string = TEST_ACCOUNT_ROOT_SCALAR, subject_kind: string = "bridge") -> string {
 	scalar: [32]byte
 	_ = vault.hex_decode_into(scalar[:], root_scalar_hex)
 	root: ecdsa.Private_Key
@@ -285,7 +286,7 @@ test_chain_proof :: proc(bridge_id: string, kr: ^vault.Vault_Keyring, root_scala
 	bridge_dev, _ := vault.device_id_from_sign_pub(identity, context.temp_allocator)
 	approval := vault.Statement{
 		type = "approve", user_id = owner, seq = next_seq(&seq), prev_hash = prev, issuer_device_id = root_id, issued_at_ms = "3",
-		subject_device_id = bridge_dev, subject_kind = "bridge", subject_sign_pub = identity,
+		subject_device_id = bridge_dev, subject_kind = subject_kind, subject_sign_pub = identity,
 		subject_sign_alg = vault.SIGN_ALG_ECDSA_P256_SHA256, subject_label_b64 = "YnJpZGdl", epoch = "1",
 	}
 	a_text, a_sig := test_sign_statement(&root, &approval)
@@ -327,7 +328,7 @@ test_create_unseal_v2_payload :: proc(bridge_id: string, kr: ^vault.Vault_Keyrin
 	format := opts.format_override if opts.format_override != "" else vault.UNSEAL_V2_FORMAT
 	proof := opts.proof_override
 	if proof == "" && bridge_identity_public_key_hex(bridge_id) != "" {
-		proof = test_chain_proof(bridge_id, kr, opts.root_scalar if opts.root_scalar != "" else TEST_ACCOUNT_ROOT_SCALAR)
+		proof = test_chain_proof(bridge_id, kr, opts.root_scalar if opts.root_scalar != "" else TEST_ACCOUNT_ROOT_SCALAR, opts.subject_kind if opts.subject_kind != "" else "bridge")
 	}
 	pair_mac := opts.pair_mac_override
 	if pair_mac == "" && !opts.no_pair_mac && proof != "" do pair_mac = test_pair_mac(proof)

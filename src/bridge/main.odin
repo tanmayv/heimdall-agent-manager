@@ -93,7 +93,8 @@ main :: proc() {
 		os.exit(1)
 	}
 	// Remote mode (C3.1): restore the saved state into $HOME before anything reads
-	// config (the first thing after the HTTP client exists). A missing or lost state is reported by C3.2 and ends this start.
+	// config (the first thing after the HTTP client exists). A missing, lost or
+	// undecryptable state is reported (C3.2) and ends this start.
 	switch bridge_remote_boot_load() {
 	case .Not_Remote:
 	case .Invalid:
@@ -102,12 +103,15 @@ main :: proc() {
 		// The drain handler first: a stop from here on drains (and saves nothing until
 		// the state is restored) instead of killing the bridge.
 		bridge_remote_drain_install()
-		switch bridge_remote_restore_at_start(os.get_env("HOME", context.temp_allocator)) {
-		case .Restored, .First_Boot:
-		case .Report_And_Exit:
-			os.exit(4)
-		case .Exit:
-			os.exit(5)
+		switch outcome := bridge_remote_restore_at_start(os.get_env("HOME", context.temp_allocator)); outcome {
+		case .Restored:
+			bridge_remote_wipe_pairing() // S is for a first boot only
+		case .First_Boot:
+			// C3.2: enrol with the browser's S, pin, seal the wrap key, save, then start
+			// again from the saved state (returns only on failure, without a report).
+			os.exit(bridge_remote_first_boot_main(os.args))
+		case .Report_And_Exit, .Exit:
+			os.exit(bridge_remote_boot_failed(outcome))
 		}
 	}
 	if bridge_wants_global_version(os.args) {
@@ -344,6 +348,9 @@ main :: proc() {
 	// for a non-expiring legacy credential.
 	bridge_credential_refresh_start(bridge_config.credential_file)
 	bridge_remote_after_credential_start() // remote mode: refresh at once after a fallback restore
+	// Remote mode (C3.2): unlock from the standing wrap, hub half and state secret (no
+	// device online), against the pinned root; a failure is reported and ends the start.
+	bridge_remote_unlock_or_exit()
 	bridge_hub_runtime_start()
 	bridge_task_chain_search_start()
 	// Agents reach the shared browser through the CDP proxy on their port.

@@ -23,11 +23,12 @@ new_remote_bridge_repository :: proc(impl: ^Remote_Bridge_Repo_SQLite, conn: ^Co
 		set_bridge_kind = remote_bridge_set_bridge_kind_sqlite,
 		other_live_family = remote_bridge_other_live_family_sqlite,
 		bridge_kind = remote_bridge_kind_sqlite,
+		set_start = remote_bridge_set_start_sqlite,
 	}
 }
 
 @(private = "file")
-REMOTE_BRIDGE_COLUMNS :: "owner_user_id, bridge_id, state, state_version, last_error, created_at, updated_at"
+REMOTE_BRIDGE_COLUMNS :: "owner_user_id, bridge_id, state, state_version, last_error, created_at, updated_at, start_id, boot_verifier"
 
 @(private = "file")
 rb_open :: proc(ctx: rawptr) -> (^Remote_Bridge_Repo_SQLite, bool) {
@@ -49,6 +50,7 @@ rb_row :: proc(stmt: sqlite3_stmt) -> (domain.Remote_Bridge, bool) {
 		owner_user_id = domain.User_ID(column_text(stmt, 0)), bridge_id = column_text(stmt, 1), state = state,
 		state_version = sqlite3_column_int64(stmt, 3), last_error = column_text(stmt, 4),
 		created_at = column_text(stmt, 5), updated_at = column_text(stmt, 6),
+		start_id = column_text(stmt, 7), boot_verifier = column_text(stmt, 8),
 	}, ok
 }
 
@@ -99,9 +101,10 @@ remote_bridge_transition_sqlite :: proc(ctx: rawptr, c: domain.Remote_Bridge_Cha
 		if !ok do return {}, false, domain.domain_error(.Internal_Error, "sqlite repository is not open")
 		if c.owner_user_id == "" || c.now == "" || c.expected_version < 1 do return {}, false, domain.domain_error(.Validation_Failed, "owner, now and expected_version are required")
 		// One statement: the compare-and-set, the reason/actor the audit trigger copies,
-		// and (optionally) the enrolled bridge id. The guard trigger refuses a
-		// transition that is not allowed.
-		stmt, p_ok := rb_prepare(impl, "UPDATE remote_bridges SET state = ?, state_version = state_version + 1, last_error = ?, last_reason = ?, last_actor_kind = ?, last_actor_id = ?, bridge_id = CASE WHEN ? != '' THEN ? ELSE bridge_id END, updated_at = ? WHERE owner_user_id = ? AND state = ? AND state_version = ?;")
+		// (optionally) the enrolled bridge id, and the clearing of the stored start
+		// (migration 397) on a move to disabled or needs_reenroll. The guard trigger
+		// refuses a transition that is not allowed.
+		stmt, p_ok := rb_prepare(impl, "UPDATE remote_bridges SET state = ?1, state_version = state_version + 1, last_error = ?2, last_reason = ?3, last_actor_kind = ?4, last_actor_id = ?5, bridge_id = CASE WHEN ?6 != '' THEN ?7 ELSE bridge_id END, updated_at = ?8, start_id = CASE WHEN ?1 IN ('disabled', 'needs_reenroll') THEN '' ELSE start_id END, boot_verifier = CASE WHEN ?1 IN ('disabled', 'needs_reenroll') THEN '' ELSE boot_verifier END WHERE owner_user_id = ?9 AND state = ?10 AND state_version = ?11;")
 		if !p_ok do return {}, false, domain.domain_error(.Internal_Error, "failed to prepare remote bridge transition")
 		defer sqlite3_finalize(stmt)
 		bind_text(stmt, 1, domain.remote_bridge_state_string(c.to_state))
@@ -253,4 +256,33 @@ remote_bridge_kind_sqlite :: proc(ctx: rawptr, bridge_id: string) -> (string, bo
 	if rc == SQLITE_DONE do return "", false, {}
 	if rc != SQLITE_ROW do return "", false, domain.domain_error(.Internal_Error, "failed to read the bridge kind")
 	return column_text(stmt, 0), true, {}
+}
+
+// remote_bridge_set_start_sqlite stores a start answer under its guard (one statement;
+// state_version and updated_at are left alone so no lifecycle CAS or backoff moves).
+remote_bridge_set_start_sqlite :: proc(ctx: rawptr, a: domain.Remote_Bridge_Start_Answer) -> (bool, domain.Domain_Error) {
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return false, domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	if a.owner_user_id == "" || a.version < 1 do return false, domain.domain_error(.Validation_Failed, "owner and version are required")
+	query: string
+	switch a.guard {
+	case .Kick:
+		// The kick's own starting version, or its direct successor in connected (the
+		// only move out of that version that keeps this start running).
+		query = "UPDATE remote_bridges SET start_id = ?1, boot_verifier = ?2 WHERE owner_user_id = ?3 AND ((state = 'starting' AND state_version = ?4) OR (state = 'connected' AND state_version = ?4 + 1));"
+	case .Status_Read:
+		query = "UPDATE remote_bridges SET start_id = ?1, boot_verifier = ?2 WHERE owner_user_id = ?3 AND state_version = ?4 AND state IN ('sleeping', 'starting', 'connected', 'draining');"
+	}
+	stmt, p_ok := rb_prepare(impl, query)
+	if !p_ok do return false, domain.domain_error(.Internal_Error, "failed to prepare remote bridge start update")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, a.start_id)
+	bind_text(stmt, 2, a.boot_verifier)
+	bind_text(stmt, 3, string(a.owner_user_id))
+	sqlite3_bind_int64(stmt, 4, a.version)
+	rc, changes := step_changes(impl.conn.db, stmt)
+	if rc != SQLITE_DONE do return false, domain.domain_error(.Internal_Error, "failed to store the remote bridge start")
+	return changes == 1, {}
 }
