@@ -7,6 +7,9 @@ import "core:strings"
 import "core:testing"
 import contracts "odin_test:contracts"
 import sqlite "odin_test:hub/repository/sqlite"
+import domain "odin_test:hub/domain"
+import iface "odin_test:hub/repository/iface"
+import rb "odin_test:hub/service/remote_bridge"
 
 // Stubbed GitHub: the repo acme/app is on installation gt_installation; the owner's
 // login is "octo" with gt_permission; the mint answers gt_mint_status.
@@ -137,7 +140,7 @@ test_forge_repo_token_refusals_are_audited :: proc(t: ^testing.T) {
 			gt_mint_status = 422
 		case .Unavailable:
 			gt_mint_status = 502
-		case .None, .Not_Configured, .Audit_Failed, .Repo_Moved:
+		case .None, .Not_Configured, .Audit_Failed, .Repo_Moved, .No_Active_Work:
 		}
 		tok, refusal := forge_github_repo_token(&f.h, owner, "brg_remote", target)
 		testing.expectf(t, refusal == c.want, "%s: %v", c.name, refusal)
@@ -293,4 +296,147 @@ test_forge_github_reconnect_with_failing_user_lookup_forgets_the_old_login :: pr
 	_ = forge_github_callback_handler(&f.h, callback)
 	_, _, found, _ := f.forge.github_user(f.forge.ctx, string(f.wire.owner))
 	testing.expect(t, !found, "the old login (account A) is not kept")
+}
+
+// ---- C12.2: POST /api/v1/bridge/git-token ------------------------------------------------
+
+@(private = "file")
+Route_Fixture :: struct {
+	f:       ^Forge_Fixture,
+	repo_id: string,
+	rimpl:   sqlite.Remote_Bridge_Repo_SQLite,
+	rrepo:   iface.Remote_Bridge_Repository,
+	rsvc:    rb.Service,
+	bh:      Bridge_Handlers,
+	gh:      Bridge_Git_Token_Handlers,
+	headers: [1]contracts.HTTP_Header,
+}
+
+@(private = "file")
+rt_setup :: proc(t: ^testing.T) -> ^Route_Fixture {
+	r := new(Route_Fixture, context.temp_allocator)
+	r.f, r.repo_id = gt_setup(t)
+	w := r.f.wire
+	r.rrepo = sqlite.new_remote_bridge_repository(&r.rimpl, &w.conn)
+	r.rsvc = rb.new_service(&r.rrepo, &w.clock)
+	_ = sqlite.exec(&w.conn, "DROP TRIGGER IF EXISTS remote_bridges_transition_guard;")
+	rt_record(r, "connected")
+	r.bh = Bridge_Handlers{bridges = &w.br_svc, remote_bridges = &r.rsvc}
+	r.gh = Bridge_Git_Token_Handlers{bridges = &r.bh, forge = &r.f.h}
+	r.headers = {{name = "Authorization", value = strings.concatenate({"Bearer ", w.bridge_token}, context.temp_allocator)}}
+	// The repo's task, and a live work lease on the calling bridge.
+	_, _, _ = iface.taskchain_save_task(&w.tc_repo, domain.Task{task_id = "task_gt", chain_id = w.chain_id, owner_user_id = w.owner, title = "t", state = .In_Progress, kind = .Task, created_at = "2026-12-22T00:00:00Z", updated_at = "2026-12-22T00:00:00Z"})
+	testing.expect(t, sqlite.exec(&w.conn, fmt.tprintf("UPDATE tasks SET repo_id = '%s' WHERE task_id = 'task_gt';", r.repo_id)), "task repo")
+	rt_lease(r, "work", w.bridge_pin)
+	return r
+}
+
+@(private = "file")
+rt_close :: proc(r: ^Route_Fixture) {
+	bridge_git_token_handlers_destroy(&r.gh)
+	fg_close(r.f)
+}
+
+@(private = "file")
+rt_record :: proc(r: ^Route_Fixture, state: string) {
+	w := r.f.wire
+	_ = sqlite.exec(&w.conn, fmt.tprintf("INSERT INTO remote_bridges (owner_user_id, bridge_id, state, last_reason, created_at, updated_at) VALUES ('%s', '%s', '%s', 't', 't', 't') ON CONFLICT(owner_user_id) DO UPDATE SET bridge_id = excluded.bridge_id, state = excluded.state;", string(w.owner), w.bridge_pin, state))
+	_ = sqlite.exec(&w.conn, fmt.tprintf("UPDATE bridges SET kind = 'remote' WHERE bridge_id = '%s';", w.bridge_pin))
+}
+
+@(private = "file")
+rt_lease :: proc(r: ^Route_Fixture, kind, bridge_id: string, phase := "active") {
+	w := r.f.wire
+	_ = sqlite.exec(&w.conn, "DELETE FROM task_leases;")
+	if kind == "" do return
+	ok := sqlite.exec(&w.conn, fmt.tprintf("INSERT INTO task_leases (lease_id, task_id, chain_id, owner_user_id, attempt_no, holder_instance_id, kind, bridge_id, granted_at, expires_at, hard_deadline_at, delivery, phase) VALUES ('lease_gt', 'task_gt', '%s', '%s', 1, 'inst_gt', '%s', '%s', 't', 't', 't', 'wake', '%s');", string(w.chain_id), string(w.owner), kind, bridge_id, phase))
+	assert(ok)
+}
+
+@(private = "file")
+rt_call :: proc(r: ^Route_Fixture, repo_id: string, auth := true) -> Response {
+	headers := r.headers[:] if auth else nil
+	return bridge_git_token_handler(&r.gh, Request{method = "POST", path = "/api/v1/bridge/git-token", headers = headers, body = strings.concatenate({`{"repo_id":"`, repo_id, `"}`}, context.temp_allocator)})
+}
+
+@(test)
+test_c122_remote_bridge_gets_a_token_and_only_token_and_expires_at :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	r := rt_setup(t); defer rt_close(r)
+	resp := rt_call(r, r.repo_id)
+	testing.expectf(t, resp.status == 200, "status %d: %s", resp.status, resp.body)
+	testing.expect(t, strings.contains(resp.body, GT_MINTED) && strings.contains(resp.body, `"expires_at":"2026-12-22T10:00:00Z"`), resp.body)
+	// The data object carries exactly two keys.
+	i := strings.index(resp.body, `"data":{`)
+	if testing.expect(t, i >= 0, resp.body) {
+		data := resp.body[i + len(`"data":{`):]
+		data = data[:strings.index_byte(data, '}')]
+		testing.expectf(t, strings.count(data, `":`) == 2, "only token and expires_at: %s", data)
+	}
+	testing.expect(t, resp.sensitive, "the response is marked sensitive")
+	for line in gt_logs do testing.expectf(t, !strings.contains(line, GT_MINTED), "token logged: %s", line)
+	testing.expect_value(t, gt_mint_names[len(gt_mint_names) - 1], "app")
+}
+
+@(test)
+test_c122_review_lease_and_pending_merge_get_a_token_others_are_refused :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	r := rt_setup(t); defer rt_close(r)
+	w := r.f.wire
+	rt_lease(r, "review", w.bridge_pin)
+	testing.expect_value(t, rt_call(r, r.repo_id).status, 200)
+	// A lease on another bridge, a waiting claim, or no lease: no_active_work.
+	for c in ([]struct{kind, bridge, phase: string}{{"work", w.bridge_alt, "active"}, {"work", w.bridge_pin, "waiting"}, {"", "", ""}}) {
+		rt_lease(r, c.kind, c.bridge, c.phase if c.phase != "" else "active")
+		resp := rt_call(r, r.repo_id)
+		testing.expectf(t, resp.status == 403 && strings.contains(resp.body, "no_active_work"), "%v: %d %s", c, resp.status, resp.body)
+	}
+	// Done with its merge pending, last worked on this bridge: allowed; once merged: refused.
+	testing.expect(t, sqlite.exec(&w.conn, "UPDATE tasks SET state = 'done', merge_pending = 1 WHERE task_id = 'task_gt';"))
+	testing.expect(t, sqlite.exec(&w.conn, strings.concatenate({`INSERT INTO task_events (task_id, chain_id, owner_user_id, ts_ms, kind, payload_json) VALUES ('task_gt', '`, string(w.chain_id), `', '`, string(w.owner), `', 1, 'lease_granted', '{"kind":"work","bridge_id":"`, w.bridge_pin, `"}');`}, context.temp_allocator)))
+	testing.expect_value(t, rt_call(r, r.repo_id).status, 200)
+	testing.expect(t, sqlite.exec(&w.conn, "UPDATE tasks SET merge_pending = 0 WHERE task_id = 'task_gt';"))
+	testing.expect_value(t, rt_call(r, r.repo_id).status, 403)
+	// Every request wrote one audit row, with no token in it.
+	for m in gt_mints(r.f) do testing.expect(t, !strings.contains(m, GT_MINTED))
+	testing.expect(t, len(gt_mints(r.f)) == 6, fmt.tprintf("%v", gt_mints(r.f))) // one per request
+}
+
+@(test)
+test_c122_local_bridge_403_inactive_record_403_another_owners_repo_404_unauthenticated_401 :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	r := rt_setup(t); defer rt_close(r)
+	w := r.f.wire
+	testing.expect_value(t, rt_call(r, r.repo_id, auth = false).status, 401)
+	// Another owner's repo: 404 (the owner-scoped lookup comes first).
+	other, _ := r.f.delivery.create_repo(r.f.delivery.ctx, {owner_user_id = "someone_else", name = "x", vcs = "git", remote_url_norm = "https://github.com/acme/x", default_branch = "main", created_at = 1}, "")
+	testing.expect_value(t, rt_call(r, other.repo_id).status, 404)
+	// disabled / needs_reenroll record: 403. draining is still active (a drain's WIP push).
+	for state in ([]string{"disabled", "needs_reenroll"}) {
+		rt_record(r, state)
+		resp := rt_call(r, r.repo_id)
+		testing.expectf(t, resp.status == 403, "%s: %d", state, resp.status)
+	}
+	rt_record(r, "draining")
+	testing.expect_value(t, rt_call(r, r.repo_id).status, 200)
+	// A local bridge: 403.
+	testing.expect(t, sqlite.exec(&w.conn, fmt.tprintf("UPDATE bridges SET kind = 'local' WHERE bridge_id = '%s';", w.bridge_pin)))
+	testing.expect_value(t, rt_call(r, r.repo_id).status, 403)
+	// A revoked bridge: 401.
+	testing.expect(t, sqlite.exec(&w.conn, fmt.tprintf("UPDATE bridges SET kind = 'remote', revoked_at = '2026-12-22T00:00:00Z' WHERE bridge_id = '%s';", w.bridge_pin)))
+	testing.expect_value(t, rt_call(r, r.repo_id).status, 401)
+}
+
+@(test)
+test_c122_request_over_the_limit_gets_429_and_adds_no_audit_row :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	r := rt_setup(t); defer rt_close(r)
+	r.gh.rate_per_hour = 3
+	rt_lease(r, "", "") // refusals count too
+	for _ in 0 ..< 3 do testing.expect_value(t, rt_call(r, r.repo_id).status, 403)
+	before := len(gt_mints(r.f))
+	resp := rt_call(r, r.repo_id)
+	testing.expect_value(t, resp.status, 429)
+	testing.expect_value(t, len(gt_mints(r.f)), before)
+	testing.expect_value(t, r.gh.over_limit, u64(1))
 }

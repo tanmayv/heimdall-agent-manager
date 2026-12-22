@@ -12,7 +12,8 @@ new_forge_repository :: proc(conn: ^Conn) -> iface.Forge_Repository {
 		github_owners = fg_github_owners, drop_github = fg_drop_github, put_state = fg_put_state, take_state = fg_take_state,
 		note_delivery = fg_note_delivery, forget_delivery = fg_forget_delivery,
 		set_github_user = fg_set_github_user, github_user = fg_github_user, clear_github_user = fg_clear_github_user,
-		record_token_mint = fg_record_token_mint, list_token_mints = fg_list_token_mints}
+		record_token_mint = fg_record_token_mint, list_token_mints = fg_list_token_mints,
+		git_token_scope = fg_git_token_scope}
 }
 
 fg_list_github :: proc(ctx: rawptr, owner: string) -> ([]domain.Forge_GitHub_Installation, domain.Domain_Error) {
@@ -187,4 +188,28 @@ FROM forge_git_token_mints WHERE owner_user_id=? ORDER BY id LIMIT ?`, []WD_Arg{
 		})
 	}
 	return out[:], {}
+}
+
+// fg_git_token_scope: see iface.Forge_Repository.git_token_scope. A waiting claim
+// (phase 'waiting') is not live work; a Done task leaves the set once its merge
+// settles (merge_pending, migration 263, cleared by merged or merge_conflict).
+fg_git_token_scope :: proc(ctx: rawptr, owner, bridge_id, repo_id: string) -> (bool, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	if owner == "" || bridge_id == "" || repo_id == "" do return false, {}
+	stmt, err := wd_prepare(conn, `SELECT
+  EXISTS(SELECT 1 FROM task_leases l JOIN tasks t ON t.task_id = l.task_id
+         WHERE l.owner_user_id = ?1 AND t.owner_user_id = ?1 AND t.repo_id = ?3 AND l.bridge_id = ?2
+           AND l.phase = 'active' AND l.kind IN ('work', 'review'))
+  OR EXISTS(SELECT 1 FROM tasks t
+         WHERE t.owner_user_id = ?1 AND t.repo_id = ?3 AND t.state = 'done' AND t.merge_pending = 1
+           AND (SELECT json_extract(e.payload_json, '$.bridge_id') FROM task_events e
+                WHERE e.task_id = t.task_id AND e.kind = 'lease_granted'
+                  AND coalesce(json_extract(e.payload_json, '$.kind'), 'work') = 'work'
+                ORDER BY e.event_id DESC LIMIT 1) = ?2)`, []WD_Arg{owner, bridge_id, repo_id})
+	if err.code != .None do return false, err
+	defer sqlite3_finalize(stmt)
+	if sqlite3_step(stmt) != SQLITE_ROW do return false, wd_error("could not read the git token scope")
+	return sqlite3_column_int64(stmt, 0) != 0, {}
 }
