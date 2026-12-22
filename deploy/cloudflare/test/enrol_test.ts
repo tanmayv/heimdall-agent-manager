@@ -296,9 +296,53 @@ test('nonces are pruned after exp', async () => {
   w.clock.t += 61_000;
   await w.enrol({ ticket: await mint(payload('usr_a', w.clock.t)), code: CODE, pair_salt: SALT });
   assert.equal(w.s.map.has(`nonce/${p1.nonce}`), false, 'expired nonce pruned');
-  // Destroy deletes the nonces too.
+});
+
+test('a used, unexpired ticket is still refused after destroy', async () => {
+  const w = world();
+  const ticket = await mint(payload('usr_a', w.clock.t));
+  assert.equal((await w.enrol({ ticket, code: CODE, pair_salt: SALT })).status, 200);
   await w.core.destroy();
-  assert.deepEqual(await w.s.list('nonce/'), []);
+  w.clock.t += 5_000;
+  const again = await w.enrol({ ticket, code: 'ZZZZ-ZZZZ-ZZZZ-ZZ', pair_salt: SALT });
+  assert.equal(again.status, 409);
+  assert.deepEqual(again.body, { error: 'ticket_used' });
+  assert.equal(w.f.starts.length, 1, 'no second container');
+});
+
+test('a ticket verified just before exp but run by the DO after exp is refused (separate clocks)', async () => {
+  const w = world();
+  const exp = Math.floor(w.clock.t / 1000) + 60;
+  const ticket = await mint(payload('usr_a', w.clock.t, { exp }));
+  assert.equal((await w.enrol({ ticket, code: CODE, pair_salt: SALT })).status, 200);
+  w.f.running = false;
+  w.core.onContainerExit();
+  await w.core.settle();
+  // The Worker verifies at exp-0.5 s; the DO runs the call at exp+0.5 s.
+  const doClock = { t: exp * 1000 + 500 };
+  const core = new RemoteBridgeCore('usr_a', w.s, (w as unknown as { c?: ContainerControl }).c ?? fakeContainer().c, config, random, () => doClock.t);
+  const cfg: EnrolConfig = { hubKey: HUB_KEY, workerOrigin: AUD, uiOrigins: [UI], ticketKey: publicKey, now: () => exp * 1000 - 500 };
+  const body = new TextEncoder().encode(JSON.stringify({ ticket, code: 'ZZZZ-ZZZZ-ZZZZ-ZZ', pair_salt: SALT }));
+  const r = await handleRequest('POST', '/v1/enrol', null, HUB_KEY, async () => body, async () => { throw new Error('x'); }, async () => { throw new Error('x'); },
+    { origin: UI, cfg, call: (t, code, salt) => core.enrol(t.nonce, t.exp, code, salt) });
+  assert.equal(r.status, 401);
+  assert.deepEqual(r.body, { error: 'invalid_ticket' });
+  assert.equal(w.s.map.has(`nonce/${(JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(ticket.split('.')[0].replace(/-/g, '+').replace(/_/g, '/') + '=='.slice(0, (4 - ticket.split('.')[0].length % 4) % 4)), (c) => c.charCodeAt(0)))).nonce)}`), true, 'the used nonce was not pruned');
+});
+
+test('reuse after a failed start is refused (the ticket stays used)', async () => {
+  const w = world({ failStart: true });
+  const ticket = await mint(payload('usr_a', w.clock.t));
+  assert.equal((await w.enrol({ ticket, code: CODE, pair_salt: SALT })).status, 502);
+  const again = await w.enrol({ ticket, code: CODE, pair_salt: SALT });
+  assert.equal(again.status, 409);
+  assert.deepEqual(again.body, { error: 'ticket_used' });
+});
+
+test('UI_ORIGINS accepts https origins, and http only for localhost', async () => {
+  const { parseOrigins } = await import('../src/core/enrol.ts');
+  assert.deepEqual(parseOrigins('https://app.example, http://app.example, http://localhost:5173, http://127.0.0.1, https://x/y, ftp://a'),
+    ['https://app.example', 'http://localhost:5173', 'http://127.0.0.1']);
 });
 
 test('hub_seen_at is set at enrol, so the silence backstop does not stop the new bridge', async () => {

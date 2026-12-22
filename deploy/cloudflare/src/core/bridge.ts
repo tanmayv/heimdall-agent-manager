@@ -206,6 +206,9 @@ export class RemoteBridgeCore {
   enrol(nonce: string, expS: number, code: string, pairSalt: string): Promise<OpResult> {
     return this.serial(async () => {
       const now = this.now();
+      // The DO checks exp itself: a call verified just before exp may run after it,
+      // and the prune below would otherwise delete this very ticket's used nonce.
+      if (expS * 1000 <= now) return { status: 401, body: { error: 'invalid_ticket' } };
       for (const k of await this.storage.list('nonce/')) {
         if (((await this.storage.get<number>(k)) ?? 0) * 1000 <= now) await this.storage.delete(k);
       }
@@ -262,7 +265,8 @@ export class RemoteBridgeCore {
         await this.container.destroy();
       } finally {
         for (const k of CONTROL_KEYS) await this.storage.delete(k);
-        for (const k of await this.storage.list('nonce/')) await this.storage.delete(k);
+        // Used nonces are KEPT until their exp (enrol prunes them): deleting them here
+        // would make a used, unexpired ticket valid again.
         await (await this.state())?.destroy();
       }
       return { status: 200, body: { state: 'stopped' } };

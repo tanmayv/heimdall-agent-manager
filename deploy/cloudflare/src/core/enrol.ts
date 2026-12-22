@@ -24,9 +24,11 @@ export interface EnrolConfig {
 /** Runs the enrolment in the owner's DO. */
 export type EnrolCall = (ticket: Ticket, code: string, pairSalt: string) => Promise<OpResult>;
 
+/** UI_ORIGINS: https origins only (http only for localhost / 127.0.0.1, for dev). */
 export function parseOrigins(raw: unknown): string[] {
   if (typeof raw !== 'string') return [];
-  return raw.split(',').map((s) => s.trim()).filter((s) => /^https?:\/\/[^/\s]+$/.test(s));
+  return raw.split(',').map((s) => s.trim()).filter((s) =>
+    /^https:\/\/[^/\s]+$/.test(s) || /^http:\/\/(localhost|127\.0\.0\.1)(:[0-9]{1,5})?$/.test(s));
 }
 
 function cors(origin: string): Record<string, string> {
