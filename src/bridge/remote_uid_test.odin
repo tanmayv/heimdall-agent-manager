@@ -24,6 +24,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import libvcs "odin_test:lib/vcs"
+import procs "odin_test:supervisor/procs"
 
 UT_Record :: struct {
 	op, cwd: string,
@@ -302,6 +303,34 @@ remote_uid_bridge_never_runs_git_in_a_box_owned_repo :: proc(t: ^testing.T) {
 	// A path outside box's home and the mirrors: refused, not run as the bridge.
 	_, oc := wd_git_process_run({"git", "-C", u.root, "status"}, 10 * time.Second, "")
 	testing.expect(t, oc != 0)
+	// A clone or ls-remote source in box's home (a path, a file:// URL, percent-encoded,
+	// a symlink from outside into it, a relative path climbing into it) is refused
+	// before the bridge runs anything: upload-pack would run as the bridge in box's repo.
+	link := fmt.tprintf("%s/into-box", u.root)
+	_ = os.symlink(box_repo, link)
+	repos := fmt.tprintf("%s/repos", remote_uid_box_delivery_home())
+	_ = delivery_make_dirs(repos)
+	box_urls := []string{
+		box_repo, fmt.tprintf("file://%s", box_repo), fmt.tprintf("FILE://localhost%s", box_repo),
+		fmt.tprintf("file://%s", strings.concatenate({u.layout.box_home, "/%72"})), link, fmt.tprintf("%s/.git", link),
+		fmt.tprintf("%s/../box/r", u.layout.bridge_home), "../../box/r", fmt.tprintf("%s/not-yet/r", u.layout.box_home),
+	}
+	for url in box_urls {
+		cout, ccode := wd_git_process_run({"git", "-C", repos, "clone", "--bare", "--quiet", "--", url, "repo_boxurl.git"}, 10 * time.Second, "")
+		testing.expectf(t, ccode != 0 && strings.contains(cout, "box's home"), "clone from %s refused: %d %q", url, ccode, cout)
+		lout, lcode := wd_git_process_run({"git", "-C", repos, "ls-remote", "--heads", url}, 10 * time.Second, "")
+		testing.expectf(t, lcode != 0 && strings.contains(lout, "box's home"), "ls-remote of %s refused: %d %q", url, lcode, lout)
+		_, wcode := wd_git_remote(remote_uid_mirrors_dir(), {"ls-remote", "--", url}, 10 * time.Second)
+		testing.expectf(t, wcode == -1, "wd_git_remote refuses %s", url)
+	}
+	testing.expect(t, !os.exists(fmt.tprintf("%s/repo_boxurl.git", remote_uid_mirrors_dir())), "no mirror made")
+	testing.expectf(t, len(bridge_gits()) == 0, "the bridge ran no git for a source in box's home: %v", bridge_gits())
+	// Sources outside box's home still work (the origin, by path and by URL).
+	for url in ([]string{u.origin, u.url}) {
+		out, lcode := wd_git_process_run({"git", "-C", repos, "ls-remote", "--heads", url}, 10 * time.Second, "")
+		testing.expectf(t, lcode == 0 && strings.contains(out, "refs/heads/main"), "ls-remote %s: %q", url, out)
+	}
+	bridge_runs := len(bridge_gits())
 	// With the helper gone, nothing falls back to running as the bridge.
 	uid_helper_stop(u.helper)
 	thread.join(u.th); thread.destroy(u.th)
@@ -309,7 +338,7 @@ remote_uid_bridge_never_runs_git_in_a_box_owned_repo :: proc(t: ^testing.T) {
 	u.helper = nil
 	_, dc := wd_git_process_run({"git", "-C", box_repo, "status"}, 10 * time.Second, "")
 	testing.expect_value(t, dc, -1)
-	testing.expect_value(t, len(bridge_gits()), 0)
+	testing.expect_value(t, len(bridge_gits()), bridge_runs)
 }
 
 // Every place in src/bridge that resolves the git binary is a runner that routes or
@@ -441,6 +470,129 @@ remote_uid_outbound_bundle_is_written_by_the_helper_from_box_stdout :: proc(t: ^
 	testing.expect(t, gone.ok && !os.exists(resp.path), "removed")
 }
 
+// The helper copies box's stdout into the hand-off file itself, bounded: past the
+// limit box's command is killed and nothing is left in the hand-off dir.
+@(test)
+remote_uid_outbound_bundle_over_the_limit_is_refused_and_removed :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	context.allocator = runtime.heap_allocator()
+	u: UT
+	defer ut_close(&u)
+	if !ut_open(&u, t) do return
+	repo := fmt.tprintf("%s/r", u.layout.box_home)
+	_, _ = ut_git(&u, u.layout.box_home, "clone", "--quiet", u.origin, repo)
+	_ = os.write_entire_file(fmt.tprintf("%s/big.bin", repo), ut_noise(256 * 1024))
+	_, _ = ut_git(&u, repo, "add", "big.bin")
+	_, _ = ut_git(&u, repo, "commit", "--quiet", "-m", "big")
+	head, _ := ut_git(&u, repo, "rev-parse", "HEAD")
+	u.helper.handoff_max = 16 * 1024
+	resp, ok := bridge_uid_helper_call({op = "bundle_out", as = "box", cwd = repo, rev = head})
+	testing.expectf(t, ok && !resp.ok && resp.error == "bundle_too_large", "over the limit: %v %q", resp.ok, resp.error)
+	left, _ := os.read_all_directory_by_path(u.layout.handoff, context.temp_allocator)
+	testing.expectf(t, len(left) == 0, "nothing left in the hand-off dir: %v", left)
+	refs, _ := ut_git(&u, repo, "for-each-ref", "refs/heimdall/outbound/")
+	testing.expect_value(t, refs, "")
+	// Within the limit the same bundle goes through, written by the helper.
+	u.helper.handoff_max = 0
+	full, fok := bridge_uid_helper_call({op = "bundle_out", as = "box", cwd = repo, rev = head})
+	if !testing.expect(t, fok && full.ok && full.path != "", full.error) do return
+	fi, _ := os.lstat(full.path, context.temp_allocator)
+	testing.expectf(t, fi.size > 16 * 1024, "the whole bundle (%d bytes)", fi.size)
+	_, vc := ut_git(&u, repo, "bundle", "verify", "--quiet", full.path)
+	testing.expect_value(t, vc, 0)
+	_, _ = bridge_uid_helper_call({op = "handoff_remove", as = "box", name = remote_uid_base(full.path)})
+}
+
+// ut_noise: n bytes that do not compress.
+ut_noise :: proc(n: int) -> []byte {
+	out := make([]byte, n, context.temp_allocator)
+	x := u64(0x9E3779B97F4A7C15)
+	for i in 0 ..< n {
+		x ~= x << 13; x ~= x >> 7; x ~= x << 17
+		out[i] = u8(x)
+	}
+	return out
+}
+
+// The blocker of review round 1: box points its worktree's .git at a repository of its
+// own outside its home whose marker files are symlinks to the bridge's secrets. The
+// bridge's markers are its own (keyed by the workdir it names), so nothing is read or
+// written through box's links and no secret reaches a command box runs.
+@(test)
+remote_uid_worktree_markers_never_follow_a_git_dir_box_redirects :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	context.allocator = runtime.heap_allocator()
+	u: UT
+	defer ut_close(&u)
+	if !ut_open(&u, t) do return
+	g := delivery_git()
+	home := delivery_home()
+	spec := ut_spec(&u)
+	spec.branch = "heimdall/task_m1"
+	clone := delivery_managed_clone_path(home, spec.repo_id)
+	workdir := delivery_worktree_path(home, spec, "task_m1")
+	base, ok, detail := delivery_ensure_worktree(g, home, spec, "task_m1", clone, workdir)
+	if !testing.expectf(t, ok, "worktree: %s", detail) do return
+	testing.expect_value(t, delivery_worktree_base(g, workdir), base)
+	SECRET :: "hbt_marker_secret_canary"
+	secret := fmt.tprintf("%s/.config/heimdall/bridge-token.refresh", u.layout.bridge_home)
+	victim := fmt.tprintf("%s/.local/share/heimdall/bridge/local-tokens.jsonl", u.layout.bridge_home)
+	_ = bridge_make_directory_all(remote_uid_parent(secret))
+	_ = bridge_make_directory_all(remote_uid_parent(victim))
+	_ = os.write_entire_file(secret, transmute([]byte)string(SECRET))
+	_ = os.write_entire_file(victim, transmute([]byte)string("victim\n"))
+	evil := fmt.tprintf("%s/evil", u.root)
+	_, ic := ut_git(&u, u.root, "init", "--quiet", "-b", "main", evil)
+	_ = os.write_entire_file(fmt.tprintf("%s/e.txt", evil), transmute([]byte)string("e\n"))
+	_, ac := ut_git(&u, evil, "add", "e.txt")
+	_, cc := ut_git(&u, evil, "commit", "--quiet", "-m", "e")
+	if !testing.expect(t, ic == 0 && ac == 0 && cc == 0, "box's repository outside its home") do return
+	evil_git := fmt.tprintf("%s/.git", evil)
+	for name in ([]string{"heimdall-dest", "heimdall-base"}) do testing.expect(t, os.symlink(secret, fmt.tprintf("%s/%s", evil_git, name)) == nil)
+	testing.expect(t, os.symlink(victim, fmt.tprintf("%s/heimdall-task", evil_git)) == nil)
+	testing.expect(t, os.write_entire_file(fmt.tprintf("%s/.git", workdir), transmute([]byte)fmt.tprintf("gitdir: %s\n", evil_git)) == nil)
+	git_dir, _ := ut_git(&u, workdir, "rev-parse", "--absolute-git-dir")
+	testing.expectf(t, strings.has_suffix(git_dir, "/evil/.git"), "the redirect took: %s", git_dir)
+
+	before := len(helper_ops())
+	got := delivery_worktree_base(g, workdir) // what lease submit runs
+	delivery_mark_task(g, workdir, "task_m1")
+	delivery_mark_dest(g, workdir, "main")
+	delivery_mark_base(g, workdir, base)
+	ops := helper_ops()
+	for r in ops[before:] {
+		joined := strings.join(r.argv, " ", context.temp_allocator)
+		testing.expectf(t, !strings.contains(joined, SECRET), "a bridge secret reached box's command: %s", joined)
+	}
+	testing.expectf(t, got == "" || wd_sha(got), "a commit or nothing: %q", got)
+	sdata, _ := os.read_entire_file(secret, context.temp_allocator)
+	vdata, _ := os.read_entire_file(victim, context.temp_allocator)
+	testing.expect_value(t, string(sdata), SECRET)
+	testing.expect_value(t, string(vdata), "victim\n")
+	for name in ([]string{"heimdall-dest", "heimdall-base", "heimdall-task"}) {
+		fi, lerr := os.lstat(fmt.tprintf("%s/%s", evil_git, name), context.temp_allocator)
+		testing.expectf(t, lerr == nil && fi.type == .Symlink, "box's %s untouched", name)
+	}
+	// The markers are the bridge's own, keyed by the workdir.
+	path, pok := delivery_marker_path(g, workdir, "heimdall-dest")
+	testing.expectf(t, pok && strings.has_prefix(path, fmt.tprintf("%s/worktree-marks/", remote_uid_bridge_delivery_home())), "in the bridge's marks dir: %s", path)
+	dest, dfound := delivery_marker_read(path)
+	testing.expect(t, dfound && dest == "main", dest)
+	// Even there a symlink is no marker, and a write replaces it without following it.
+	_ = os.remove(path)
+	testing.expect(t, os.symlink(secret, path) == nil)
+	_, lfound := delivery_marker_read(path)
+	testing.expect(t, !lfound, "a symlinked marker is not read")
+	delivery_mark_dest(g, workdir, "main")
+	sdata2, _ := os.read_entire_file(secret, context.temp_allocator)
+	testing.expect_value(t, string(sdata2), SECRET)
+	fi, _ := os.lstat(path, context.temp_allocator)
+	testing.expect(t, fi.type == .Regular, "replaced by a regular file")
+	// No marker at all for a path outside box's home.
+	_, outside := delivery_marker_path(g, evil, "heimdall-dest")
+	testing.expect(t, !outside, "no marker outside box's home")
+}
+
 remote_uid_base :: proc(path: string) -> string {
 	i := strings.last_index_byte(path, '/')
 	return path[i + 1:] if i >= 0 else path
@@ -493,6 +645,15 @@ remote_uid_quiescing_agents_moves_to_the_helper_and_stops_them_within_5_s :: pro
 	_, _ = remote_drain_stop_agents(nil, 1_000)
 	ops := helper_ops()
 	testing.expect(t, len(ops) == before + 1 && ops[len(ops) - 1].op == "quiesce", "drain step 2 asked the helper")
+	// The helper gone: nothing is known to have stopped, so every target survives.
+	uid_helper_stop(u.helper)
+	thread.join(u.th); thread.destroy(u.th)
+	uid_helper_close(u.helper)
+	u.helper = nil
+	fake := []procs.Target{{id = {pid = 4_000_001}, group = true}, {id = {pid = 4_000_002}, group = true}}
+	gone_stopped, gone_survivors := remote_drain_quiesce_as_box(fake, 1_000)
+	testing.expect_value(t, gone_stopped, 0)
+	testing.expect_value(t, gone_survivors, 2)
 }
 
 // ---- Local bridges unchanged ----------------------------------------------------------------
@@ -527,7 +688,9 @@ remote_uid_local_bridges_unchanged :: proc(t: ^testing.T) {
 	testing.expect(t, os.is_dir(fmt.tprintf("%s/.git", dir)))
 	testing.expect_value(t, len(bridge_gits()), 0)
 	testing.expect(t, bridge_remote_git_direct_allowed(dir))
-	testing.expect_value(t, delivery_marker_file("/x/.git", "heimdall-task"), "/x/.git/heimdall-task")
+	// Markers stay in the worktree's own git dir.
+	marker, marker_ok := delivery_marker_path(delivery_git(), dir, "heimdall-task")
+	testing.expectf(t, marker_ok && strings.has_suffix(marker, "/.git/heimdall-task"), "local marker beside the git dir: %s", marker)
 	testing.expect_value(t, delivery_bridge_home(), delivery_home())
 	testing.expect(t, !bridge_remote_box_path(dir))
 	sock := pty_host_socket_path()

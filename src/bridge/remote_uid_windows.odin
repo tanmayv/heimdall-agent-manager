@@ -3,6 +3,7 @@
 // (bridge_remote_uid_active) is never on and these keep the shared code compiling.
 package main
 
+import "core:os"
 import "core:strings"
 import "core:time"
 
@@ -21,8 +22,15 @@ delivery_make_dirs :: proc(path: string) -> bool {
 	return err == nil
 }
 
-delivery_marker_file :: proc(git_dir, name: string) -> string {
-	return strings.concatenate({git_dir, "/", name}, context.temp_allocator)
+remote_uid_marker_path :: proc(workdir, name: string) -> (string, bool) {return "", false}
+
+delivery_marker_read :: proc(path: string) -> (string, bool) {
+	data, err := os.read_entire_file(path, context.temp_allocator)
+	return string(data), err == nil
+}
+
+delivery_marker_write :: proc(path, data: string) -> bool {
+	return os.write_entire_file(path, transmute([]byte)data) == nil
 }
 
 bridge_remote_uid_pty_ensure :: proc(socket: string) -> bool {return false}

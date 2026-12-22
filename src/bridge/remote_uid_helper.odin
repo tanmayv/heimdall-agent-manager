@@ -19,10 +19,14 @@
 //                  the inbound bundle dir; never clone, push, pull, ls-remote or remote
 //                  access (network git is the bridge's, in its own mirror)
 //   bundle_out     update-ref a scratch ref to <rev>, `git bundle create - <ref> --not
-//                  --remotes=origin`, delete the ref: the bundle goes straight from the
-//                  box command's stdout into a new root-owned file in the hand-off dir
-//                  (root:heimdall 0640), renamed into place only after the box command
-//                  exited 0. Box never holds a path or descriptor to it.
+//                  --remotes=origin`, delete the ref: box's git writes the bundle to its
+//                  stdout, a pipe the helper reads; the helper itself writes it into a
+//                  new root-owned file in the hand-off dir (O_CREAT|O_EXCL|O_NOFOLLOW,
+//                  root:heimdall 0640), at most UID_HELPER_HANDOFF_MAX_BYTES (more:
+//                  box's command is killed and the file removed), renamed into place
+//                  only after the box command exited 0. Box never holds a path or
+//                  descriptor to the file: every child closes all descriptors above 2
+//                  before it drops to box.
 //   handoff_remove unlink one hand-off file by its generated name
 //   mkdir          /bin/mkdir -p -- <path inside box's home>
 //   pty_host_start <ham-pty-host> daemon --socket <pty socket>, detached, new session
@@ -68,6 +72,10 @@ Uid_Helper :: struct {
 	pty_bin:     string,
 	peer_uid:    Uid_Helper_Peer_Uid,
 	record:      Uid_Helper_Record,
+	handoff_max: int, // bytes; 0: UID_HELPER_HANDOFF_MAX_BYTES (tests set less)
+	// Tests: called in the helper with the pid of a box command whose stdout goes to
+	// a hand-off file, before the helper reads it.
+	sink_started: proc(pid: posix.pid_t),
 	box_root:    string, // realpath of layout.box_home
 	bundles_in:  string, // realpath of layout.bundles_in
 	handoff:     string, // realpath of layout.handoff
@@ -254,7 +262,11 @@ Uid_Box_Run :: struct {
 	env:         []string,
 	cwd:         string,
 	stdin:       string,
-	stdout_fd:   posix.FD, // >= 0: stdout goes to this file, not captured
+	// sink_fd >= 0: stdout is still a pipe the helper reads, but the helper writes it
+	// to this file (box never gets the descriptor), at most sink_max bytes: past that
+	// the command is killed and the result says overflow.
+	sink_fd:     posix.FD,
+	sink_max:    int,
 	join_stderr: bool,
 	timeout_ms:  int,
 	detach:      bool, // start and return (new session, no wait)
@@ -262,10 +274,11 @@ Uid_Box_Run :: struct {
 }
 
 Uid_Box_Result :: struct {
-	started, timed_out: bool,
-	exit:               int,
-	output:             string,
-	pid:                posix.pid_t,
+	started, timed_out:    bool,
+	overflow, sink_failed: bool, // sink_fd: past sink_max, or a write to it failed
+	exit:                  int,
+	output:                string,
+	pid:                   posix.pid_t,
 }
 
 uid_helper_box_env :: proc(h: ^Uid_Helper, exact := false, allocator := context.temp_allocator) -> []string {
@@ -313,13 +326,15 @@ uid_helper_box_run :: proc(h: ^Uid_Helper, r: Uid_Box_Run) -> (res: Uid_Box_Resu
 	groups := [1]posix.gid_t{box_gid}
 	switch_uid := h.switch_uid
 	mask := r.umask
-	capture := r.stdout_fd < 0 && !r.detach
+	capture := !r.detach
+	sink := r.sink_fd >= 0
 	fds: [2]posix.FD = {-1, -1}
 
 	sync.mutex_lock(&h.fork_mu)
 	if capture && posix.pipe(&fds) != .OK {sync.mutex_unlock(&h.fork_mu); return}
-	out_fd := fds[1] if capture else (r.stdout_fd if r.stdout_fd >= 0 else devnull)
-	err_fd := out_fd if r.join_stderr else devnull
+	out_fd := fds[1] if capture else devnull
+	// A sink gets only stdout: box's stderr never lands in the hand-off file.
+	err_fd := out_fd if r.join_stderr && !sink else devnull
 	pid := posix.fork()
 	if pid == 0 {
 		if r.detach do posix.setsid()
@@ -349,7 +364,9 @@ uid_helper_box_run :: proc(h: ^Uid_Helper, r: Uid_Box_Run) -> (res: Uid_Box_Resu
 	}
 	res.started, res.pid = true, pid
 	if r.detach do return
+	if sink && h.sink_started != nil do h.sink_started(pid)
 	out := make([dynamic]u8, 0, 4096, context.temp_allocator)
+	sunk := 0
 	deadline := time.tick_now()
 	timeout := r.timeout_ms if r.timeout_ms > 0 else UID_HELPER_DEFAULT_TIMEOUT_MS
 	if capture {
@@ -369,31 +386,32 @@ uid_helper_box_run :: proc(h: ^Uid_Helper, r: Uid_Box_Run) -> (res: Uid_Box_Resu
 			m := posix.read(fds[0], raw_data(chunk[:]), len(chunk))
 			if m < 0 {if posix.errno() == .EINTR do continue; break}
 			if m == 0 do break
+			if sink {
+				if sunk + int(m) > r.sink_max {
+					res.overflow = true
+					posix.kill(-pid, .SIGKILL); posix.kill(pid, .SIGKILL)
+					break
+				}
+				if !uid_helper_write_all(r.sink_fd, chunk[:m]) {
+					res.sink_failed = true
+					posix.kill(-pid, .SIGKILL); posix.kill(pid, .SIGKILL)
+					break
+				}
+				sunk += int(m)
+				continue
+			}
 			if len(out) < BRIDGE_PROCESS_OUTPUT_LIMIT do append(&out, ..chunk[:min(int(m), BRIDGE_PROCESS_OUTPUT_LIMIT - len(out))])
 		}
 	}
 	status: c.int
 	for {
-		if !capture && !res.timed_out {
-			// stdout is a file: bound the wait by the timeout.
-			w := posix.waitpid(pid, &status, {.NOHANG})
-			if w == pid do break
-			if w < 0 && posix.errno() != .EINTR do break
-			if int(time.duration_milliseconds(time.tick_since(deadline))) > timeout {
-				res.timed_out = true
-				posix.kill(-pid, .SIGKILL); posix.kill(pid, .SIGKILL)
-				continue
-			}
-			time.sleep(10 * time.Millisecond)
-			continue
-		}
 		w := posix.waitpid(pid, &status, {})
 		if w == pid do break
 		if w < 0 && posix.errno() != .EINTR do break
 	}
 	res.output = string(out[:])
 	res.exit = -1
-	if !res.timed_out && posix.WIFEXITED(status) do res.exit = int(posix.WEXITSTATUS(status))
+	if !res.timed_out && !res.overflow && !res.sink_failed && posix.WIFEXITED(status) do res.exit = int(posix.WEXITSTATUS(status))
 	return
 }
 
@@ -424,7 +442,7 @@ uid_helper_op_git :: proc(h: ^Uid_Helper, req: Uid_Helper_Request) -> Uid_Helper
 	note(h, "git", cwd, argv)
 	timeout := clamp(req.timeout_ms, 1, UID_HELPER_MAX_TIMEOUT_MS) if req.timeout_ms > 0 else UID_HELPER_DEFAULT_TIMEOUT_MS
 	r := uid_helper_box_run(h, {exe = h.git, argv = argv, env = uid_helper_box_env(h, req.exact), cwd = cwd, stdin = req.stdin,
-		stdout_fd = -1, join_stderr = req.join_stderr, timeout_ms = timeout, umask = UID_HELPER_UMASK_BOX})
+		sink_fd = -1, join_stderr = req.join_stderr, timeout_ms = timeout, umask = UID_HELPER_UMASK_BOX})
 	if !r.started do return refuse("not_started")
 	return Uid_Helper_Response{ok = true, exit = r.exit, output = r.output}
 }
@@ -433,7 +451,7 @@ uid_helper_op_mkdir :: proc(h: ^Uid_Helper, req: Uid_Helper_Request) -> Uid_Help
 	if !uid_helper_box_target(h, req.path) do return refuse("path_outside_box")
 	argv := []string{"/bin/mkdir", "-p", "--", req.path}
 	note(h, "mkdir", h.box_root, argv)
-	r := uid_helper_box_run(h, {exe = "/bin/mkdir", argv = argv, env = uid_helper_box_env(h), cwd = h.box_root, stdout_fd = -1, timeout_ms = 10_000, umask = UID_HELPER_UMASK_BOX})
+	r := uid_helper_box_run(h, {exe = "/bin/mkdir", argv = argv, env = uid_helper_box_env(h), cwd = h.box_root, sink_fd = -1, timeout_ms = 10_000, umask = UID_HELPER_UMASK_BOX})
 	if !r.started do return refuse("not_started")
 	return Uid_Helper_Response{ok = r.exit == 0, exit = r.exit, error = "" if r.exit == 0 else "mkdir_failed"}
 }
@@ -458,8 +476,8 @@ uid_helper_handoff_name_ok :: proc(name: string) -> bool {
 }
 
 // uid_helper_op_bundle_out: box bundles <rev> (everything origin's tracking refs do not
-// have) to its stdout; the helper writes it into a fresh root-owned file in the
-// hand-off dir and renames it into place only after box's command exited 0.
+// have) to its stdout, a pipe; the helper copies it (bounded) into a fresh root-owned
+// file in the hand-off dir and renames it into place only after box's command exited 0.
 uid_helper_op_bundle_out :: proc(h: ^Uid_Helper, req: Uid_Helper_Request) -> Uid_Helper_Response {
 	cwd, ok := uid_helper_box_dir(h, req.cwd)
 	if !ok do return refuse("cwd_outside_box")
@@ -468,7 +486,7 @@ uid_helper_op_bundle_out :: proc(h: ^Uid_Helper, req: Uid_Helper_Request) -> Uid
 	run_git :: proc(h: ^Uid_Helper, cwd: string, env: []string, args: ..string) -> Uid_Box_Result {
 		argv := uid_helper_git_argv(h, args)
 		note(h, "bundle_out", cwd, argv)
-		return uid_helper_box_run(h, {exe = h.git, argv = argv, env = env, cwd = cwd, stdout_fd = -1, timeout_ms = 60_000, umask = UID_HELPER_UMASK_BOX})
+		return uid_helper_box_run(h, {exe = h.git, argv = argv, env = env, cwd = cwd, sink_fd = -1, timeout_ms = 60_000, umask = UID_HELPER_UMASK_BOX})
 	}
 	sha_run := run_git(h, cwd, env, "rev-parse", "--verify", "--quiet", "--end-of-options", strings.concatenate({req.rev, "^{commit}"}, context.temp_allocator))
 	sha := strings.trim_space(sha_run.output)
@@ -481,15 +499,20 @@ uid_helper_op_bundle_out :: proc(h: ^Uid_Helper, req: Uid_Helper_Request) -> Uid
 	tmp := strings.concatenate({h.handoff, "/.", id, ".partial"}, context.temp_allocator)
 	final := strings.concatenate({h.handoff, "/", name}, context.temp_allocator)
 	ctmp := strings.clone_to_cstring(tmp, context.temp_allocator)
-	fd := posix.open(ctmp, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, posix.mode_t{.IRUSR, .IWUSR, .IRGRP})
+	fd := uid_helper_open_nofollow(tmp, create = true, mode = 0o640)
 	if fd < 0 do return refuse("handoff_failed")
 	if h.switch_uid do posix.fchown(fd, 0, posix.gid_t(h.layout.bridge_gid))
 	posix.fchmod(fd, posix.mode_t{.IRUSR, .IWUSR, .IRGRP})
 	argv := uid_helper_git_argv(h, {"bundle", "create", "--quiet", "-", ref, "--not", "--remotes=origin"})
 	note(h, "bundle_out", cwd, argv)
-	r := uid_helper_box_run(h, {exe = h.git, argv = argv, env = env, cwd = cwd, stdout_fd = fd, timeout_ms = 120_000, umask = UID_HELPER_UMASK_BOX})
+	limit := h.handoff_max if h.handoff_max > 0 else UID_HELPER_HANDOFF_MAX_BYTES
+	r := uid_helper_box_run(h, {exe = h.git, argv = argv, env = env, cwd = cwd, sink_fd = fd, sink_max = limit, timeout_ms = 120_000, umask = UID_HELPER_UMASK_BOX})
 	fsync_ok := posix.fsync(fd) == .OK
 	posix.close(fd)
+	if r.overflow || r.sink_failed {
+		posix.unlink(ctmp)
+		return refuse("bundle_too_large" if r.overflow else "handoff_failed")
+	}
 	if !r.started || r.exit != 0 || !fsync_ok {
 		posix.unlink(ctmp)
 		// An empty bundle: origin's tracking refs already hold <rev>.
@@ -526,7 +549,7 @@ uid_helper_op_pty_host_start :: proc(h: ^Uid_Helper) -> Uid_Helper_Response {
 	append(&env, "TERM=xterm-256color")
 	// umask 007: the socket is group-writable, and its directory's group (heimdall,
 	// setgid) lets the bridge connect.
-	r := uid_helper_box_run(h, {exe = h.pty_bin, argv = argv, env = env[:], cwd = h.box_root, stdout_fd = -1, detach = true, umask = UID_HELPER_UMASK_PTY})
+	r := uid_helper_box_run(h, {exe = h.pty_bin, argv = argv, env = env[:], cwd = h.box_root, sink_fd = -1, detach = true, umask = UID_HELPER_UMASK_PTY})
 	if !r.started do return refuse("not_started")
 	h.pty_pid = r.pid
 	return Uid_Helper_Response{ok = true}

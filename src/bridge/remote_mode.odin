@@ -619,16 +619,24 @@ remote_drain_stop_agents :: proc(ctx: rawptr, grace_ms: int) -> (int, int) {
 	targets, _, _ := bridge_gate_end_sessions(allocator = context.temp_allocator)
 	// C3.4: agents run as box, so the helper quiesces them (as box: SIGTERM, SIGKILL at
 	// the grace); with uid separation on it also sweeps every box process.
-	if bridge_remote_uid_active() {
-		pids := make([]int, len(targets), context.temp_allocator)
-		for t, i in targets do pids[i] = t.id.pid
-		stopped, survivors, ok := bridge_remote_uid_quiesce(pids, grace_ms)
-		if !ok do fmt.eprintln("bridge remote mode: the uid helper did not quiesce the agents")
-		return stopped, survivors
-	}
+	if bridge_remote_uid_active() do return remote_drain_quiesce_as_box(targets, grace_ms)
 	if len(targets) == 0 do return 0, 0
 	r := procs.stop(targets, grace_ms = grace_ms, wait_ms = 1_000)
 	return r.signalled, r.survivors
+}
+
+// remote_drain_quiesce_as_box: drain step 2 through the uid helper. When the helper
+// does not answer nothing is known to have stopped, so every target counts as a
+// survivor.
+remote_drain_quiesce_as_box :: proc(targets: []procs.Target, grace_ms: int) -> (stopped, survivors: int) {
+	pids := make([]int, len(targets), context.temp_allocator)
+	for t, i in targets do pids[i] = t.id.pid
+	s, left, ok := bridge_remote_uid_quiesce(pids, grace_ms)
+	if !ok {
+		fmt.eprintln("bridge remote mode: the uid helper did not quiesce the agents")
+		return 0, len(targets)
+	}
+	return s, left
 }
 
 // remote_drain_save: a forced save bounded by budget_ms (the takeover's wait included),

@@ -14,7 +14,9 @@ package main
 import "base:runtime"
 import "core:c"
 import "core:fmt"
+import "core:net"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:sys/linux"
@@ -435,4 +437,497 @@ remote_uid_linux_remote_entry_runs_the_bridge_as_heimdall_with_the_boot_values_o
 	testing.expect(t, posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0, "the bridge child ran")
 	data, _ := os.read_entire_file(out, context.temp_allocator)
 	testing.expectf(t, string(data) == fmt.tprintf("1000:1000:1000:/home/heimdall:%s\nHEIMDALL_STATE_TOKEN=st\n", l.helper_socket), "runs as heimdall only (no root group), HOME and the helper socket set, values on fd 3: %q", string(data))
+}
+
+// ---- Review round 1 (C3.4) ---------------------------------------------------------------
+
+@(private = "file")
+LX_Op :: struct {
+	op, cwd: string,
+	argv:    []string,
+}
+
+@(private = "file")
+lx_rec_mu: sync.Mutex
+@(private = "file")
+lx_helper_ops_rec: [dynamic]LX_Op
+@(private = "file")
+lx_bridge_git_rec: [dynamic]LX_Op
+
+@(private = "file")
+lx_clone_op :: proc(op, cwd: string, argv: []string) -> LX_Op {
+	a := make([]string, len(argv), runtime.heap_allocator())
+	for s, i in argv do a[i] = strings.clone(s, runtime.heap_allocator())
+	return LX_Op{op = strings.clone(op, runtime.heap_allocator()), cwd = strings.clone(cwd, runtime.heap_allocator()), argv = a}
+}
+
+@(private = "file")
+lx_record_helper :: proc(op: string, uid: u32, cwd: string, argv: []string) {
+	sync.mutex_lock(&lx_rec_mu); defer sync.mutex_unlock(&lx_rec_mu)
+	append(&lx_helper_ops_rec, lx_clone_op(op, cwd, argv))
+}
+
+@(private = "file")
+lx_record_bridge :: proc(dir: string, args: []string) {
+	sync.mutex_lock(&lx_rec_mu); defer sync.mutex_unlock(&lx_rec_mu)
+	append(&lx_bridge_git_rec, lx_clone_op("git", dir, args))
+}
+
+@(private = "file")
+lx_record_start :: proc(x: ^LX) {
+	sync.mutex_lock(&lx_rec_mu)
+	lx_helper_ops_rec = make([dynamic]LX_Op, runtime.heap_allocator())
+	lx_bridge_git_rec = make([dynamic]LX_Op, runtime.heap_allocator())
+	sync.mutex_unlock(&lx_rec_mu)
+	x.helper.record = lx_record_helper
+	sync.mutex_lock(&remote_git_bridge_exec_hook_mu)
+	remote_git_bridge_exec_hook = lx_record_bridge
+	sync.mutex_unlock(&remote_git_bridge_exec_hook_mu)
+}
+
+@(private = "file")
+lx_record_stop :: proc() {
+	sync.mutex_lock(&remote_git_bridge_exec_hook_mu)
+	remote_git_bridge_exec_hook = nil
+	sync.mutex_unlock(&remote_git_bridge_exec_hook_mu)
+}
+
+@(private = "file")
+lx_helper_ops :: proc() -> []LX_Op {
+	sync.mutex_lock(&lx_rec_mu); defer sync.mutex_unlock(&lx_rec_mu)
+	return lx_helper_ops_rec[:]
+}
+
+@(private = "file")
+lx_bridge_gits :: proc() -> []LX_Op {
+	sync.mutex_lock(&lx_rec_mu); defer sync.mutex_unlock(&lx_rec_mu)
+	return lx_bridge_git_rec[:]
+}
+
+// The blocker: box points its worktree's .git (gitdir:) at a repository of its own
+// outside its home whose heimdall-dest/-base/-task are symlinks to the bridge's files.
+// Lease submit's base lookup and the marker writes run as the bridge (heimdall); no
+// bridge file's content may reach a command box runs, and nothing is written through
+// box's links.
+@(test)
+remote_uid_linux_a_git_dir_box_redirects_never_leaks_or_writes_a_bridge_file :: proc(t: ^testing.T) {
+	if !lx_enabled(t) do return
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	context.allocator = runtime.heap_allocator()
+	x: LX
+	defer lx_close(&x)
+	if !lx_open(&x, t) do return
+	lx_record_start(&x)
+	defer lx_record_stop()
+	SECRET :: "hbt_lx_marker_secret_canary"
+	spec := Delivery_Repo_Spec{repo_id = "repo_lxm", name = "o/app", vcs = "git", remote_url = libvcs.normalize_repo_url(x.url), clone_url = x.url, dest = "main", branch = "heimdall/task_lxm"}
+	secret := fmt.tprintf("%s/.config/heimdall/bridges/h/bridge-token.refresh", x.layout.bridge_home)
+	victim := fmt.tprintf("%s/.local/share/heimdall/bridge/local-tokens.jsonl", x.layout.bridge_home)
+	if !testing.expect(t, lx_become(1000, 1000)) do return
+	g := delivery_git()
+	home := delivery_home()
+	clone := delivery_managed_clone_path(home, spec.repo_id)
+	workdir := delivery_worktree_path(home, spec, "task_lxm")
+	base, ok, detail := delivery_ensure_worktree(g, home, spec, "task_lxm", clone, workdir)
+	_ = bridge_make_directory_all(remote_uid_parent(secret), {.Read_User, .Write_User, .Execute_User})
+	_ = bridge_make_directory_all(remote_uid_parent(victim), {.Read_User, .Write_User, .Execute_User})
+	serr := os.write_entire_file(secret, transmute([]byte)string(SECRET))
+	verr := os.write_entire_file(victim, transmute([]byte)string("victim\n"))
+	lx_become_root()
+	if !testing.expectf(t, ok, "worktree: %s", detail) do return
+	if !testing.expect(t, serr == nil && verr == nil, "the bridge's files") do return
+	evil := fmt.tprintf("/tmp/hx-evil-%d", os.get_pid())
+	defer os.remove_all(evil)
+	script := fmt.tprintf(`set -e; E=%s; git init -q -b main $E; cd $E; echo e > e; git add e; git -c user.name=B -c user.email=b@x commit -qm e;
+		ln -s %s .git/heimdall-dest; ln -s %s .git/heimdall-base; ln -s %s .git/heimdall-task;
+		printf 'gitdir: %%s/.git\n' "$E" > %s/.git; git -C %s rev-parse --absolute-git-dir`, evil, secret, secret, victim, workdir, workdir)
+	out, code := lx_run_as(1001, 1001, {"/bin/sh", "-c", script}, x.layout.box_home)
+	if !testing.expectf(t, code == 0 && strings.has_suffix(out, fmt.tprintf("%s/.git", evil)), "box redirected its .git: %d %q", code, out) do return
+
+	before := len(lx_helper_ops())
+	if !testing.expect(t, lx_become(1000, 1000)) do return
+	got := delivery_worktree_base(g, workdir) // what lease submit runs
+	delivery_mark_task(g, workdir, "task_lxm")
+	delivery_mark_dest(g, workdir, "main")
+	delivery_mark_base(g, workdir, base)
+	lx_become_root()
+	ops := lx_helper_ops()
+	for r in ops[before:] {
+		joined := strings.join(r.argv, " ", context.temp_allocator)
+		testing.expectf(t, !strings.contains(joined, SECRET), "a bridge secret reached a command box ran: %s", joined)
+	}
+	testing.expectf(t, got == "" || wd_sha(got), "a commit or nothing: %q", got)
+	sdata, _ := os.read_entire_file(secret, context.temp_allocator)
+	vdata, _ := os.read_entire_file(victim, context.temp_allocator)
+	testing.expect_value(t, string(sdata), SECRET)
+	testing.expect_value(t, string(vdata), "victim\n")
+	for name in ([]string{"heimdall-dest", "heimdall-base", "heimdall-task"}) {
+		fi, lerr := os.lstat(fmt.tprintf("%s/.git/%s", evil, name), context.temp_allocator)
+		testing.expectf(t, lerr == nil && fi.type == .Symlink, "box's %s is untouched", name)
+	}
+	// The bridge's markers are in its own home, owned by it.
+	path, pok := delivery_marker_path(g, workdir, "heimdall-dest")
+	testing.expectf(t, pok && strings.has_prefix(path, fmt.tprintf("%s/.heimdall/worktree-marks/", x.layout.bridge_home)), "the bridge's own marker: %s", path)
+	muid, _, mmode, _ := lx_owner(path)
+	testing.expectf(t, muid == 1000 && mmode & 0o077 == 0, "heimdall's, private (%d %o)", muid, mmode)
+}
+
+@(private = "file")
+lx_sink_mu: sync.Mutex
+@(private = "file")
+lx_sink_checked: bool
+@(private = "file")
+lx_sink_problem: string
+@(private = "file")
+lx_sink_handoff: string
+
+// lx_sink_probe runs in the helper with the pid of box's `git bundle create` before the
+// helper reads its pipe (a large bundle keeps git and its pack-objects child blocked on
+// that pipe meanwhile): once both are box's git, every descriptor they hold is read
+// from /proc. The probe reads as box (this helper thread only, for the moment): the
+// container's root has no CAP_SYS_PTRACE, so only the same uid may read another
+// process's fd and exe links.
+@(private = "file")
+lx_sink_probe :: proc(pid: posix.pid_t) {
+	if !lx_become(1001, 1001) do return
+	defer lx_become_root()
+	is_box_git :: proc(pid: int) -> bool {
+		status, err := os.read_entire_file(fmt.tprintf("/proc/%d/status", pid), context.temp_allocator)
+		if err != nil do return false
+		text := string(status)
+		buf: [1024]u8
+		n := posix.readlink(strings.clone_to_cstring(fmt.tprintf("/proc/%d/exe", pid), context.temp_allocator), &buf[0], len(buf))
+		return n > 0 && strings.has_suffix(string(buf[:n]), "/git") && strings.contains(text, "\nUid:\t1001\t1001") && !strings.contains(text, "State:\tZ")
+	}
+	children :: proc(parent: int) -> [dynamic]int {
+		out := make([dynamic]int, context.temp_allocator)
+		entries, _ := os.read_all_directory_by_path("/proc", context.temp_allocator)
+		for e in entries {
+			p, ok := strconv.parse_int(e.name)
+			if !ok do continue
+			stat, err := os.read_entire_file(fmt.tprintf("/proc/%d/stat", p), context.temp_allocator)
+			if err != nil do continue
+			text := string(stat)
+			close := strings.last_index_byte(text, ')')
+			if close < 0 do continue
+			fields := strings.fields(text[close + 1:], context.temp_allocator)
+			if len(fields) > 1 {
+				if pp, pok := strconv.parse_int(fields[1]); pok && pp == parent do append(&out, p)
+			}
+		}
+		return out
+	}
+	sync.mutex_lock(&lx_sink_mu)
+	handoff := lx_sink_handoff
+	sync.mutex_unlock(&lx_sink_mu)
+	started := time.tick_now()
+	for time.duration_seconds(time.tick_since(started)) < 5 {
+		kids := children(int(pid))
+		if !is_box_git(int(pid)) || len(kids) == 0 || !is_box_git(kids[0]) {
+			time.sleep(2 * time.Millisecond)
+			continue
+		}
+		problem := ""
+		pipes, inspected := 0, 0
+		procs_seen := make([dynamic]int, context.temp_allocator)
+		append(&procs_seen, int(pid))
+		append(&procs_seen, ..kids[:])
+		for p in procs_seen {
+			entries, derr := os.read_all_directory_by_path(fmt.tprintf("/proc/%d/fd", p), context.temp_allocator)
+			if derr != nil do continue
+			inspected += 1
+			for e in entries {
+				buf: [1024]u8
+				m := posix.readlink(strings.clone_to_cstring(e.fullpath, context.temp_allocator), &buf[0], len(buf))
+				target := string(buf[:m]) if m > 0 else ""
+				if strings.contains(target, handoff) do problem = fmt.tprintf("pid %d fd %s -> %s", p, e.name, target)
+				if strings.has_prefix(target, "pipe:") do pipes += 1
+			}
+		}
+		sync.mutex_lock(&lx_sink_mu)
+		lx_sink_checked = inspected == len(procs_seen) && pipes > 0
+		lx_sink_problem = strings.clone(problem, runtime.heap_allocator())
+		sync.mutex_unlock(&lx_sink_mu)
+		return
+	}
+}
+
+@(test)
+remote_uid_linux_box_never_holds_the_hand_off_descriptor :: proc(t: ^testing.T) {
+	if !lx_enabled(t) do return
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	context.allocator = runtime.heap_allocator()
+	x: LX
+	defer lx_close(&x)
+	if !lx_open(&x, t) do return
+	repo := fmt.tprintf("%s/r", x.layout.box_home)
+	out, code := lx_run_as(1001, 1001, {"/bin/sh", "-c", fmt.tprintf("set -e; git clone -q %s %s; cd %s; head -c 1048576 /dev/urandom > big; git add big; git -c user.name=B -c user.email=b@x commit -qm big; git rev-parse HEAD", x.url, repo, repo)}, x.layout.box_home)
+	if !testing.expectf(t, code == 0, "box repo: %s", out) do return
+	head := out[len(out) - 40:]
+	sync.mutex_lock(&lx_sink_mu)
+	lx_sink_checked, lx_sink_problem, lx_sink_handoff = false, "", strings.clone(x.helper.handoff, runtime.heap_allocator())
+	sync.mutex_unlock(&lx_sink_mu)
+	x.helper.sink_started = lx_sink_probe
+	if !testing.expect(t, lx_become(1000, 1000)) do return
+	resp, ok := bridge_uid_helper_call({op = "bundle_out", as = "box", cwd = repo, rev = head})
+	lx_become_root()
+	x.helper.sink_started = nil
+	if !testing.expect(t, ok && resp.ok && resp.path != "", resp.error) do return
+	sync.mutex_lock(&lx_sink_mu)
+	checked, problem := lx_sink_checked, lx_sink_problem
+	sync.mutex_unlock(&lx_sink_mu)
+	testing.expect(t, checked, "box's git and its pack-objects were inspected while they wrote the bundle (into a pipe)")
+	testing.expectf(t, problem == "", "box held a descriptor in the hand-off dir: %s", problem)
+	uid, gid, mode, _ := lx_owner(resp.path)
+	testing.expectf(t, uid == 0 && gid == 1000 && mode == 0o640, "root:heimdall 0640 (got %d:%d %o)", uid, gid, mode)
+	fi, _ := os.lstat(resp.path, context.temp_allocator)
+	testing.expectf(t, fi.size > 1024 * 1024, "the whole bundle went through the pipe (%d bytes)", fi.size)
+}
+
+// ---- A stubbed hub ------------------------------------------------------------------------
+
+@(private = "file")
+LX_Hub :: struct {
+	listener: net.TCP_Socket,
+	port:     int,
+	mu:       sync.Mutex,
+	seen:     [dynamic]string, // "<path>\n<body>"
+	th:       ^thread.Thread,
+	stop:     bool,
+}
+
+@(private = "file")
+lx_hub_start :: proc(s: ^LX_Hub) -> bool {
+	l, err := net.listen_tcp({address = net.IP4_Loopback, port = 0})
+	if err != nil do return false
+	s.listener = l
+	ep, _ := net.bound_endpoint(l)
+	s.port = ep.port
+	s.seen = make([dynamic]string, runtime.heap_allocator())
+	s.th = thread.create_and_start_with_poly_data(s, proc(s: ^LX_Hub) {
+		context.allocator = runtime.heap_allocator()
+		for {
+			client, _, aerr := net.accept_tcp(s.listener)
+			if aerr != nil do return
+			if sync.atomic_load(&s.stop) {net.close(client); return}
+			lx_hub_serve(s, client)
+			free_all(context.temp_allocator)
+		}
+	})
+	return true
+}
+
+@(private = "file")
+lx_hub_serve :: proc(s: ^LX_Hub, client: net.TCP_Socket) {
+	defer net.close(client)
+	buf := make([dynamic]u8, 0, 4096, context.temp_allocator)
+	chunk: [8192]u8
+	header_end := -1
+	for header_end < 0 {
+		n, err := net.recv_tcp(client, chunk[:])
+		if err != nil || n == 0 do return
+		append(&buf, ..chunk[:n])
+		header_end = strings.index(string(buf[:]), "\r\n\r\n")
+	}
+	head := string(buf[:header_end])
+	lines := strings.split(head, "\r\n", context.temp_allocator)
+	parts := strings.split(lines[0], " ", context.temp_allocator)
+	path := parts[1] if len(parts) > 1 else ""
+	length := 0
+	for line in lines[1:] {
+		colon := strings.index_byte(line, ':')
+		if colon < 0 do continue
+		if strings.to_lower(line[:colon], context.temp_allocator) == "content-length" do length, _ = strconv.parse_int(strings.trim_space(line[colon + 1:]))
+	}
+	for len(buf) - (header_end + 4) < length {
+		n, err := net.recv_tcp(client, chunk[:])
+		if err != nil || n == 0 do break
+		append(&buf, ..chunk[:n])
+	}
+	body := string(buf[header_end + 4:])
+	sync.mutex_lock(&s.mu)
+	append(&s.seen, strings.concatenate({path, "\n", body}, runtime.heap_allocator()))
+	sync.mutex_unlock(&s.mu)
+	reply := `{"data":{"accepted":true}}`
+	if strings.contains(path, "/lease/next") do reply = `{"data":{"lease":null}}`
+	resp := fmt.tprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", len(reply))
+	_, _ = net.send_tcp(client, transmute([]byte)resp)
+	_, _ = net.send_tcp(client, transmute([]byte)reply)
+}
+
+@(private = "file")
+lx_hub_stop :: proc(s: ^LX_Hub) {
+	sync.atomic_store(&s.stop, true)
+	if conn, err := net.dial_tcp(net.Endpoint{address = net.IP4_Loopback, port = s.port}); err == nil do net.close(conn)
+	thread.join(s.th)
+	thread.destroy(s.th)
+	net.close(s.listener)
+}
+
+@(private = "file")
+lx_hub_seen :: proc(s: ^LX_Hub, path_part: string) -> string {
+	sync.mutex_lock(&s.mu); defer sync.mutex_unlock(&s.mu)
+	for r in s.seen do if strings.contains(r[:strings.index_byte(r, '\n')], path_part) do return r
+	return ""
+}
+
+// lx_box_agent_run: an agent process, as box, that the bridge knows as the launch root of
+// (inst, launch key): it is forked, drops to box, waits until the test registered its pid
+// (caller_registry_put, what a PTY spawn records), then execs argv.
+@(private = "file")
+lx_box_agent_run :: proc(x: ^LX, inst, launch_key: string, argv: []string, cwd: string) -> (output: string, exit: int, registered: bool) {
+	exe := strings.clone_to_cstring(argv[0], context.temp_allocator)
+	cargv := make([]cstring, len(argv) + 1, context.temp_allocator)
+	for a, i in argv do cargv[i] = strings.clone_to_cstring(a, context.temp_allocator)
+	cenv := []cstring{"PATH=/usr/local/bin:/usr/bin:/bin", strings.clone_to_cstring(fmt.tprintf("HOME=%s", x.layout.box_home), context.temp_allocator), "LC_ALL=C", nil}
+	ccwd := strings.clone_to_cstring(cwd, context.temp_allocator)
+	groups := [1]posix.gid_t{posix.gid_t(REMOTE_BOX_UID)}
+	gate, outp: [2]posix.FD
+	if posix.pipe(&gate) != .OK || posix.pipe(&outp) != .OK do return "", -1, false
+	pid := posix.fork()
+	if pid == 0 {
+		posix.dup2(gate[0], 0)
+		posix.dup2(outp[1], 1)
+		posix.dup2(outp[1], 2)
+		for fd in 3 ..< 4096 do posix.close(posix.FD(fd))
+		if uid_helper_setgroups(1, &groups[0]) != 0 || posix.setgid(posix.gid_t(REMOTE_BOX_UID)) != .OK || posix.setuid(posix.uid_t(REMOTE_BOX_UID)) != .OK do posix._exit(126)
+		if posix.chdir(ccwd) != .OK do posix._exit(126)
+		b: [1]u8
+		for posix.read(0, &b[0], 1) < 0 {}
+		posix.execve(exe, raw_data(cargv), raw_data(cenv))
+		posix._exit(127)
+	}
+	posix.close(gate[0])
+	posix.close(outp[1])
+	registered = pid > 0 && caller_registry_put(inst, launch_key, i32(pid))
+	posix.write(gate[1], raw_data(string("g")), 1)
+	posix.close(gate[1])
+	out, _ := uid_helper_read_all(outp[0], 4 * 1024 * 1024)
+	posix.close(outp[0])
+	status: c.int
+	for posix.waitpid(pid, &status, {}) < 0 && posix.errno() == .EINTR {}
+	return strings.trim_space(string(out)), int(posix.WEXITSTATUS(status)) if posix.WIFEXITED(status) else -1, registered
+}
+
+// What ham-ctl does on the wire (one JSONL request on bridge.sock, the endpoint taken
+// from the shim's environment); python3 stands in for the ham-ctl binary.
+@(private = "file")
+LX_FAKE_HAM_CTL :: `#!/usr/bin/python3
+import json, os, socket, sys
+ep = os.environ.get("HEIMDALL_BRIDGE_ENDPOINT", "")
+if not ep.startswith("unix:"):
+    print("no unix endpoint: " + ep)
+    sys.exit(3)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(ep[len("unix:"):])
+req = {"v": 1, "id": "r1", "method": "agent." + sys.argv[1] + "." + sys.argv[2], "params": json.loads(sys.argv[3])}
+s.sendall((json.dumps(req) + "\n").encode())
+buf = b""
+while not buf.endswith(b"\n"):
+    c = s.recv(65536)
+    if not c:
+        break
+    buf += c
+sys.stdout.write(buf.decode())
+`
+
+// Plan 3.4: "an agent can still run ham-ctl (lease next, submit) as box". The agent's
+// process (uid 1001, the bridge's launch root) runs the ham-ctl shim from its run dir in
+// /run/heimdall/agents (the endpoint and instance id come from there; on Linux the
+// bridge identifies the caller by its process, so no token is exported), reaches
+// bridge.sock (0660), and the bridge enriches lease next and submit with git run as box
+// through the helper and relays both to the (stubbed) hub.
+@(test)
+remote_uid_linux_an_agent_can_still_run_ham_ctl_lease_next_and_submit_as_box :: proc(t: ^testing.T) {
+	if !lx_enabled(t) do return
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	context.allocator = runtime.heap_allocator()
+	x: LX
+	defer lx_close(&x)
+	if !lx_open(&x, t) do return
+	lx_record_start(&x)
+	defer lx_record_stop()
+	// The bridge's umask in remote mode (bridge_remote_uid_start).
+	old_mask := posix.umask(posix.mode_t{.IWGRP, .IROTH, .IWOTH, .IXOTH})
+	defer posix.umask(old_mask)
+	hub: LX_Hub
+	if !testing.expect(t, lx_hub_start(&hub), "the stub hub listens") do return
+	defer lx_hub_stop(&hub)
+	inst, launch_key := "inst_lxctl", "h_lxctl"
+	old_records := bridge_local_token_records
+	old_url, old_token, old_run := bridge_config.daemon_url, bridge_config.bridge_token, bridge_config.local_endpoint_run_dir
+	old_up := sync.atomic_load(&bridge_hub_runtime_up)
+	old_ctl := os.get_env("HEIMDALL_HAM_CTL_BIN", runtime.heap_allocator())
+	defer {
+		bridge_local_token_records = old_records
+		bridge_config.daemon_url, bridge_config.bridge_token, bridge_config.local_endpoint_run_dir = old_url, old_token, old_run
+		sync.atomic_store(&bridge_hub_runtime_up, old_up)
+		caller_registry_reset()
+		bridge_runtime_remove_launch(inst)
+		if old_ctl != "" do os.set_env("HEIMDALL_HAM_CTL_BIN", old_ctl)
+		else do os.unset_env("HEIMDALL_HAM_CTL_BIN")
+	}
+	bridge_local_token_records = make([dynamic]Bridge_Local_Agent_Token_Record, runtime.heap_allocator())
+	append(&bridge_local_token_records, Bridge_Local_Agent_Token_Record{agent_instance_id = inst, token_hash = launch_key, instance_token = "itok_lxctl", role = .Agent})
+	bridge_config.daemon_url = fmt.aprintf("http://127.0.0.1:%d", hub.port, allocator = runtime.heap_allocator())
+	bridge_config.bridge_token = "test-only"
+	bridge_config.local_endpoint_run_dir = x.layout.agents_dir
+	sync.atomic_store(&bridge_hub_runtime_up, true)
+	ctl := fmt.tprintf("%s/ham-ctl-fake", x.root)
+	_ = os.write_entire_file(ctl, transmute([]byte)string(LX_FAKE_HAM_CTL))
+	posix.chmod(strings.clone_to_cstring(ctl, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR, .IRGRP, .IXGRP, .IROTH, .IXOTH})
+	os.set_env("HEIMDALL_HAM_CTL_BIN", ctl)
+
+	spec := Delivery_Repo_Spec{repo_id = "repo_lxctl", name = "o/app", vcs = "git", remote_url = libvcs.normalize_repo_url(x.url), clone_url = x.url, dest = "main", branch = "heimdall/task_lxctl"}
+	run_dir := bridge_runtime_default_run_dir(inst)
+	sock := fmt.tprintf("%s/bridge.sock", x.layout.agents_dir)
+	if !testing.expect(t, lx_become(1000, 1000)) do return
+	g := delivery_git()
+	home := delivery_home()
+	clone := delivery_managed_clone_path(home, spec.repo_id)
+	workdir := delivery_worktree_path(home, spec, "task_lxctl")
+	_, wok, wdetail := delivery_ensure_worktree(g, home, spec, "task_lxctl", clone, workdir)
+	listening := bridge_local_endpoint_start_unix(Bridge_Local_Endpoint_Config{unix_socket_path = sock})
+	_ = bridge_make_directory_all(run_dir)
+	shim_ok := bridge_bootstrap_write_ham_ctl_wrapper(run_dir, strings.concatenate({"unix:", sock}, context.temp_allocator), "", inst)
+	lx_become_root()
+	if !testing.expectf(t, wok, "worktree: %s", wdetail) do return
+	if !testing.expect(t, listening && shim_ok, "bridge.sock and the run dir's ham-ctl shim") do return
+	bridge_runtime_record_launch(Bridge_Runtime_Launch{agent_instance_id = strings.clone(inst), run_dir = strings.clone(run_dir)})
+	shim := bridge_prespawn_ctl_bin_path(run_dir)
+	suid, sgid, smode, _ := lx_owner(shim)
+	testing.expectf(t, suid == 1000 && sgid == 1001 && smode & 0o050 == 0o050 && smode & 0o007 == 0, "the shim is heimdall:box, box may read and run it, nobody else (%d:%d %o)", suid, sgid, smode)
+
+	// The agent works and commits in its worktree.
+	aout, acode := lx_run_as(1001, 1001, {"/bin/sh", "-c", fmt.tprintf("set -e; cd %s; echo f > f.txt; git add f.txt; git -c user.name=A -c user.email=a@x commit -qm f; git rev-parse HEAD", workdir)}, workdir)
+	if !testing.expectf(t, acode == 0 && len(aout) >= 40, "agent commit: %s", aout) do return
+	head := aout[len(aout) - 40:]
+
+	// ham-ctl lease next, as box.
+	ops_before := len(lx_helper_ops())
+	next_params := strings.concatenate({`{"cwd":"`, workdir, `"}`}, context.temp_allocator)
+	nout, ncode, nreg := lx_box_agent_run(&x, inst, launch_key, {"/usr/bin/timeout", "60", "/bin/sh", shim, "lease", "next", next_params}, workdir)
+	testing.expect(t, nreg, "the agent process is the launch root")
+	testing.expectf(t, ncode == 0 && strings.contains(nout, `"ok":true`) && !strings.contains(nout, `"error"`), "lease next as box: %d %s", ncode, nout)
+	sent_next := lx_hub_seen(&hub, "/api/v1/agent-actions/lease/next")
+	testing.expectf(t, strings.contains(sent_next, head), "the hub got next with the box worktree's HEAD as vcs_base: %q", sent_next)
+	next_ops := len(lx_helper_ops()) - ops_before
+
+	// ham-ctl lease submit, as box (no prose: the local relay refuses an unsealed summary).
+	ops_before = len(lx_helper_ops())
+	submit_params := strings.concatenate({`{"workdir":"`, workdir, `","placement_workdir":"`, workdir, `"}`}, context.temp_allocator)
+	sout, scode, sreg := lx_box_agent_run(&x, inst, launch_key, {"/usr/bin/timeout", "60", "/bin/sh", shim, "lease", "submit", submit_params}, workdir)
+	testing.expect(t, sreg, "the agent process is the launch root")
+	testing.expectf(t, scode == 0 && strings.contains(sout, `"ok":true`) && !strings.contains(sout, `"error"`), "lease submit as box: %d %s", scode, sout)
+	sent_submit := lx_hub_seen(&hub, "/api/v1/agent-actions/lease/submit")
+	testing.expectf(t, strings.contains(sent_submit, `"vcs"`) && strings.contains(sent_submit, head), "the hub got submit with the vcs facts of box's HEAD: %q", sent_submit)
+
+	// The git behind both ran as box through the helper, in box's worktree; the bridge's
+	// own git ran only in its mirrors.
+	ops := lx_helper_ops()
+	submit_git := 0
+	for r in ops[ops_before:] do if r.op == "git" && remote_uid_path_under(r.cwd, workdir) do submit_git += 1
+	testing.expectf(t, next_ops > 0 && submit_git > 0, "next (%d) and submit (%d) ran git as box", next_ops, submit_git)
+	for r in ops do testing.expectf(t, remote_uid_path_under(r.cwd, x.layout.box_home), "helper op %s in %s", r.op, r.cwd)
+	for r in lx_bridge_gits() do testing.expectf(t, remote_uid_path_under(r.cwd, remote_uid_mirrors_dir()), "bridge git in %s: %v", r.cwd, r.argv)
 }

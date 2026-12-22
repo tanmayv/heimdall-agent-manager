@@ -21,6 +21,21 @@
 //   /run/heimdall/agents                 heimdall:box 2750: agent run dirs + bridge.sock
 //   /run/heimdall/bundles-in             heimdall:box 2750: inbound bundles (box reads)
 //   /run/heimdall/handoff                root:heimdall 0750: outbound bundles (0640)
+//
+// Left for C3.5 (processes that still run as heimdall on box-influenced input, and
+// cross-uid gaps):
+//   - language servers run as heimdall with their working directory in box's tree
+//     (lsp_session.odin, the lsp spawn; gated by the sealed start and
+//     lsp_allowed_commands)
+//   - the shared browser runs as heimdall: a file:// URL reads as heimdall if an agent
+//     can drive it (browser_session.odin, the browser spawn)
+//   - bridge_agent_process_find_by_instance reads /proc/<pid>/environ, which fails
+//     across uids, so it reports "not found" for box's agents
+//   - UI VCS push/pull is refused on a cloud bridge (delivery's mirror path only)
+//   - liveness reap and force reset still signal agent pids directly from the bridge
+//     (heimdall cannot signal box; only the drain goes through the helper)
+//   - agent write access to their run dirs depends on the image (the agents dir is
+//     heimdall:box 2750: box reads, cannot write)
 package main
 
 import "base:runtime"

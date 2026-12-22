@@ -20,12 +20,15 @@
 // helper, no ssh command. C12.3 adds the GitHub credential there.
 package main
 
+import "core:crypto/sha2"
+import "core:encoding/hex"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:time"
 import local_socket "odin_test:lib/local_socket"
 
@@ -77,12 +80,89 @@ REMOTE_GIT_BRIDGE_HARDENING := [?]string{
 remote_git_bridge_exec_hook: proc(dir: string, args: []string)
 remote_git_bridge_exec_hook_mu: sync.Mutex
 
+// remote_uid_resolves_under: path (absolute) is, or would be, inside root: lexically,
+// and with its nearest existing ancestor resolved (a symlink into root counts).
+remote_uid_resolves_under :: proc(path, root: string) -> bool {
+	clean, _ := filepath.clean(path, context.temp_allocator)
+	if !strings.has_prefix(clean, "/") do return false
+	if remote_uid_path_under(clean, root) do return true
+	real_root := root
+	if r, ok := bridge_os_real_path(root); ok do real_root = r
+	cur := clean
+	for cur != "" {
+		if r, ok := bridge_os_real_path(cur); ok {
+			rest := clean[len(cur):] if cur != "/" else clean
+			return remote_uid_path_under(strings.concatenate({strings.trim_right(r, "/"), rest}, context.temp_allocator), real_root)
+		}
+		i := strings.last_index_byte(cur, '/')
+		if i < 0 do break
+		cur = cur[:i] if i > 0 else ("" if cur == "/" else "/")
+	}
+	return false
+}
+
+// remote_git_url_in_box: url names a local repository (a path, relative to base, or a
+// file:// URL) that is, or would be, inside box's home. The bridge never runs
+// upload-pack (or anything else) as its own uid in a box-owned repository.
+remote_git_url_in_box :: proc(url, base: string) -> bool {
+	if !bridge_remote_uid_active() do return false
+	u := strings.trim_space(url)
+	if u == "" || strings.has_prefix(u, "-") do return false
+	path: string
+	switch {
+	case len(u) >= 7 && strings.equal_fold(u[:7], "file://"):
+		rest := u[7:]
+		slash := strings.index_byte(rest, '/')
+		if slash < 0 do return true // not a usable file URL: refuse rather than guess
+		decoded, ok := remote_git_percent_decode(rest[slash:])
+		if !ok do return true
+		path = decoded
+	case strings.contains(u, "://"):
+		return false
+	case:
+		// [user@]host:path (scp-like ssh) has a colon before any slash.
+		colon, slash := strings.index_byte(u, ':'), strings.index_byte(u, '/')
+		if colon > 0 && (slash < 0 || colon < slash) do return false
+		path = u if strings.has_prefix(u, "/") else strings.concatenate({strings.trim_right(base, "/"), "/", u}, context.temp_allocator)
+	}
+	return remote_uid_resolves_under(path, bridge_remote_uid_layout.box_home)
+}
+
+@(private = "file")
+remote_git_percent_decode :: proc(s: string) -> (string, bool) {
+	if strings.index_byte(s, '%') < 0 do return s, true
+	out := make([dynamic]u8, 0, len(s), context.temp_allocator)
+	hexval :: proc(c: u8) -> (u8, bool) {
+		switch c {
+		case '0' ..= '9': return c - '0', true
+		case 'a' ..= 'f': return c - 'a' + 10, true
+		case 'A' ..= 'F': return c - 'A' + 10, true
+		}
+		return 0, false
+	}
+	for i := 0; i < len(s); i += 1 {
+		if s[i] != '%' {append(&out, s[i]); continue}
+		if i + 2 >= len(s) do return "", false
+		hi, hok := hexval(s[i + 1])
+		lo, lok := hexval(s[i + 2])
+		if !hok || !lok do return "", false
+		append(&out, hi << 4 | lo)
+		i += 2
+	}
+	return string(out[:]), true
+}
+
 // wd_git_remote: the one place a uid-separated remote bridge runs git as its own uid.
 // dir is a bridge-owned mirror (or the mirrors directory, for a URL-only ls-remote);
-// anything inside box's home is refused before any process starts.
+// anything inside box's home is refused before any process starts, and so is any
+// argument naming a local repository in box's home (a clone, fetch, push or ls-remote
+// source given as a path or file:// URL).
 wd_git_remote :: proc(dir: string, args: []string, timeout: time.Duration, input := "") -> (string, int) {
 	if bridge_remote_box_path(dir) || !remote_uid_path_under(dir, remote_uid_mirrors_dir()) {
 		return "fatal: the bridge runs git only in its own mirrors", -1
+	}
+	for a in args {
+		if remote_git_url_in_box(a, dir) do return "fatal: the bridge never runs git against a repository in box's home", -1
 	}
 	sync.mutex_lock(&remote_git_bridge_exec_hook_mu)
 	hook := remote_git_bridge_exec_hook
@@ -265,6 +345,7 @@ remote_git_clone :: proc(parent: string, args: []string) -> (string, int) {
 	_, pos := split_options(args)
 	if len(pos) != 2 do return refused("unsupported clone")
 	url, name := pos[0], pos[1]
+	if remote_git_url_in_box(url, remote_uid_mirrors_dir()) do return refused("the bridge never clones a repository in box's home")
 	clone := strings.concatenate({strings.trim_right(parent, "/"), "/", name}, context.temp_allocator)
 	if !bridge_remote_box_path(clone) do return refused("clones live in box's home")
 	mirror, mok := remote_git_mirror_for(clone)
@@ -365,6 +446,7 @@ remote_git_ls_remote :: proc(path: string, args: []string, timeout: time.Duratio
 		return refused("cannot create the mirrors directory")
 	}
 	if url == "" || strings.has_prefix(url, "-") do return refused("no origin")
+	if remote_git_url_in_box(url, dir) do return refused("the bridge never lists a repository in box's home")
 	ls := make([dynamic]string, context.temp_allocator)
 	append(&ls, "ls-remote")
 	append(&ls, ..opts)
@@ -395,14 +477,57 @@ delivery_make_dirs :: proc(path: string) -> bool {
 	return err == nil || err == .Exist
 }
 
-// delivery_marker_file: where the bridge keeps a marker for a worktree's git dir
-// (heimdall-task, -base, -dest). In uid-separated remote mode the git dir is box's,
-// so the marker lives in the bridge's own delivery dir, keyed by the git dir's path.
-delivery_marker_file :: proc(git_dir, name: string) -> string {
-	if !bridge_remote_box_path(git_dir) do return strings.concatenate({git_dir, "/", name}, context.temp_allocator)
-	hash := u64(14695981039346656037)
-	for b in transmute([]u8)git_dir do hash = (hash ~ u64(b)) * 1099511628211
-	dir := fmt.tprintf("%s/worktree-marks/%016x", remote_uid_bridge_delivery_home(), hash)
+// remote_uid_marker_path: in uid-separated remote mode a worktree's markers live in the
+// bridge's own dir (~heimdall/.heimdall/worktree-marks/<sha256 of the workdir>/<name>),
+// keyed by the workdir path the bridge itself names (resolved by the bridge), and only
+// for a workdir in box's home. Nothing git reports as box (a git dir, a .git file's
+// gitdir: line) ever picks the path: box controls those.
+remote_uid_marker_path :: proc(workdir, name: string) -> (string, bool) {
+	key := strings.trim_right(strings.trim_space(workdir), "/")
+	if key == "" || name == "" || strings.contains_any(name, "/\x00") do return "", false
+	if real, ok := bridge_os_real_path(key); ok do key = real
+	box_home := bridge_remote_uid_layout.box_home
+	if real_home, ok := bridge_os_real_path(box_home); ok do box_home = real_home
+	if !remote_uid_path_under(key, box_home) || key == strings.trim_right(box_home, "/") do return "", false
+	digest: [sha2.DIGEST_SIZE_256]byte
+	c: sha2.Context_256
+	sha2.init_256(&c)
+	sha2.update(&c, transmute([]byte)key)
+	sha2.final(&c, digest[:])
+	dir := strings.concatenate({remote_uid_bridge_delivery_home(), "/worktree-marks/", string(hex.encode(digest[:16], context.temp_allocator))}, context.temp_allocator)
 	_ = bridge_make_directory_all(dir, {.Read_User, .Write_User, .Execute_User})
-	return strings.concatenate({dir, "/", name}, context.temp_allocator)
+	if fi, err := os.lstat(dir, context.temp_allocator); err != nil || fi.type != .Directory do return "", false
+	return strings.concatenate({dir, "/", name}, context.temp_allocator), true
+}
+
+// delivery_marker_read: a marker's content. In uid-separated remote mode the file is
+// opened with O_NOFOLLOW and must be a regular file (a symlink or anything else is
+// treated as no marker).
+delivery_marker_read :: proc(path: string) -> (string, bool) {
+	if !bridge_remote_uid_active() {
+		data, err := os.read_entire_file(path, context.temp_allocator)
+		return string(data), err == nil
+	}
+	fd := uid_helper_open_nofollow(path)
+	if fd < 0 do return "", false
+	defer posix.close(fd)
+	st: posix.stat_t
+	if posix.fstat(fd, &st) != .OK || !posix.S_ISREG(st.st_mode) do return "", false
+	buf: [4096]u8
+	n := posix.read(fd, raw_data(buf[:]), len(buf))
+	if n < 0 do return "", false
+	return strings.clone(string(buf[:n]), context.temp_allocator), true
+}
+
+// delivery_marker_write replaces a marker. In uid-separated remote mode it never
+// follows a symlink and never writes into anything but a regular file: the old marker
+// is unlinked and a new one created with O_CREAT|O_EXCL|O_NOFOLLOW (0600).
+delivery_marker_write :: proc(path, data: string) -> bool {
+	if !bridge_remote_uid_active() do return os.write_entire_file(path, transmute([]byte)data) == nil
+	cpath := strings.clone_to_cstring(path, context.temp_allocator)
+	posix.unlink(cpath)
+	fd := uid_helper_open_nofollow(path, create = true, mode = 0o600)
+	if fd < 0 do return false
+	defer posix.close(fd)
+	return uid_helper_write_all(fd, transmute([]u8)data)
 }

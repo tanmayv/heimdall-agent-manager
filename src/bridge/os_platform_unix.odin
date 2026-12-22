@@ -142,10 +142,14 @@ bridge_os_uid :: proc() -> int {
 	return int(posix.getuid())
 }
 
-// bridge_os_make_owner_executable sets mode 0700 (owner rwx).
+// bridge_os_make_owner_executable sets mode 0700 (owner rwx). In uid-separated remote
+// mode (C3.4) 0750: the agents run as box, which reaches these files (the ham-ctl shim
+// in a run dir) only through the group of the heimdall:box agents dir.
 bridge_os_make_owner_executable :: proc(path: string) {
 	cpath := strings.clone_to_cstring(path, context.temp_allocator)
-	_ = posix.chmod(cpath, posix.mode_t{.IRUSR, .IWUSR, .IXUSR})
+	mode := posix.mode_t{.IRUSR, .IWUSR, .IXUSR}
+	if bridge_remote_uid_active() do mode += {.IRGRP, .IXGRP}
+	_ = posix.chmod(cpath, mode)
 }
 
 bridge_os_remove_file :: proc(path: string) {
