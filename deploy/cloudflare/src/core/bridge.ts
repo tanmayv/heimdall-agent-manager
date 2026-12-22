@@ -186,6 +186,8 @@ export class RemoteBridgeCore {
     if (p === 'running') {
       await this.storage.put('phase', 'draining');
       await this.storage.put('drain_deadline', this.now() + this.config.drainDeadlineMs);
+      // Enforce the deadline even if nobody calls (e.g. after the silence backstop).
+      await this.container.scheduleCheck(this.config.drainDeadlineMs + 1000);
       await this.container.signalStop();
       return { status: 200, body: { state: 'draining' } };
     }
@@ -223,19 +225,31 @@ export class RemoteBridgeCore {
     });
   }
 
-  /** The container exited (exit hook, crash or rollout): its tokens die now. */
-  onContainerExit(): Promise<void> {
-    return this.serial(() => this.clearStart());
+  /**
+   * Lifecycle hooks (exit, error). @cloudflare/containers 0.3.7 calls them from INSIDE
+   * start() (onError when the container dies during start-up) and stop() (onStop via
+   * syncPendingStoppedEvents), i.e. while one of our operations holds the queue. So a
+   * hook never waits on the queue: it enqueues a settle and returns at once. The
+   * settle clears the tokens only if no container is running, so a late event can
+   * never wipe a live start.
+   */
+  onContainerExit(): void {
+    this.settleSoon();
   }
 
-  /**
-   * A container error was reported. Tokens are cleared only if the container is no
-   * longer running; an error while it is up must not strand it with a dead token.
-   */
-  onContainerError(): Promise<void> {
-    return this.serial(async () => {
+  onContainerError(): void {
+    this.settleSoon();
+  }
+
+  private settleSoon(): void {
+    this.serial(async () => {
       if (!(await this.container.running())) await this.clearStart();
-    });
+    }).catch(() => undefined);
+  }
+
+  /** Settle the phase now (drain-deadline alarm; tests). Never call from a hook. */
+  settle(): Promise<Phase> {
+    return this.serial(() => this.phase());
   }
 
   /** The state-token check for the container's state routes (C2.2 uses it). */

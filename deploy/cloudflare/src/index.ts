@@ -60,7 +60,14 @@ export class RemoteBridge extends Container<Env> {
       running: async () => Boolean(this.ctx.container?.running),
       // Env per call only: never assigned to this.envVars, so it does not linger.
       start: (envVars) => this.start({ envVars }),
-      signalStop: () => this.stop('SIGTERM'),
+      // Signal directly: Container.stop() also runs syncPendingStoppedEvents, which
+      // can call onStop from inside our stop operation.
+      signalStop: async () => {
+        if (this.ctx.container?.running) this.ctx.container.signal(15);
+      },
+      scheduleCheck: async (afterMs) => {
+        await this.schedule(Math.ceil(afterMs / 1000), 'drainCheck');
+      },
       destroy: () => super.destroy(),
     };
     c = new RemoteBridgeCore(owner, storage, container, config(this.env), cryptoRandom);
@@ -85,14 +92,21 @@ export class RemoteBridge extends Container<Env> {
     if ((await c.onActivityExpired()) === 'renew') this.renewActivityTimeout();
   }
 
-  // Exit, crash or rollout restart: the tokens of that start die with it.
+  // Exit, crash or rollout restart: the tokens of that start die with it. Hooks may
+  // run inside one of our operations (the library calls them from start()/stop()),
+  // so they only enqueue a settle and never wait on the core's queue.
   override async onStop() {
-    await (await this.hookCore())?.onContainerExit();
+    (await this.hookCore())?.onContainerExit();
   }
 
   override async onError(_error: unknown) {
     console.error('remote-bridge: container error');
-    await (await this.hookCore())?.onContainerError();
+    (await this.hookCore())?.onContainerError();
+  }
+
+  /** Scheduled after a stop: enforce the drain deadline with no hub call needed. */
+  async drainCheck() {
+    await (await this.hookCore())?.settle();
   }
 
   async control(owner: string, op: ControlOp): Promise<OpResult> {

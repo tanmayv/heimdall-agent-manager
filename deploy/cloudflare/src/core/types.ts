@@ -22,6 +22,8 @@ export interface ContainerControl {
   start(envVars: Record<string, string>): Promise<void>;
   /** Graceful stop: SIGTERM only. The bridge drains and saves state, then exits. */
   signalStop(): Promise<void>;
+  /** Ask for a settle() call after this many ms (the drain deadline check). */
+  scheduleCheck(afterMs: number): Promise<void>;
   /** Hard stop (SIGKILL). */
   destroy(): Promise<void>;
 }

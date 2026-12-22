@@ -42,6 +42,7 @@ function fakeContainer(opts: { failStart?: boolean; failDestroy?: boolean; failS
       f.env = env;
     },
     async signalStop() { calls.push({ op: 'signal' }); if (opts.failSignal) throw new Error('signal failed'); },
+    async scheduleCheck(afterMs: number) { calls.push({ op: `schedule ${afterMs}` }); },
     async destroy() { calls.push({ op: 'destroy' }); if (opts.failDestroy) throw new Error('destroy failed'); f.isRunning = false; },
   };
   return Object.assign(f, { c });
@@ -150,7 +151,8 @@ test('start mints both tokens and rotates them on the next start', async () => {
   // Stop, exit, start again: new tokens and start id; the old state token is dead.
   await core.stop();
   fc.exit();
-  await core.onContainerExit();
+  core.onContainerExit();
+  await core.settle();
   const r2 = await core.start();
   const e2 = fc.env!;
   assert.notEqual(e2.HEIMDALL_STATE_TOKEN, e1.HEIMDALL_STATE_TOKEN);
@@ -198,7 +200,7 @@ test('start after a hung drain succeeds once the deadline has passed', async () 
   clock.t += 31_000; // the container ignored SIGTERM
   const r = await core.start();
   assert.equal(r.status, 200);
-  assert.deepEqual(fc.calls.map((c) => c.op), ['start', 'signal', 'destroy', 'start'], 'hard-stopped, then started fresh');
+  assert.deepEqual(fc.calls.map((c) => c.op), ['start', 'schedule 31000', 'signal', 'destroy', 'start'], 'hard-stopped, then started fresh');
   assert.equal(fc.starts(), 2);
 });
 
@@ -228,11 +230,12 @@ test('stop keeps the state token until exit, then clears it', async () => {
   await core.start();
   const tok = fc.env!.HEIMDALL_STATE_TOKEN;
   assert.deepEqual(await core.stop(), { status: 200, body: { state: 'draining' } });
-  assert.deepEqual(fc.calls.map((c) => c.op), ['start', 'signal'], 'stop only signals');
+  assert.deepEqual(fc.calls.map((c) => c.op), ['start', 'schedule 31000', 'signal'], 'stop signals and schedules the deadline check');
   assert.ok(await core.stateTokenOk(tok), 'the drain save can still authenticate');
   assert.equal((await core.status()).body.state, 'draining');
   fc.exit();
-  await core.onContainerExit();
+  core.onContainerExit();
+  await core.settle();
   assert.equal(await core.stateTokenOk(tok), false);
   assert.equal(s.map.has('state_token_sha256'), false);
   assert.equal((await core.status()).body.state, 'stopped');
@@ -284,7 +287,8 @@ test('status carries the verifier until the start ends', async () => {
   await core.stop();
   assert.equal((await core.status()).body.boot_verifier, r.body.boot_verifier, 'still during drain');
   fc.exit();
-  await core.onContainerExit();
+  core.onContainerExit();
+  await core.settle();
   assert.equal((await core.status()).body.boot_verifier, null);
 });
 
@@ -292,10 +296,12 @@ test('an error while the container is up keeps its token; after exit it is clear
   const { fc, core } = setup();
   await core.start();
   const tok = fc.env!.HEIMDALL_STATE_TOKEN;
-  await core.onContainerError();
+  core.onContainerError();
+  await core.settle();
   assert.ok(await core.stateTokenOk(tok));
   fc.exit();
-  await core.onContainerError();
+  core.onContainerError();
+  await core.settle();
   assert.equal(await core.stateTokenOk(tok), false);
 });
 
@@ -313,7 +319,7 @@ test('hooks work on a fresh core over existing storage, with no hub call', async
   assert.equal(fc.calls.at(-1)!.op, 'signal');
   const tok = fc.env!.HEIMDALL_STATE_TOKEN;
   fc.exit();
-  await fresh().onContainerExit();
+  { const c = fresh(); c.onContainerExit(); await c.settle(); }
   assert.equal(s.map.has('state_token_sha256'), false);
   assert.equal(await fresh().stateTokenOk(tok), false);
 });
@@ -324,7 +330,8 @@ test('a container that exits on its own loses its token', async () => {
   await a.core.start();
   const t1 = a.fc.env!.HEIMDALL_STATE_TOKEN;
   a.fc.exit();
-  await a.core.onContainerExit();
+  a.core.onContainerExit();
+  await a.core.settle();
   assert.equal(await a.core.stateTokenOk(t1), false);
   assert.equal((await a.core.status()).body.state, 'stopped');
   // ...and if the hook never reaches us (evicted DO), the next check settles it.
@@ -439,4 +446,52 @@ test('keys and tokens never appear in responses or logs', async () => {
 test('constant-time compare', () => {
   assert.ok(constantTimeEqual('abc', 'abc'));
   assert.ok(!constantTimeEqual('abc', 'abd') && !constantTimeEqual('abc', 'abcd') && !constantTimeEqual('', 'a'));
+});
+
+test('a container that dies during start-up does not deadlock the owner (hook called inside start)', async () => {
+  const s = memStorage();
+  const fc = fakeContainer();
+  let core!: RemoteBridgeCore;
+  // Models 0.3.7: start() awaits onError when the container exits during start-up.
+  const dying = { ...fc.c, async start(env: Record<string, string>) { fc.calls.push({ op: 'start', env }); await (core.onContainerError() as unknown); throw new Error('container exited during start-up'); } };
+  core = new RemoteBridgeCore('usr_a', s, dying, config, random, () => 1);
+  const within = <T>(p: Promise<T>) => Promise.race([p, new Promise<T>((_, rej) => setTimeout(() => rej(new Error('deadlock')), 1000))]);
+  const r = await within(handleControl('POST', '/v1/u/usr_a/start', AUTH, HUB_KEY, () => core.start()));
+  assert.equal(r.status, 500);
+  assert.equal((await within(core.status())).body.state, 'stopped');
+  assert.equal((await within(core.destroy())).status, 200);
+  assert.equal(s.map.has('state_token_sha256'), false);
+});
+
+test('an exit hook called inside stop does not deadlock', async () => {
+  const s = memStorage();
+  const fc = fakeContainer();
+  let core!: RemoteBridgeCore;
+  const exiting = { ...fc.c, async signalStop() { fc.calls.push({ op: 'signal' }); fc.exit(); await (core.onContainerExit() as unknown); } };
+  core = new RemoteBridgeCore('usr_a', s, exiting, config, random, () => 1);
+  await core.start();
+  const within = <T>(p: Promise<T>) => Promise.race([p, new Promise<T>((_, rej) => setTimeout(() => rej(new Error('deadlock')), 1000))]);
+  assert.equal((await within(core.stop())).status, 200);
+  assert.equal(await within(core.settle()), 'stopped');
+  assert.equal(s.map.has('state_token_sha256'), false);
+});
+
+test('a late exit event never wipes a live start', async () => {
+  const { fc, core } = setup();
+  await core.start();
+  const tok = fc.env!.HEIMDALL_STATE_TOKEN;
+  core.onContainerExit(); // delivered while the container is running
+  await core.settle();
+  assert.ok(await core.stateTokenOk(tok), 'the running bridge keeps its token');
+});
+
+test('the drain deadline is enforced by a scheduled check with no hub call', async () => {
+  const { fc, clock, core } = setup();
+  await core.start();
+  clock.t += config.hubSilenceLimitMs + 1;
+  assert.equal(await core.onActivityExpired(), 'stop'); // the silence backstop
+  assert.ok(fc.calls.some((c) => c.op === `schedule ${config.drainDeadlineMs + 1000}`), 'a check is scheduled');
+  clock.t += config.drainDeadlineMs + 1000;
+  assert.equal(await core.settle(), 'stopped', 'the scheduled check hard-stops the hung container');
+  assert.equal(fc.isRunning, false);
 });
