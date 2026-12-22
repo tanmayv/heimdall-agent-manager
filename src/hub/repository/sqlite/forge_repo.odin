@@ -1,5 +1,6 @@
 package sqlite
 
+import "core:strings"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 
@@ -9,7 +10,9 @@ FORGE_DELIVERY_KEEP_MS :: 7 * 24 * 60 * 60 * 1000
 new_forge_repository :: proc(conn: ^Conn) -> iface.Forge_Repository {
 	return {ctx = conn, list_github = fg_list_github, link_github = fg_link_github, unlink_github = fg_unlink_github,
 		github_owners = fg_github_owners, drop_github = fg_drop_github, put_state = fg_put_state, take_state = fg_take_state,
-		note_delivery = fg_note_delivery, forget_delivery = fg_forget_delivery}
+		note_delivery = fg_note_delivery, forget_delivery = fg_forget_delivery,
+		set_github_user = fg_set_github_user, github_user = fg_github_user,
+		record_token_mint = fg_record_token_mint, list_token_mints = fg_list_token_mints}
 }
 
 fg_list_github :: proc(ctx: rawptr, owner: string) -> ([]domain.Forge_GitHub_Installation, domain.Domain_Error) {
@@ -121,4 +124,59 @@ fg_forget_delivery :: proc(ctx: rawptr, delivery_id: string) -> domain.Domain_Er
 	defer tx_repository_leave(guard)
 	_, err := wd_exec(conn, "DELETE FROM forge_webhook_deliveries WHERE delivery_id=?", delivery_id)
 	return err
+}
+
+fg_set_github_user :: proc(ctx: rawptr, owner: string, github_user_id: i64, login: string, at: i64) -> domain.Domain_Error {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	_, err := wd_exec(conn, `INSERT INTO forge_github_users(owner_user_id, github_user_id, login, updated_at) VALUES(?,?,?,?)
+ON CONFLICT(owner_user_id) DO UPDATE SET github_user_id=excluded.github_user_id, login=excluded.login, updated_at=excluded.updated_at`,
+		owner, github_user_id, login, at)
+	return err
+}
+
+fg_github_user :: proc(ctx: rawptr, owner: string) -> (string, bool, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	stmt, err := wd_prepare(conn, "SELECT login FROM forge_github_users WHERE owner_user_id=?", []WD_Arg{owner})
+	if err.code != .None do return "", false, err
+	defer sqlite3_finalize(stmt)
+	rc := sqlite3_step(stmt)
+	if rc == SQLITE_DONE do return "", false, {}
+	if rc != SQLITE_ROW do return "", false, domain.domain_error(.Internal_Error, "failed to read the GitHub login")
+	return strings.clone(column_text(stmt, 0), context.temp_allocator), true, {}
+}
+
+fg_record_token_mint :: proc(ctx: rawptr, row: iface.Forge_Token_Mint) -> domain.Domain_Error {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	_, err := wd_exec(conn, `INSERT INTO forge_git_token_mints(owner_user_id, bridge_id, repo_id, installation_id, outcome, reason, created_at) VALUES(?,?,?,?,?,?,?)`,
+		row.owner_user_id, row.bridge_id, row.repo_id, row.installation_id, row.outcome, row.reason, row.created_at)
+	return err
+}
+
+fg_list_token_mints :: proc(ctx: rawptr, owner: string, limit: int) -> ([]iface.Forge_Token_Mint, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	stmt, err := wd_prepare(conn, `SELECT owner_user_id, bridge_id, repo_id, installation_id, outcome, reason, created_at
+FROM forge_git_token_mints WHERE owner_user_id=? ORDER BY id LIMIT ?`, []WD_Arg{owner, i64(limit if limit > 0 else 1000)})
+	if err.code != .None do return nil, err
+	defer sqlite3_finalize(stmt)
+	out := make([dynamic]iface.Forge_Token_Mint, context.temp_allocator)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return out[:], domain.domain_error(.Internal_Error, "failed to read token mints")
+		append(&out, iface.Forge_Token_Mint{
+			owner_user_id = strings.clone(column_text(stmt, 0), context.temp_allocator), bridge_id = strings.clone(column_text(stmt, 1), context.temp_allocator),
+			repo_id = strings.clone(column_text(stmt, 2), context.temp_allocator), installation_id = sqlite3_column_int64(stmt, 3),
+			outcome = strings.clone(column_text(stmt, 4), context.temp_allocator), reason = strings.clone(column_text(stmt, 5), context.temp_allocator),
+			created_at = sqlite3_column_int64(stmt, 6),
+		})
+	}
+	return out[:], {}
 }

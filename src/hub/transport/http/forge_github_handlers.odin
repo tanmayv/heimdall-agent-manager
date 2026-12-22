@@ -55,6 +55,12 @@ Forge_GitHub_Api :: struct {
 	// Installation-scoped calls (forge_github_repos.odin).
 	installation_token: proc(c: Forge_GitHub_Config, installation_id: i64, now_ms: i64) -> (token: string, expires_ms: i64, ok: bool),
 	list_repositories:  proc(c: Forge_GitHub_Config, token: string) -> (out: []Forge_GitHub_Repository_Info, ok: bool),
+	// C12 (forge_github_git_token.odin): the user's login at connect, and the
+	// repo-scoped mint's lookups. status is GitHub's HTTP status (0 = no answer).
+	current_user:       proc(c: Forge_GitHub_Config, token: string) -> (id: i64, login: string, ok: bool),
+	repo_installation:  proc(c: Forge_GitHub_Config, owner, name: string, now_ms: i64) -> (installation_id: i64, status: int, ok: bool),
+	repo_permission:    proc(c: Forge_GitHub_Config, token, owner, name, login: string) -> (permission: string, status: int, ok: bool),
+	repo_token:         proc(c: Forge_GitHub_Config, installation_id: i64, name: string, now_ms: i64) -> (token, expires_at: string, status: int, ok: bool),
 }
 
 Forge_Handlers :: struct {
@@ -195,6 +201,17 @@ forge_github_callback_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if !tok {
 		fmt.printfln("ham-hub forge_github_connect_rejected reason=code_exchange")
 		return forge_settings_redirect(h, contracts.FORGE_GITHUB_RESULT_FAILED)
+	}
+	// C12: remember who this GitHub user is (login only; the token is not kept), so
+	// the hub can check their push permission before minting a repo token.
+	if h.api.current_user != nil && h.forge.set_github_user != nil {
+		if uid, login, uok := h.api.current_user(h.config, token); uok {
+			if uerr := h.forge.set_github_user(h.forge.ctx, auth.user_id, uid, forge_clip(login, 255), forge_now_ms(h)); uerr.code != .None {
+				fmt.printfln("ham-hub forge_github_connect_rejected reason=user_store")
+			}
+		} else {
+			fmt.printfln("ham-hub forge_github_connect_user_unknown")
+		}
 	}
 	installs, lok := h.api.list_installations(h.config, token)
 	if !lok {
@@ -383,4 +400,6 @@ forge_github_list_installations :: proc(c: Forge_GitHub_Config, token: string) -
 }
 
 FORGE_GITHUB_API :: Forge_GitHub_Api{exchange_code = forge_github_exchange_code, list_installations = forge_github_list_installations,
-	installation_token = forge_github_installation_token, list_repositories = forge_github_list_repositories}
+	installation_token = forge_github_installation_token, list_repositories = forge_github_list_repositories,
+	current_user = forge_github_current_user, repo_installation = forge_github_repo_installation,
+	repo_permission = forge_github_repo_permission, repo_token = forge_github_mint_repo_token}
