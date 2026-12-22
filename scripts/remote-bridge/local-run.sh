@@ -7,7 +7,7 @@
 #
 #   scripts/remote-bridge/local-run.sh <command>
 #
-#   build      build-bundle.sh --harness, then the image (localhost/heimdall-remote-bridge:c35)
+#   build      build-bundle.sh, then the image (localhost/heimdall-remote-bridge:c35)
 #   up         start the local hub (scripts/local-hub.sh --name c35, seed approver, no UI)
 #              and the fake state server (fake-worker-state.mjs)
 #   enrol      first start: draw S like the browser, start the container with PAIR_*,
@@ -33,6 +33,8 @@
 # C35_PODMAN_CONNECTION picks a podman connection (default: the default one).
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+# shellcheck source=lib.sh
+source "$here/lib.sh"
 root=$(cd -- "$here/../.." && pwd -P)
 run=$here/.run
 mkdir -p "$run"
@@ -43,7 +45,6 @@ HOST=host.containers.internal
 export HEIMDALL_LOCAL_STATE_ROOT=$run/local-state
 export PATH=$HOME/.cache/heimdall-ci/nats-server:$HOME/.cache/heimdall-ci/odin:$PATH
 hubdir=$HEIMDALL_LOCAL_STATE_ROOT/hubs/c35
-pm() { if [[ -n ${C35_PODMAN_CONNECTION:-} ]]; then podman -c "$C35_PODMAN_CONNECTION" "$@"; else podman "$@"; fi; }
 log() { printf '[local-run %s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 now_ms() { python3 -c 'import time; print(int(time.time()*1000))'; }
@@ -63,7 +64,7 @@ json.dump(d,open(sys.argv[2],"w"))' "$run/seccomp-default.json" "$run/seccomp-ke
 }
 
 cmd_build() {
-	bash "$here/build-bundle.sh" --harness
+	bash "$here/build-bundle.sh"
 	pm build -t "$IMAGE" "$here"
 }
 

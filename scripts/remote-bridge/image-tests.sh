@@ -11,6 +11,8 @@
 # localhost/heimdall-remote-bridge:c35, from local-run.sh build) with HEIMDALL_IMAGE_TESTS=1.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+# shellcheck source=lib.sh
+source "$here/lib.sh"
 root=$(cd -- "$here/../.." && pwd -P)
 builder=${HAM_LINUXTEST_IMAGE:-localhost/ham-linuxtest:1}
 image=${C35_IMAGE:-localhost/heimdall-remote-bridge:c35}
@@ -19,7 +21,7 @@ if [[ -n ${1:-} ]]; then names+=",$1"; fi
 curl_version=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$root/nix/libcurl-pin.json" | head -n1)
 mkdir -p "$here/.build/image-tests"
 # odin test builds and runs; outside the image every remote_image_* test skips.
-podman run --rm -v "$root:/src:ro" -v "$here/.build/image-tests:/out" -w /src "$builder" sh -c '
+pm run --rm -v "$root:/src:ro" -v "$here/.build/image-tests:/out" -w /src "$builder" sh -c '
 	set -e
 	odin test /src/src/bridge -collection:odin_test=/src/src \
 		-define:HAM_CURL_VERSION='"$curl_version"' -define:HAM_CURL_STATIC=true -define:HAM_LIBC_MUSL=true \
@@ -27,5 +29,5 @@ podman run --rm -v "$root:/src:ro" -v "$here/.build/image-tests:/out" -w /src "$
 		-out:/out/bridge-image-tests -keep-executable \
 		"-extra-linker-flags:-static -no-pie -Wl,-z,stack-size=8388608 -L/opt/native-libs/lib"
 ' > "$here/.build/image-tests/build.log" 2>&1 || { tail -30 "$here/.build/image-tests/build.log" >&2; exit 1; }
-exec podman run --rm --security-opt label=disable -v "$here/.build/image-tests:/t:ro" -e HEIMDALL_IMAGE_TESTS=1 \
+pm run --rm --security-opt label=disable -v "$here/.build/image-tests:/t:ro" -e HEIMDALL_IMAGE_TESTS=1 \
 	--entrypoint /t/bridge-image-tests "$image"

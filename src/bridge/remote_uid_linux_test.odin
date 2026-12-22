@@ -984,10 +984,10 @@ remote_image_clone_a_test_repo_on_the_first_lease :: proc(t: ^testing.T) {
 	})
 	sync.atomic_store(&bridge_remote_active, true)
 	bridge_remote_uid_set_for_test(l, true)
-	remote_git_local_urls_ok = true // the harness origin is local (build-bundle.sh --harness), reached without a token
+	remote_git_local_urls_ok = true // test-only seam: the origin is a local file:// repo, reached without a token
 	defer {
 		lx_become_root()
-		remote_git_local_urls_ok = HAM_REMOTE_HARNESS_LOCAL_GIT
+		remote_git_local_urls_ok = false
 		remote_git_forget()
 		bridge_remote_uid_set_for_test({}, false)
 		sync.atomic_store(&bridge_remote_active, false)

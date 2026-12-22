@@ -1,6 +1,6 @@
 # C3.5 local container run: results
 
-2026-12-22. The podman machine on an Apple-silicon Mac (linux/arm64, Fedora CoreOS kernel 7.2.11, rootless podman). Image `localhost/heimdall-remote-bridge:c35` (1.02 GB) built from `scripts/remote-bridge/Dockerfile` with a `build-bundle.sh --harness` bundle. Claude Code 2.1.352 and `@agentclientprotocol/claude-agent-acp` 0.108.0 are in the image.
+2026-12-22. The podman machine on an Apple-silicon Mac (linux/arm64, Fedora CoreOS kernel 7.2.11, rootless podman). Image `localhost/heimdall-remote-bridge:c35` (1.02 GB) built from `scripts/remote-bridge/Dockerfile` with a `build-bundle.sh` bundle. The numbers below are from the first run (round 0). Every `local-run.sh test` rewrites the "Latest automated run" section at the end, with the image's `BUNDLE` line (source commit, `+dirty` for an uncommitted tree). Claude Code 2.1.352 and `@agentclientprotocol/claude-agent-acp` 0.108.0 are in the image.
 
 ## How it was run
 
@@ -22,6 +22,7 @@ bash scripts/remote-bridge/uid-tests.sh    # C3.4 real-uid tests: 20/20 pass
 | stop/start unlocks with no device online | **PASS** ×3. Each start gets a new state token, boot token and start ID, and no browser or approver runs. The bridge logs `vault unlocked from the standing wrap` with no keystore warning, and the hub's `bridges` row shows `online/unlocked`, kind `remote` |
 | clone a test repo on the first lease | **PASS**: 0.12 s (`image-tests.sh`, in the image as root). The bare mirror `/home/heimdall/mirrors/repo_c35.git` is created as uid 1000, and `/home/box/.heimdall/repos/repo_c35.git` plus the worktree on `heimdall/task_c35` as uid 1001. Nothing was cloned before the lease. The lease pack is synthesized: see "Not covered" |
 | podman stop drains, saves and exits 0 inside the deadline | **PASS** ×4: exit 0, `podman stop` 627–652 ms, bridge drain 0.3–0.4 s (no agents), a new generation saved every time |
+| claude home has onboarding and trust after every boot (plan 3.3, now in box's home) | Checked by `local-tests.sh` on every start, from round 1 on. Results are in the section below |
 | blob size recorded | **PASS**. PUT bytes in order: 4829 (first-boot pin), 5828, 5792 (unlock saves), 20793, 20793, then 22781 per drain and unlock. The steady state is **22.8 KB** (C0: 1.6 MB). The largest file is `provider_catalog.json` (14.9 KB), the hub catalog cache |
 
 Raw numbers are in `.run/results.json` (gitignored).
@@ -55,7 +56,13 @@ Raw numbers are in `.run/results.json` (gitignored).
   New items of the same kind:
   - the bridge's provider discovery runs `claude plugin list --json` as heimdall with the bridge's HOME (no box input);
   - `bridge fs sandbox root: /home/heimdall` (the UI file browser root is the bridge's home, not box's).
-- **The amd64 image is deferred to E8.** Emulated amd64 containers run (`--platform linux/amd64`), but the bundle needs an amd64 builder with Odin and the native libraries.
+## For E8 (before a deployed image)
+
+- **amd64 image.** Emulated amd64 containers run (`--platform linux/amd64`), but the bundle needs an amd64 builder with Odin and the native libraries.
+- **Pinning.** Pin the base image by digest (`node:22-alpine` is a floating tag) and the apk packages. Claude Code is pinned by version only.
+- **A real hub lease in the container.** The clone test's lease is synthesized (below).
+- **Cloudflare's runtime.** Its seccomp and kernel-keyring behaviour, where `add_key` must be allowed.
+- **The keyring after a stop.** Does the unlocked keyring stay in the per-uid kernel keyring after a stop on a shared-kernel runtime? Under podman it outlives the container.
 
 ## Not covered
 
@@ -64,4 +71,28 @@ Raw numbers are in `.run/results.json` (gitignored).
   - an agent instance running on the remote bridge, which in turn needs a Claude credential.
 
   The test instead calls `bridge_taskv2_ensure_pack_worktree` on the lease pack shape (after `delivery_fill_pack_json`), in the image, with the production layout and uids. That is the proc the bridge runs for a lease pack.
-- **Local origin instead of GitHub.** The origin is a local `file://` repository, accepted only in a `--harness` build (`-define:HAM_REMOTE_HARNESS_LOCAL_GIT=true`). The token mint is C12.3's and is tested there.
+- **Local origin instead of GitHub.** The origin is a local `file://` repository. Only the test binary accepts it, through the test-only seam `remote_git_local_urls_ok`. No build define or setting turns that seam on in a shipped bridge, and the image's bridge refuses anything but GitHub. The token mint is C12.3's and is tested there.
+
+<!-- local-tests.sh: begin -->
+## Latest automated run (written by local-tests.sh)
+
+- When: 2026-12-22T19:26:17Z
+- Image bundle: `source=36b0982631affdaaec2e2d6e813b80ef6aa0b56f+dirty`
+- Passed 13, failed 0
+
+```
+PASS: podman stop drains, saves and exits 0 inside the deadline (enrolled start)
+PASS: stop/start unlocks with no device online (start 1: 600 ms to hello, hub online/unlocked)
+PASS: claude home has onboarding and trust after every boot (start 1: /home/box/.claude.json uid 1001; no /home/heimdall/.claude.json)
+PASS: podman stop drains, saves and exits 0 inside the deadline (start 1: 527 ms, drained in 0.3 s)
+PASS: stop/start unlocks with no device online (start 2: 578 ms to hello, hub online/unlocked)
+PASS: claude home has onboarding and trust after every boot (start 2: /home/box/.claude.json uid 1001; no /home/heimdall/.claude.json)
+PASS: podman stop drains, saves and exits 0 inside the deadline (start 2: 305 ms, drained in 0.1 s)
+PASS: stop/start unlocks with no device online (start 3: 669 ms to hello, hub online/unlocked)
+PASS: claude home has onboarding and trust after every boot (start 3: /home/box/.claude.json uid 1001; no /home/heimdall/.claude.json)
+PASS: podman stop drains, saves and exits 0 inside the deadline (start 3: 451 ms, drained in 0.2 s)
+PASS: cold boot to hello in a local container: 600 578 669 ms (enrolment start incl. approval: 6896 ms)
+PASS: clone a test repo on the first lease (clone on first lease: 1.09 s)
+PASS: blob size recorded: PUT bytes in order: 4829 5828 5792 20793 20793 20793 20793 20793 20793 20793
+```
+<!-- local-tests.sh: end -->
