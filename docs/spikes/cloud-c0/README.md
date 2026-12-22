@@ -1,6 +1,6 @@
 # C0 spike: `ham-bridge` as an on-demand Remote bridge in a Cloudflare Container
 
-Task `task_18f3055078229687` (requirements revision 2), approved plan P-cloud2 rev 3 (`task_18f342c759a4c248` §10). Date: 2026-12-21. Account: the user's Cloudflare account on Workers Paid (upgraded by the user, verified on the checkout confirmation page). Spend guard: a Cloudflare budget alert at $10 (Billing → Billable usage → Budget alerts).
+Task `task_18f3055078229687` (requirements revision 3), approved plan P-cloud2 rev 3 (`task_18f342c759a4c248` §10). Date: 2026-12-21. Account: the user's Cloudflare account on Workers Paid (upgraded by the user, verified on the checkout confirmation page). Spend guard: a Cloudflare budget alert at $10 (Billing → Billable usage → Budget alerts).
 
 Spike code only. Nothing here is a product path.
 
@@ -13,7 +13,9 @@ Spike code only. Nothing here is a product path.
 | `teardown.sh` | Deletes every Cloudflare resource the spike created |
 
 
-## Verdict: **GO**, with four required changes (MCP device read: see probe 4)
+## Verdict: **GO**, with four required changes (MCP device read deferred to C7)
+
+> **Scope update, 2026-12-22.** By user decision (chat `msg_18f37d048217bc5b`), the MCP device read through the remote bridge moves to **C7** acceptance (requirements revision 3). The same message sets a new product goal: a user can set up a remote bridge and run Claude agents **without ever installing a local bridge**. That makes change 1 below (unlock with no device online) the critical path, and with no local bridge, option (b)'s epoch wraps must come from the browser device. The C1–C10 replan for that goal is a separate planning task.
 
 The unchanged `ham-bridge` runs as an on-demand remote bridge in a Cloudflare Container, controlled by a small Worker and Durable Object. It enrolled against a hub through the public internet, ran a Claude agent over both PTY and ACP on the user's subscription, survived stop/start with the same identity, and cost $0 beyond the Workers Paid base.
 
@@ -102,7 +104,7 @@ Times are milliseconds from the DO `startRequested` event (Worker `/start`) unle
 | **PTY agent** (`claude-sonnet-5-5`) launched by the hub | The first three attempts stalled at `starting`: Claude Code first-run screens, because a restored `~/.claude.json` skipped the bootstrap. After merging onboarding and trust keys on every boot (final image), in `*7a80f431bbdf.log`: hub `agent_instances` polled every 3 s from just before `POST /api/v1/agent-instances` gave `+3043 starting/starting` then **`+6056 running/ready`**, then a turn (`active` → `idle`). The in-box diagnostics only sample every ~16 s, so they bracket the same transition between 13:57:29 and 13:57:46. The +6 s figure comes from the hub poll |
 | **ACP agent** | `409 acp_unavailable … "state":"missing"` until the bridge-managed adapter was installed (`POST /api/v1/bridges/<id>/providers/claude/acp-adapter {"action":"install"}`, `claude-agent-acp` 0.108.0 under the bridge data dir). Then `POST …/reconfigurations {runtime_transport:"acp", …}` gave `202`, and the hub poll showed `+3373 acp starting`, **`+6516 acp running/ready`**, then `+15981 idle` (`*7dd73d2ea9d5.log`) |
 | Second agent (ACP, worker) | Hub poll `+3028 starting`, `+9056 running/ready` (agent-session run, output quoted) |
-| **MCP device read** | **Not run, not a design failure.** The test hub was started without `--mcp-oauth-key-file`, so MCP OAuth grants are unavailable on it, and the existing acceptance harness (`tests/helpers/nativeMcpAcceptance.ts`) builds its own hub. The remote bridge did open its keyring for agent work and sealed pane captures after unseal, which is the path `bridge_mcp_transform` uses (`src/bridge/mcp_transform.odin:10-30`). A real MCP device read stays open for **C7** acceptance |
+| **MCP device read** | **Deferred to C7 by user decision (2026-12-22).** Not run here, and not a design failure. The test hub was started without `--mcp-oauth-key-file`, so MCP OAuth grants are unavailable on it, and the existing acceptance harness (`tests/helpers/nativeMcpAcceptance.ts`) builds its own hub. The remote bridge did open its keyring for agent work and sealed pane captures after unseal, which is the path `bridge_mcp_transform` uses (`src/bridge/mcp_transform.odin:10-30`). A real MCP device read stays open for **C7** acceptance |
 
 ### 5. Memory (`standard-1`, 4 GiB)
 
@@ -139,7 +141,7 @@ Total RSS of all processes in the box and MemAvailable, sampled every ~16 s (`ti
 | 6 | Pre-install or auto-install the Claude ACP adapter at image build (the bridge's pinned `claude-agent-acp`), so the first ACP launch is not `acp_unavailable` | C3 |
 | 7 | The bridge passes every non-`HEIMDALL_`/`HAM_`/`NINJY_` env var to agents (`src/bridge/agent_env.odin`), so bootstrap secrets must use the `HEIMDALL_` prefix (the spike's `SPIKE_TOKEN` was agent-visible) | C2/C3 |
 | 8 | Profile the bridge startup (~15 s idle, 22.7–27.9 s on the final image with 1.5 MB state); target under 8 s ready for MCP wakes | C3 |
-| 9 | MCP device read through a remote bridge must be part of C7 acceptance (not covered here) | C7 |
+| 9 | MCP device read through a remote bridge is part of C7 acceptance (added to C7 on 2026-12-22, requirements revision 2) | C7 |
 | 10 | **Bound the saved state.** Exclude `~/.claude` caches, logs and old sessions plus the ACP runtime install (re-install or bake it into the image), cap the size, and store it chunked or in R2 rather than as one DO value (8 MB cap; grew +85 KB per restart) | C2/C3 |
 | 11 | Wrangler plus podman needs a shim (strip `--provenance`/`--load`), and the image must be referenced by its pushed registry tag (local podman digest ≠ pushed digest). Prefer a docker/buildx builder in CI | C2 (deploy) |
 
