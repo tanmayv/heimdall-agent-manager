@@ -1037,6 +1037,7 @@ MIGRATION_391_CONTENT_ORIGIN :: #load("migrations/391_content_origin.sql", strin
 MIGRATION_392_SANDBOX_ACCESS_DECISIONS :: #load("migrations/392_sandbox_access_decisions.sql", string)
 MIGRATION_393_SANDBOX_EVENTS_UNAVAILABLE :: #load("migrations/393_sandbox_events_unavailable.sql", string)
 MIGRATION_394_VAULT_REMOTE_BRIDGE_UNLOCK :: #load("migrations/394_vault_remote_bridge_unlock.sql", string)
+MIGRATION_395_REMOTE_BRIDGES :: #load("migrations/395_remote_bridges.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1492,6 +1493,7 @@ migration_order :: [?]string {
 	"392_sandbox_access_decisions.sql",
 	"393_sandbox_events_unavailable.sql",
 	"394_vault_remote_bridge_unlock.sql",
+	"395_remote_bridges.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -2177,6 +2179,7 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "392_sandbox_access_decisions.sql" do return strings.clone(MIGRATION_392_SANDBOX_ACCESS_DECISIONS)
 	if name == "393_sandbox_events_unavailable.sql" do return strings.clone(MIGRATION_393_SANDBOX_EVENTS_UNAVAILABLE)
 	if name == "394_vault_remote_bridge_unlock.sql" do return strings.clone(MIGRATION_394_VAULT_REMOTE_BRIDGE_UNLOCK)
+	if name == "395_remote_bridges.sql" do return strings.clone(MIGRATION_395_REMOTE_BRIDGES)
 	if name == "389_execution_mode.sql" do return strings.clone(MIGRATION_389_EXECUTION_MODE)
 	if name == "387_extension_version_sync_0_5_160.sql" do return strings.clone(MIGRATION_387_EXTENSION_VERSION_SYNC)
 	if name == "386_extension_version_sync_0_5_159.sql" do return strings.clone(MIGRATION_386_EXTENSION_VERSION_SYNC)

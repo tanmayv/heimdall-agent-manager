@@ -1,0 +1,163 @@
+package sqlite
+
+import domain "odin_test:hub/domain"
+import iface "odin_test:hub/repository/iface"
+
+// remote_bridges (migration 395). One statement per write; the triggers guard the
+// allowed transitions and write the audit row in the same statement.
+Remote_Bridge_Repo_SQLite :: struct {
+	conn: ^Conn,
+}
+
+new_remote_bridge_repository :: proc(impl: ^Remote_Bridge_Repo_SQLite, conn: ^Conn) -> iface.Remote_Bridge_Repository {
+	impl.conn = conn
+	return iface.Remote_Bridge_Repository{
+		ctx = rawptr(impl),
+		get = remote_bridge_get_sqlite,
+		ensure = remote_bridge_ensure_sqlite,
+		transition = remote_bridge_transition_sqlite,
+		list_transitions = remote_bridge_list_transitions_sqlite,
+		allowed = remote_bridge_allowed_sqlite,
+	}
+}
+
+@(private = "file")
+REMOTE_BRIDGE_COLUMNS :: "owner_user_id, bridge_id, state, state_version, last_error, created_at, updated_at"
+
+@(private = "file")
+rb_open :: proc(ctx: rawptr) -> (^Remote_Bridge_Repo_SQLite, bool) {
+	impl := (^Remote_Bridge_Repo_SQLite)(ctx)
+	return impl, impl != nil && impl.conn != nil && impl.conn.db != nil
+}
+
+@(private = "file")
+rb_prepare :: proc(impl: ^Remote_Bridge_Repo_SQLite, query: string) -> (sqlite3_stmt, bool) {
+	stmt: sqlite3_stmt = nil
+	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), i32(len(query)), &stmt, nil) != SQLITE_OK do return nil, false
+	return stmt, true
+}
+
+@(private = "file")
+rb_row :: proc(stmt: sqlite3_stmt) -> (domain.Remote_Bridge, bool) {
+	state, ok := domain.remote_bridge_state_from_string(column_text(stmt, 2))
+	return domain.Remote_Bridge{
+		owner_user_id = domain.User_ID(column_text(stmt, 0)), bridge_id = column_text(stmt, 1), state = state,
+		state_version = sqlite3_column_int64(stmt, 3), last_error = column_text(stmt, 4),
+		created_at = column_text(stmt, 5), updated_at = column_text(stmt, 6),
+	}, ok
+}
+
+remote_bridge_get_sqlite :: proc(ctx: rawptr, owner: domain.User_ID) -> (domain.Remote_Bridge, bool, domain.Domain_Error) {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return {}, false, domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	stmt, p_ok := rb_prepare(impl, "SELECT " + REMOTE_BRIDGE_COLUMNS + " FROM remote_bridges WHERE owner_user_id = ?;")
+	if !p_ok do return {}, false, domain.domain_error(.Internal_Error, "failed to prepare remote bridge read")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(owner))
+	rc := sqlite3_step(stmt)
+	if rc == SQLITE_DONE do return {}, false, {}
+	if rc != SQLITE_ROW do return {}, false, domain.domain_error(.Internal_Error, "failed to read the remote bridge")
+	row, row_ok := rb_row(stmt)
+	if !row_ok do return {}, false, domain.domain_error(.Internal_Error, "the stored remote bridge state is unknown")
+	return row, true, {}
+}
+
+remote_bridge_ensure_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, now: string) -> (domain.Remote_Bridge, domain.Domain_Error) {
+	{
+		guard := tx_repository_enter(.Write)
+		defer tx_repository_leave(guard)
+		impl, ok := rb_open(ctx)
+		if !ok do return {}, domain.domain_error(.Internal_Error, "sqlite repository is not open")
+		if owner == "" || now == "" do return {}, domain.domain_error(.Validation_Failed, "owner and now are required")
+		stmt, p_ok := rb_prepare(impl, "INSERT INTO remote_bridges (owner_user_id, last_reason, created_at, updated_at) VALUES (?, 'created', ?, ?) ON CONFLICT(owner_user_id) DO NOTHING;")
+		if !p_ok do return {}, domain.domain_error(.Internal_Error, "failed to prepare remote bridge create")
+		defer sqlite3_finalize(stmt)
+		bind_text(stmt, 1, string(owner))
+		bind_text(stmt, 2, now)
+		bind_text(stmt, 3, now)
+		if sqlite3_step(stmt) != SQLITE_DONE do return {}, domain.domain_error(.Internal_Error, "failed to create the remote bridge")
+	}
+	row, found, err := remote_bridge_get_sqlite(ctx, owner)
+	if err.code != .None do return {}, err
+	if !found do return {}, domain.domain_error(.Internal_Error, "the remote bridge was not created")
+	return row, {}
+}
+
+remote_bridge_transition_sqlite :: proc(ctx: rawptr, c: domain.Remote_Bridge_Change) -> (domain.Remote_Bridge, bool, domain.Domain_Error) {
+	changed := false
+	{
+		guard := tx_repository_enter(.Write)
+		defer tx_repository_leave(guard)
+		impl, ok := rb_open(ctx)
+		if !ok do return {}, false, domain.domain_error(.Internal_Error, "sqlite repository is not open")
+		if c.owner_user_id == "" || c.now == "" || c.expected_version < 1 do return {}, false, domain.domain_error(.Validation_Failed, "owner, now and expected_version are required")
+		// One statement: the compare-and-set, the reason/actor the audit trigger copies,
+		// and (optionally) the enrolled bridge id. The guard trigger refuses a
+		// transition that is not allowed.
+		stmt, p_ok := rb_prepare(impl, "UPDATE remote_bridges SET state = ?, state_version = state_version + 1, last_error = ?, last_reason = ?, last_actor_kind = ?, last_actor_id = ?, bridge_id = CASE WHEN ? != '' THEN ? ELSE bridge_id END, updated_at = ? WHERE owner_user_id = ? AND state = ? AND state_version = ?;")
+		if !p_ok do return {}, false, domain.domain_error(.Internal_Error, "failed to prepare remote bridge transition")
+		defer sqlite3_finalize(stmt)
+		bind_text(stmt, 1, domain.remote_bridge_state_string(c.to_state))
+		bind_text(stmt, 2, c.last_error)
+		bind_text(stmt, 3, c.reason)
+		bind_text(stmt, 4, domain.REMOTE_BRIDGE_ACTOR_IDS[c.actor_kind])
+		bind_text(stmt, 5, c.actor_id)
+		bind_text(stmt, 6, c.bridge_id)
+		bind_text(stmt, 7, c.bridge_id)
+		bind_text(stmt, 8, c.now)
+		bind_text(stmt, 9, string(c.owner_user_id))
+		bind_text(stmt, 10, domain.remote_bridge_state_string(c.expected_state))
+		sqlite3_bind_int64(stmt, 11, c.expected_version)
+		rc, changes := step_changes(impl.conn.db, stmt)
+		if rc != SQLITE_DONE do return {}, false, domain.domain_error(.Validation_Failed, "remote bridge transition not allowed")
+		changed = changes == 1
+	}
+	row, found, err := remote_bridge_get_sqlite(ctx, c.owner_user_id)
+	if err.code != .None do return {}, false, err
+	if !found do return {}, false, domain.domain_error(.Not_Found, "no remote bridge for this owner")
+	return row, changed, {}
+}
+
+remote_bridge_list_transitions_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, limit: int) -> ([]domain.Remote_Bridge_Transition, domain.Domain_Error) {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return nil, domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	stmt, p_ok := rb_prepare(impl, "SELECT owner_user_id, bridge_id, from_state, to_state, state_version, reason, actor_kind, actor_id, at FROM remote_bridge_transitions WHERE owner_user_id = ? ORDER BY id LIMIT ?;")
+	if !p_ok do return nil, domain.domain_error(.Internal_Error, "failed to prepare remote bridge audit read")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(owner))
+	sqlite3_bind_int64(stmt, 2, i64(limit if limit > 0 else 1000))
+	out := make([dynamic]domain.Remote_Bridge_Transition)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return out[:], domain.domain_error(.Internal_Error, "failed to read the remote bridge audit")
+		append(&out, domain.Remote_Bridge_Transition{
+			owner_user_id = domain.User_ID(column_text(stmt, 0)), bridge_id = column_text(stmt, 1), from_state = column_text(stmt, 2),
+			to_state = column_text(stmt, 3), state_version = sqlite3_column_int64(stmt, 4), reason = column_text(stmt, 5),
+			actor_kind = column_text(stmt, 6), actor_id = column_text(stmt, 7), at = column_text(stmt, 8),
+		})
+	}
+	return out[:], {}
+}
+
+remote_bridge_allowed_sqlite :: proc(ctx: rawptr) -> ([][2]string, domain.Domain_Error) {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return nil, domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	stmt, p_ok := rb_prepare(impl, "SELECT from_state, to_state FROM remote_bridge_allowed_transitions ORDER BY from_state, to_state;")
+	if !p_ok do return nil, domain.domain_error(.Internal_Error, "failed to prepare allowed transitions read")
+	defer sqlite3_finalize(stmt)
+	out := make([dynamic][2]string)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return out[:], domain.domain_error(.Internal_Error, "failed to read allowed transitions")
+		append(&out, [2]string{column_text(stmt, 0), column_text(stmt, 1)})
+	}
+	return out[:], {}
+}

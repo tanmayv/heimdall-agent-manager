@@ -1,0 +1,95 @@
+// Remote bridge lifecycle (C1, REQ-CLD-1/2): one per user, the ham-bridge in a
+// per-user cloud container that the hub starts and stops on demand.
+//
+//   disabled ──enable+enrol──▶ sleeping ──start──▶ starting ──hello──▶ connected
+//                                 ▲  ▲                  │                 │
+//                                 │  └──── stopped ── draining ◀── idle ──┘
+//   any state ─▶ needs_reenroll (lost or stale state) ─▶ sleeping (re-enrolled)
+//   any state ─▶ disabled (the owner switches it off)
+//
+// ALLOWED_TRANSITIONS is the single list in Odin; migration 395 holds the same list
+// for its guard trigger, and a test keeps the two equal. Every transition is one
+// compare-and-set statement whose audit row a trigger writes.
+package remote_bridge
+
+import domain "odin_test:hub/domain"
+import platform "odin_test:hub/platform"
+import iface "odin_test:hub/repository/iface"
+import events "odin_test:hub/service/events"
+
+Transition :: struct {
+	from, to: domain.Remote_Bridge_State,
+}
+
+ALLOWED_TRANSITIONS :: [?]Transition{
+	{.Disabled, .Sleeping},
+	{.Sleeping, .Starting}, {.Sleeping, .Connected}, {.Sleeping, .Needs_Reenroll}, {.Sleeping, .Disabled},
+	{.Starting, .Connected}, {.Starting, .Sleeping}, {.Starting, .Needs_Reenroll}, {.Starting, .Disabled},
+	{.Connected, .Draining}, {.Connected, .Sleeping}, {.Connected, .Needs_Reenroll}, {.Connected, .Disabled},
+	{.Draining, .Sleeping}, {.Draining, .Connected}, {.Draining, .Needs_Reenroll}, {.Draining, .Disabled},
+	{.Needs_Reenroll, .Sleeping}, {.Needs_Reenroll, .Disabled},
+}
+
+transition_allowed :: proc(from, to: domain.Remote_Bridge_State) -> bool {
+	for t in ALLOWED_TRANSITIONS do if t.from == from && t.to == to do return true
+	return false
+}
+
+// RESOURCE is the resource_changed name UI subscribers listen on.
+RESOURCE :: "remote_bridge"
+
+Service :: struct {
+	repo:  ^iface.Remote_Bridge_Repository,
+	clock: ^platform.Clock,
+	bus:   ^events.User_Event_Bus, // optional
+}
+
+new_service :: proc(repo: ^iface.Remote_Bridge_Repository, clock: ^platform.Clock, bus: ^events.User_Event_Bus = nil) -> Service {
+	return Service{repo = repo, clock = clock, bus = bus}
+}
+
+// get returns the owner's record, creating it as 'disabled' on first use.
+get :: proc(svc: ^Service, owner: domain.User_ID) -> (domain.Remote_Bridge, domain.Domain_Error) {
+	return iface.remote_bridge_ensure(svc.repo, owner, platform.clock_now(svc.clock))
+}
+
+Transition_Request :: struct {
+	owner:      domain.User_ID,
+	to:         domain.Remote_Bridge_State,
+	reason:     string,
+	actor_kind: domain.Remote_Bridge_Actor_Kind,
+	actor_id:   string,
+	last_error: string,
+	bridge_id:  string, // set with this transition (enrolment); '' keeps the current one
+	// When non-zero, the transition applies only from this exact version (callers
+	// that decided on a state they read). Zero: from whatever the current state is,
+	// still compare-and-set against the version just read.
+	expected_version: i64,
+}
+
+// transition moves the owner's record to req.to. Refused (Validation_Failed, nothing
+// written) when the move is not allowed from the current state; Conflict when the
+// record changed since the caller's expected_version (or since it was read). A move
+// to the current state is a no-op that writes nothing.
+transition :: proc(svc: ^Service, req: Transition_Request) -> (domain.Remote_Bridge, domain.Domain_Error) {
+	current, err := get(svc, req.owner)
+	if err.code != .None do return {}, err
+	if req.expected_version != 0 && current.state_version != req.expected_version {
+		return current, domain.domain_error(.Conflict, "the remote bridge changed; reload and retry")
+	}
+	if current.state == req.to && req.bridge_id == "" do return current, {}
+	if !transition_allowed(current.state, req.to) {
+		return current, domain.domain_error(.Validation_Failed, "remote bridge cannot move from that state to the requested one")
+	}
+	row, changed, terr := iface.remote_bridge_transition(svc.repo, domain.Remote_Bridge_Change{
+		owner_user_id = req.owner, expected_state = current.state, expected_version = current.state_version,
+		to_state = req.to, reason = req.reason, actor_kind = req.actor_kind, actor_id = req.actor_id,
+		last_error = req.last_error, bridge_id = req.bridge_id, now = platform.clock_now(svc.clock),
+	})
+	if terr.code != .None do return current, terr
+	if !changed do return row, domain.domain_error(.Conflict, "the remote bridge changed; reload and retry")
+	if svc.bus != nil {
+		events.publish_resource_changed(svc.bus, string(req.owner), RESOURCE, string(req.owner), "state_changed", "{}")
+	}
+	return row, {}
+}
