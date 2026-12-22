@@ -102,7 +102,9 @@ Used when nothing names a bridge:
 
 | Event | Behaviour |
 |---|---|
-| `start_begin` (User or Chain_Create) on a waiting remote bridge | `ensure_started(retry = .Now)` for a launch the owner made in the UI; `.Never_After_Failure` for chain creation by MCP or ham-ctl. Records `pending_start_reason = remote_start`. Answers **202** `{instance, pending_start: "remote_start"}` |
+| `start_begin` (User or Chain_Create) on a waiting remote bridge | `ensure_started(retry = .Now)` for a launch the owner made in the UI; `.Never_After_Failure` for chain creation by MCP or ham-ctl. Records `pending_start_reason = remote_start`. **Retry mode by principal:** an owner UI action → `.Now` (after clearing `user_stop`); every other principal (an instance start or create by ham-ctl or MCP, chain creation by MCP or ham-ctl) → `.Never_After_Failure`. Answers **202** `{instance, pending_start: "remote_start"}` |
+| `ensure_started` answers Start_Failed (a `.Never_After_Failure` caller with `last_error` set), Refused, Off, Reenroll or Not_Configured | **synchronous refusal**: no pending start, the HTTP status of today's start refusal with `reason` (`remote_start_failed`, `remote_<admission reason>`, `remote_bridge_disabled`, `remote_needs_reenroll`, `remote_not_configured`) and the same card text in the body |
+| `ensure_started` answers Draining | pending start recorded, 202; the restart after the drain launches it |
 | A second start request while pending | idempotent: the same 202, no second kick |
 | Stop, archive or delete of the instance, or archive or delete of its chain | clears the pending start in the same unit of work. The launcher's CAS (below) then finds nothing |
 | The bridge has connected **and** its first `provider_discovery_report` of this connection has been applied | the hub launches every pending start on that bridge through `start_begin`. It takes each with a CAS that clears `pending_start_reason` only if still set and the instance is still stopped and not archived, so a cleared one is never launched |

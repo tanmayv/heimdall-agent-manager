@@ -90,6 +90,7 @@ C4 owns both triggers. Nothing else restarts a bridge.
   - `GET /api/v1/remote-bridge/claude-login/<login_id>` → `{status, url?}`;
   - `POST /api/v1/remote-bridge/claude-login/<login_id>/code {sealed_code}`;
   - `DELETE /api/v1/remote-bridge/claude-login/<login_id>` (cancel).
+- **URL pattern check (C3.3):** C3.3 confirms the pattern against the real `claude setup-token` output in the image, records it in the fixture, and fails closed with `cli_error` on a mismatch.
 - **Limits:** one login at a time per owner, a 10-minute timeout, and the token never appears in any frame. On `stored`, the credential is already in `provider_credentials` (C3.3's PUT).
 
 ## 6. Open for the user
