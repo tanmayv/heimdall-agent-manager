@@ -31,7 +31,14 @@ mcp_bridge_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,str
 	remote_id:=rec.bridge_id if has_remote else ""
 	for pass in 0..<2 {
 		for b in all {
+			// Remote: the bridge the record names, or any bridge whose bridges.kind is
+			// remote (plan §3.2: local means kind = local), e.g. an older remote
+			// bridge the record no longer names after a re-enrolment.
 			is_remote:=remote_id!="" && b.bridge_id==remote_id
+			if !is_remote {
+				kind,kfound,kerr:=iface.remote_bridge_bridge_kind(g.remote_bridges.repo,b.bridge_id)
+				is_remote=kerr.code==.None && kfound && kind=="remote"
+			}
 			if is_remote!=(pass==1) do continue // pass 0: local bridges; pass 1: the remote one
 			// The device and generation the trust check verified are the ones dispatched
 			// to: a reconnect in between (a new generation) is refused before the send.

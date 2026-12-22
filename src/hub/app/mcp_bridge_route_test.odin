@@ -8,6 +8,7 @@ package app
 
 import "core:fmt"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
@@ -33,6 +34,11 @@ Route_Env :: struct {
 	devices: [2]vault.Directory_Device_Item,
 }
 
+// The dispatch hook and the recorded choice are package-level, and Odin runs a
+// package's tests on several threads: every test here holds this lock from route_env
+// to route_env_destroy.
+@(private = "file")
+route_test_mu: sync.Mutex
 @(private = "file")
 route_dispatched: string
 @(private = "file")
@@ -44,6 +50,7 @@ route_generation: int
 
 @(private = "file")
 route_env :: proc(t: ^testing.T) -> ^Route_Env {
+	sync.mutex_lock(&route_test_mu)
 	e := new(Route_Env)
 	e.g = new(App_Graph)
 	g := e.g
@@ -60,8 +67,8 @@ route_env :: proc(t: ^testing.T) -> ^Route_Env {
 	g.remote_bridges = rb.new_service(&g.remote_bridge_repo, &g.clock)
 	g.remote_worker = rb.new_worker_client("https://rb.example.test", "hubkey-0123456789abcdef0123456789abcdef")
 	rb.with_start_spawn(&g.remote_bridges, proc(ctx: rawptr, job: ^rb.Start_Job) {(^Route_Env)(ctx).kicks += 1}, e)
-	dl, _ := vault.device_id_from_sign_pub(KEY_L)
-	dr, _ := vault.device_id_from_sign_pub(KEY_R)
+	dl, _ := vault.device_id_from_sign_pub(KEY_L, context.temp_allocator)
+	dr, _ := vault.device_id_from_sign_pub(KEY_R, context.temp_allocator)
 	e.devices = {{id = dl, kind = "bridge", approved = true}, {id = dr, kind = "remote_bridge", approved = true}}
 	route_dispatched, route_dispatches = "", 0
 	mcp_bridge_dispatch_hook = proc(g: ^App_Graph, job: vault.Control_Job, b: domain.Bridge, device: string, generation: int) -> (string, bool) {
@@ -82,6 +89,7 @@ route_env_destroy :: proc(e: ^Route_Env) {
 	sqlite.close(&e.g.db)
 	free(e.g)
 	free(e)
+	sync.mutex_unlock(&route_test_mu)
 }
 
 // route_bridge saves a bridge row; live gives it a runtime connection and identity.
@@ -114,6 +122,7 @@ route :: proc(e: ^Route_Env) -> (string, bool, string) {
 
 @(test)
 test_c7b_own_bridge_online_is_used_even_if_the_remote_is_connected :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator // repository rows are cloned per read
 	e := route_env(t); defer route_env_destroy(e)
 	route_bridge(e, "brg_l", KEY_L, true, true)
 	route_bridge(e, "brg_r", KEY_R, true, true)
@@ -129,6 +138,7 @@ test_c7b_own_bridge_online_is_used_even_if_the_remote_is_connected :: proc(t: ^t
 
 @(test)
 test_c7b_own_offline_remote_eligible_uses_the_remote :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator // repository rows are cloned per read
 	e := route_env(t); defer route_env_destroy(e)
 	route_bridge(e, "brg_l", KEY_L, false, false)
 	route_bridge(e, "brg_r", KEY_R, true, true)
@@ -141,6 +151,7 @@ test_c7b_own_offline_remote_eligible_uses_the_remote :: proc(t: ^testing.T) {
 
 @(test)
 test_c7b_remote_sleeping_is_started_once_and_the_transform_does_not_wait :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator // repository rows are cloned per read
 	e := route_env(t); defer route_env_destroy(e)
 	route_bridge(e, "brg_r", KEY_R, false, false)
 	route_remote(e, "brg_r", "sleeping")
@@ -161,6 +172,7 @@ test_c7b_remote_sleeping_is_started_once_and_the_transform_does_not_wait :: proc
 
 @(test)
 test_c7b_remote_connected_but_not_eligible_gives_not_ready :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator // repository rows are cloned per read
 	e := route_env(t); defer route_env_destroy(e)
 	route_bridge(e, "brg_r", KEY_R, true, true, feature = false)
 	route_remote(e, "brg_r", "connected")
@@ -171,6 +183,7 @@ test_c7b_remote_connected_but_not_eligible_gives_not_ready :: proc(t: ^testing.T
 
 @(test)
 test_c7b_off_reenroll_not_configured_draining_start_failed_give_their_fixed_phrase :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator // repository rows are cloned per read
 	e := route_env(t); defer route_env_destroy(e)
 	route_bridge(e, "brg_r", KEY_R, false, false)
 	cases := []struct{state, last_error, want: string}{
@@ -199,6 +212,7 @@ test_c7b_off_reenroll_not_configured_draining_start_failed_give_their_fixed_phra
 
 @(test)
 test_c7b_no_remote_and_no_local_gives_no_hint :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator // repository rows are cloned per read
 	e := route_env(t); defer route_env_destroy(e)
 	result, ok, hint := route(e)
 	testing.expect(t, !ok && result == "" && hint == "", hint)
@@ -211,6 +225,7 @@ test_c7b_no_remote_and_no_local_gives_no_hint :: proc(t: ^testing.T) {
 
 @(test)
 test_c7b_one_candidate_only_and_unapproved_bridges_are_skipped :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator // repository rows are cloned per read
 	e := route_env(t); defer route_env_destroy(e)
 	route_bridge(e, "brg_l", KEY_L, true, true)
 	route_bridge(e, "brg_r", KEY_R, true, true)
@@ -235,6 +250,7 @@ test_c7b_one_candidate_only_and_unapproved_bridges_are_skipped :: proc(t: ^testi
 // the same bridge_id) the job is not sent.
 @(test)
 test_c7b_dispatch_refuses_a_bridge_whose_identity_changed_after_the_check :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator // repository rows are cloned per read
 	e := route_env(t); defer route_env_destroy(e)
 	route_bridge(e, "brg_l", KEY_L, true, true)
 	_, ok, _ := route(e)
@@ -249,4 +265,18 @@ test_c7b_dispatch_refuses_a_bridge_whose_identity_changed_after_the_check :: pro
 	testing.expect(t, !sent && result == "", "not sent to the unchecked identity")
 	_, taken := mcp.worker_result(&e.g.mcp_control_handlers.workers, "req_route", "g1")
 	testing.expect(t, !taken, "nothing assigned or answered")
+}
+
+// A bridge of kind remote that the record no longer names (an older remote bridge
+// after a re-enrolment) is ordered with the remote one, after the own bridges.
+@(test)
+test_c7b_a_remote_kind_bridge_the_record_does_not_name_is_ordered_after_local :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := route_env(t); defer route_env_destroy(e)
+	route_bridge(e, "brg_l", KEY_L, true, true)
+	route_bridge(e, "brg_old", KEY_R, true, true)
+	route_remote(e, "brg_new", "sleeping") // the record names another (new) remote bridge
+	_ = sqlite.exec(&e.g.db, "UPDATE bridges SET kind = 'remote', updated_at = '2099-01-01T00:00:00Z' WHERE bridge_id = 'brg_old';")
+	_, ok, _ := route(e)
+	testing.expect(t, ok && route_dispatched == "brg_l", route_dispatched)
 }
