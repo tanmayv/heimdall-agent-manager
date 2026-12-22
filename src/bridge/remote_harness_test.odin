@@ -560,3 +560,195 @@ remote_state_prune_never_touches_identity_and_keeps_files_named_like_classes :: 
 	testing.expect(t, len(pruned) < len(full), "snapshot honours prune")
 	delete(pruned, runtime.heap_allocator()); delete(full, runtime.heap_allocator())
 }
+
+// ---- Review round 2 ----------------------------------------------------------------------
+
+@(private = "file")
+h_has :: proc(blob: []byte) -> map[string]string {
+	entries, _ := remote_state_decode(blob)
+	has := make(map[string]string, context.temp_allocator)
+	for e in entries do has[e.path] = string(e.bytes)
+	return has
+}
+
+// The recall embedding cache sits beside identity_key and grows to tens of thousands
+// of files: it is never saved, and bulk data over the caps is dropped, never the
+// identity or the credential pair.
+@(test)
+remote_state_a_large_recall_cache_and_bulk_data_never_stop_identity_and_credentials_saving :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	root := h_root("bulk"); defer os.remove_all(root)
+	scope := ".config/heimdall/bridges/h/"
+	for name in ([]string{"bridge-token", "bridge-token.refresh", "identity_key", "epoch_floor"}) {
+		_ = bridge_retry_atomic_write(fmt.tprintf("%s/%s%s", root, scope, name), transmute([]byte)fmt.tprintf("v-%s", name))
+	}
+	for i in 0 ..< REMOTE_STATE_MAX_FILES + 200 {
+		_ = bridge_retry_atomic_write(fmt.tprintf("%s/%srecall-embeddings/abc/%d", root, scope, i), transmute([]byte)string("emb"))
+	}
+	_ = bridge_retry_atomic_write(fmt.tprintf("%s/%sembedding/model.gguf", root, scope), transmute([]byte)string("gguf"))
+	_ = bridge_retry_atomic_write(fmt.tprintf("%s/%sruntime-status.json", root, scope), transmute([]byte)string("{}"))
+	// Bulk data that is saved normally, but more files than the cap allows.
+	for i in 0 ..< REMOTE_STATE_MAX_FILES + 10 {
+		_ = bridge_retry_atomic_write(fmt.tprintf("%s/.local/share/heimdall/bridge/inbox/m%05d.json", root, i), transmute([]byte)string("{}"))
+	}
+	blob, info, ok := remote_state_pack(root, context.temp_allocator)
+	if !testing.expect(t, ok, "the snapshot succeeds") do return
+	has := h_has(blob)
+	for name in ([]string{"bridge-token", "bridge-token.refresh", "identity_key", "epoch_floor"}) {
+		testing.expectf(t, has[fmt.tprintf("%s%s", scope, name)] == fmt.tprintf("v-%s", name), "%s saved", name)
+	}
+	for path in has {
+		testing.expectf(t, !strings.contains(path, "recall-embeddings") && !strings.contains(path, "/embedding/") && !strings.has_suffix(path, "runtime-status.json"), "%s must not be saved", path)
+	}
+	testing.expect(t, len(has) <= REMOTE_STATE_MAX_FILES && info.dropped >= 10, fmt.tprintf("files %d dropped %d", len(has), info.dropped))
+}
+
+// A file that disappears between the listing and the read (an inbox message, a
+// rotation journal removed right after its publish) is skipped, not a failed snapshot.
+@(private = "file")
+h_vanish_path: string
+
+@(test)
+remote_state_a_file_removed_during_the_walk_is_skipped :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	context.allocator = runtime.heap_allocator()
+	root := h_root("vanish"); defer os.remove_all(root)
+	scope := fmt.tprintf("%s/.config/heimdall/bridges/h", root)
+	_ = bridge_retry_atomic_write(fmt.tprintf("%s/bridge-token.refresh", scope), transmute([]byte)string("hbf"))
+	h_vanish_path = fmt.aprintf("%s/bridge-token.refresh-request-v1", scope)
+	defer delete(h_vanish_path)
+	_ = bridge_retry_atomic_write(h_vanish_path, transmute([]byte)string("req"))
+	_ = bridge_retry_atomic_write(fmt.tprintf("%s/.local/share/heimdall/bridge/inbox/gone/x.json", root), transmute([]byte)string("{}"))
+	remote_state_walk_listed = proc(dir: string) {
+		os.remove(h_vanish_path) // after the listing named it
+		if strings.has_suffix(dir, "/inbox") do os.remove_all(fmt.tprintf("%s/gone", dir)) // a whole directory too
+	}
+	defer remote_state_walk_listed = nil
+	blob, _, ok := remote_state_pack(root, context.temp_allocator)
+	testing.expect(t, ok, "the snapshot succeeds")
+	has := h_has(blob)
+	testing.expect(t, has[".config/heimdall/bridges/h/bridge-token.refresh"] == "hbf", "the pair is saved")
+	testing.expect(t, !(".config/heimdall/bridges/h/bridge-token.refresh-request-v1" in has), "the vanished journal is skipped")
+}
+
+// The drain retries a failed snapshot while its budget remains.
+@(private = "file")
+h_snap_failures: int
+
+@(test)
+remote_drain_save_retries_a_failed_snapshot_within_its_budget :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	context.allocator = runtime.heap_allocator()
+	saved := remote_begin(1); defer remote_end(saved)
+	s := Remote_State_Saver{}
+	h_snap_failures = 2
+	s.snapshot = proc(ctx: rawptr, prune: bool) -> ([]byte, bool) {
+		if h_snap_failures > 0 {h_snap_failures -= 1; return nil, false}
+		return slice_clone_heap("blob"), true
+	}
+	s.put = proc(ctx: rawptr, gen: i64, body: []byte, timeout_ms: int, cancel: ^bool) -> (int, string, bool, bool) {return 200, `{"generation":1}`, true, true}
+	s.sleep = proc(ctx: rawptr, ms: int) {}
+	started := time.tick_now()
+	testing.expect(t, remote_drain_save(&s, 2_000), "saved after two failed snapshots")
+	testing.expect_value(t, h_snap_failures, 0)
+	testing.expect(t, time.duration_milliseconds(time.tick_since(started)) < 2_000, "inside the budget")
+	// Snapshots that never succeed end at the budget with false.
+	h_snap_failures = 1_000_000
+	started = time.tick_now()
+	testing.expect(t, !remote_drain_save(&s, 600), "never saved")
+	el := time.duration_milliseconds(time.tick_since(started))
+	testing.expectf(t, el >= 350 && el < 1_200, "bounded by the budget (%.0f ms)", el)
+	// After a final rejection the saver saves nothing, even forced.
+	sync.atomic_store(&bridge_remote_no_save, true)
+	h_snap_failures = 0
+	puts_before := s.saves
+	testing.expect_value(t, remote_state_save(&s, force = true), Remote_Save_Result.Clean)
+	testing.expect_value(t, s.saves, puts_before)
+}
+
+@(private = "file")
+slice_clone_heap :: proc(s: string) -> []byte {
+	b := make([]byte, len(s), runtime.heap_allocator())
+	copy(b, s)
+	return b
+}
+
+// The REAL renewal loop holds the rotation lock around each attempt: a drain that
+// starts while an exchange is in flight waits for it, and the loop then stops.
+@(private = "file")
+h_in_exchange: bool
+@(private = "file")
+h_release: bool
+
+@(test)
+remote_drain_waits_for_the_real_renewal_loop :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	context.allocator = runtime.heap_allocator()
+	f := cs_setup("loopdrain"); defer cs_teardown(f)
+	saved := remote_begin(1); defer remote_end(saved)
+	sync.atomic_store(&h_in_exchange, false)
+	sync.atomic_store(&h_release, false)
+	cs_hub.during = proc() {
+		sync.atomic_store(&h_in_exchange, true)
+		for !sync.atomic_load(&h_release) do time.sleep(5 * time.Millisecond)
+	}
+	defer cs_hub.during = nil
+	bridge_credential_request_renewal("test")
+	loop := thread.create_and_start_with_poly_data(f, proc(f: ^Cs_Fixture) {
+		context.allocator = runtime.heap_allocator()
+		bridge_credential_renewal_loop(&f.env)
+	})
+	deadline := time.tick_now()
+	for !sync.atomic_load(&h_in_exchange) && time.duration_seconds(time.tick_since(deadline)) < 5 do time.sleep(5 * time.Millisecond)
+	if !testing.expect(t, sync.atomic_load(&h_in_exchange), "the loop is exchanging") {
+		sync.atomic_store(&h_release, true); sync.atomic_store(&bridge_hub_traffic_stopped, true)
+		bridge_credential_request_renewal("test"); thread.join(loop); thread.destroy(loop)
+		sync.atomic_store(&bridge_hub_traffic_stopped, false)
+		return
+	}
+	remote_drain_stop_work(nil)
+	releaser := thread.create_and_start(proc() {
+		time.sleep(400 * time.Millisecond)
+		sync.atomic_store(&h_release, true)
+	})
+	started := time.tick_now()
+	quiet := remote_drain_stop_renewals(nil, 6_000)
+	waited := time.duration_milliseconds(time.tick_since(started))
+	testing.expectf(t, quiet && waited >= 300, "the drain waited for the exchange in flight (%.0f ms)", waited)
+	thread.join(releaser); thread.destroy(releaser)
+	// The loop sees the drain under the lock and returns (no new attempt).
+	exchanges := cs_hub.exchanges
+	bridge_credential_request_renewal("test")
+	join_deadline := time.tick_now()
+	for !thread.is_done(loop) && time.duration_seconds(time.tick_since(join_deadline)) < 5 do time.sleep(10 * time.Millisecond)
+	testing.expect(t, thread.is_done(loop), "the renewal loop stopped for the drain")
+	if !thread.is_done(loop) {sync.atomic_store(&bridge_hub_traffic_stopped, true); bridge_credential_request_renewal("test")}
+	thread.join(loop); thread.destroy(loop)
+	sync.atomic_store(&bridge_hub_traffic_stopped, false)
+	testing.expect_value(t, cs_hub.exchanges, exchanges)
+}
+
+// The real signal path: SIGTERM → handler → semaphore → drain thread → exit seam.
+@(private = "file")
+h_sig_exit: int
+
+@(test)
+remote_sigterm_runs_the_real_drain_path_to_exit :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	context.allocator = runtime.heap_allocator()
+	saved := remote_begin(1); defer remote_end(saved)
+	old_term, old_int: posix.sigaction_t
+	posix.sigaction(.SIGTERM, nil, &old_term)
+	posix.sigaction(.SIGINT, nil, &old_int)
+	defer {posix.sigaction(.SIGTERM, &old_term, nil); posix.sigaction(.SIGINT, &old_int, nil)}
+	sync.atomic_store(&h_sig_exit, -1)
+	bridge_remote_exit = proc(code: int) {sync.atomic_store(&h_sig_exit, code)}
+	// Not restored yet: the drain saves nothing and exits 0.
+	sync.atomic_store(&bridge_remote_state_ready, false)
+	bridge_remote_drain_install()
+	posix.kill(posix.getpid(), .SIGTERM)
+	deadline := time.tick_now()
+	for sync.atomic_load(&h_sig_exit) == -1 && time.duration_seconds(time.tick_since(deadline)) < 5 do time.sleep(10 * time.Millisecond)
+	testing.expect_value(t, sync.atomic_load(&h_sig_exit), 0)
+	testing.expect(t, bridge_remote_refuses_new_work(), "the drain began: new work refused")
+}

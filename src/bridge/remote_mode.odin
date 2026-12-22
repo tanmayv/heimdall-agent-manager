@@ -500,6 +500,12 @@ bridge_remote_after_credential_start :: proc() {
 // bridge_remote_on_final_rejection: the hub refused the refresh token for good (for
 // example spent after a fallback restore). The hub revokes the family, which moves the
 // remote bridge to needs_reenroll (C1.3). Save nothing more and exit once: no loop.
+// bridge_remote_before_final_rejection: called before the rejection writes the
+// re-enrol marker, so the saver (which checks the flag) never stores that state.
+bridge_remote_before_final_rejection :: proc() {
+	if bridge_remote_mode_active() do sync.atomic_store(&bridge_remote_no_save, true)
+}
+
 bridge_remote_on_final_rejection :: proc() {
 	if !bridge_remote_mode_active() do return
 	sync.atomic_store(&bridge_remote_no_save, true)
@@ -517,6 +523,11 @@ bridge_remote_refuses_new_work :: proc() -> bool {
 REMOTE_DRAIN_AGENT_GRACE_MS :: 5_000
 REMOTE_DRAIN_SAVE_BUDGET_MS :: 8_000
 
+// Drain budget against the Worker's 30 s hard stop (plan §3.7 plus this step):
+//   stop work ~0 · rotation wait ≤ 6 s · agents ≤ 5 s grace + 1 s reap · save ≤ 8 s,
+//   the takeover's wait for the saver included → worst case about 20 s.
+// The 6 s rotation wait is not in the plan's §3.7 table; C3.6 (WIP commit and push,
+// due to finish by t = 18 s) must budget around it.
 REMOTE_DRAIN_ROTATION_WAIT_MS :: 6_000
 
 Remote_Drain_Deps :: struct {
@@ -583,14 +594,29 @@ remote_drain_stop_agents :: proc(ctx: rawptr, grace_ms: int) -> (int, int) {
 	return r.signalled, r.survivors
 }
 
-// remote_drain_save: one forced save bounded by budget_ms, taking over (aborting) any
-// sequence the saver thread has in flight.
+// remote_drain_save: a forced save bounded by budget_ms (the takeover's wait included),
+// taking over (aborting) any sequence the saver thread has in flight. A snapshot that
+// fails (an unreadable tree) is retried while budget remains; a PUT sequence already
+// spends the budget it is given.
 remote_drain_save :: proc(ctx: rawptr, budget_ms: int) -> bool {
 	s := (^Remote_State_Saver)(ctx) if ctx != nil else &bridge_remote_saver
 	remote_state_saver_stop(s)
-	r := remote_state_save(s, force = true, budget_ms = budget_ms, takeover = true)
-	return r == .Saved || r == .Clean
+	started := time.tick_now()
+	for {
+		left := budget_ms - int(time.duration_milliseconds(time.tick_since(started)))
+		if left < 200 do return false
+		r := remote_state_save(s, force = true, budget_ms = left, takeover = true)
+		switch r {
+		case .Saved, .Clean: return true
+		case .Failed:        return false
+		case .Snapshot_Failed:
+			fmt.eprintln("bridge remote mode: drain snapshot failed; retrying within the save budget")
+			time.sleep(REMOTE_DRAIN_SNAPSHOT_RETRY_MS * time.Millisecond)
+		}
+	}
 }
+
+REMOTE_DRAIN_SNAPSHOT_RETRY_MS :: 100
 
 @(private = "file")
 remote_drain_signal: sync.Sema
@@ -617,6 +643,9 @@ bridge_remote_drain_install :: proc() {
 		sync.sema_wait(&remote_drain_signal)
 		started := time.tick_now()
 		r := remote_drain(Remote_Drain_Deps{stop_work = remote_drain_stop_work, stop_renewals = remote_drain_stop_renewals, stop_agents = remote_drain_stop_agents, save = remote_drain_save})
+		if !r.renewals_quiet && r.saved {
+			fmt.eprintln("bridge remote mode: drain saved while a credential rotation was still in flight; its request journal is in the saved state and the next start finishes it")
+		}
 		fmt.printfln("bridge remote mode: drained in %.1f s (agents stopped %d, survivors %d, renewals quiet %v, state saved %v, save skipped %v)", time.duration_seconds(time.tick_since(started)), r.stopped, r.survivors, r.renewals_quiet, r.saved, r.skipped_save)
 		bridge_remote_exit(remote_drain_exit_code(r))
 	})

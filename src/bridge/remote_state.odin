@@ -48,21 +48,28 @@ REMOTE_STATE_MAX_FILES :: 4096
 REMOTE_STATE_PREFIXES := [?]string{".config/heimdall/", ".local/share/heimdall/bridge/"}
 
 // Excluded classes (C0 change 10), by explicit location: ACP runtimes, extension
-// bundles, usage caches, worktrees and probe outputs in the bridge data dir; log
-// directories; runtime status files; and by suffix logs, temporaries, locks, sockets,
-// pids and the hub-traffic pause marker (a drained process must not come back paused).
-// Only these locations are excluded, so a file or namespace that merely has such a
-// name elsewhere is still saved.
+// bundles, usage caches, worktrees and probe outputs in the bridge data dir; and by
+// suffix logs, temporaries, locks, sockets, pids and the hub-traffic pause marker (a
+// drained process must not come back paused). Only these locations are excluded, so a
+// file or namespace that merely has such a name elsewhere is still saved.
 @(rodata)
 REMOTE_STATE_EXCLUDED_PREFIXES := [?]string{
 	".local/share/heimdall/bridge/acp/", ".local/share/heimdall/bridge/acp-runtimes/",
 	".local/share/heimdall/bridge/usage/", ".local/share/heimdall/bridge/extensions/",
 	".local/share/heimdall/bridge/worktrees/", ".local/share/heimdall/bridge/provider_models.json.probe-",
 	".local/share/heimdall/bridge/recall-citations.db",
-	".config/heimdall/logs/", ".config/heimdall/runtime-status.json", ".config/heimdall/ports.json",
 }
-// A directory named "logs" is excluded wherever it is (a directory, never a file).
-REMOTE_STATE_EXCLUDED_DIR_NAME :: "logs"
+// Directories excluded wherever they are (as a directory, never a file name): logs,
+// and the recall embedding cache and embedding model, which sit beside identity_key in
+// .config/heimdall/bridges/<scope>/ and grow to tens of thousands of files
+// (recall_embedding_cache.odin). Both are rebuilt on demand.
+@(rodata)
+REMOTE_STATE_EXCLUDED_DIR_NAMES := [?]string{"logs", "recall-embeddings", "embedding"}
+// Runtime files excluded by name in any directory under .config/heimdall/ (the
+// unscoped config dir and bridges/<scope>/ alike): a stale copy must not be restored.
+@(rodata)
+REMOTE_STATE_EXCLUDED_CONFIG_FILES := [?]string{"runtime-status.json", "ports.json"}
+REMOTE_STATE_CONFIG_PREFIX :: ".config/heimdall/"
 @(rodata)
 REMOTE_STATE_EXCLUDED_SUFFIXES := [?]string{".log", ".tmp", ".lock", ".sock", ".pid", ".hub-paused-v1"}
 // Prunable classes, dropped only when the blob is over the cap, and only in the bridge
@@ -89,8 +96,9 @@ remote_state_path_allowed :: proc(rel: string) -> bool {
 	parts := strings.split(rel, "/", context.temp_allocator)
 	for part, i in parts {
 		if part == "" || part == "." || part == ".." do return false
-		if i < len(parts) - 1 && part == REMOTE_STATE_EXCLUDED_DIR_NAME do return false
+		if i < len(parts) - 1 do for d in REMOTE_STATE_EXCLUDED_DIR_NAMES do if part == d do return false
 	}
+	if strings.has_prefix(rel, REMOTE_STATE_CONFIG_PREFIX) do for f in REMOTE_STATE_EXCLUDED_CONFIG_FILES do if parts[len(parts) - 1] == f do return false
 	for p in REMOTE_STATE_EXCLUDED_PREFIXES do if strings.has_prefix(rel, p) do return false
 	for s in REMOTE_STATE_EXCLUDED_SUFFIXES do if strings.has_suffix(rel, s) do return false
 	return true
@@ -104,34 +112,96 @@ remote_state_prunable :: proc(rel: string) -> bool {
 }
 
 Remote_State_Pack_Info :: struct {
-	files:  int,
-	bytes:  int,
-	pruned: int,
-	warned: bool,
+	files:   int,
+	bytes:   int,
+	pruned:  int,
+	dropped: int, // bulk files left out to stay inside the caps (never essential ones)
+	warned:  bool,
+}
+
+// Essential files: the identity and credential material directly in the config dir and
+// in .config/heimdall/bridges/<scope>/ (credential pair, rotation journals, identity_key,
+// epoch_floor and their .previous copies, config.toml). They are taken first, and a
+// snapshot fails only if THEY do not fit; anything else is dropped (logged) instead.
+REMOTE_STATE_ESSENTIAL_MAX_DEPTH :: 5 // slashes in .config/heimdall/bridges/<scope>/<file> = 4
+
+remote_state_essential :: proc(rel: string) -> bool {
+	return strings.has_prefix(rel, REMOTE_STATE_CONFIG_PREFIX) && strings.count(rel, "/") < REMOTE_STATE_ESSENTIAL_MAX_DEPTH
+}
+
+// The walk lists at most this many candidate files (bounds memory on a huge tree);
+// beyond it only essential files are still listed.
+REMOTE_STATE_WALK_MAX :: 4 * REMOTE_STATE_MAX_FILES
+
+@(private = "file")
+Remote_State_Candidate :: struct {
+	rel, full: string,
+	size:      int,
+	essential: bool,
 }
 
 // remote_state_collect walks the allowlisted prefixes under root and returns the
-// regular files to save (temp-allocated paths and contents). Symlinks are skipped.
+// regular files to save (temp-allocated paths and contents), sorted by path. Symlinks
+// are skipped. It lists first and reads after choosing, so:
+//   - a file or directory that disappears during the walk (an inbox message, a rotation
+//     journal removed after its publish) is skipped, never a failure;
+//   - essential files are chosen first; bulk files are dropped (counted in
+//     info.dropped) once the file or byte cap would be passed;
+//   - ok=false only for an unreadable tree or essential files over the caps.
 remote_state_collect :: proc(root: string, prune: bool) -> (entries: [dynamic]Remote_State_Entry, info: Remote_State_Pack_Info, ok: bool) {
 	entries = make([dynamic]Remote_State_Entry, context.temp_allocator)
+	cands := make([dynamic]Remote_State_Candidate, context.temp_allocator)
 	for p in REMOTE_STATE_PREFIXES {
 		dir, _ := filepath.join({root, p}, context.temp_allocator)
 		if !os.exists(dir) do continue
-		if !remote_state_walk(root, dir, &entries, &info, prune) do return entries, info, false
+		if !remote_state_walk(root, dir, &cands, &info, prune) do return entries, info, false
 	}
+	slice.sort_by(cands[:], proc(a, b: Remote_State_Candidate) -> bool {
+		if a.essential != b.essential do return a.essential
+		return a.rel < b.rel
+	})
+	total := 9 // header
+	for c in cands {
+		cost := 2 + len(c.rel) + 4 + c.size
+		if len(entries) + 1 > REMOTE_STATE_MAX_FILES || total + cost > REMOTE_STATE_MAX_BYTES {
+			if c.essential {
+				fmt.eprintfln("bridge remote state: identity and credential files alone pass the caps at %s; not saved", c.rel)
+				return entries, info, false
+			}
+			info.dropped += 1
+			continue
+		}
+		bytes, rerr := os.read_entire_file(c.full, context.temp_allocator)
+		if rerr != nil {
+			if rerr == .Not_Exist do continue // removed since the listing
+			return entries, info, false
+		}
+		append(&entries, Remote_State_Entry{path = c.rel, bytes = bytes})
+		total += 2 + len(c.rel) + 4 + len(bytes)
+		info.files += 1
+	}
+	if info.dropped > 0 do fmt.eprintfln("bridge remote state: %d bulk files left out to stay inside the caps (identity and credentials kept)", info.dropped)
 	slice.sort_by(entries[:], proc(a, b: Remote_State_Entry) -> bool { return a.path < b.path })
 	return entries, info, true
 }
 
+// Test seam: runs after each directory is listed, before its entries are examined
+// (a test removes files there to race the walk). nil in production.
+remote_state_walk_listed: proc(dir: string)
+
 @(private = "file")
-remote_state_walk :: proc(root, dir: string, out: ^[dynamic]Remote_State_Entry, info: ^Remote_State_Pack_Info, prune: bool) -> bool {
+remote_state_walk :: proc(root, dir: string, out: ^[dynamic]Remote_State_Candidate, info: ^Remote_State_Pack_Info, prune: bool) -> bool {
 	infos, err := os.read_all_directory_by_path(dir, context.temp_allocator)
-	if err != nil do return false
+	if err != nil do return err == .Not_Exist // a directory removed during the walk
+	if remote_state_walk_listed != nil do remote_state_walk_listed(dir)
 	for fi in infos {
 		rel := strings.trim_prefix(fi.fullpath, root)
 		rel = strings.trim_prefix(rel, "/")
 		lst, lerr := os.lstat(fi.fullpath, context.temp_allocator)
-		if lerr != nil do return false
+		if lerr != nil {
+			if lerr == .Not_Exist do continue // removed between the listing and lstat
+			return false
+		}
 		#partial switch lst.type {
 		case .Directory:
 			// Excluded directories are skipped whole.
@@ -144,11 +214,9 @@ remote_state_walk :: proc(root, dir: string, out: ^[dynamic]Remote_State_Entry, 
 				fmt.eprintfln("bridge remote state: %s is larger than %d bytes; not saved", rel, REMOTE_STATE_MAX_FILE_BYTES)
 				continue
 			}
-			bytes, rerr := os.read_entire_file(fi.fullpath, context.temp_allocator)
-			if rerr != nil do return false
-			append(out, Remote_State_Entry{path = rel, bytes = bytes})
-			info.files += 1
-			if len(out^) > REMOTE_STATE_MAX_FILES do return false
+			essential := remote_state_essential(rel)
+			if len(out^) >= REMOTE_STATE_WALK_MAX && !essential {info.dropped += 1; continue}
+			append(out, Remote_State_Candidate{rel = rel, full = fi.fullpath, size = int(lst.size), essential = essential})
 		}
 	}
 	return true
@@ -339,6 +407,7 @@ remote_put_generation :: proc(resp: string, key: string) -> (i64, bool) {
 }
 
 REMOTE_SAVE_ATTEMPT_TIMEOUT_MS :: 20_000
+REMOTE_SAVE_SLEEP_STEP_MS :: 50
 
 @(private = "file")
 saver_now :: proc(s: ^Remote_State_Saver) -> i64 {
@@ -351,11 +420,15 @@ saver_now :: proc(s: ^Remote_State_Saver) -> i64 {
 // left, no backoff runs past it, and it returns .Failed when the budget is spent.
 // takeover (drain) aborts an in-flight sequence of the saver thread first.
 remote_state_save :: proc(s: ^Remote_State_Saver, force := false, budget_ms := 0, takeover := false) -> Remote_Save_Result {
+	// A final credential rejection (remote mode): nothing more is saved, ever.
+	if sync.atomic_load(&bridge_remote_no_save) do return .Clean
+	// The budget counts from here, so a takeover's wait for save_mu is inside it.
+	started := saver_now(s)
 	if takeover do sync.atomic_store(&s.cancel, true)
 	sync.mutex_lock(&s.save_mu)
 	defer sync.mutex_unlock(&s.save_mu)
 	if takeover do sync.atomic_store(&s.cancel, false)
-	started := saver_now(s)
+	if sync.atomic_load(&bridge_remote_no_save) do return .Clean
 	left :: proc(s: ^Remote_State_Saver, started: i64, budget_ms: int) -> int {
 		if budget_ms <= 0 do return REMOTE_SAVE_ATTEMPT_TIMEOUT_MS
 		return budget_ms - int(saver_now(s) - started)
@@ -422,7 +495,10 @@ remote_state_save :: proc(s: ^Remote_State_Saver, force := false, budget_ms := 0
 					if rem <= 200 do return .Failed
 					wait = min(wait, rem / 4)
 				}
-				s.sleep(s.sleep_ctx, wait)
+				// In short steps, so a drain's takeover never waits out a whole backoff.
+				for waited := 0; waited < wait && !sync.atomic_load(&s.cancel); waited += REMOTE_SAVE_SLEEP_STEP_MS {
+					s.sleep(s.sleep_ctx, min(REMOTE_SAVE_SLEEP_STEP_MS, wait - waited))
+				}
 				attempt += 1
 				continue
 			}

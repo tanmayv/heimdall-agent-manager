@@ -109,9 +109,12 @@ remote_state_blob_over_6_mib_warns_over_8_mib_is_pruned_then_refused :: proc(t: 
 	for i in 0 ..< 3 do rs_write(root, fmt.tprintf(".config/heimdall/big%d", i), strings.concatenate({mib, mib}, context.temp_allocator))
 	_, info, ok := remote_state_pack(root, context.temp_allocator)
 	testing.expect(t, ok && info.warned && !(info.bytes > REMOTE_STATE_MAX_BYTES), "6 MiB < blob <= 8 MiB: saved with a warning")
-	// Over the cap: pruning the prunable classes brings it under.
+	// Over the cap with bulk data: the bulk file is left out (identity files never are).
 	rs_write(root, ".local/share/heimdall/bridge/ns/retry-journal-v1.json", strings.concatenate({mib, mib, mib}, context.temp_allocator))
 	_, info, ok = remote_state_pack(root, context.temp_allocator)
+	testing.expect(t, ok && info.dropped == 1 && info.bytes <= REMOTE_STATE_MAX_BYTES, fmt.tprintf("bulk dropped to fit (dropped %d)", info.dropped))
+	// A 413 from the store prunes the prunable classes first.
+	_, info, ok = remote_state_pack(root, context.temp_allocator, prune_first = true)
 	testing.expect(t, ok && info.pruned == 1, fmt.tprintf("pruned the retry journal (pruned %d)", info.pruned))
 	// Still over after pruning: refused.
 	rs_write(root, ".config/heimdall/big3", strings.concatenate({mib, mib, mib}, context.temp_allocator))
@@ -229,7 +232,10 @@ remote_save_failing_with_5xx_is_retried_and_lands_before_exit :: proc(t: ^testin
 	s := saver_for(&f, 2)
 	remote_state_saver_mark_dirty(&s)
 	testing.expect_value(t, remote_state_save(&s), Remote_Save_Result.Failed)
-	testing.expect(t, slice.equal(f.sleeps[:], []int{500, 1000, 2000}), "3 attempts with backoff")
+	// 3 backoffs of 500, 1000 and 2000 ms, slept in short cancellable steps.
+	total, longest := 0, 0
+	for ms in f.sleeps {total += ms; longest = max(longest, ms)}
+	testing.expect(t, total == 3500 && longest <= REMOTE_SAVE_SLEEP_STEP_MS && len(f.calls) == 4, fmt.tprintf("3 attempts with backoff (slept %d ms, longest step %d)", total, longest))
 	testing.expect(t, remote_state_saver_dirty(&s), "still dirty")
 	// The drain's forced save lands once the store is back.
 	testing.expect_value(t, remote_state_save(&s, force = true), Remote_Save_Result.Saved)
