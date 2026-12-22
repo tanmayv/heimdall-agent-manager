@@ -327,6 +327,11 @@ bridge_taskv2_enrich_lease_params :: proc(method, params: string, rec: Bridge_Lo
 // `pack`, materializes `<run_dir>/TASK.md`.
 bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []string, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch = bridge_hub_http_send) -> string {
 	if strings.trim_space(rec.instance_token) == "" do return bridge_local_response_error(request_id, "unavailable", "Bridge-held instance token is unavailable")
+	// Remote mode drain (C3.1 step 1): no new claim while stopping. Nothing is sent,
+	// so the caller can retry after the bridge restarts; submit and handoff still pass.
+	if bridge_remote_refuses_new_work() && (method == "agent.lease.next" || method == "agent.lease.claim" || method == "agent.lease.switch") {
+		return bridge_local_response_error(request_id, "remote_bridge_stopping", "Remote bridge is stopping; the request was not sent. Retry after it restarts.")
+	}
 	// The hub is down (no runtime session): nothing is sent, so the caller can
 	// safely retry. A relay failure after sending stays retryable_unavailable —
 	// the hub may have committed it (F2).

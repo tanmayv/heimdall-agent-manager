@@ -2963,6 +2963,9 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	previous_op := bridge_runtime_transition_op_id
 	bridge_runtime_transition_op_id = command_id
 	defer bridge_runtime_transition_op_id = previous_op
+	// Remote mode drain (C3.1 step 1): refused before anything is touched (tokens,
+	// run dir, checkout); retriable after the next start.
+	if bridge_remote_refuses_new_work() do return false, "remote bridge is stopping; retry after it restarts", bridge_error(.agent_launch_failed, .other, retry_after_ms = 30_000)
 	if !bridge_auto_update_launch_enter() do return false, "bridge is applying an update; retry after reconnect", bridge_error(.agent_launch_failed, .other, retry_after_ms = 30_000)
 	defer bridge_auto_update_launch_leave()
 	instance_id := extract_json_string(command_json, "agent_instance_id", "")
@@ -3241,6 +3244,10 @@ bridge_launch_model_problem :: proc(pp: ^Provider_Profile, provider, model: stri
 // registered) the agent under the daemon PTY. Retry/backoff on spawn preserves
 // AC-5 launch resilience.
 bridge_runtime_launch_agent_pty_host :: proc(command_id, instance_id, run_dir, endpoint, provider, model, agent_token, display_name: string, timeout_seconds: u64, project_path: string = "", permission_mode: string = "", provider_profile: string = "") -> (ok: bool, detail: string, err: Bridge_Error) {
+    // Remote mode drain (C3.1): no new agent once the container is stopping.
+    if bridge_remote_is_draining() {
+        return false, "remote bridge is stopping", bridge_error(.agent_launch_failed, .unsupported)
+    }
     // A previous ACP child may already be dead while its driver still owns
     // routing. Join that owner before changing transport or spawning a PTY.
     bridge_runtime_release(instance_id)
@@ -5778,6 +5785,10 @@ bridge_hub_handle_shell_start :: proc(conn: ^ws.Connection, text: string) {
 		send_error(conn, "", "", "invalid_payload", "invalid json")
 		return
 	}
+	if bridge_remote_refuses_new_work() {
+		send_error(conn, cmd_wire.session_id, cmd_wire.command_id, "remote_bridge_stopping", "remote bridge is stopping; retry after it restarts")
+		return
+	}
 
 	session_id  := cmd_wire.session_id
 	command_id  := cmd_wire.command_id
@@ -6523,6 +6534,10 @@ bridge_hub_handle_shell_restart :: proc(conn: ^ws.Connection, text: string) {
 		}
 	}
 
+	if bridge_remote_refuses_new_work() {
+		send_result(conn, session_id, command_id, false, 0, "remote_bridge_stopping")
+		return
+	}
 	if session_id == "" {
 		send_result(conn, session_id, command_id, false, 0)
 		return
