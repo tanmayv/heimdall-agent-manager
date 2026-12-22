@@ -16,6 +16,7 @@ import platform "odin_test:hub/platform"
 import bridge_service "odin_test:hub/service/bridge"
 import project "odin_test:hub/service/project"
 import rb "odin_test:hub/service/remote_bridge"
+import mcp "odin_test:hub/service/mcp"
 import vault "odin_test:lib/vault"
 
 @(private = "file")
@@ -36,6 +37,10 @@ Route_Env :: struct {
 route_dispatched: string
 @(private = "file")
 route_dispatches: int
+@(private = "file")
+route_device: string
+@(private = "file")
+route_generation: int
 
 @(private = "file")
 route_env :: proc(t: ^testing.T) -> ^Route_Env {
@@ -59,9 +64,10 @@ route_env :: proc(t: ^testing.T) -> ^Route_Env {
 	dr, _ := vault.device_id_from_sign_pub(KEY_R)
 	e.devices = {{id = dl, kind = "bridge", approved = true}, {id = dr, kind = "remote_bridge", approved = true}}
 	route_dispatched, route_dispatches = "", 0
-	mcp_bridge_dispatch_hook = proc(g: ^App_Graph, job: vault.Control_Job, b: domain.Bridge) -> (string, bool) {
+	mcp_bridge_dispatch_hook = proc(g: ^App_Graph, job: vault.Control_Job, b: domain.Bridge, device: string, generation: int) -> (string, bool) {
 		route_dispatches += 1
 		route_dispatched = strings.clone(b.bridge_id, context.temp_allocator)
+		route_device, route_generation = strings.clone(device, context.temp_allocator), generation
 		return "result", true
 	}
 	return e
@@ -216,10 +222,31 @@ test_c7b_one_candidate_only_and_unapproved_bridges_are_skipped :: proc(t: ^testi
 	// A failed dispatch is not retried on another bridge.
 	e.devices[0].approved = true
 	route_dispatches = 0
-	mcp_bridge_dispatch_hook = proc(g: ^App_Graph, job: vault.Control_Job, b: domain.Bridge) -> (string, bool) {
+	mcp_bridge_dispatch_hook = proc(g: ^App_Graph, job: vault.Control_Job, b: domain.Bridge, device: string, generation: int) -> (string, bool) {
 		route_dispatches += 1
 		return "", false
 	}
 	_, served, hint := route(e)
 	testing.expect(t, !served && hint == "" && route_dispatches == 1, "one candidate only")
+}
+
+// The REAL dispatch sends only to the device and connection generation the directory
+// check verified: after a reconnect with another identity (re-enrolment attaching to
+// the same bridge_id) the job is not sent.
+@(test)
+test_c7b_dispatch_refuses_a_bridge_whose_identity_changed_after_the_check :: proc(t: ^testing.T) {
+	e := route_env(t); defer route_env_destroy(e)
+	route_bridge(e, "brg_l", KEY_L, true, true)
+	_, ok, _ := route(e)
+	if !testing.expect(t, ok && route_device == e.devices[0].id && route_generation > 0, "the check verified brg_l's device") do return
+	verified_device, verified_generation := route_device, route_generation
+	// The bridge reconnects with another identity: a new connection generation.
+	_, _, _ = project.bridge_runtime_registry_accept_live(&e.g.bridge_runtime_registry, "brg_l", false, "", ROUTE_OWNER)
+	project.bridge_runtime_registry_set_unseal_identity(&e.g.bridge_runtime_registry, "brg_l", {identity_public_key = KEY_R})
+	row, _, _ := iface.bridge_get_bridge(&e.g.repos.bridges, "brg_l")
+	defer domain.bridge_destroy(&row)
+	result, sent := mcp_bridge_dispatch(e.g, route_job(e), row, verified_device, verified_generation)
+	testing.expect(t, !sent && result == "", "not sent to the unchecked identity")
+	_, taken := mcp.worker_result(&e.g.mcp_control_handlers.workers, "req_route", "g1")
+	testing.expect(t, !taken, "nothing assigned or answered")
 }

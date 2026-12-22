@@ -33,9 +33,16 @@ mcp_bridge_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,str
 		for b in all {
 			is_remote:=remote_id!="" && b.bridge_id==remote_id
 			if is_remote!=(pass==1) do continue // pass 0: local bridges; pass 1: the remote one
-			if !mcp_bridge_eligible(g,job,b) do continue
+			// The device and generation the trust check verified are the ones dispatched
+			// to: a reconnect in between (a new generation) is refused before the send.
+			device,generation,eligible:=mcp_bridge_eligible(g,job,b)
+			if !eligible do continue
+			// A connected remote bridge is used here without ensure_started, so C4/C5's
+			// admission (shared rules §3: every new remote placement, connected
+			// included) must be checked on this path too once it exists: C5.2 wires it
+			// (holds), until then admission (C4.1) allows everything.
 			dispatch:=mcp_bridge_dispatch_hook if mcp_bridge_dispatch_hook!=nil else mcp_bridge_dispatch
-			result,ok:=dispatch(g,job,b)
+			result,ok:=dispatch(g,job,b,device,generation)
 			// One candidate only: leave the remaining budget for an unlocked browser.
 			return result,ok,""
 		}
@@ -49,7 +56,7 @@ mcp_bridge_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,str
 
 // Test seam: replaces the send-and-wait step (tests record which bridge was chosen).
 // nil in production.
-mcp_bridge_dispatch_hook: proc(g:^App_Graph,job:vault.Control_Job,b:domain.Bridge)->(string,bool)
+mcp_bridge_dispatch_hook: proc(g:^App_Graph,job:vault.Control_Job,b:domain.Bridge,device:string,generation:int)->(string,bool)
 
 // Fixed hint phrases (plan §3.3): never last_error or Worker text, never "pairing".
 MCP_HINT_STARTING :: "your cloud bridge is starting; retry in about 30 seconds"
@@ -76,33 +83,36 @@ mcp_bridge_hint :: proc(kind:remote_bridge_service.Start_Status_Kind)->string {
 // mcp_bridge_eligible: online, not plan-disabled or pending, advertising
 // mcp_transform_v1, with a live generation and unseal identity, and approved as a
 // bridge in the job's directory snapshot (unchanged rules).
+// Answers the verified device and connection generation (one read feeds both).
 @(private="file")
-mcp_bridge_eligible :: proc(g:^App_Graph,job:vault.Control_Job,b:domain.Bridge)->bool {
-	if b.status!=.Online || b.plan_disabled_at!="" || b.enrollment_pending_until!="" do return false
+mcp_bridge_eligible :: proc(g:^App_Graph,job:vault.Control_Job,b:domain.Bridge)->(device:string,generation:int,ok:bool) {
+	if b.status!=.Online || b.plan_disabled_at!="" || b.enrollment_pending_until!="" do return "",0,false
 	features:=jsonx.extract_string_array(b.capabilities_json,"features")
 	supported:=false
 	for f in features do if f=="mcp_transform_v1" do supported=true
 	for f in features do delete(f)
 	delete(features)
-	if !supported do return false
-	generation:=project.bridge_runtime_registry_generation(&g.bridge_runtime_registry,b.bridge_id)
+	if !supported do return "",0,false
+	generation=project.bridge_runtime_registry_generation(&g.bridge_runtime_registry,b.bridge_id)
 	identity,live:=project.bridge_runtime_registry_unseal_identity(&g.bridge_runtime_registry,b.bridge_id,context.temp_allocator)
-	if !live || generation==0 do return false
-	device,valid:=vault.device_id_from_sign_pub(identity.identity_public_key,context.temp_allocator)
-	if !valid do return false
+	if !live || generation==0 do return "",0,false
+	// The identity must belong to the generation read above (a reconnect in between
+	// would pair an old generation with a new identity).
+	if project.bridge_runtime_registry_generation(&g.bridge_runtime_registry,b.bridge_id)!=generation do return "",0,false
+	valid:bool
+	device,valid=vault.device_id_from_sign_pub(identity.identity_public_key,context.temp_allocator)
+	if !valid do return "",0,false
 	// Only a currently approved bridge directory identity may receive the job.
-	for d in job.directory.devices do if d.id==device && vault.device_kind_id_is_bridge(d.kind) && d.approved do return true
-	return false
+	for d in job.directory.devices do if d.id==device && vault.device_kind_id_is_bridge(d.kind) && d.approved do return device,generation,true
+	return "",0,false
 }
 
-// mcp_bridge_dispatch sends the job to b and waits for its reply (unchanged).
-@(private="file")
-mcp_bridge_dispatch :: proc(g:^App_Graph,job:vault.Control_Job,b:domain.Bridge)->(string,bool) {
-	generation:=project.bridge_runtime_registry_generation(&g.bridge_runtime_registry,b.bridge_id)
-	identity,live:=project.bridge_runtime_registry_unseal_identity(&g.bridge_runtime_registry,b.bridge_id,context.temp_allocator)
-	if !live do return "",false
-	device,valid:=vault.device_id_from_sign_pub(identity.identity_public_key,context.temp_allocator)
-	if !valid || generation==0 || !mcp.worker_assign(&g.mcp_control_handlers.workers,job.request_id,job.generation,device,generation) do return "",false
+// mcp_bridge_dispatch sends the job to b's VERIFIED device at the verified connection
+// generation (from mcp_bridge_eligible) and waits for its reply. A connection that
+// changed since the check (another generation) gets nothing.
+mcp_bridge_dispatch :: proc(g:^App_Graph,job:vault.Control_Job,b:domain.Bridge,device:string,generation:int)->(string,bool) {
+	if device=="" || generation==0 || project.bridge_runtime_registry_generation(&g.bridge_runtime_registry,b.bridge_id)!=generation do return "",false
+	if !mcp.worker_assign(&g.mcp_control_handlers.workers,job.request_id,job.generation,device,generation) do return "",false
 	defer mcp.worker_unclaim(&g.mcp_control_handlers.workers,job.request_id,job.generation,device)
 	command,enc_err:=json.marshal(struct {type,command_id:string,job:vault.Control_Job}{"mcp_transform",job.request_id,job},allocator=context.temp_allocator)
 	// 1 MiB for every job except artifact bundle seal/download jobs, which carry
