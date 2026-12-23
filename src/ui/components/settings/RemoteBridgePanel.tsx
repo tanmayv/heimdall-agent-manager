@@ -18,7 +18,7 @@ import {
   type ProviderCredentialKind, type RemoteBridgeState, type RemoteBridgeStatus,
 } from '../../api/endpoints/remoteBridge';
 import { apiUrl } from '../../api/cookieFetch';
-import { REMOTE_WORKER_ORIGIN } from '../../utils/remoteWorkerOrigin';
+import { REMOTE_HUB_ORIGIN, REMOTE_WORKER_ORIGIN } from '../../utils/remoteWorkerOrigin';
 import {
   CEREMONY_FAILURE_COPY, CeremonyError, hubRefusalCopy, runEnableCeremony, type CeremonyStep,
 } from '../../utils/remoteBridgeCeremony';
@@ -247,8 +247,8 @@ export function RemoteBridgePanelView(props: RemoteBridgePanelViewProps) {
 }
 
 /** The hub origin this browser's API calls reach, as a pairing binds it. */
-export function currentHubOrigin(): string {
-  return pairHubOrigin(new URL(apiUrl('/api/v1'), window.location.href).href);
+export function currentHubOrigin(pinned: string = REMOTE_HUB_ORIGIN): string {
+  return pairHubOrigin(pinned || new URL(apiUrl('/api/v1'), window.location.href).href);
 }
 
 export interface RemoteBridgePanelProps {

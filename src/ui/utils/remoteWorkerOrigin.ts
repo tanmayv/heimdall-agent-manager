@@ -21,3 +21,12 @@ export function parseRemoteWorkerOrigin(raw: unknown): string {
 
 /** The Worker origin of this build ('' when the build has none). */
 export const REMOTE_WORKER_ORIGIN: string = parseRemoteWorkerOrigin((import.meta as any).env?.VITE_REMOTE_WORKER_ORIGIN);
+
+/**
+ * The hub origin the cloud bridge dials, when it is not the page's own (a dev UI on
+ * loopback whose hub the container reaches through a tunnel). The pairing keys bind
+ * this origin on both sides, so the browser must use the container's. '' = the page's
+ * hub, as in every normal deployment. From the BUILD for the same reason as above: a
+ * hub must not choose the origin its own pairing is bound to.
+ */
+export const REMOTE_HUB_ORIGIN: string = parseRemoteWorkerOrigin((import.meta as any).env?.VITE_REMOTE_HUB_ORIGIN);

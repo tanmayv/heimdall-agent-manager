@@ -28,7 +28,7 @@ const { enableRemoteBridge, disableRemoteBridge, normalizeRemoteBridgeStatus } =
 const { sealProviderCredential, openProviderCredential, providerCredentialAad } = await import('../src/ui/utils/vaultCrypto.ts');
 const { importKeyring } = await import('../src/ui/utils/vaultKeyring.ts');
 const { saveClaudeCredential, checkClaudeSecret } = await import('../src/ui/utils/remoteBridgeCredential.ts');
-const { EMPTY_CREDENTIAL_DRAFT, RemoteBridgePanelView, CLOUD_EXPOSURE_COPY, DISABLE_DELETES } = await import('../src/ui/components/settings/RemoteBridgePanel.tsx');
+const { currentHubOrigin, EMPTY_CREDENTIAL_DRAFT, RemoteBridgePanelView, CLOUD_EXPOSURE_COPY, DISABLE_DELETES } = await import('../src/ui/components/settings/RemoteBridgePanel.tsx');
 const { SETTINGS_CATEGORIES } = await import('../src/ui/components/settings/SettingsModal.tsx');
 
 const WORKER = 'https://worker.example.test';
@@ -293,6 +293,10 @@ async function render(props: Record<string, unknown>) {
     },
   };
 }
+
+test('a build-pinned hub origin is used in the canonical form pairing binds', () => {
+  assert.equal(currentHubOrigin('https://hub-tunnel.example'), 'https://hub-tunnel.example:443');
+});
 
 test('the Claude form starts on the subscription token', async () => {
   const v = await render({ status: status({ state: 'sleeping', bridge_id: 'brg_cloud' }) });
