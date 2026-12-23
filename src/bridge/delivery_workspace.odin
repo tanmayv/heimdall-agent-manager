@@ -539,8 +539,11 @@ delivery_set_remote_identity :: proc(g: WD_Git, clone: string) {
 	name, email, ok := remote_git_identity()
 	if !ok do return
 	if out, code := wd_git_call(g, clone, {"config", "user.email"}); code == 0 && strings.trim_space(out) != "" do return
-	_, _ = wd_git_call(g, clone, {"config", "user.name", name})
-	_, _ = wd_git_call(g, clone, {"config", "user.email", email})
+	for kv in ([][2]string{{"user.name", name}, {"user.email", email}}) {
+		if out, code := wd_git_call(g, clone, {"config", kv[0], kv[1]}); code != 0 {
+			fmt.eprintfln("delivery: could not set %s on %s (exit %d): %s", kv[0], clone, code, strings.trim_space(out))
+		}
+	}
 }
 
 delivery_identity_args :: proc(g: WD_Git, clone: string) -> []string {

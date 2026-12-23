@@ -964,3 +964,57 @@ remote_git_commit_identity_is_the_github_account_from_the_token_answer :: proc(t
 	_, _, ok = remote_git_identity()
 	testing.expect(t, !ok, "hostile login ignored")
 }
+
+// On the cloud image (uid separation on) every git in box's clone goes through the uid
+// helper. Its argument check accepts the identity writes, and only those besides the
+// origin; the production runner writes them through the helper, and an agent's commit in
+// a fresh worktree of the clone, with no identity of its own, carries the noreply one.
+@(test)
+remote_git_commit_identity_goes_through_the_uid_helper_and_a_fresh_worktree_commits :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	context.allocator = runtime.heap_allocator()
+	u: UT
+	defer {
+		ut_close(&u)
+		remote_git_token_request = remote_git_token_from_hub
+		remote_git_identity_reset()
+	}
+	if !ut_open(&u, t) do return
+
+	accepted := [][]string{
+		{"config", "user.name", "octo_cat"}, {"config", "user.email", "583231+octo_cat@users.noreply.github.com"},
+		{"config", "user.email"}, {"config", "remote.origin.url", "https://github.com/o/app.git"},
+	}
+	for a in accepted do testing.expectf(t, uid_helper_git_args_ok(u.helper, a) == "", "%v accepted", a)
+	refused := [][]string{
+		{"config", "core.fsmonitor", "/bin/sh"}, {"config", "core.sshCommand", "/bin/sh"}, {"config", "user.signingkey", "k"},
+		{"config", "include.path", "/x"}, {"config", "credential.helper", "!/bin/sh"}, {"config", "--add", "user.name", "x"},
+		{"config", "--global", "user.email", "x"}, {"config", "user.name", "x", "y"}, {"config", "--file=/x", "user.name"},
+	}
+	for a in refused do testing.expectf(t, uid_helper_git_args_ok(u.helper, a) == "config_refused", "%v refused", a)
+
+	// The owner's account arrives with a token answer (an EMU-style login: '_' allowed).
+	remote_git_identity_reset()
+	ct_set_answer({status = 200, token = "ghs_uid", expires_at = "2099-01-01T00:00:00Z", github_login = "octo_cat", github_user_id = 583231})
+	remote_git_token_request = ct_fake_request
+	_, why := remote_git_token("repo_uid_identity")
+	testing.expect_value(t, why, "")
+
+	clone := fmt.tprintf("%s/clone", u.layout.box_home)
+	_, cc := ut_git(&u, u.layout.box_home, "clone", "--quiet", u.origin, clone)
+	if !testing.expect_value(t, cc, 0) do return
+	delivery_set_remote_identity(delivery_git(), clone)
+	email, ec := wd_git_process_run({"git", "-C", clone, "config", "user.email"}, 10 * time.Second, "")
+	testing.expect(t, ec == 0 && strings.trim_space(email) == "583231+octo_cat@users.noreply.github.com", email)
+
+	// The agent (no identity of its own) commits in a fresh worktree of the clone.
+	wt := fmt.tprintf("%s/wt", u.layout.box_home)
+	_, wc := ut_git(&u, clone, "worktree", "add", "--quiet", "-b", "heimdall/task_id1", wt)
+	if !testing.expect_value(t, wc, 0) do return
+	_ = os.write_entire_file(fmt.tprintf("%s/app.txt", wt), transmute([]byte)string("two\n"))
+	env := []string{"PATH=/usr/bin:/bin:/usr/local/bin", fmt.tprintf("HOME=%s", u.layout.box_home), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "LC_ALL=C"}
+	commit := bridge_app_exec({u.git, "-c", "commit.gpgsign=false", "commit", "--quiet", "-am", "agent change"}, {cwd = wt, env = env, timeout = 30 * time.Second, output_limit = BRIDGE_PROCESS_OUTPUT_LIMIT})
+	testing.expectf(t, commit.end == .Exited && commit.exit_code == 0, "agent commit: %s", commit.output)
+	author, _ := ut_git(&u, wt, "log", "-1", "--format=%an <%ae>")
+	testing.expect_value(t, author, "octo_cat <583231+octo_cat@users.noreply.github.com>")
+}

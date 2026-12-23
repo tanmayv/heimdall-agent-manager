@@ -50,6 +50,8 @@ With the token the hub also returns your GitHub login and account id. The bridge
 them as the commit identity of its repository clones when none is configured:
 `<login> <id+login@users.noreply.github.com>`. GitHub shows those commits as yours,
 and your real email stays out of the history. Local bridges keep their own identity.
+With uid separation the bridge writes the two keys through the uid helper, which
+accepts `user.name` and `user.email` besides the origin and refuses every other key.
 
 ## Who can use the token (the threat model)
 

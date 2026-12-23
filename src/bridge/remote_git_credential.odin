@@ -234,7 +234,7 @@ remote_git_note_identity :: proc(login: string, user_id: i64) {
 	if user_id <= 0 || len(login) == 0 || len(login) > 39 do return
 	for c in transmute([]u8)login {
 		switch c {
-		case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9', '-':
+		case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9', '-', '_': // '_': Enterprise Managed Users (<handle>_<shortcode>)
 		case: return
 		}
 	}
