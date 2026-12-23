@@ -2,6 +2,7 @@ package main
 
 import "core:crypto"
 import "core:encoding/json"
+import "core:fmt"
 import "core:mem/virtual"
 import "core:slice"
 import "core:strconv"
@@ -158,10 +159,14 @@ recall_feed_apply_page :: proc(index: ^Task_Chain_Search_Index, page: contracts.
 	if len(page.documents) == 0 {
 		if page.has_more || page.next_revision != index.recall_revision do return false
 		index.recall_ready = true
+		index.recall_pass_complete = true
 		return true
 	}
 	if last != page.next_revision do return false
-	if last <= index.recall_revision do return true // already committed
+	if last <= index.recall_revision { // already committed
+		if !page.has_more do index.recall_pass_complete = true
+		return true
+	}
 	if !task_chain_search_exec(index, "BEGIN IMMEDIATE;") do return false
 	committed := false
 	defer if !committed do _ = task_chain_search_exec(index, "ROLLBACK;")
@@ -174,6 +179,7 @@ recall_feed_apply_page :: proc(index: ^Task_Chain_Search_Index, page: contracts.
 	index.recall_revision = page.next_revision
 	if index.vector_fingerprint != "" do recall_index_set_vector_pending(index, true)
 	index.recall_ready = true
+	if !page.has_more do index.recall_pass_complete = true
 	return true
 }
 
@@ -190,13 +196,15 @@ bridge_recall_feed_apply_page :: proc(page: contracts.Recall_Feed_Page, owner: s
 	return recall_feed_apply_page(&state.index, page, owner, kr)
 }
 
-// True once a full feed pass has committed (an empty feed counts): the index
-// can answer recall. The refresh worker's first-pass retry waits on it.
+// True once a feed pass has committed through its last page (an empty feed
+// counts), not just its first page. The refresh worker's first-pass retry
+// waits on it, so a failure on a later page of the first pass still retries
+// in 2 s.
 bridge_recall_feed_ready :: proc() -> bool {
 	state := &bridge_task_chain_search_state
 	sync.rw_mutex_shared_lock(&state.mutex)
 	defer sync.rw_mutex_shared_unlock(&state.mutex)
-	return state.index.db != nil && state.index.recall_ready
+	return state.index.db != nil && state.index.recall_pass_complete
 }
 
 bridge_recall_feed_revision :: proc() -> i64 {
@@ -210,6 +218,7 @@ bridge_recall_feed_refresh :: proc(kr: ^vault.Vault_Keyring, generation: i64) {
 	owner := bridge_enrolled_owner_user_id(bridge_config.daemon_id)
 	if owner == "" do return
 	after := bridge_recall_feed_revision()
+	was_ready := bridge_recall_feed_ready()
 	for {
 		scratch: virtual.Arena
 		if virtual.arena_init_growing(&scratch) != nil do return
@@ -221,6 +230,8 @@ bridge_recall_feed_refresh :: proc(kr: ^vault.Vault_Keyring, generation: i64) {
 		page, decoded := bridge_recall_feed_decode(body)
 		if !decoded || !bridge_recall_feed_apply_page(page, owner, kr, generation) do return
 		if !page.has_more {
+			// Once per index (boot, or after a vault lock): the time recall turns ready.
+			if !was_ready && bridge_recall_feed_ready() do fmt.printfln("bridge recall: first full feed pass committed (revision %d)", page.next_revision)
 			bridge_recall_completion_refresh(owner, kr, generation)
 			bridge_topic_automation_tick(kr,generation)
 			bridge_knowledge_check_refresh(owner, generation)

@@ -288,15 +288,21 @@ bridge_task_chain_search_refresh_delay :: proc(remote, ready: bool, retries: int
 	return TASK_CHAIN_SEARCH_REFRESH_SECONDS * time.Second
 }
 
+// One worker step: a refresh pass, then the wait before the next one. The
+// pass and the readiness check are parameters so tests drive the real
+// readiness predicate through a failing-then-succeeding feed.
+bridge_task_chain_search_refresh_step :: proc(retries: int, remote: bool, once: proc(), ready: proc() -> bool) -> (delay: time.Duration, next_retries: int) {
+	once()
+	is_ready := ready()
+	return bridge_task_chain_search_refresh_delay(remote, is_ready, retries), 0 if is_ready else retries + 1
+}
+
 bridge_task_chain_search_refresh_worker :: proc() {
 	retries := 0
 	for {
 		if sync.atomic_load(&bridge_hub_traffic_stopped) do return
-		bridge_task_chain_search_refresh_once()
-		ready := bridge_recall_feed_ready()
-		remote := bridge_remote_mode_active()
-		delay := bridge_task_chain_search_refresh_delay(remote, ready, retries)
-		retries = 0 if ready else retries + 1
+		delay: time.Duration
+		delay, retries = bridge_task_chain_search_refresh_step(retries, bridge_remote_mode_active(), bridge_task_chain_search_refresh_once, bridge_recall_feed_ready)
 		time.sleep(delay)
 	}
 }
