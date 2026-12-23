@@ -243,7 +243,16 @@ switches above, is not used for analytics, and goes only to your own Hub:
   resource figures and no per-instance status.
 - **Post-connect heartbeat**: the one heartbeat sent right after each `bridge_ready`
   (`bridge_hub_send_connect_heartbeat`) also carries the status of each agent instance.
-- **`agent_instance_status`**: sent when an agent instance's status changes.
+- **`agent_instance_status`**: sent when an agent instance's status changes, and when its
+  token usage changes (at most once per 10 s per instance, sooner when the context moved by
+  5 points of its context window, and right before a claim-changing `ham-ctl` verb when a
+  change is pending). Its `token_usage` and
+  `token_usage_final` members carry the run's cumulative token counts and cost. The Hub keeps
+  them per agent instance and adds each increase to the task the instance holds a claim on,
+  for the usage shown per agent, per chain and per ticket. This is how the product works, not
+  telemetry: the switch above does not affect it, and it never leaves your Hub. How usage is
+  counted and assigned to tasks: [`bridge-telemetry.md`, *Token usage per agent, chain and
+  task*](bridge-telemetry.md#token-usage-per-agent-chain-and-task).
 - **Uptime**: the Hub records when each bridge connects and disconnects
   (`bridge_uptime_transition`) for the uptime widget; this needs no consent because the Hub
   observes it itself.
