@@ -253,6 +253,9 @@ test_model_discovery_coalesces_queued_overlap_only :: proc(t: ^testing.T) {
 @(test)
 test_model_discovery_worker_snapshot_ownership :: proc(t: ^testing.T) {
 	when ODIN_OS == .Windows do return
+	// The uid-separation tests flip the process-wide remote gate under this lock; the
+	// worker reads that gate, so it must not run while one of them holds it.
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
 	path, dir := model_test_fixture(t, "printf 'model-high\\tModel (High)\\n'\n")
 	if path == "" do return
 	defer { os.remove(path); os.remove(dir); delete(path); delete(dir) }

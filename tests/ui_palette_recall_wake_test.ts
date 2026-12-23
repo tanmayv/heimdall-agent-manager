@@ -159,5 +159,5 @@ test('an off, failed or absent cloud bridge keeps the no-bridge message', async 
       assert.equal(mock.relays.length, 0);
     });
   }
-  assert.match(recallErrorMessage('bridge_offline'), /No unlocked bridge is online/);
+  assert.match(recallErrorMessage('bridge_offline'), /No bridge is online, so recall can't run/);
 });
