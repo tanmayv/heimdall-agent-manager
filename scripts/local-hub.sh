@@ -223,11 +223,29 @@ start() {
   [ -n "${HEIMDALL_LOCAL_REMOTE_WORKER_KEY_FILE:-}" ] && remote_env+=("HEIMDALL_REMOTE_WORKER_KEY_FILE=$HEIMDALL_LOCAL_REMOTE_WORKER_KEY_FILE")
   [ -n "${HEIMDALL_LOCAL_REMOTE_TICKET_KEY_FILE:-}" ] && remote_env+=("HEIMDALL_REMOTE_TICKET_KEY_FILE=$HEIMDALL_LOCAL_REMOTE_TICKET_KEY_FILE")
 
+  # A GitHub App for this hub: HEIMDALL_LOCAL_GITHUB_ENV_FILE names a file of
+  # HEIMDALL_GITHUB_*=value lines (SELF_HOSTING.md 1.4b). They are exported only
+  # around the hub's own spawn, so the client secret is in no argv and no other service.
+  local gh_line gh_names=()
+  if [ -n "${HEIMDALL_LOCAL_GITHUB_ENV_FILE:-}" ]; then
+    [ -r "$HEIMDALL_LOCAL_GITHUB_ENV_FILE" ] || { stop_all; lr_die "HEIMDALL_LOCAL_GITHUB_ENV_FILE is not a readable file"; }
+    while IFS= read -r gh_line || [ -n "$gh_line" ]; do
+      case "$gh_line" in
+        ''|'#'*) ;;
+        HEIMDALL_GITHUB_[A-Z]*=*) export "${gh_line?}"; gh_names+=("${gh_line%%=*}") ;;
+        *) stop_all; lr_die "HEIMDALL_LOCAL_GITHUB_ENV_FILE may hold only HEIMDALL_GITHUB_*=value lines" ;;
+      esac
+    done < "$HEIMDALL_LOCAL_GITHUB_ENV_FILE"
+    # Where the browser lands after connecting GitHub.
+    remote_env+=("HEIMDALL_PUBLIC_APP_ORIGIN=${PUBLIC_ORIGIN:-$ui_origin}")
+  fi
+
   lr_log "starting hub on 127.0.0.1:$HUB_PORT (db $DIR/hub.db)"
   lr_spawn "$DIR" hub "$DIR/logs/hub.log" "${iso[@]}" "${oidc_env[@]}" ${remote_env[@]+"${remote_env[@]}"} "$hub_bin" \
     --nats-url "$nats_url" --listen "127.0.0.1:$HUB_PORT" --db "$DIR/hub.db" --migrations-dir "$migrations" \
     --ui-origin "$csrf_origin" --pairing-hub-origins "$pairing_origins" \
     --billing-enforce-plan-limits "$PLAN_LIMITS"
+  [ "${#gh_names[@]}" -eq 0 ] || unset "${gh_names[@]}"
   if ! lr_wait_http "http://127.0.0.1:$HUB_PORT/api/v1/health" 30 || ! lr_owned_pid "$DIR" hub >/dev/null; then
     tail -20 "$DIR/logs/hub.log" >&2 || true
     stop_all; lr_die "hub did not become healthy"
