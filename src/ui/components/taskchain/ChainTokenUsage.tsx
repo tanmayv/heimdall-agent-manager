@@ -1,30 +1,27 @@
-// Task chain overview: token usage By task (REQ-TTU-7, default) or By agent
-// (T10), and the chain total. The views are pure (ChainTokenUsageView renders
-// a normalized payload, ChainTaskTokenUsageView its by_task member); the
-// section wires the hub query. State logic lives in chainTokenUsageModel.ts
-// and taskTokenUsageModel.ts.
+// Chain token usage in the Progress panel (T10, REQ-TTU-7; redesigned in
+// REQ-TTU-10 per the user's spec artifact://art_18f3e8f59f68e54c).
+//
+// The panel's Token usage row always shows the chain total, so the panel reads
+// the chain through useChainTokenUsage (the one ?include=tasks query per chain,
+// shared with the ticket board and the ticket card) and passes the result to
+// ChainTokenUsageFigure (the row's right side) and, when the row is open, to
+// ChainTokenUsageGroupedView: a By ticket / By agent switch over one-line rows
+// (name, tokens, cost). The views are pure apart from their open/closed state;
+// state logic lives in chainTokenUsageModel.ts and taskTokenUsageModel.ts.
 import React from 'react';
-import { ProgressBar, StatusPill, Tab, Tabs, TabsList, Text } from '@ui';
-import { useGetTaskChainTokenUsageByTaskQuery, useGetTaskTokenUsageQuery } from '../../api/endpoints/taskChains';
+import { Tab, Tabs, TabsList } from '@ui';
+import { useGetTaskChainTokenUsageByTaskQuery } from '../../api/endpoints/taskChains';
 import { retainChainTokenUsageView } from '../../api/chainTokenUsageRefresh';
-import { retainTaskTokenUsageView } from '../../api/taskTokenUsageRefresh';
-import { VaultText } from '../vault/VaultText';
-import { ByTaskFootnote, ChainTaskTokenUsageView, TaskRowBreakdownView } from './ChainTaskTokenUsage';
-import { normalizeChainTaskTokenUsage, normalizeTaskTokenUsage, type ChainTaskTokenRow, type ChainTaskTokenUsage } from './taskTokenUsageModel';
-import { CONTEXT_ESTIMATE_TEXT, CONTEXT_WAITING_TEXT, consumedBreakdown, contextUnavailableText, costLabel, formatTokens } from '../extension/tokenUsageModel';
-import { ConsumedBreakdownList, ConsumptionBasisBadge, CostText } from '../extension/TokenUsage';
+import { UsageFigure } from '../tasks/TicketUsageCard';
+import { ChainTaskTokenUsageView, UsageRow, reconciliationNote } from './ChainTaskTokenUsage';
+import { normalizeChainTaskTokenUsage, type ChainTaskTokenRow, type ChainTaskTokenUsage } from './taskTokenUsageModel';
+import { CONTEXT_ESTIMATE_TEXT, consumedBreakdown, costLabel, formatTokens } from '../extension/tokenUsageModel';
 import {
   normalizeChainTokenUsage,
-  shareOfTotal,
   type ChainTokenAgent,
-  type ChainTokenContext,
   type ChainTokenFigures,
-  type ChainTokenInstance,
   type ChainTokenUsage,
 } from './chainTokenUsageModel';
-
-const PILL_TONE = { neutral: 'neutral', warning: 'warning', danger: 'danger' } as const;
-const METER_TONE = { neutral: 'accent', warning: 'warning', danger: 'danger' } as const;
 
 /** Tooltip: what the total is made of, its cost provenance and the run counts. */
 export function figuresTitle(f: ChainTokenFigures): string {
@@ -46,271 +43,216 @@ function toolCallsLabel(calls: number): string {
   return `${calls.toLocaleString()} tool call${calls === 1 ? '' : 's'}`;
 }
 
-/** Chain total activity line: tool calls (when the hub sends them), tool-traffic estimate, runs. */
-export function totalActivityText(f: ChainTokenFigures): string {
-  const parts = f.toolCalls !== null ? [toolCallsLabel(f.toolCalls)] : [];
-  parts.push(`~${formatTokens(f.estToolTokens)} tool tokens`, `${f.runs} run${f.runs === 1 ? '' : 's'}`);
+function plural(n: number, word: string): string {
+  return `${n} ${word}${n === 1 ? '' : 's'}`;
+}
+
+/** An agent's opened line: instances (and how many are live), runs and tool calls (when the hub sends them). */
+export function agentActivityText(agent: ChainTokenAgent): string {
+  const parts = [plural(agent.instances.length, 'instance')];
+  if (agent.liveInstances) parts.push(`${agent.liveInstances} live`);
+  parts.push(plural(agent.lifetime.runs, 'run'));
+  if (agent.lifetime.toolCalls !== null) parts.push(toolCallsLabel(agent.lifetime.toolCalls));
   return parts.join(' · ');
 }
 
-/** The consumed total, with its cost (when known) underneath. */
-function ConsumedCell({ figures, hasData, debugId, strong = false }: { figures: ChainTokenFigures; hasData: boolean; debugId: string; strong?: boolean }) {
-  return (
-    <span className="flex min-w-16 flex-col items-end text-right" title={hasData ? figuresTitle(figures) : 'No token data reported'}>
-      <span data-debug-id={debugId} className={`text-body-sm tabular-nums text-primary ${strong ? 'font-semibold' : ''}`}>
-        {hasData ? formatTokens(figures.totalTokens) : '—'}
-      </span>
-      {hasData ? (
-        <CostText usd={figures.costUsd} source={figures.costSource} pricedAll={figures.pricedAll} debugId={`${debugId}-cost`} className="text-caption tabular-nums text-faint" />
-      ) : null}
-    </span>
-  );
+/* Data -------------------------------------------------------------------- */
+
+export interface ChainTokenUsageData {
+  usage: ChainTokenUsage | null;
+  byTask: ChainTaskTokenUsage | null;
+  loading: boolean;
+  error: boolean;
+  retry: () => void;
 }
 
-function ContextCell({ context, debugId, unsupported = false, waiting = false, provider }: { context: ChainTokenContext | null; debugId: string; unsupported?: boolean; waiting?: boolean; provider?: string }) {
-  if (!context && unsupported) {
-    return <span data-debug-id={debugId} data-context-state="unsupported" title={contextUnavailableText(provider)} className="text-faint">n/a</span>;
-  }
-  if (!context && waiting) return <span data-debug-id={debugId} data-context-state="waiting" title={CONTEXT_WAITING_TEXT} className="text-faint">…</span>;
-  if (!context) return <span data-debug-id={debugId} className="text-faint">—</span>;
-  const window = context.window ? ` / ${formatTokens(context.window)}` : '';
-  const tilde = context.isEstimate ? '~' : '';
-  return (
-    <span
-      data-debug-id={debugId}
-      data-context-tone={context.tone}
-      data-context-estimate={context.isEstimate ? 'true' : undefined}
-      title={`Current context ${tilde}${formatTokens(context.tokens)}${window} tokens (${tilde}${context.pct}% of window)${context.isEstimate ? ` · ${CONTEXT_ESTIMATE_TEXT}` : ''}`}
-      className="flex min-w-0 items-center gap-2"
-    >
-      <span className="hidden w-16 sm:block">
-        <ProgressBar value={Math.min(context.pct, 100)} tone={METER_TONE[context.tone]} size="sm" label={`Context ${tilde}${context.pct}% of window`} />
-      </span>
-      <StatusPill tone={PILL_TONE[context.tone]}>{`${tilde}${context.pct}%`}</StatusPill>
-    </span>
-  );
+/**
+ * The chain's token usage for the Progress panel: the ?include=tasks chain
+ * query (one fetch per chain). viewing registers a token-usage viewer, so
+ * token events refresh it (paced, api/chainTokenUsageRefresh.ts); pass false
+ * while the panel's pane is hidden, so a hidden pane causes no refetch, and the
+ * stale-on-show refetch catches up when it is shown again.
+ */
+export function useChainTokenUsage(chainId: string, viewing: boolean): ChainTokenUsageData {
+  const { data, error, isLoading, isFetching, isUninitialized, refetch } = useGetTaskChainTokenUsageByTaskQuery({ chainId }, { skip: !chainId });
+  const usage = React.useMemo(() => normalizeChainTokenUsage(data), [data]);
+  const byTask = React.useMemo(() => normalizeChainTaskTokenUsage(data), [data]);
+  const fetchingRef = React.useRef(isFetching);
+  fetchingRef.current = isFetching;
+  React.useEffect(() => {
+    if (!chainId || !viewing) return undefined;
+    const view = retainChainTokenUsageView(chainId);
+    if (view.stale && !fetchingRef.current) refetch();
+    return view.release;
+  }, [chainId, viewing]);
+  return {
+    usage,
+    byTask,
+    loading: !!chainId && !data && !error && (isLoading || isUninitialized || isFetching),
+    error: !!error && !data,
+    retry: () => { if (chainId) refetch(); },
+  };
 }
 
-function InstanceRow({ inst }: { inst: ChainTokenInstance }) {
-  const name = inst.displayName || inst.instanceId;
-  return (
-    <li
-      data-debug-id={`chain-token-usage-instance-${inst.instanceId}`}
-      className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-3 py-1 text-body-sm"
-    >
-      <span className="min-w-0 truncate text-muted" title={inst.instanceId}>
-        {name}
-        <span className="text-faint">{` · ${inst.runtimeStatus || 'unknown'}`}{inst.runCount ? ` · run ${inst.runCount}` : ''}</span>
-      </span>
-      <ContextCell context={inst.context} debugId={`chain-token-usage-instance-context-${inst.instanceId}`} unsupported={inst.live && inst.usageSupported === false} waiting={inst.live && inst.usageSupported === true} provider={inst.provider} />
-      <ConsumedCell figures={inst.lifetime} hasData={inst.hasData} debugId={`chain-token-usage-instance-total-${inst.instanceId}`} />
-    </li>
-  );
+/** Whether the row has anything to open (not loading, not failed, not 0). */
+export function chainTokenUsageOpenable(data: Pick<ChainTokenUsageData, 'usage' | 'loading' | 'error'>): boolean {
+  return !data.loading && !data.error && !!data.usage && data.usage.hasData;
 }
 
-function AgentRow({ agent, total }: { agent: ChainTokenAgent; total: ChainTokenFigures }) {
-  const share = shareOfTotal(agent.lifetime, total);
-  const instances = agent.instances.length;
-  return (
-    <li data-debug-id={`chain-token-usage-agent-${agent.agentId}`} className="border-b border-subtle last:border-b-0">
-      <details>
-        <summary className="grid cursor-pointer list-none grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-3 py-2">
-          <span className="min-w-0">
-            <span className="flex min-w-0 items-center gap-2">
-              <span className="truncate text-body-sm font-medium text-primary" title={agent.agentId}>{agent.name}</span>
-              {agent.hasData ? (
-                <ConsumptionBasisBadge consumptionRuns={agent.lifetime.consumptionRuns} legacyRuns={agent.lifetime.legacyRuns} debugId={`chain-token-usage-agent-basis-${agent.agentId}`} />
-              ) : null}
-            </span>
-            <span className="block text-caption text-faint">
-              {`${instances} instance${instances === 1 ? '' : 's'}`}
-              {agent.liveInstances ? ` · ${agent.liveInstances} live` : ''}
-              {agent.hasData ? ` · ${agent.lifetime.runs} run${agent.lifetime.runs === 1 ? '' : 's'}${agent.lifetime.toolCalls !== null ? ` · ${toolCallsLabel(agent.lifetime.toolCalls)}` : ''} · ${share}% of chain` : ' · no data yet'}
-            </span>
-          </span>
-          <ContextCell context={agent.context} debugId={`chain-token-usage-agent-context-${agent.agentId}`} unsupported={agent.contextCapability === 'unsupported'} waiting={agent.contextCapability === 'waiting'} provider={agent.unsupportedProviders.join(', ')} />
-          <ConsumedCell figures={agent.lifetime} hasData={agent.hasData} debugId={`chain-token-usage-agent-total-${agent.agentId}`} />
-        </summary>
-        <ul className="mb-2 ml-3 border-l border-subtle pl-3">
-          {agent.instances.map((inst) => <InstanceRow key={inst.instanceId} inst={inst} />)}
-        </ul>
-      </details>
-    </li>
-  );
-}
-
-/** Pure view of a normalized payload: empty state, per-agent rows, chain total. */
-export function ChainTokenUsageView({ usage }: { usage: ChainTokenUsage | null }) {
-  if (!usage || !usage.hasData) {
+/**
+ * The right side of the panel's Token usage row: the chain total ("13M ·
+ * ~$10.18"), or Loading…, 0, or Couldn't load + Retry. Only the total opens;
+ * the host renders the row as a button only when chainTokenUsageOpenable.
+ */
+export function ChainTokenUsageFigure({ data }: { data: ChainTokenUsageData }) {
+  if (data.loading) return <span data-debug-id="chain-token-usage-loading" aria-busy="true" className="text-body-sm text-muted">Loading…</span>;
+  if (data.error) {
     return (
-      <Text as="p" role="body-sm" tone="muted" data-debug-id="chain-token-usage-empty">
-        No token usage reported yet. Figures appear once agents on this chain run with the Heimdall extension.
-      </Text>
+      <span data-debug-id="chain-token-usage-error" className="flex items-center gap-2 text-body-sm text-muted">
+        Couldn&apos;t load
+        <button
+          type="button"
+          onClick={data.retry}
+          data-debug-id="chain-token-usage-retry-btn"
+          className="inline-flex min-h-11 items-center rounded-sm px-1 font-medium text-accent hover:underline focus-visible:outline-none focus-visible:shadow-focus sm:min-h-0"
+        >
+          Retry
+        </button>
+      </span>
     );
   }
-  const t = usage.total;
+  if (!data.usage || !data.usage.hasData) {
+    return <span data-debug-id="chain-token-usage-empty" title="No token usage reported on this chain yet" className="text-body-sm font-medium tabular-nums text-primary">0</span>;
+  }
+  return <UsageFigure figures={data.usage.total} debugId="chain-token-usage-total" />;
+}
+
+/* By agent ---------------------------------------------------------------- */
+
+const CONTEXT_TONE = { neutral: 'text-muted', warning: 'text-warning', danger: 'text-danger' } as const;
+
+/** "9% context" beside a live agent's name, toned at the warn/rollover thresholds. */
+function AgentContext({ agent }: { agent: ChainTokenAgent }) {
+  const c = agent.context;
+  if (!c || agent.liveInstances <= 0) return null;
+  const tilde = c.isEstimate ? '~' : '';
+  const window = c.window ? ` / ${formatTokens(c.window)}` : '';
   return (
-    <div data-debug-id="chain-token-usage-table" className="flex flex-col">
-      <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] gap-x-3 pb-1 text-caption uppercase text-faint">
-        <span>Agent</span>
-        <span>Context now</span>
-        <span className="min-w-16 text-right">Consumed</span>
-      </div>
-      <ul className="flex flex-col">
-        {usage.agents.map((agent) => <AgentRow key={agent.agentId || agent.name} agent={agent} total={t} />)}
-      </ul>
-      <ChainTotalBlock total={t} />
-      <Text as="p" role="caption" tone="faint" className="mt-1">
-        {`Consumed = uncached input + cache read + cache write + output, each token once, including the current run; it is not context. ~$ is an estimate from the pricing table; $ without ~ was reported by the provider. Context now: highest of the agent's live instances; warn ${usage.warnPct}%, rollover ${usage.rolloverPct}%.`}
-      </Text>
-    </div>
+    <span
+      data-debug-id={`chain-token-usage-agent-context-${agent.agentId}`}
+      data-context-tone={c.tone}
+      title={`Current context ${tilde}${formatTokens(c.tokens)}${window} tokens${c.isEstimate ? ` · ${CONTEXT_ESTIMATE_TEXT}` : ''}`}
+      className={`ml-2 text-label tabular-nums ${CONTEXT_TONE[c.tone]}`}
+    >
+      {`${tilde}${c.pct}% context`}
+    </span>
   );
 }
 
-/** The chain total: the same block under the By agent and the By task grouping. */
-export function ChainTotalBlock({ total: t }: { total: ChainTokenFigures }) {
+/** The By agent list: one line per agent; opened, its activity and its instances. */
+export function ChainTokenUsageAgentsView({ usage, defaultOpen = [] }: { usage: ChainTokenUsage; defaultOpen?: string[] }) {
+  const [open, setOpen] = React.useState<ReadonlySet<string>>(() => new Set(defaultOpen));
+  const toggle = (key: string) => setOpen((s) => { const next = new Set(s); if (next.has(key)) next.delete(key); else next.add(key); return next; });
   return (
-    <div data-debug-id="chain-token-usage-total" className="mt-1 flex flex-col gap-1 border-t border-subtle pt-2">
-      <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3">
-        <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-          <span className="text-body-sm font-medium text-primary">Chain total</span>
-          <ConsumptionBasisBadge consumptionRuns={t.consumptionRuns} legacyRuns={t.legacyRuns} debugId="chain-token-usage-total-basis" />
-          <span
-            data-debug-id="chain-token-usage-total-activity"
-            title="Tool calls and their estimated input + output tokens, over every run on this chain"
-            className="text-caption tabular-nums text-faint"
+    <ul data-debug-id="chain-token-usage-agents" className="flex flex-col">
+      {usage.agents.map((agent) => {
+        const key = agent.agentId || agent.name;
+        return (
+          <UsageRow
+            key={key}
+            debugId={`chain-token-usage-agent-${agent.agentId}`}
+            name={<><span title={agent.agentId}>{agent.name}</span><AgentContext agent={agent} /></>}
+            figures={agent.lifetime}
+            title={agent.hasData ? figuresTitle(agent.lifetime) : 'No token data reported'}
+            open={open.has(key)}
+            onToggle={() => toggle(key)}
           >
-            {totalActivityText(t)}
-          </span>
-        </span>
-        <ConsumedCell figures={t} hasData debugId="chain-token-usage-total-value" strong />
-      </div>
-      {/* consumptionRuns 0 = no run reported consumption: an all-zero breakdown would only mislead. */}
-      {t.consumed && t.consumptionRuns > 0 ? (
-        <>
-          <ConsumedBreakdownList consumed={t.consumed} debugIdPrefix="chain-token-usage-total" />
-          {t.legacyRuns > 0 ? (
-            <span data-debug-id="chain-token-usage-total-legacy-remainder" className="text-caption text-faint">
-              {`+ ${formatTokens(Math.max(t.totalTokens - t.consumed.total, 0))} legacy (context + output of ${t.legacyRuns} older run${t.legacyRuns === 1 ? '' : 's'}, no cost)`}
-            </span>
-          ) : null}
-        </>
-      ) : (
-        <span data-debug-id="chain-token-usage-total-legacy" className="text-caption text-faint">
-          {`context ${formatTokens(t.contextTokens)} (sum of runs) + output ${formatTokens(t.outputTokens)}`}
-        </span>
-      )}
-    </div>
+            <span data-debug-id={`chain-token-usage-agent-activity-${agent.agentId}`} className="tabular-nums">{agentActivityText(agent)}</span>
+            {agent.instances.map((inst) => (
+              <span key={inst.instanceId} data-debug-id={`chain-token-usage-instance-${inst.instanceId}`} title={inst.hasData ? figuresTitle(inst.lifetime) : inst.instanceId} className="flex min-w-0 items-baseline justify-between gap-3">
+                <span className="min-w-0 truncate">{`${inst.displayName || inst.instanceId} · ${inst.runtimeStatus || 'unknown'}`}</span>
+                <span className="shrink-0 tabular-nums">{inst.hasData ? formatTokens(inst.lifetime.totalTokens) : '0'}</span>
+              </span>
+            ))}
+          </UsageRow>
+        );
+      })}
+    </ul>
   );
 }
+
+/* The switch -------------------------------------------------------------- */
 
 export type ChainTokenGrouping = 'task' | 'agent';
 
+const LEGACY_NOTE = 'Some runs come from older bridges that report context + output instead of consumption, with no cost.';
+
+/** The one muted line about legacy/partial figures or a reconciliation difference, or null. */
+export function chainUsageNote(usage: ChainTokenUsage, byTask: ChainTaskTokenUsage | null, grouping: ChainTokenGrouping): string | null {
+  if (grouping === 'task' && byTask) {
+    const rec = reconciliationNote(byTask);
+    if (rec) return rec;
+  }
+  return usage.total.partial ? LEGACY_NOTE : null;
+}
+
 /**
- * The chain usage with its By task / By agent switch (REQ-TTU-7). By task is
- * the default; without a by_task member (a hub before REQ-TTU-3) only the By
- * agent view is shown, with no switch. Both groupings end in the same chain
- * total.
+ * The opened Token usage row: By ticket / By agent (By ticket first and the
+ * default). Without a by_task member (a hub before REQ-TTU-3) only the By
+ * agent list is shown, with no switch. The chain total is in the row's header.
  */
-export function ChainTokenUsageGroupedView({ usage, byTask, grouping, onGroupingChange, taskLabel, renderBreakdown }: {
+export function ChainTokenUsageGroupedView({ usage, byTask, grouping, onGroupingChange, taskLabel, onOpenTicket, defaultOpen }: {
   usage: ChainTokenUsage | null;
   byTask: ChainTaskTokenUsage | null;
   grouping: ChainTokenGrouping;
   onGroupingChange: (grouping: ChainTokenGrouping) => void;
   taskLabel?: (row: ChainTaskTokenRow) => React.ReactNode;
-  renderBreakdown?: (row: ChainTaskTokenRow) => React.ReactNode;
+  onOpenTicket?: (taskId: string) => void;
+  /** Rows to render opened (task ids, 'no-task', agent ids): tests and static renders. */
+  defaultOpen?: string[];
 }) {
-  if (!usage || !usage.hasData || !byTask) return <ChainTokenUsageView usage={usage} />;
+  if (!usage || !usage.hasData) return null;
+  const shown: ChainTokenGrouping = byTask ? grouping : 'agent';
+  const note = chainUsageNote(usage, byTask, shown);
   return (
-    <div data-debug-id="chain-token-usage-grouped" data-grouping={grouping} className="flex flex-col gap-3">
-      <Tabs value={grouping} onChange={(v) => onGroupingChange(v === 'agent' ? 'agent' : 'task')} variant="segmented">
-        <TabsList label="Group token usage">
-          <Tab value="task" data-debug-id="chain-token-usage-grouping-task">By task</Tab>
-          <Tab value="agent" data-debug-id="chain-token-usage-grouping-agent">By agent</Tab>
-        </TabsList>
-      </Tabs>
-      {grouping === 'agent' ? (
-        <ChainTokenUsageView usage={usage} />
-      ) : (
-        <div data-debug-id="chain-token-usage-table-by-task" className="flex flex-col">
-          <ChainTaskTokenUsageView byTask={byTask} chainTotal={usage.total} taskLabel={taskLabel} renderBreakdown={renderBreakdown} />
-          <ChainTotalBlock total={usage.total} />
-          <ByTaskFootnote />
-        </div>
-      )}
+    <div data-debug-id="chain-token-usage-grouped" data-grouping={shown} className="flex flex-col gap-1.5">
+      {byTask ? (
+        <Tabs value={shown} onChange={(v) => onGroupingChange(v === 'agent' ? 'agent' : 'task')} variant="segmented">
+          <TabsList label="Group token usage" className="w-full">
+            <Tab value="task" className="min-h-11 flex-1 sm:min-h-8" data-debug-id="chain-token-usage-grouping-task">By ticket</Tab>
+            <Tab value="agent" className="min-h-11 flex-1 sm:min-h-8" data-debug-id="chain-token-usage-grouping-agent">By agent</Tab>
+          </TabsList>
+        </Tabs>
+      ) : null}
+      {shown === 'task' && byTask
+        ? <ChainTaskTokenUsageView byTask={byTask} taskLabel={taskLabel} onOpenTicket={onOpenTicket} defaultOpen={defaultOpen} />
+        : <ChainTokenUsageAgentsView usage={usage} defaultOpen={defaultOpen} />}
+      {note ? <p data-debug-id="chain-token-usage-note" className="px-2 text-label text-muted">{note}</p> : null}
     </div>
   );
 }
 
-/** An expanded ticket row: reads that ticket's usage while it is open (paced refresh, api/taskTokenUsageRefresh.ts). */
-function TaskRowBreakdown({ taskId, chainId, onOpenTicket }: { taskId: string; chainId: string; onOpenTicket?: (taskId: string) => void }) {
-  const { data, error, isLoading, isFetching, refetch } = useGetTaskTokenUsageQuery({ taskId }, { skip: !taskId });
-  const usage = React.useMemo(() => normalizeTaskTokenUsage(data), [data]);
-  const fetchingRef = React.useRef(isFetching);
-  fetchingRef.current = isFetching;
-  React.useEffect(() => {
-    const view = retainTaskTokenUsageView(taskId, chainId);
-    if (view.stale && !fetchingRef.current) refetch();
-    return view.release;
-  }, [taskId, chainId]);
-  return <TaskRowBreakdownView taskId={taskId} usage={usage} loading={isLoading || (!data && isFetching)} error={!!error} onOpenTicket={onOpenTicket} />;
-}
-
-function VaultTaskLabel({ row }: { row: ChainTaskTokenRow }) {
-  return <VaultText value={row.title} fallback="Untitled ticket" as="span" />;
-}
-
-/**
- * Fetches the chain's token usage and renders the view. `embedded` drops the
- * card chrome and title for hosts (the Chain overview panel) that supply their
- * own section header. One ?include=tasks read serves both groupings (and the
- * ticket board, which shares the cache entry). `taskLabel` lets the host show
- * its ticket keys; `onOpenTicket` adds "Open ticket" to expanded rows.
- */
-export function ChainTokenUsageSection({ chainId, embedded = false, taskLabel, onOpenTicket }: {
-  chainId: string;
-  embedded?: boolean;
+/** The opened section's body for a host: holds the grouping (By ticket on open). */
+export function ChainTokenUsageSection({ data, taskLabel, onOpenTicket }: {
+  data: ChainTokenUsageData;
   taskLabel?: (taskId: string, title: string) => React.ReactNode;
   onOpenTicket?: (taskId: string) => void;
 }) {
-  const { data, error, isLoading, isFetching, refetch } = useGetTaskChainTokenUsageByTaskQuery({ chainId }, { skip: !chainId });
-  const usage = React.useMemo(() => normalizeChainTokenUsage(data), [data]);
-  const byTask = React.useMemo(() => normalizeChainTaskTokenUsage(data), [data]);
   const [grouping, setGrouping] = React.useState<ChainTokenGrouping>('task');
   const label = React.useCallback(
-    (row: ChainTaskTokenRow) => (taskLabel ? taskLabel(row.taskId, row.title) : <VaultTaskLabel row={row} />),
+    (row: ChainTaskTokenRow) => (taskLabel ? taskLabel(row.taskId, row.title) : undefined),
     [taskLabel],
   );
-  const renderBreakdown = React.useCallback(
-    (row: ChainTaskTokenRow) => (
-      // A ticket of another chain does not open from here (the host knows only its own tickets).
-      <TaskRowBreakdown taskId={row.taskId} chainId={chainId} onOpenTicket={row.taskChainId ? undefined : onOpenTicket} />
-    ),
-    [chainId, onOpenTicket],
-  );
-  // Token events refresh this card only while it is mounted (T14,
-  // api/chainTokenUsageRefresh.ts). Changes missed while it was hidden mark the
-  // chain stale: refetch once on mount unless a fetch is already under way.
-  const fetchingRef = React.useRef(isFetching);
-  fetchingRef.current = isFetching;
-  React.useEffect(() => {
-    const view = retainChainTokenUsageView(chainId);
-    if (view.stale && !fetchingRef.current) refetch();
-    return view.release;
-  }, [chainId]);
   return (
-    <section
-      data-debug-id="chain-token-usage"
-      className={embedded ? 'min-w-0 text-left' : 'min-w-0 rounded-xl border border-subtle bg-surface p-4 text-left'}
-    >
-      {!embedded && <Text as="h3" role="overline" tone="faint" className="mb-2 uppercase">Token usage</Text>}
-      {isLoading && !data ? (
-        <Text as="p" role="body-sm" tone="muted">Loading token usage…</Text>
-      ) : error && !data ? (
-        <Text as="p" role="body-sm" tone="danger" data-debug-id="chain-token-usage-error">Could not load token usage.</Text>
-      ) : (
-        <ChainTokenUsageGroupedView usage={usage} byTask={byTask} grouping={grouping} onGroupingChange={setGrouping} taskLabel={label} renderBreakdown={renderBreakdown} />
-      )}
+    <section data-debug-id="chain-token-usage" className="min-w-0 text-left">
+      <ChainTokenUsageGroupedView
+        usage={data.usage}
+        byTask={data.byTask}
+        grouping={grouping}
+        onGroupingChange={setGrouping}
+        taskLabel={taskLabel ? label : undefined}
+        onOpenTicket={onOpenTicket}
+      />
     </section>
   );
 }

@@ -1,9 +1,11 @@
-// Ticket detail token usage (REQ-TTU-6): TicketUsageCardView renders total,
-// cost, cache share, share of chain, Work and Review side by side (work per
-// attempt, review per reviewer), the channels, and the By attempt table with
-// each attempt's worker and reviewer holders; the empty and pre-upgrade (0)
-// states; the Attempts row figure; the accessible split bars; and that every
-// debug id is registered in docs/ui-debug-ids.md.
+// Ticket detail token usage (REQ-TTU-6, redesigned in REQ-TTU-10): one
+// collapsible card, closed on load, whose header shows tokens and cost; opened,
+// the 4px Work/Review split bar, one Work/Review/Total table (attempts newest
+// first, then Total with the costs) and the cache / chain share footer; attempt
+// rows open to their workers and reviewers, the footer to the channels and the
+// note. The header states (Working row, 0, at least ~$, no cost, Loading…,
+// Couldn't load + Retry), the removed REQ-TTU-6 elements, the Attempts row
+// figure, accessibility and the debug-id registry.
 //
 // RUN: node --import ./tests/helpers/vaultEndpointHarness.ts --test src/ui/components/tasks/TicketUsageCard.test.ts
 
@@ -92,157 +94,227 @@ function textOf(html: string, id: string): string {
   throw new Error(`unclosed ${id}`);
 }
 
-test('renders total, cost, cache share and share of chain', async () => {
+const ALL_OPEN = { defaultOpen: true, defaultOpenAttempts: [1, 2], defaultCacheOpen: true };
+
+test('closed on load: the header shows Token usage, tokens (primary ink) and cost (muted) and a chevron; nothing else', async () => {
   const usage = model.normalizeTaskTokenUsage(WIRE)!;
+  assert.equal(usage.total.totalTokens, 91_660_000);
   const html = await view({ usage, chainTotalTokens: 236_800_000 });
-  const total = usage.total.totalTokens;
-  assert.equal(total, 91_660_000);
-  assert.equal(textOf(html, 'ticket-usage-total-value'), '91M');
-  assert.match(textOf(html, 'ticket-usage-total'), /2 attempts · 1 worker · 2 reviewers/);
-  assert.equal(textOf(html, 'ticket-usage-cost-value'), '~$36.79');
-  assert.match(textOf(html, 'ticket-usage-cost'), /estimate/);
-  assert.equal(textOf(html, 'ticket-usage-cache-share-value'), `${card.percentText(usage.total.consumed.cacheRead, total)}%`);
-  assert.match(textOf(html, 'ticket-usage-cache-share'), /88M read from cache/);
-  assert.equal(textOf(html, 'ticket-usage-chain-share-value'), `${card.percentText(total, 236_800_000)}%`);
-  assert.match(textOf(html, 'ticket-usage-chain-share'), /of 236M/);
-  // Unknown chain total: the stat is left out, not shown as 0%.
-  assert.doesNotMatch(await view({ usage, chainTotalTokens: null }), /ticket-usage-chain-share/);
+  assert.match(html, /^<section data-debug-id="ticket-usage" class="rounded-lg border border-subtle bg-surface">/, 'styled like TicketDetailsCard');
+  assert.match(html, /<button type="button" aria-expanded="false" data-debug-id="ticket-usage-toggle"/);
+  assert.equal(textOf(html, 'ticket-usage-toggle'), 'Token usage91M · ~$36.79');
+  assert.match(html, /<span class="font-medium text-primary">91M<\/span>/);
+  assert.match(html, /data-debug-id="ticket-usage-total-cost" title="Estimated cost from the pricing table" class="text-label text-muted"> · ~\$36\.79</);
+  assert.match(html, /<svg[^>]*aria-hidden="true"/, 'a decorative chevron');
+  assert.doesNotMatch(html, /ticket-usage-body/);
 });
 
-test('Work and Review are separate cards side by side: work per attempt, review per reviewer', async () => {
+test('opened: 4px Work/Review split bar with a text label, then the column names', async () => {
   const usage = model.normalizeTaskTokenUsage(WIRE)!;
-  const html = await view({ usage });
-  const work = textOf(html, 'ticket-usage-work');
-  const review = textOf(html, 'ticket-usage-review');
-  assert.equal(textOf(html, 'ticket-usage-work-total'), '79M');
-  assert.equal(textOf(html, 'ticket-usage-review-total'), '12M');
-  assert.match(work, /Work/);
-  assert.match(review, /Review/);
-  assert.equal(textOf(html, 'ticket-usage-work-attempt-1'), 'Attempt 1 · worker #12156M · ~$21.10');
-  assert.equal(textOf(html, 'ticket-usage-work-attempt-2'), 'Attempt 2 · worker #12122M · ~$8.03');
-  assert.equal(textOf(html, 'ticket-usage-reviewer-agt_safety'), 'Safety Reviewer · 2 rounds9.4M · ~$6.12');
-  assert.equal(textOf(html, 'ticket-usage-reviewer-agt_runner'), 'Test Runner · 1 round2.7M · ~$1.54');
-  // Review lines never appear in the work card and vice versa.
-  assert.doesNotMatch(work, /Safety Reviewer|Test Runner/);
-  assert.doesNotMatch(review, /Attempt \d/);
-  // Side by side in a full-width column; Work above Review in a compact (narrow) one.
-  assert.match(html, /<div class="grid gap-3 grid-cols-2"><div data-debug-id="ticket-usage-work"/);
-  assert.match(await view({ usage, compact: true }), /<div class="grid gap-3 grid-cols-1"><div data-debug-id="ticket-usage-work"/);
-  // Each card's share of the ticket; the shares add up to 100.
+  const html = await view({ usage, defaultOpen: true });
+  assert.match(html, /aria-expanded="true" data-debug-id="ticket-usage-toggle"/);
   const split = card.roleSplit(usage.work, usage.review);
   assert.equal(split.workPct + split.reviewPct, 100);
-  assert.match(work, new RegExp(`${split.work.replace('.', '\\.')}% of ticket`));
-  assert.match(review, new RegExp(`${split.review.replace('.', '\\.')}% of ticket`));
+  assert.match(html, new RegExp(`data-debug-id="ticket-usage-split-bar" role="img" aria-label="Work ${split.work.replace('.', '\\.')} percent, review ${split.review.replace('.', '\\.')} percent"[^>]*class="flex h-1 w-full`));
+  assert.match(html, /data-part="work" class="block h-full bg-info"/);
+  assert.match(html, /data-part="review" class="block h-full bg-review"/);
+  // The column header is decorative; each cell carries its own name for screen readers.
+  assert.match(html, /<div aria-hidden="true" class="grid grid-cols-\[minmax\(0,1fr\)_3\.75rem_3\.75rem_3\.75rem\][^"]*"><span><\/span><span[^>]*><i class="[^"]*bg-info"><\/i>Work<\/span><span[^>]*><i class="[^"]*bg-review"><\/i>Review<\/span><span class="text-right">Total<\/span>/);
 });
 
-test('split bars are accessible: role=img with the parts in words, and the numbers are visible text', async () => {
+test('opened: one Work/Review/Total table, attempts newest first, then a Total row with the cost under each figure', async () => {
   const usage = model.normalizeTaskTokenUsage(WIRE)!;
-  const html = await view({ usage });
-  const split = card.roleSplit(usage.work, usage.review);
-  assert.match(html, new RegExp(`data-debug-id="ticket-usage-role-split-bar" role="img" aria-label="Work ${split.work.replace('.', '\\.')} percent, review ${split.review.replace('.', '\\.')} percent"`));
-  assert.match(html, /data-debug-id="ticket-usage-channels-bar" role="img" aria-label="Cache read [\d.]+ percent, cache write [\d.]+ percent, uncached input [\d.]+ percent, output [\d.]+ percent"/i);
-  // Colour swatches are decorative; the legend names each channel with its figure.
-  assert.match(html, /<i aria-hidden="true"/);
+  const html = await view({ usage, defaultOpen: true });
+  assert.ok(html.indexOf('"ticket-usage-attempt-2"') < html.indexOf('"ticket-usage-attempt-1"'), 'newest attempt first');
+  assert.ok(html.indexOf('"ticket-usage-attempt-1"') < html.indexOf('"ticket-usage-total-row"'), 'Total after the attempts');
+  assert.equal(textOf(html, 'ticket-usage-attempt-1-work'), 'Work 56M');
+  assert.equal(textOf(html, 'ticket-usage-attempt-1-review'), 'Review 7.9M');
+  assert.equal(textOf(html, 'ticket-usage-attempt-1-total'), 'Total 64M');
+  assert.equal(textOf(html, 'ticket-usage-attempt-2-total'), 'Total 26M');
+  // No cost on attempt lines (user decision); cost under Work, Review and Total of the Total row.
+  assert.doesNotMatch(html, /ticket-usage-attempt-\d-[a-z]+-cost/);
+  assert.equal(textOf(html, 'ticket-usage-total-work'), 'Work 79MWork cost ~$29.13');
+  assert.equal(textOf(html, 'ticket-usage-total-review'), 'Review 12MReview cost ~$7.66');
+  assert.equal(textOf(html, 'ticket-usage-total-total'), 'Total 91MTotal cost ~$36.79');
+  // Attempt rows start closed.
+  assert.match(html, /aria-expanded="false" data-debug-id="ticket-usage-attempt-2-toggle"/);
+  assert.doesNotMatch(html, /ticket-usage-attempt-\d-people/);
+});
+
+test('opened: footer row with % read from cache (left) and % of chain (right), shown once for the ticket', async () => {
+  const usage = model.normalizeTaskTokenUsage(WIRE)!;
+  const html = await view({ usage, chainTotalTokens: 236_800_000, defaultOpen: true });
+  const cache = card.wholePercent(usage.total.consumed.cacheRead, usage.total.totalTokens);
+  assert.equal(cache, '97');
+  assert.equal(textOf(html, 'ticket-usage-cache-share'), '97% read from cache');
+  assert.equal(textOf(html, 'ticket-usage-chain-share'), `${card.wholePercent(usage.total.totalTokens, 236_800_000)}% of chain`);
+  assert.equal(textOf(html, 'ticket-usage-chain-share'), '39% of chain');
+  assert.ok(html.indexOf('ticket-usage-cache-share') < html.indexOf('ticket-usage-chain-share'));
+  assert.equal((html.match(/read from cache/g) || []).length, 1, 'cache share once per ticket');
+  assert.match(html, /aria-expanded="false" data-debug-id="ticket-usage-cache-toggle"/);
+  // Unknown chain total: no "% of chain", never "0% of chain".
+  assert.doesNotMatch(await view({ usage, chainTotalTokens: null, defaultOpen: true }), /of chain/);
+});
+
+test('an attempt row opens to its workers and reviewers, one line each, with the figure in the Work or Review column', async () => {
+  const usage = model.normalizeTaskTokenUsage(WIRE)!;
+  const html = await view({ usage, defaultOpen: true, defaultOpenAttempts: [1] });
+  assert.match(html, /aria-expanded="true" data-debug-id="ticket-usage-attempt-1-toggle"/);
+  assert.equal(textOf(html, 'ticket-usage-attempt-1-holder-inst_w'), 'worker #121Work 56MReview none');
+  assert.equal(textOf(html, 'ticket-usage-attempt-1-reviewer-agt_safety'), 'Safety Reviewer #24Work noneReview 5.2M');
+  assert.equal(textOf(html, 'ticket-usage-attempt-1-reviewer-agt_runner'), 'Test Runner #7Work noneReview 2.7M');
+  assert.doesNotMatch(html, /ticket-usage-attempt-2-people/, 'attempt 2 stays closed');
+  // Empty cells: a visible dash on attempt rows is aria-hidden and reads "none"; sub-rows read "none" only.
+  const review = { ...WIRE, attempts: [{ ...WIRE.attempts[0], review: { figures: ZERO, reviewers: [] } }] };
+  const dash = await view({ usage: model.normalizeTaskTokenUsage(review)!, defaultOpen: true });
+  assert.match(dash, /data-debug-id="ticket-usage-attempt-1-review"[^>]*><span class="max-w-full truncate"><span class="sr-only">Review <\/span><span aria-hidden="true" class="text-muted">—<\/span><span class="sr-only">none<\/span>/);
+});
+
+test('the footer opens to cache read, cache write, new input and output, plus the one-line note', async () => {
+  const usage = model.normalizeTaskTokenUsage(WIRE)!;
+  const html = await view({ usage, defaultOpen: true, defaultCacheOpen: true });
+  assert.match(html, /aria-expanded="true" data-debug-id="ticket-usage-cache-toggle"/);
   assert.equal(textOf(html, 'ticket-usage-channel-cache-read'), '88M');
   assert.equal(textOf(html, 'ticket-usage-channel-cache-write'), '2.2M');
   assert.equal(textOf(html, 'ticket-usage-channel-input'), '110K');
   assert.equal(textOf(html, 'ticket-usage-channel-output'), '740K');
-  // Tokens only: no raw hex in any class or style (names such as "worker #121" are text).
+  assert.match(textOf(html, 'ticket-usage-channels'), /^Cache read88MCache write2\.2MNew input110KOutput740K/);
+  assert.equal(textOf(html, 'ticket-usage-note'), 'Includes time waiting on review. Costs marked ~ are estimates.');
+});
+
+test('removed: stat tiles, Work/Review cards, the consumed bar and legend, the bordered By attempt list and the explanation paragraph', async () => {
+  const html = await view({ usage: model.normalizeTaskTokenUsage(WIRE)!, chainTotalTokens: 236_800_000, ...ALL_OPEN });
+  assert.doesNotMatch(html, /ticket-usage-stats|ticket-usage-cost"|ticket-usage-work"|ticket-usage-review"|ticket-usage-role-split|ticket-usage-channels-bar|ticket-usage-footnote/);
+  assert.doesNotMatch(html, /What was consumed|By attempt|Share of chain|Cache share|% of ticket|Consumed</);
+  assert.doesNotMatch(html, /overflow-hidden rounded-lg border border-subtle bg-surface/, 'no bordered list inside the card');
+  assert.doesNotMatch(html, /<details|<summary/, 'toggles are buttons');
+  assert.doesNotMatch(html, /[Ww]aiting<|Waiting on/, 'no waiting figure');
+});
+
+test('states: a running first attempt says Working; nothing recorded shows 0 and does not open', async () => {
+  const one = { ...WIRE, total: WIRE.attempts[0].work.figures, work: WIRE.attempts[0].work.figures, review: ZERO, reviewers: [],
+    attempts: [{ attempt_no: 1, work: WIRE.attempts[0].work, review: { figures: ZERO, reviewers: [] } }] };
+  const running = await view({ usage: model.normalizeTaskTokenUsage(one)!, workingAttempt: 1, defaultOpen: true });
+  assert.equal(textOf(running, 'ticket-usage-toggle'), 'Token usage56M · ~$21.10');
+  assert.equal(textOf(running, 'ticket-usage-attempt-1-working'), 'Working');
+  assert.match(running, /data-debug-id="ticket-usage-attempt-1-working" class="[^"]*text-info"><i aria-hidden="true"/);
+  assert.doesNotMatch(await view({ usage: model.normalizeTaskTokenUsage(WIRE)!, workingAttempt: 0, defaultOpen: true }), /-working"/);
+
+  for (const usage of [model.normalizeTaskTokenUsage(PRE_UPGRADE), null]) {
+    const html = await view({ usage, defaultOpen: true });
+    assert.equal(textOf(html, 'ticket-usage-empty-total'), '0');
+    assert.doesNotMatch(html, /<button|aria-expanded|ticket-usage-body/, 'does not open');
+  }
+});
+
+test('states: some tokens unpriced = "at least ~$"; no cost known = tokens only; a reported cost has no ~', async () => {
+  const unpriced = { ...WIRE, total: { ...WIRE.total, priced_all: false } };
+  assert.equal(textOf(await view({ usage: model.normalizeTaskTokenUsage(unpriced)! }), 'ticket-usage-toggle'), 'Token usage91M · at least ~$36.79');
+  const none = { ...WIRE, total: { ...WIRE.total, cost_source: 'none' as const } };
+  const noCost = await view({ usage: model.normalizeTaskTokenUsage(none)! });
+  assert.equal(textOf(noCost, 'ticket-usage-toggle'), 'Token usage91M');
+  assert.doesNotMatch(noCost, /ticket-usage-total-cost/);
+  const reported = { ...WIRE, total: { ...WIRE.total, cost_source: 'reported' as const } };
+  assert.equal(textOf(await view({ usage: model.normalizeTaskTokenUsage(reported)! }), 'ticket-usage-toggle'), 'Token usage91M · $36.79');
+  assert.equal(card.costText({ costUsd: 1.2, costSource: 'estimate', pricedAll: false })!.text, 'at least ~$1.20');
+  assert.equal(card.costText({ costUsd: null, costSource: 'none', pricedAll: true }), null);
+});
+
+test('states: Loading… and Couldn\u2019t load + Retry sit in the header and do not open', async () => {
+  const usage = model.normalizeTaskTokenUsage(WIRE)!;
+  const loading = await view({ usage: null, loading: true, defaultOpen: true });
+  assert.equal(textOf(loading, 'ticket-usage-loading'), 'Loading…');
+  assert.match(loading, /aria-busy="true"/);
+  assert.doesNotMatch(loading, /<button|ticket-usage-body/);
+  // An error with stale data still shows the error, not the old figures.
+  const error = await view({ usage, error: true, onRetry: () => {}, defaultOpen: true });
+  assert.equal(textOf(error, 'ticket-usage-error'), "Couldn't loadRetry");
+  assert.match(error, /<button type="button" data-debug-id="ticket-usage-retry-btn" class="[^"]*text-accent/);
+  assert.doesNotMatch(error, /aria-expanded|ticket-usage-body/);
+  assert.doesNotMatch(await view({ usage: null, error: true }), /ticket-usage-retry-btn/, 'no dead Retry without a callback');
+});
+
+test('TicketUsageCard passes the hook\u2019s data, Retry and the working attempt to the view', async () => {
+  let calls = 0;
+  const retry = () => { calls += 1; };
+  const usage = model.normalizeTaskTokenUsage(WIRE)!;
+  const el: any = card.TicketUsageCard({ data: { usage, chainTotalTokens: 5, loading: false, error: true, retry }, workingAttempt: 2 });
+  assert.equal(el.type, card.TicketUsageCardView);
+  assert.deepEqual({ ...el.props, onRetry: undefined }, { usage, chainTotalTokens: 5, loading: false, error: true, onRetry: undefined, workingAttempt: 2 });
+  el.props.onRetry();
+  assert.equal(calls, 1);
+});
+
+test('partial (legacy) usage is one muted line inside the opened card, only when it applies', async () => {
+  const partial = { ...WIRE, total: { ...WIRE.total, partial: true } };
+  const html = await view({ usage: model.normalizeTaskTokenUsage(partial)!, defaultOpen: true });
+  assert.match(html, /<p data-debug-id="ticket-usage-partial" class="pb-2 text-label text-muted">Some of this usage came from an older bridge/);
+  assert.doesNotMatch(await view({ usage: model.normalizeTaskTokenUsage(WIRE)!, defaultOpen: true }), /ticket-usage-partial/);
+  assert.doesNotMatch(await view({ usage: model.normalizeTaskTokenUsage(partial)! }), /ticket-usage-partial/, 'not in the closed header');
+});
+
+test('styling: tokens only, gold only on Retry, tabular numerals, 44px rows on a phone, one layout at every width', async () => {
+  const html = await view({ usage: model.normalizeTaskTokenUsage(WIRE)!, chainTotalTokens: 236_800_000, ...ALL_OPEN });
+  // No raw hex in any class or style (names such as "worker #121" are text).
   assert.doesNotMatch(html, /(class|style)="[^"]*#[0-9a-fA-F]{3,8}\b/);
+  assert.doesNotMatch(html, /accent/, 'no gold in the opened card (only Retry and focus)');
+  for (const id of ['ticket-usage-attempt-1-work', 'ticket-usage-total-total', 'ticket-usage-cache-share', 'ticket-usage-channel-output']) {
+    assert.match(html, new RegExp(`data-debug-id="${id}" class="[^"]*tabular-nums`), `${id} uses tabular numerals`);
+  }
+  assert.match(html, /data-debug-id="ticket-usage-attempt-1-toggle"[^>]*class="[^"]*min-h-11 sm:min-h-9/);
+  assert.match(html, /data-debug-id="ticket-usage-cache-toggle" class="[^"]*min-h-11 sm:min-h-9/);
+  assert.match(html, /data-debug-id="ticket-usage-toggle" class="flex min-h-11 /);
+  assert.doesNotMatch(html, /data-compact|grid-cols-2 gap-3|grid-cols-4/, 'no compact variant');
 });
 
-test('By attempt: Work and Review columns, newest first and open, rows expand to the worker and each reviewer', async () => {
-  const usage = model.normalizeTaskTokenUsage(WIRE)!;
-  const html = await view({ usage });
-  assert.ok(html.indexOf('ticket-usage-attempt-2"') < html.indexOf('ticket-usage-attempt-1"'), 'newest attempt first');
-  assert.match(html, /<details data-debug-id="ticket-usage-attempt-2"[^>]*open=""/);
-  assert.doesNotMatch(html, /<details data-debug-id="ticket-usage-attempt-1"[^>]*open=""/);
-  // Every cell carries its column name (screen-reader only in the full table).
-  assert.equal(textOf(html, 'ticket-usage-attempt-1-work'), 'Work 56M');
-  assert.equal(textOf(html, 'ticket-usage-attempt-1-review'), 'Review 7.9M');
-  assert.equal(textOf(html, 'ticket-usage-attempt-1-total'), 'Total 64M');
-  assert.equal(textOf(html, 'ticket-usage-attempt-1-cost'), '~$26.05');
-  assert.match(textOf(html, 'ticket-usage-attempt-1-toggle'), /Attempt 11 worker · 2 reviewersWork 56MReview 7\.9MTotal 64MCost ~\$26\.05/);
-  assert.match(textOf(html, 'ticket-usage-attempt-2-toggle'), /1 worker · 1 reviewer/);
-  // Per-attempt holders: the worker (work column only) and each reviewer (review column only); a dash reads "none".
-  assert.match(textOf(html, 'ticket-usage-attempt-1-holder-inst_w'), /^worker #121 · workerWork 56MReview —noneTotal 56MCost ~\$21\.10$/);
-  assert.match(textOf(html, 'ticket-usage-attempt-2-holder-inst_w'), /worker · live/);
-  assert.match(textOf(html, 'ticket-usage-attempt-1-reviewer-agt_safety'), /^Safety Reviewer · Safety Reviewer #24Work —noneReview 5\.2MTotal 5\.2MCost ~\$3\.41$/);
-  assert.match(textOf(html, 'ticket-usage-attempt-1-reviewer-agt_runner'), /^Test Runner · Test Runner #7Work —noneReview 2\.7MTotal 2\.7MCost ~\$1\.54$/);
-  // The labels and "none" are sr-only and the dash is aria-hidden in the full table; its header row is decorative.
-  assert.match(html, /<span class="sr-only">Work <\/span>22M/);
-  assert.match(html, /<span aria-hidden="true" class="text-faint">—<\/span><span class="sr-only">none<\/span>/);
-  assert.match(html, /<span class="sr-only">Cost <\/span>/);
-  assert.match(html, /<div aria-hidden="true" class="grid grid-cols-\[minmax\(0,1fr\)_5rem_5rem_4\.5rem_4\.5rem\][^"]*"><span class="pl-5">Attempt<\/span>/);
-  // The expander is the native summary (keyboard and screen-reader operable) with a visible focus ring.
-  assert.match(html, /<summary data-debug-id="ticket-usage-attempt-2-toggle" class="[^"]*focus-visible:shadow-focus/);
+test('accessibility: every toggle is a button with aria-expanded and a debug id', async () => {
+  const html = await view({ usage: model.normalizeTaskTokenUsage(WIRE)!, ...ALL_OPEN });
+  const buttons = html.match(/<button[^>]*>/g) || [];
+  assert.equal(buttons.length, 4, 'header, 2 attempts, footer');
+  for (const b of buttons) {
+    assert.match(b, /type="button"/);
+    assert.match(b, /aria-expanded="(true|false)"/);
+    assert.match(b, /data-debug-id="ticket-usage-[a-z0-9-]+"/);
+    assert.match(b, /focus-visible:shadow-focus/);
+  }
 });
 
-test('compact (narrow ticket column): stats in 2 columns and the By attempt table drops its Cost column', async () => {
-  const usage = model.normalizeTaskTokenUsage(WIRE)!;
-  const full = await view({ usage });
-  const compact = await view({ usage, compact: true });
-  assert.match(full, /data-debug-id="ticket-usage-stats" class="grid gap-3 grid-cols-4"/);
-  assert.match(compact, /data-debug-id="ticket-usage-body" data-compact="true"/);
-  assert.match(compact, /data-debug-id="ticket-usage-stats" class="grid gap-3 grid-cols-2"/);
-  assert.match(full, /data-debug-id="ticket-usage-attempt-1-cost"/);
-  assert.doesNotMatch(compact, /ticket-usage-attempt-\d-cost|ticket-usage-attempt-\d-(holder|reviewer)-[a-z_]+-cost|"sr-only">Cost /);
-  // No fixed figure columns: the name has its own full-width line (at 360px a
-  // 4-column grid left ~40px for it), the figures sit under it with visible names.
-  assert.doesNotMatch(compact, /grid-cols-\[minmax\(0,1fr\)/);
-  assert.match(compact, /<summary data-debug-id="ticket-usage-attempt-1-toggle" class="flex min-w-0 flex-col gap-0\.5 /);
-  assert.match(compact, /<span class="grid grid-cols-3 gap-x-2 text-caption pl-6"><span data-debug-id="ticket-usage-attempt-1-work" class="min-w-0 tabular-nums truncate text-info"><span class="text-faint">Work <\/span>56M/);
-  assert.equal(textOf(compact, 'ticket-usage-attempt-1-total'), 'Total 64M');
-  // Sub-rows: name line, then Work / Review / Total; a smaller indent than the full table.
-  assert.match(compact, /<li data-debug-id="ticket-usage-attempt-1-holder-inst_w" class="flex min-w-0 flex-col gap-0\.5 py-1 pr-3[^"]*"><span class="min-w-0 truncate"[^>]*>worker #121/);
-  assert.match(textOf(compact, 'ticket-usage-attempt-1-reviewer-agt_safety'), /^Safety Reviewer · Safety Reviewer #24Work —noneReview 5\.2MTotal 5\.2M$/);
-  assert.match(compact, /<ul class="mb-2 border-l border-subtle ml-4 pl-2">/);
-  assert.match(full, /<ul class="mb-2 border-l border-subtle ml-7 pl-3">/);
-  // The decorative header row is only in the full table.
-  assert.doesNotMatch(compact, /class="pl-5">Attempt</);
-});
-
-test('footnote explains claim attribution, the tail and Chain (no task); there is no waiting figure', async () => {
-  const html = await view({ usage: model.normalizeTaskTokenUsage(WIRE)! });
-  const note = textOf(html, 'ticket-usage-footnote');
-  assert.match(note, /including time spent waiting on review/);
-  assert.match(note, /stays on this ticket until it picks up another ticket or its run ends/);
-  assert.match(note, /Chain \(no task\)/);
-  assert.doesNotMatch(html.replace(note, ''), /[Ww]aiting/, 'no separate waiting figure');
-});
-
-test('pre-upgrade ticket (hub sends zeros, no rows) shows 0 and says why; an unstarted one says when usage appears', async () => {
-  const usage = model.normalizeTaskTokenUsage(PRE_UPGRADE)!;
-  assert.equal(usage.hasData, false);
-  const html = await view({ usage, chainTotalTokens: 1_000_000 });
-  assert.equal(textOf(html, 'ticket-usage-empty-total'), '0');
-  assert.match(textOf(html, 'ticket-usage-empty'), /ran before per-ticket tracking show 0; their usage is in Chain \(no task\)/);
-  assert.doesNotMatch(html, /ticket-usage-stats|ticket-usage-work|before tracking/);
-  const fresh = await view({ usage, started: false });
-  assert.match(textOf(fresh, 'ticket-usage-empty'), /No tokens yet\. Usage appears here once an agent works on or reviews this ticket/);
-  // An unusable payload reads the same as no usage.
-  assert.match(await view({ usage: null }), /data-debug-id="ticket-usage-empty"/);
-});
-
-test('partial usage (older bridge) carries a Partial badge; reported cost has no ~', async () => {
-  const partial = { ...WIRE, total: { ...WIRE.total, partial: true, cost_source: 'reported' as const } };
-  const html = await view({ usage: model.normalizeTaskTokenUsage(partial)! });
-  assert.match(html, /data-debug-id="ticket-usage-partial"/);
-  assert.equal(textOf(html, 'ticket-usage-cost-value'), '$36.79');
-  assert.match(textOf(html, 'ticket-usage-cost'), /reported by the provider/);
-});
-
-test('review-only usage: the work card reads 0 with its empty line, review is still per reviewer', async () => {
-  const wire: TaskTokenUsageWire = {
-    ...WIRE, total: RT1, work: ZERO, review: RT1,
-    reviewers: [WIRE.reviewers[1]],
-    attempts: [{ attempt_no: 1, work: { figures: ZERO, holders: [] }, review: { figures: RT1, reviewers: [WIRE.attempts[0].review.reviewers[1]] } }],
-  };
-  const html = await view({ usage: model.normalizeTaskTokenUsage(wire)! });
-  assert.equal(textOf(html, 'ticket-usage-work-total'), '0');
-  assert.match(textOf(html, 'ticket-usage-work'), /0% of ticket.*No work usage yet\./);
-  assert.match(textOf(html, 'ticket-usage-review'), /100% of ticket/);
-  assert.equal(textOf(html, 'ticket-usage-attempt-1-work'), 'Work —none');
+test('clicking the header, an attempt row and the footer opens and closes them (closed on load)', async () => {
+  const { JSDOM } = await import('jsdom');
+  const React = await import('react');
+  const { act } = React;
+  const { createRoot } = await import('react-dom/client');
+  const dom = new JSDOM('<div id="root"></div>', { url: 'https://hub.test/' });
+  const saved = new Map<string, PropertyDescriptor | undefined>();
+  for (const [key, value] of Object.entries({ window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Node: dom.window.Node, navigator: dom.window.navigator, IS_REACT_ACT_ENVIRONMENT: true })) {
+    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  }
+  const root = createRoot(dom.window.document.getElementById('root')!);
+  const get = (id: string) => dom.window.document.querySelector(`[data-debug-id="${id}"]`) as HTMLElement | null;
+  const click = async (id: string) => { assert.ok(get(id), id); await act(async () => { get(id)!.click(); }); };
+  try {
+    await act(async () => root.render(React.createElement(card.TicketUsageCardView, { usage: model.normalizeTaskTokenUsage(WIRE)!, chainTotalTokens: 236_800_000 })));
+    assert.equal(get('ticket-usage-toggle')!.getAttribute('aria-expanded'), 'false');
+    assert.equal(get('ticket-usage-body'), null);
+    await click('ticket-usage-toggle');
+    assert.equal(get('ticket-usage-toggle')!.getAttribute('aria-expanded'), 'true');
+    assert.ok(get('ticket-usage-body'));
+    await click('ticket-usage-attempt-1-toggle');
+    assert.equal(get('ticket-usage-attempt-1-toggle')!.getAttribute('aria-expanded'), 'true');
+    assert.ok(get('ticket-usage-attempt-1-holder-inst_w'));
+    assert.equal(get('ticket-usage-attempt-2-people'), null, 'rows open one by one');
+    await click('ticket-usage-cache-toggle');
+    assert.ok(get('ticket-usage-note'));
+    await click('ticket-usage-attempt-1-toggle');
+    assert.equal(get('ticket-usage-attempt-1-people'), null);
+    await click('ticket-usage-toggle');
+    assert.equal(get('ticket-usage-body'), null);
+  } finally {
+    await act(async () => root.unmount());
+    dom.window.close();
+    for (const [key, value] of saved) { if (value) Object.defineProperty(globalThis, key, value); else delete (globalThis as any)[key]; }
+  }
 });
 
 test('Attempts row figure: total and cost with work + review in the tooltip; nothing for an attempt without usage', async () => {
@@ -279,50 +351,18 @@ test('TicketAttemptsCard shows each attempt row\u2019s figure from the shared us
   assert.doesNotMatch(await render(React.createElement(TicketAttemptsCard, { task, names, lease: null })), /ticket-view-attempt-usage/);
 });
 
-test('section wrapper: loading and error states', async () => {
-  const React = await import('react');
-  const base = { usage: null, chainTotalTokens: null, loading: false, error: false };
-  const loading = await render(React.createElement(card.TicketUsageCard, { data: { ...base, loading: true }, started: true }));
-  assert.match(loading, /data-debug-id="ticket-usage"/);
-  // A card-sized placeholder (min height), not one line, to limit layout shift.
-  assert.match(loading, /data-debug-id="ticket-usage-loading" aria-busy="true" class="flex min-h-72 /);
-  assert.match(textOf(loading, 'ticket-usage-loading'), /^Loading token usage…$/);
-  const error = await render(React.createElement(card.TicketUsageCard, { data: { ...base, error: true, retry: () => {} }, started: true }));
-  assert.match(textOf(error, 'ticket-usage-error'), /^Could not load token usage\.Retry$/);
-  assert.match(error, /<button[^>]*data-debug-id="ticket-usage-retry-btn"/);
-  // Without a retry callback there is no dead button.
-  const noRetry = await render(React.createElement(card.TicketUsageCard, { data: { ...base, error: true }, started: true }));
-  assert.doesNotMatch(noRetry, /ticket-usage-retry-btn/);
-});
-
-test('error Retry calls the hook\u2019s retry', async () => {
-  const React = await import('react');
-  let calls = 0;
-  const el: any = card.TicketUsageCard({ data: { usage: null, chainTotalTokens: null, loading: false, error: true, retry: () => { calls += 1; } }, started: true });
-  // Find the Button element in the returned tree and invoke its onClick.
-  const find = (node: any): any => {
-    if (!node || typeof node !== 'object') return null;
-    if (node.props?.['data-debug-id'] === 'ticket-usage-retry-btn') return node;
-    const kids = React.Children.toArray(node.props?.children);
-    for (const k of kids) { const hit = find(k); if (hit) return hit; }
-    return null;
-  };
-  const btn = find(el);
-  assert.ok(btn, 'retry button');
-  btn.props.onClick();
-  assert.equal(calls, 1);
-});
-
-test('stat label is Cost; its caption says estimate, reported or mixed', async () => {
-  const html = await view({ usage: model.normalizeTaskTokenUsage(WIRE)! });
-  assert.match(textOf(html, 'ticket-usage-cost'), /^Cost~\$36\.79estimate$/);
-  assert.doesNotMatch(html, /Est\. cost/);
+test('TicketView marks the current attempt Working with the Attempts card\u2019s rule', () => {
+  const src = fs.readFileSync(fileURLToPath(new URL('./TicketView.tsx', import.meta.url)), 'utf8');
+  assert.match(src, /<TicketUsageCard data=\{tokenUsage\} workingAttempt=\{state === 'in_progress' && lease\?\.phase !== 'waiting' \? attempt\.no : 0\} \/>/);
 });
 
 test('pure helpers: percentages and role split', () => {
   assert.equal(card.percentText(0, 0), '0');
   assert.equal(card.percentText(1, 3), '33.3');
   assert.equal(card.percentText(5, 5), '100');
+  assert.equal(card.wholePercent(0, 10), '0');
+  assert.equal(card.wholePercent(1, 1000), '<1');
+  assert.equal(card.wholePercent(14, 100), '14');
   const z = model.ZERO_TASK_TOKEN_FIGURES;
   assert.deepEqual(card.roleSplit(z, z), { work: '0', review: '0', workPct: 0, reviewPct: 0 });
   const w = { ...z, totalTokens: 874 };
@@ -338,9 +378,13 @@ test('every debug id in TicketUsageCard.tsx is registered in docs/ui-debug-ids.m
   assert.ok(row, 'TicketUsageCard row in the registry');
   const literal = [...src.matchAll(/data-debug-id="([^"]+)"/g)].map((m) => m[1]);
   const passed = [...src.matchAll(/debugId="([^"]+)"/g)].map((m) => m[1]);
-  for (const id of [...literal, ...passed]) assert.ok(row!.includes(`\`${id}\``) || row!.includes(id), `${id} is registered`);
+  for (const id of [...literal, ...passed]) assert.ok(row!.includes(`\`${id}\``), `${id} is registered`);
   // Templated ids: every `${base}-...` / `ticket-usage-...-${...}` family is listed by its prefix.
-  for (const prefix of ['ticket-usage-attempt-${n}', 'ticket-usage-work-attempt-${n}', 'ticket-usage-reviewer-${agentId}', 'ticket-usage-channel-', 'ticket-view-attempt-usage-${n}']) {
+  for (const prefix of ['ticket-usage-attempt-${n}', 'ticket-usage-attempt-${n}-toggle', 'ticket-usage-attempt-${n}-working', 'ticket-usage-attempt-${n}-people', 'ticket-usage-total-${work', 'ticket-usage-channel-', 'ticket-view-attempt-usage-${n}']) {
     assert.ok(row!.includes(prefix), `${prefix} family is registered`);
+  }
+  // Removed REQ-TTU-6 ids are gone from the registry too.
+  for (const gone of ['ticket-usage-stats', 'ticket-usage-role-split', 'ticket-usage-channels-bar', 'ticket-usage-footnote', 'ticket-usage-work-attempt-']) {
+    assert.ok(!row!.includes(gone), `${gone} is no longer registered`);
   }
 });

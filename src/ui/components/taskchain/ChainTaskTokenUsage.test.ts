@@ -1,9 +1,10 @@
-// Chain token usage By task (REQ-TTU-7): the By task / By agent switch, ticket
-// rows with separate Work and Review columns, All tickets, one Chain (no task)
-// row, and the unchanged chain total (ticket rows + Chain (no task) = chain
-// total, the By agent figure); the expanded ticket breakdown; reconciliation
-// lines; the By agent view rendered exactly as before; one chain read for the
-// side panel, the board and the ticket card; debug ids registered.
+// Chain token usage in the Progress panel (REQ-TTU-7, redesigned in
+// REQ-TTU-10): the By ticket / By agent switch (By ticket first), one-line rows
+// (name, tokens, cost), ticket rows opening to Work · Review and Open ticket,
+// Outside tickets last with its one line, agent rows opening to instances,
+// runs and tool calls with % context only for live agents; the header figure
+// states; the one-line notes; the removed REQ-TTU-7 elements; one chain read
+// for the panel, the board and the ticket card; debug ids registered.
 //
 // RUN: node --import ./tests/helpers/vaultEndpointHarness.ts --test src/ui/components/taskchain/ChainTaskTokenUsage.test.ts
 
@@ -90,189 +91,245 @@ function grouped(payload: unknown, grouping: 'task' | 'agent', extra: Record<str
   } as any);
 }
 
-/** Text of the element carrying a debug id (first match), without tags. */
-function cellText(html: string, id: string): string {
-  // <span id><span sr-only>Label </span>value or <span>—</span><span>none</span></span>
-  const m = html.match(new RegExp(`data-debug-id="${id}"[^>]*>((?:<span[^>]*>[^<]*</span>|[^<]+)*)</span>`));
-  assert.ok(m, `${id} rendered`);
-  return m![1].replace(/<[^>]+>/g, '');
+/** The inner text of the element carrying data-debug-id=id (tags stripped). */
+function textOf(html: string, id: string): string {
+  const at = html.indexOf(`data-debug-id="${id}"`);
+  assert.ok(at >= 0, `missing ${id}`);
+  const open = html.lastIndexOf('<', at);
+  const tag = html.slice(open + 1).match(/^[a-z0-9]+/)![0];
+  let depth = 0;
+  const re = new RegExp(`<(/?)${tag}\\b[^>]*>`, 'g');
+  re.lastIndex = open;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html))) {
+    depth += m[1] ? -1 : 1;
+    if (depth === 0) return html.slice(open, m.index).replace(/<[^>]+>/g, '').replace(/&#x27;|&#39;/g, "'").replace(/&amp;/g, '&');
+  }
+  throw new Error(`unclosed ${id}`);
 }
 
-test('By task is the default: ticket rows with separate Work and Review, All tickets, one Chain (no task) row, then the chain total', async () => {
+test('By ticket comes first and is the default; By agent is the other side of the switch', async () => {
   const html = await render(grouped(PAYLOAD, 'task'));
-  assert.match(html, /data-debug-id="chain-token-usage-grouped"[^>]*data-grouping="task"/);
-  assert.match(html, /data-debug-id="chain-token-usage-grouping-task"[^>]*aria-selected="true"|aria-selected="true"[^>]*data-debug-id="chain-token-usage-grouping-task"/);
-  assert.match(html, /data-debug-id="chain-token-usage-grouping-agent"/);
-  assert.match(html, />By task</);
-  assert.match(html, />By agent</);
-
-  // Rows by total descending: TTU-2 (96.2M), TTU-3 (46.5M), TTU-4 (27.8M); formatTokens floors (96M).
-  const order = ['task_t2', 'task_t3', 'task_t4'].map((id) => html.indexOf(`data-debug-id="chain-token-usage-task-${id}"`));
-  assert.ok(order.every((i) => i > 0) && order[0] < order[1] && order[1] < order[2], 'tickets by total descending');
-
-  assert.equal(cellText(html, 'chain-token-usage-task-task_t2-work'), 'Work 84M');
-  assert.equal(cellText(html, 'chain-token-usage-task-task_t2-review'), 'Review 12M');
-  assert.equal(cellText(html, 'chain-token-usage-task-task_t2-total'), 'Total 96M');
-  assert.equal(cellText(html, 'chain-token-usage-task-task_t4-review'), 'Review —none', 'no review yet: a dash read as none');
-  assert.match(html, /Done · 2 attempts · 50% of chain/);
-  assert.match(html, /In review · 1 attempt · 24\.2% of chain/);
-
-  assert.equal(cellText(html, 'chain-token-usage-all-tasks-work'), 'Work 152M');
-  assert.equal(cellText(html, 'chain-token-usage-all-tasks-review'), 'Review 17M');
-  assert.equal(cellText(html, 'chain-token-usage-all-tasks-total'), 'Total 170M');
-
-  assert.equal((html.match(/data-debug-id="chain-token-usage-no-task"/g) || []).length, 1, 'one Chain (no task) row');
-  assert.equal(cellText(html, 'chain-token-usage-no-task-work'), 'Work —none', 'Chain (no task) has no work/review split');
-  assert.equal(cellText(html, 'chain-token-usage-no-task-review'), 'Review —none');
-  assert.equal(cellText(html, 'chain-token-usage-no-task-total'), 'Total 22M');
-
-  // Order: tickets, All tickets, Chain (no task), chain total.
-  const allAt = html.indexOf('data-debug-id="chain-token-usage-all-tasks"');
-  const noTaskAt = html.indexOf('data-debug-id="chain-token-usage-no-task"');
-  const totalAt = html.indexOf('data-debug-id="chain-token-usage-total"');
-  assert.ok(order[2] < allAt && allAt < noTaskAt && noTaskAt < totalAt);
-  assert.match(html, /data-debug-id="chain-token-usage-total-value"[^>]*>192M</);
-  assert.match(html, /data-debug-id="chain-token-usage-by-task-footnote"/);
-  assert.match(html, /Ticket rows plus Chain \(no task\) add up to the chain total/);
-  // No waiting figure anywhere, no "before tracking" row.
-  assert.doesNotMatch(html, /[Ww]aiting<|before tracking/);
+  assert.match(html, /data-debug-id="chain-token-usage-grouped" data-grouping="task"/);
+  assert.match(html, /aria-selected="true"[^>]*data-debug-id="chain-token-usage-grouping-task"|data-debug-id="chain-token-usage-grouping-task"[^>]*aria-selected="true"/);
+  assert.ok(html.indexOf('>By ticket<') > 0 && html.indexOf('>By ticket<') < html.indexOf('>By agent<'), 'By ticket first');
+  assert.doesNotMatch(html, />By task</);
+  const React = await import('react');
+  const section = await render(React.createElement(view.ChainTokenUsageSection, { data: { usage: chainModel.normalizeChainTokenUsage(PAYLOAD), byTask: model.normalizeChainTaskTokenUsage(PAYLOAD), loading: false, error: false, retry: () => {} } }));
+  assert.match(section, /data-grouping="task"/, 'the section opens on By ticket');
 });
 
-test('ticket rows + Chain (no task) = the unchanged chain total (the By agent figure)', async () => {
+test('By ticket: one line per ticket (name, tokens, cost), total descending, Outside tickets last', async () => {
+  const html = await render(grouped(PAYLOAD, 'task'));
+  const order = ['task_t2', 'task_t3', 'task_t4', 'no-task'].map((id) => html.indexOf(id === 'no-task' ? 'data-debug-id="chain-token-usage-no-task"' : `data-debug-id="chain-token-usage-task-${id}"`));
+  assert.ok(order.every((i) => i > 0) && order[0] < order[1] && order[1] < order[2] && order[2] < order[3], 'tickets by total descending, Outside tickets last');
+  assert.equal(textOf(html, 'chain-token-usage-task-task_t2-toggle'), 'Hub: usage buckets + migration96M · ~$36.79');
+  assert.equal(textOf(html, 'chain-token-usage-task-task_t4-toggle'), 'UI: ticket usage panel27M · ~$9.12');
+  assert.equal(textOf(html, 'chain-token-usage-no-task-toggle'), 'Outside tickets22M · ~$7.94');
+  assert.equal((html.match(/data-debug-id="chain-token-usage-no-task"/g) || []).length, 1, 'one Outside tickets row');
+  // Rows start closed; Work/Review are not columns.
+  assert.doesNotMatch(html, /-detail"|-split"/);
+  assert.doesNotMatch(html, /chain-token-usage-task-task_t2-(work|review|total|cost)"/);
+});
+
+test('ticket rows + Outside tickets = the chain total in the header (the By agent figure)', () => {
   const usage = chainModel.normalizeChainTokenUsage(PAYLOAD)!;
   const byTask = model.normalizeChainTaskTokenUsage(PAYLOAD)!;
   assert.equal(byTaskView.byTaskSum(byTask), usage.total.totalTokens);
   assert.equal(byTask.allTasks.totalTokens + byTask.noTask.totalTokens, usage.total.totalTokens);
   for (const row of byTask.tasks) assert.equal(row.work.totalTokens + row.review.totalTokens, row.total.totalTokens, `${row.taskId}: total = work + review`);
-  const byTaskHtml = await render(grouped(PAYLOAD, 'task'));
-  const byAgentHtml = await render(grouped(PAYLOAD, 'agent'));
-  const total = (h: string) => h.match(/data-debug-id="chain-token-usage-total-value"[^>]*>([^<]+)</)![1];
-  assert.equal(total(byTaskHtml), total(byAgentHtml), 'both groupings end in the same chain total');
-  // The split bar: work, review and no task shares of the chain total.
-  assert.match(byTaskHtml, /aria-label="Work 79\.4 percent, review 9\.1 percent, chain no task 11\.4 percent"/);
 });
 
-test('By agent is the unchanged view, and a hub without by_task shows it with no switch', async () => {
-  const before = await render(view.ChainTokenUsageView({ usage: chainModel.normalizeChainTokenUsage(PAYLOAD) }));
-  const agent = await render(grouped(PAYLOAD, 'agent'));
-  assert.ok(agent.includes(before), 'the By agent grouping renders exactly ChainTokenUsageView');
-  assert.doesNotMatch(agent, /chain-token-usage-by-task|chain-token-usage-no-task/);
+test('an opened ticket row shows Work X · Review Y and an Open ticket link (gold)', async () => {
+  let opened = '';
+  const html = await render(grouped(PAYLOAD, 'task', { defaultOpen: ['task_t2', 'task_t4'], onOpenTicket: (id: string) => { opened = id; } }));
+  assert.match(html, /aria-expanded="true" data-debug-id="chain-token-usage-task-task_t2-toggle"/);
+  assert.match(html, /aria-expanded="false" data-debug-id="chain-token-usage-task-task_t3-toggle"/);
+  assert.equal(textOf(html, 'chain-token-usage-task-task_t2-split'), 'Work 84M·Review 12M');
+  assert.equal(textOf(html, 'chain-token-usage-task-task_t4-split'), 'Work 27M·Review 0');
+  assert.match(html, /<i aria-hidden="true" class="[^"]*bg-info"><\/i>Work 84M/);
+  assert.match(html, /<i aria-hidden="true" class="[^"]*bg-review"><\/i>Review 12M/);
+  assert.match(html, /<button type="button" data-debug-id="chain-token-usage-task-task_t2-open" class="[^"]*text-accent[^"]*">Open ticket<\/button>/);
+  assert.equal(opened, '');
+  // Without a host handler there is no dead link.
+  assert.doesNotMatch(await render(grouped(PAYLOAD, 'task', { defaultOpen: ['task_t2'] })), /-open"/);
+});
 
+test('a ticket of another chain opens to one muted line and has no Open ticket', async () => {
+  const other = { ...PAYLOAD, by_task: { ...BY_TASK, tasks: [{ ...BY_TASK.tasks[1], task_chain_id: 'chain_other' }, BY_TASK.tasks[0], BY_TASK.tasks[2]] } };
+  const html = await render(grouped(other, 'task', { defaultOpen: ['task_t2'], onOpenTicket: () => {} }));
+  assert.match(textOf(html, 'chain-token-usage-task-task_t2-other-chain'), /^A ticket of another chain/);
+  assert.doesNotMatch(html, /chain-token-usage-task-task_t2-open/);
+  assert.doesNotMatch(await render(grouped(PAYLOAD, 'task', { defaultOpen: ['task_t2'] })), /other-chain/, 'only when it applies');
+});
+
+test('Outside tickets opens to one line saying what it covers, including usage from before the upgrade', async () => {
+  const html = await render(grouped(PAYLOAD, 'task', { defaultOpen: ['no-task'] }));
+  assert.equal(textOf(html, 'chain-token-usage-no-task-note'), 'Coordinator time between tickets, agents without a ticket, and usage from before per-ticket tracking.');
+  assert.equal(textOf(html, 'chain-token-usage-no-task-detail'), textOf(html, 'chain-token-usage-no-task-note'), 'one line');
+  // A negative figure (a hub bug the reconciliation reports) keeps its sign.
+  const bug = { ...PAYLOAD, by_task: { ...BY_TASK, no_task: fig(0, 0, 0, -500_000, 0), reconciliation: { chain_total: 1, attributed_total: 2, reset_excess: 0, unexplained: -500_000 } } };
+  assert.match(textOf(await render(grouped(bug, 'task')), 'chain-token-usage-no-task-figure'), /^-500K/);
+});
+
+test('reconciliation and legacy figures are one muted line, only when they apply', async () => {
+  const clean = await render(grouped(PAYLOAD, 'task'));
+  assert.doesNotMatch(clean, /chain-token-usage-note/);
+  const reset = { ...PAYLOAD, by_task: { ...BY_TASK, reconciliation: { chain_total: CHAIN_TOTAL_TOKENS, attributed_total: CHAIN_TOTAL_TOKENS + 1_200_000, reset_excess: 1_200_000, unexplained: 0 } } };
+  const html = await render(grouped(reset, 'task'));
+  assert.match(html, /<p data-debug-id="chain-token-usage-note" class="px-2 text-label text-muted">1\.2M counted on tickets is missing from the chain total after a usage reset\.<\/p>/);
+  const bug = { ...PAYLOAD, by_task: { ...BY_TASK, reconciliation: { chain_total: 1, attributed_total: 2, reset_excess: 1, unexplained: -500_000 } } };
+  const bugHtml = await render(grouped(bug, 'task'));
+  assert.equal((bugHtml.match(/chain-token-usage-note/g) || []).length, 1, 'one line');
+  assert.match(textOf(bugHtml, 'chain-token-usage-note'), /differ by 500K for no known reason/);
+  // Legacy runs in the chain total: one muted line.
+  const legacy = { ...PAYLOAD, total: { ...PAYLOAD.total, legacy_runs: 2, partial: true } };
+  assert.match(textOf(await render(grouped(legacy, 'agent')), 'chain-token-usage-note'), /older bridges that report context \+ output/);
+});
+
+test('removed: column headings, n% of chain, channel totals, the split legend, the chain total block and the paragraph', async () => {
+  for (const g of ['task', 'agent'] as const) {
+    const html = await render(grouped(PAYLOAD, g, { defaultOpen: ['task_t2', 'no-task', 'agt_worker'], onOpenTicket: () => {} }));
+    assert.doesNotMatch(html, /aria-hidden="true" class="[^"]*uppercase|>Ticket<|>Consumed<|>Context now<|>Agent</, `${g}: no column headings`);
+    assert.doesNotMatch(html, /% of chain/, `${g}: no n% of chain`);
+    assert.doesNotMatch(html, /Cache read|cache-read|breakdown|split-bar|chain-token-usage-split-|All tickets|Chain total|chain-token-usage-total"|footnote|Consumed =/, `${g}: nothing else`);
+    assert.doesNotMatch(html, /<details|<summary/, `${g}: toggles are buttons`);
+    assert.doesNotMatch(html, /[Ww]aiting<|before tracking</);
+  }
+});
+
+test('By agent: one line per agent; opened, its instances, runs and tool calls', async () => {
+  const html = await render(grouped(PAYLOAD, 'agent', { defaultOpen: ['agt_worker'] }));
+  assert.match(html, /data-grouping="agent"/);
+  assert.equal(textOf(html, 'chain-token-usage-agent-agt_rev-toggle'), 'Reviewer30M · ~$26.90');
+  assert.equal(textOf(html, 'chain-token-usage-agent-agt_worker-figure'), '162M · ~$60.00');
+  assert.equal(textOf(html, 'chain-token-usage-agent-activity-agt_worker'), '1 instance · 1 live · 4 runs · 212 tool calls');
+  assert.match(textOf(html, 'chain-token-usage-instance-inst_w'), /^worker #121 · running162M$/);
+  assert.doesNotMatch(html, /chain-token-usage-agent-activity-agt_rev/, 'closed rows show nothing more');
+});
+
+test('By agent: % context only for a live agent, with the warning and danger tones at the existing thresholds', async () => {
+  const agent = (id: string, live: boolean, pct: number | null, estimate = false) => ({
+    agent_id: id, agent_name: id, has_data: true, live_instances: live ? 1 : 0, lifetime: chainFig(1000, 0.01),
+    ...(pct !== null ? { context: { pct, tokens: pct * 2000, window: 200000, agent_instance_id: `${id}_i`, ...(estimate ? { context_source: 'estimate' } : {}) } } : {}),
+    instances: [{ agent_instance_id: `${id}_i`, display_name: id, runtime_status: live ? 'running' : 'stopped', live, has_data: true, snapshot_counted: false, lifetime: chainFig(1000, 0.01) }],
+  });
+  const payload = { ...PAYLOAD, warn_pct: 40, rollover_pct: 70, agents: [agent('calm', true, 9), agent('warm', true, 45), agent('hot', true, 85), agent('est', true, 30, true), agent('gone', false, 50), agent('none', true, null)] };
+  const html = await render(grouped(payload, 'agent'));
+  assert.match(html, /data-debug-id="chain-token-usage-agent-context-calm" data-context-tone="neutral"[^>]*class="[^"]*text-muted">9% context</);
+  assert.match(html, /data-debug-id="chain-token-usage-agent-context-warm" data-context-tone="warning"[^>]*class="[^"]*text-warning">45% context</);
+  assert.match(html, /data-debug-id="chain-token-usage-agent-context-hot" data-context-tone="danger"[^>]*class="[^"]*text-danger">85% context</);
+  assert.match(html, /data-debug-id="chain-token-usage-agent-context-est"[^>]*title="[^"]*estimated from tool traffic[^"]*"[^>]*>~30% context</);
+  assert.doesNotMatch(html, /agent-context-(gone|none)/, 'no context for a stopped agent or one without a figure');
+  assert.doesNotMatch(html, /n\/a|data-context-state|role="progressbar"/, 'no meter, pill or n/a cell');
+});
+
+test('a hub without by_task shows By agent only, with no switch; no usage renders nothing to open', async () => {
   const { by_task: _drop, ...older } = PAYLOAD;
   const plain = await render(grouped(older, 'task'));
-  assert.equal(plain, await render(view.ChainTokenUsageView({ usage: chainModel.normalizeChainTokenUsage(older) })));
   assert.doesNotMatch(plain, /chain-token-usage-grouping/);
-
+  assert.match(plain, /data-grouping="agent"/);
+  assert.match(plain, /chain-token-usage-agent-agt_worker/);
   const empty = await render(grouped({ chain_id: 'c', has_data: false, total: chainFig(0, 0), agents: [], by_task: { tasks: [], work: ZERO, review: ZERO, no_task: ZERO } }, 'task'));
-  assert.match(empty, /data-debug-id="chain-token-usage-empty"/);
+  assert.equal(empty, '');
 });
 
-test('rows expand only with a breakdown; labels come from the host; vault ciphertext never shows', async () => {
-  const React = await import('react');
-  const plain = await render(grouped(PAYLOAD, 'task'));
-  assert.doesNotMatch(plain, /<details/, 'no breakdown renderer: rows do not expand');
-  assert.match(plain, />Hub: usage buckets \+ migration</);
-
-  const withBreakdown = await render(grouped(PAYLOAD, 'task', {
-    renderBreakdown: (row: any) => React.createElement('span', null, `breakdown ${row.taskId}`),
-    taskLabel: (row: any) => `KEY-${row.taskId}`,
-  }));
-  assert.equal((withBreakdown.match(/<details/g) || []).length, 3, 'each ticket row expands');
-  assert.match(withBreakdown, /data-debug-id="chain-token-usage-task-task_t2-toggle"/);
-  assert.doesNotMatch(withBreakdown, /breakdown task_/, 'closed rows do not mount (or fetch) their breakdown');
-  assert.match(withBreakdown, />KEY-task_t2</);
-
+test('row labels come from the host; vault ciphertext never shows', async () => {
+  const labelled = await render(grouped(PAYLOAD, 'task', { taskLabel: (row: any) => `KEY-${row.taskId}` }));
+  assert.match(labelled, />KEY-task_t2</);
   const armored = { ...PAYLOAD, by_task: { ...BY_TASK, tasks: [{ ...BY_TASK.tasks[0], title: 'vault:v2:abc:e37:Zm9v' }] } };
   const html = await render(grouped(armored, 'task'));
   assert.doesNotMatch(html, /vault:v2/);
   assert.match(html, />task_t3</);
 });
 
-test('the breakdown lists each attempt\'s workers and reviewers in the Work or Review column', async () => {
-  const holder = (id: string, name: string, f: TaskTokenFiguresWire, live = false) => ({ agent_instance_id: id, display_name: name, figures: f, first_at: '', last_at: '', live });
-  const W1 = fig(10_000, 61_000_000, 300_000, 90_000, 21.1);
-  const W2 = fig(10_000, 22_500_000, 100_000, 90_000, 8.03);
-  const R1 = fig(5_000, 5_100_000, 50_000, 45_000, 3.41);
-  const wire: TaskTokenUsageWire = {
-    task_id: 'task_t2', chain_id: 'chain_1', total: sum(W1, W2, R1), work: sum(W1, W2), review: R1,
-    reviewers: [{ agent_id: 'agt_s', agent_name: 'Safety Reviewer', figures: R1, rounds: [{ attempt_no: 1, figures: R1 }] }],
-    attempts: [
-      { attempt_no: 2, work: { figures: W2, holders: [holder('inst_w', 'worker #121', W2, true)] }, review: { figures: ZERO, reviewers: [] } },
-      { attempt_no: 1, work: { figures: W1, holders: [holder('inst_w', 'worker #121', W1)] }, review: { figures: R1, reviewers: [
-        { agent_id: 'agt_s', agent_name: 'Safety Reviewer', figures: R1, holders: [holder('inst_s', 'Safety Reviewer #24', R1)] },
-      ] } },
-    ],
-  };
+test('header figure: the chain total, or Loading…, 0, or Couldn\u2019t load + Retry (only the total opens)', async () => {
+  const React = await import('react');
+  const base = { usage: chainModel.normalizeChainTokenUsage(PAYLOAD), byTask: model.normalizeChainTaskTokenUsage(PAYLOAD), loading: false, error: false, retry: () => {} };
+  const figure = (data: any) => render(React.createElement(view.ChainTokenUsageFigure, { data }));
+  assert.equal(textOf(await figure(base), 'chain-token-usage-total'), '192M · ~$86.90');
+  assert.ok(view.chainTokenUsageOpenable(base));
+  const unpriced = { ...PAYLOAD, total: { ...PAYLOAD.total, priced_all: false } };
+  assert.equal(textOf(await figure({ ...base, usage: chainModel.normalizeChainTokenUsage(unpriced) }), 'chain-token-usage-total'), '192M · at least ~$86.90');
+  const noCost = { ...PAYLOAD, total: { ...PAYLOAD.total, cost_source: 'none' } };
+  assert.equal(textOf(await figure({ ...base, usage: chainModel.normalizeChainTokenUsage(noCost) }), 'chain-token-usage-total'), '192M');
+
+  const loading = { ...base, usage: null, loading: true };
+  assert.equal(textOf(await figure(loading), 'chain-token-usage-loading'), 'Loading…');
+  assert.equal(view.chainTokenUsageOpenable(loading), false);
+  const error = { ...base, usage: null, error: true };
+  const errorHtml = await figure(error);
+  assert.equal(textOf(errorHtml, 'chain-token-usage-error'), "Couldn't loadRetry");
+  assert.match(errorHtml, /<button type="button" data-debug-id="chain-token-usage-retry-btn" class="[^"]*text-accent/);
+  assert.equal(view.chainTokenUsageOpenable(error), false);
+  const zero = { ...base, usage: chainModel.normalizeChainTokenUsage({ has_data: false, agents: [] }) };
+  assert.equal(textOf(await figure(zero), 'chain-token-usage-empty'), '0');
+  assert.equal(view.chainTokenUsageOpenable(zero), false);
+});
+
+test('styling: tokens only, gold only on Open ticket and Retry, tabular numerals, 44px rows on a phone', async () => {
+  const html = await render(grouped(PAYLOAD, 'task', { defaultOpen: ['task_t2'], onOpenTicket: () => {} }));
+  assert.doesNotMatch(html, /(class|style)="[^"]*#[0-9a-fA-F]{3,8}\b/);
+  assert.equal((html.match(/accent/g) || []).length, 1, 'gold only on Open ticket');
+  assert.match(html, /data-debug-id="chain-token-usage-task-task_t2-figure" class="[^"]*tabular-nums/);
+  assert.match(html, /data-debug-id="chain-token-usage-task-task_t2-split" class="[^"]*tabular-nums/);
+  for (const b of html.match(/<button[^>]*aria-expanded[^>]*>/g) || []) {
+    assert.match(b, /min-h-11 sm:min-h-9/);
+    assert.match(b, /data-debug-id="chain-token-usage-[a-z0-9_-]+-toggle"/);
+    assert.match(b, /focus-visible:shadow-focus/);
+  }
+  assert.equal((html.match(/<button[^>]*aria-expanded/g) || []).length, 4, 'three tickets and Outside tickets');
+});
+
+test('clicking a row opens and closes it', async () => {
+  const { JSDOM } = await import('jsdom');
+  const React = await import('react');
+  const { act } = React;
+  const { createRoot } = await import('react-dom/client');
+  const dom = new JSDOM('<div id="root"></div>', { url: 'https://hub.test/' });
+  const saved = new Map<string, PropertyDescriptor | undefined>();
+  for (const [key, value] of Object.entries({ window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Node: dom.window.Node, navigator: dom.window.navigator, IS_REACT_ACT_ENVIRONMENT: true })) {
+    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  }
+  const root = createRoot(dom.window.document.getElementById('root')!);
+  const get = (id: string) => dom.window.document.querySelector(`[data-debug-id="${id}"]`) as HTMLElement | null;
+  const click = async (id: string) => { assert.ok(get(id), id); await act(async () => { get(id)!.click(); }); };
   let opened = '';
-  const element = byTaskView.TaskRowBreakdownView({ taskId: 'task_t2', usage: model.normalizeTaskTokenUsage(wire), onOpenTicket: (id: string) => { opened = id; } });
-  const html = await render(element);
-  const lines = [...html.matchAll(/data-debug-id="chain-token-usage-task-task_t2-line-([^"]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(lines, ['a1-w-inst_w', 'a1-r-agt_s', 'a2-w-inst_w'], 'attempts ascending, worker then reviewers');
-  assert.match(html, /Attempt 1 · Safety Reviewer #24/);
-  assert.match(html, /Attempt 2 · worker #121<span class="text-faint"> · live/);
-  const reviewerLine = html.slice(html.indexOf('a1-r-agt_s'), html.indexOf('a2-w-inst_w'));
-  assert.match(reviewerLine, /<span class="sr-only">Work <\/span><span aria-hidden="true" class="text-faint">—<\/span>/, 'a reviewer has no Work figure');
-  assert.match(reviewerLine, /<span class="sr-only">Review <\/span>5\.2M/);
-  assert.match(html, /data-debug-id="chain-token-usage-task-task_t2-open"/);
-  // The button's handler is wired (find it in the element tree and call it).
-  const find = (node: any): any => {
-    if (!node || typeof node !== 'object') return null;
-    if (node.props?.['data-debug-id'] === 'chain-token-usage-task-task_t2-open') return node;
-    for (const c of [].concat(node.props?.children ?? [])) { const hit = find(c); if (hit) return hit; }
-    return null;
-  };
-  find(element).props.onClick();
-  assert.equal(opened, 'task_t2');
-
-  const loading = await render(byTaskView.TaskRowBreakdownView({ taskId: 'x', usage: null, loading: true }));
-  assert.match(loading, /aria-busy="true"/);
-  const failed = await render(byTaskView.TaskRowBreakdownView({ taskId: 'x', usage: null, error: true }));
-  assert.match(failed, /Could not load the ticket(&#x27;|')s usage/);
-  const none = await render(byTaskView.TaskRowBreakdownView({ taskId: 'x', usage: model.normalizeTaskTokenUsage({ task_id: 'x', attempts: [] }) }));
-  assert.match(none, /No usage recorded/);
-  assert.doesNotMatch(none, /-open"/, 'no Open ticket without a handler');
+  try {
+    const byTask = model.normalizeChainTaskTokenUsage(PAYLOAD)!;
+    await act(async () => root.render(React.createElement(byTaskView.ChainTaskTokenUsageView, { byTask, onOpenTicket: (id: string) => { opened = id; } })));
+    assert.equal(get('chain-token-usage-task-task_t2-detail'), null);
+    await click('chain-token-usage-task-task_t2-toggle');
+    assert.equal(get('chain-token-usage-task-task_t2-toggle')!.getAttribute('aria-expanded'), 'true');
+    await click('chain-token-usage-task-task_t2-open');
+    assert.equal(opened, 'task_t2');
+    await click('chain-token-usage-no-task-toggle');
+    assert.ok(get('chain-token-usage-no-task-note'));
+    await click('chain-token-usage-task-task_t2-toggle');
+    assert.equal(get('chain-token-usage-task-task_t2-detail'), null);
+  } finally {
+    await act(async () => root.unmount());
+    dom.window.close();
+    for (const [key, value] of saved) { if (value) Object.defineProperty(globalThis, key, value); else delete (globalThis as any)[key]; }
+  }
 });
 
-test('reconciliation: a usage reset and an unexplained difference are shown, not hidden', async () => {
-  const withRec = { ...PAYLOAD, by_task: { ...BY_TASK, reconciliation: { chain_total: CHAIN_TOTAL_TOKENS, attributed_total: CHAIN_TOTAL_TOKENS + 1_200_000, reset_excess: 1_200_000, unexplained: 0 } } };
-  const html = await render(grouped(withRec, 'task'));
-  assert.match(html, /data-debug-id="chain-token-usage-reconciliation"/);
-  assert.match(html, /Counted per ticket but missing from the chain total after a usage reset: 1\.2M/);
-  assert.doesNotMatch(html, /for no known reason/);
-
-  const bug = { ...PAYLOAD, by_task: { ...BY_TASK, no_task: fig(0, 0, 0, -500_000, 0), reconciliation: { chain_total: 1, attributed_total: 2, reset_excess: 0, unexplained: -500_000 } } };
-  const bugHtml = await render(grouped(bug, 'task'));
-  assert.match(bugHtml, /differ by 500K for no known reason/);
-  assert.match(cellText(bugHtml, 'chain-token-usage-no-task-total'), /-500K/, 'a negative Chain (no task) keeps its sign');
-
-  const clean = await render(grouped(PAYLOAD, 'task'));
-  assert.doesNotMatch(clean, /chain-token-usage-reconciliation/);
-});
-
-test('Chain (no task) carries the partial pill and explains what it contains', async () => {
-  const partial = { ...PAYLOAD, by_task: { ...BY_TASK, no_task: { ...NO_TASK, partial: true } } };
-  const html = await render(grouped(partial, 'task'));
-  assert.match(html, /data-debug-id="chain-token-usage-no-task-partial"/);
-  assert.match(html, /coordinator time between tickets, agents that held no ticket, and usage recorded before per-task tracking/);
-  assert.match(html, /never spread across tickets/);
-});
-
-test('one chain read: side panel, board and ticket card share the ?include=tasks query; the board reads no ticket', () => {
+test('one chain read: the Progress panel, the board and the ticket card share the ?include=tasks query; an opened row reads nothing', () => {
   const read = (rel: string) => fs.readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
   for (const rel of ['./ChainTokenUsage.tsx', '../tasks/TicketBoard.tsx', '../tasks/TicketUsageCard.tsx']) {
     const src = read(rel);
     assert.match(src, /useGetTaskChainTokenUsageByTaskQuery\(\{ chainId \}/, `${rel} reads the ?include=tasks chain query`);
     assert.doesNotMatch(src, /useGetTaskChainTokenUsageQuery\b/, `${rel} does not open a second (plain) chain read`);
   }
-  for (const rel of ['../tasks/BoardTicketCard.tsx', '../tasks/BoardUsageFigure.tsx']) {
+  for (const rel of ['../tasks/BoardTicketCard.tsx', '../tasks/BoardUsageFigure.tsx', './ChainTaskTokenUsage.tsx']) {
     assert.doesNotMatch(read(rel), /use\w+Query\(/, `${rel} issues no query of its own`);
   }
+  const section = read('./ChainTokenUsage.tsx');
+  assert.equal((section.match(/use\w+Query\(/g) || []).length, 1, 'only the chain read; no per-ticket read');
   const board = read('../tasks/TicketBoard.tsx');
   assert.equal((board.match(/useGetTaskChainTokenUsageByTaskQuery\(/g) || []).length, 1, 'one fetch per chain for the board');
   assert.match(board, /retainChainTokenUsageView\(chainId\)[\s\S]{0,120}if \(view\.stale && !tokenFetching\.current\) refetchTokenUsage\(\)[\s\S]{0,40}return view\.release/);
-  // Only an open row reads its ticket (and registers a paced viewer).
-  const section = read('./ChainTokenUsage.tsx');
-  assert.match(section, /function TaskRowBreakdown[\s\S]{0,200}useGetTaskTokenUsageQuery\(\{ taskId \}[\s\S]{0,400}retainTaskTokenUsageView\(taskId, chainId\)/);
 });
 
 test('every debug id in ChainTokenUsage.tsx and ChainTaskTokenUsage.tsx is registered in docs/ui-debug-ids.md', () => {
@@ -284,7 +341,10 @@ test('every debug id in ChainTokenUsage.tsx and ChainTaskTokenUsage.tsx is regis
     const ids = [...src.matchAll(/(?:data-debug-id|debugId)="([^"]+)"/g)].map((m) => m[1]);
     for (const id of ids) assert.ok(row!.includes(`\`${id}\``), `${id} (${file}) is registered`);
   }
-  for (const prefix of ['chain-token-usage-task-${taskId}', 'chain-token-usage-task-${taskId}-toggle', 'chain-token-usage-task-${taskId}-breakdown', 'chain-token-usage-task-${taskId}-line-', 'chain-token-usage-task-${taskId}-open', 'chain-token-usage-split-${work', 'chain-token-usage-all-tasks-${work', 'chain-token-usage-no-task-${work']) {
+  for (const prefix of ['chain-token-usage-task-${taskId}', 'chain-token-usage-task-${taskId}-${toggle', 'chain-token-usage-task-${taskId}-split', 'chain-token-usage-task-${taskId}-open', 'chain-token-usage-task-${taskId}-other-chain', 'chain-token-usage-no-task-${toggle', 'chain-token-usage-agent-${agentId}-${toggle', 'chain-token-usage-agent-context-${agentId}', 'chain-token-usage-agent-activity-${agentId}', 'chain-token-usage-instance-${instanceId}']) {
     assert.ok(row!.includes(prefix), `${prefix} family is registered`);
+  }
+  for (const gone of ['chain-token-usage-split-bar', 'chain-token-usage-all-tasks', 'chain-token-usage-by-task-footnote', 'chain-token-usage-total-value', 'chain-token-usage-table']) {
+    assert.ok(!row!.includes(gone), `${gone} is no longer registered`);
   }
 });

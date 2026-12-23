@@ -1,34 +1,41 @@
-// Ticket detail: token usage of one ticket (REQ-TTU-6, plan v4 section 7).
+// Ticket detail: token usage of one ticket (REQ-TTU-6, redesigned in REQ-TTU-10
+// per the user's spec artifact://art_18f3e8f59f68e54c and its mock).
 //
-// TicketUsageCardView is pure (renders a normalized TaskTokenUsage); the
-// TicketView wires the hub read through useTicketTokenUsage and passes the
-// same usage to the Attempts rows (AttemptUsageFigure), so one fetch serves
-// both. Normalization lives in taskchain/taskTokenUsageModel.ts (REQ-TTU-5).
+// One collapsible card like TicketDetailsCard, closed on load. The header always
+// shows the ticket's tokens and cost; opened it shows the Work/Review split bar,
+// one Work/Review/Total table (attempts newest first, then a Total row with the
+// costs) and a footer with the cache share and the share of the chain. Attempt
+// rows expand to their workers and reviewers; the footer expands to the
+// consumed channels.
+//
+// TicketUsageCardView is pure apart from its open/closed state (its initial
+// state is a prop, for tests and static renders); the TicketView wires the hub
+// read through useTicketTokenUsage and passes the same usage to the Attempts
+// rows (AttemptUsageFigure), so one fetch serves both. Normalization lives in
+// taskchain/taskTokenUsageModel.ts (REQ-TTU-5).
 //
 // Rules from the user's decisions (plan section 9):
-//   - Work and Review are always two separate totals, shown side by side;
+//   - Work and Review are always two separate totals;
 //   - waiting-time tokens are inside them (there is no waiting figure);
-//   - usage on no ticket is the chain-level Chain (no task) figure, never here;
+//   - usage on no ticket is the chain-level "Outside tickets" figure, never here;
 //   - a ticket from before per-ticket tracking has no rows and shows 0.
 //
 // Tests: TicketUsageCard.test.ts beside this file.
 import React from 'react';
-import { Badge, Button, Icon, Text } from '@ui';
+import { Icon, Text } from '@ui';
 import { useGetTaskChainTokenUsageByTaskQuery, useGetTaskTokenUsageQuery } from '../../api/endpoints/taskChains';
 import { retainTaskTokenUsageView } from '../../api/taskTokenUsageRefresh';
 import { retainChainTokenUsageView } from '../../api/chainTokenUsageRefresh';
 import { costLabel, formatTokens } from '../extension/tokenUsageModel';
-import { CostText } from '../extension/TokenUsage';
 import { normalizeChainTokenUsage } from '../taskchain/chainTokenUsageModel';
 import {
   normalizeTaskTokenUsage,
   type TaskTokenAttempt,
   type TaskTokenFigures,
-  type TaskTokenHolder,
   type TaskTokenUsage,
 } from '../taskchain/taskTokenUsageModel';
 
-/* Pure helpers (exported for the tests) ---------------------------------- */
+/* Pure helpers (exported for the tests and the Progress panel) ------------ */
 
 /** part / whole as a percentage with one decimal ("87.4"); "0" when whole is 0. */
 export function percentText(part: number, whole: number): string {
@@ -36,6 +43,13 @@ export function percentText(part: number, whole: number): string {
   const pct = Math.min((part * 100) / whole, 100);
   const rounded = Math.round(pct * 10) / 10;
   return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+/** part / whole as a whole percentage ("93"); "<1" for a share that rounds to 0. */
+export function wholePercent(part: number, whole: number): string {
+  if (!(whole > 0) || !(part > 0)) return '0';
+  const pct = Math.round(Math.min((part * 100) / whole, 100));
+  return pct === 0 ? '<1' : String(pct);
 }
 
 /** Work's and review's share of the ticket, one decimal each, summing to 100 when there is usage. */
@@ -48,26 +62,20 @@ export function roleSplit(work: TaskTokenFigures, review: TaskTokenFigures): { w
   return { work: fmt(workPct), review: fmt(reviewPct), workPct, reviewPct };
 }
 
+/**
+ * The cost as shown beside a figure: "~$1.69", "$1.69" (reported), "at least
+ * ~$1.20" when some tokens had no price; null when no cost is known.
+ */
+export function costText(f: { costUsd: number | null; costSource: TaskTokenFigures['costSource']; pricedAll: boolean }): { text: string; title: string } | null {
+  const label = costLabel(f.costUsd, f.costSource, f.pricedAll);
+  if (!label) return null;
+  return { text: label.complete ? label.text : `at least ${label.text}`, title: label.title };
+}
+
 /** "61.4M · ~$21.10", or just the tokens when no cost is known. */
 export function figureText(f: TaskTokenFigures): string {
-  const cost = costLabel(f.costUsd, f.costSource, f.pricedAll);
+  const cost = costText(f);
   return cost ? `${formatTokens(f.totalTokens)} · ${cost.text}` : formatTokens(f.totalTokens);
-}
-
-/** Distinct holder names, in order ("worker 1, worker 2"). */
-function holderNames(holders: TaskTokenHolder[]): string {
-  return Array.from(new Set(holders.map((h) => h.name))).join(', ');
-}
-
-function plural(n: number, word: string): string {
-  return `${n} ${word}${n === 1 ? '' : 's'}`;
-}
-
-/** Distinct workers (instances) and reviewers (agents) over every attempt. */
-export function ticketPeople(usage: TaskTokenUsage): { attempts: number; workers: number; reviewers: number } {
-  const workers = new Set<string>();
-  for (const a of usage.attempts) for (const h of a.work.holders) workers.add(h.instanceId);
-  return { attempts: usage.attempts.length, workers: workers.size, reviewers: usage.reviewers.length };
 }
 
 /** The Attempts row figure: total and cost, with work + review in the tooltip; null without usage. */
@@ -82,8 +90,8 @@ export function attemptFigure(attempt: TaskTokenAttempt | undefined): { text: st
 /* Data hook --------------------------------------------------------------- */
 
 /**
- * Reads the ticket's usage (and the chain total for "Share of chain") and
- * keeps both refreshed by token events while the ticket is shown (paced,
+ * Reads the ticket's usage (and the chain total for "% of chain") and keeps
+ * both refreshed by token events while the ticket is shown (paced,
  * api/taskTokenUsageRefresh.ts, api/chainTokenUsageRefresh.ts). Call it once
  * per ticket view; the card and the Attempts rows share its result.
  */
@@ -133,26 +141,35 @@ export function useTicketTokenUsage(taskId: string, chainId: string): TicketToke
   };
 }
 
-/* View pieces ------------------------------------------------------------- */
+/* Shared pieces (also used by the Progress panel) ------------------------- */
 
-/* A figure at the heading size, in the UI sans (text-heading is the serif,
-   which DESIGN.md keeps for titles, never for numbers). */
-const BIG_NUMBER = 'text-[length:var(--text-heading-size)] leading-[var(--text-heading-leading)] font-medium tabular-nums text-primary';
-
-function Stat({ label, value, caption, debugId, title }: { label: string; value: React.ReactNode; caption: React.ReactNode; debugId: string; title?: string }) {
+/** Tokens in primary ink, cost muted: "1.9M · ~$1.69". */
+export function UsageFigure({ figures, debugId, tokensText }: {
+  figures: Pick<TaskTokenFigures, 'totalTokens' | 'costUsd' | 'costSource' | 'pricedAll'>;
+  debugId: string;
+  /** Overrides the token text (a signed figure). */
+  tokensText?: string;
+}) {
+  const cost = costText(figures);
   return (
-    <div data-debug-id={debugId} title={title} className="flex min-w-0 flex-col rounded-md border border-subtle bg-surface-raised px-3 py-2.5">
-      <Text as="span" role="overline" tone="faint">{label}</Text>
-      <span data-debug-id={`${debugId}-value`} className={`truncate ${BIG_NUMBER}`}>{value}</span>
-      <span className="truncate text-caption text-faint">{caption}</span>
-    </div>
+    <span data-debug-id={debugId} className="whitespace-nowrap text-body-sm tabular-nums">
+      <span className="font-medium text-primary">{tokensText ?? formatTokens(figures.totalTokens)}</span>
+      {cost ? (
+        <span data-debug-id={`${debugId}-cost`} title={cost.title} className="text-label text-muted">{` · ${cost.text}`}</span>
+      ) : null}
+    </span>
   );
 }
 
-/** A horizontal split bar. The parts are named in aria-label; the same numbers are visible beside it (never colour alone). */
-function SplitBar({ parts, label, debugId }: { parts: Array<{ key: string; pct: number; className: string }>; label: string; debugId: string }) {
+/** The chevron of a toggle; decorative (the button carries aria-expanded). */
+export function ToggleChevron({ open }: { open: boolean }) {
+  return <Icon name={open ? 'chevron-up' : 'chevron-down'} size={14} className="shrink-0 text-muted" />;
+}
+
+/** A 4px horizontal split bar, named in words (never colour alone). */
+export function SplitBar({ parts, label, debugId }: { parts: Array<{ key: string; pct: number; className: string }>; label: string; debugId: string }) {
   return (
-    <div data-debug-id={debugId} role="img" aria-label={label} title={label} className="flex h-2 w-full overflow-hidden rounded-pill bg-neutral-soft">
+    <div data-debug-id={debugId} role="img" aria-label={label} title={label} className="flex h-1 w-full overflow-hidden rounded-pill bg-neutral-soft">
       {parts.filter((p) => p.pct > 0).map((p) => (
         <i key={p.key} data-part={p.key} className={`block h-full ${p.className}`} style={{ width: `${Math.round(Math.min(p.pct, 100) * 100) / 100}%` }} />
       ))}
@@ -160,353 +177,286 @@ function SplitBar({ parts, label, debugId }: { parts: Array<{ key: string; pct: 
   );
 }
 
-function costCaption(f: TaskTokenFigures): string {
-  switch (f.costSource) {
-    case 'reported': return 'reported by the provider';
-    case 'mixed': return 'reported + estimate';
-    case 'estimate': return 'estimate';
-    default: return 'no price known';
-  }
-}
+/* Table ------------------------------------------------------------------- */
 
-function RoleLine({ label, figures, debugId, title }: { label: string; figures: TaskTokenFigures; debugId: string; title?: string }) {
-  return (
-    <li data-debug-id={debugId} className="flex justify-between gap-2 py-0.5 tabular-nums" title={title}>
-      <span className="min-w-0 truncate">{label}</span>
-      <span className="whitespace-nowrap text-primary">{figureText(figures)}</span>
-    </li>
-  );
-}
-
-function RoleCard({ role, figures, share, children, empty, debugId }: {
-  role: 'work' | 'review'; figures: TaskTokenFigures; share: string; children: React.ReactNode; empty: string; debugId: string;
-}) {
-  const isWork = role === 'work';
-  return (
-    <div
-      data-debug-id={debugId}
-      className={`flex min-w-0 flex-col gap-1.5 rounded-md border border-subtle border-t-2 bg-surface-raised p-3 ${isWork ? 'border-t-info' : 'border-t-review'}`}
-    >
-      <span className="flex items-center gap-2">
-        <span className={`inline-flex items-center rounded-pill px-2 py-0.5 text-caption font-semibold ${isWork ? 'bg-info-soft text-info' : 'bg-review-soft text-review'}`}>
-          {isWork ? 'Work' : 'Review'}
-        </span>
-        <span className="text-caption text-faint">{`${share}% of ticket`}</span>
-      </span>
-      <span data-debug-id={`${debugId}-total`} className={BIG_NUMBER}>{formatTokens(figures.totalTokens)}</span>
-      <span className="text-caption tabular-nums text-faint">
-        <CostText usd={figures.costUsd} source={figures.costSource} pricedAll={figures.pricedAll} debugId={`${debugId}-cost`} className="tabular-nums" />
-        {costLabel(figures.costUsd, figures.costSource, figures.pricedAll) ? ' · ' : ''}
-        {`cache share ${percentText(figures.consumed.cacheRead, figures.totalTokens)}%`}
-      </span>
-      <ul className="mt-1 border-t border-subtle pt-1.5 text-label text-muted">
-        {children}
-      </ul>
-      {figures.totalTokens <= 0 && <span className="text-caption text-faint">{empty}</span>}
-    </div>
-  );
-}
-
-/* Channel colours: tokens only. Cache read and write are two shades of info so
-   the 4 channels stay distinguishable; output uses success. Every segment is
-   also named with its number in the legend. */
-const CHANNELS = [
-  { key: 'cache-read', label: 'Cache read', pick: (f: TaskTokenFigures) => f.consumed.cacheRead, className: 'bg-[color-mix(in_oklab,var(--color-info),var(--color-surface)_55%)]' },
-  { key: 'cache-write', label: 'Cache write', pick: (f: TaskTokenFigures) => f.consumed.cacheWrite, className: 'bg-[color-mix(in_oklab,var(--color-info),var(--color-surface)_25%)]' },
-  { key: 'input', label: 'Uncached input', pick: (f: TaskTokenFigures) => f.consumed.input, className: 'bg-info' },
-  { key: 'output', label: 'Output', pick: (f: TaskTokenFigures) => f.consumed.output, className: 'bg-success' },
-] as const;
-
-function Channels({ total }: { total: TaskTokenFigures }) {
-  const sum = CHANNELS.reduce((s, c) => s + c.pick(total), 0);
-  const parts = CHANNELS.map((c) => ({ ...c, value: c.pick(total), pct: sum > 0 ? (c.pick(total) * 100) / sum : 0 }));
-  const label = sum > 0 ? parts.map((p) => `${p.label} ${percentText(p.value, sum)} percent`).join(', ') : 'Nothing consumed yet';
-  return (
-    <div data-debug-id="ticket-usage-channels" className="flex flex-col gap-1.5">
-      <Text as="span" role="overline" tone="faint">What was consumed</Text>
-      <SplitBar debugId="ticket-usage-channels-bar" label={label} parts={parts.map((p) => ({ key: p.key, pct: p.pct, className: p.className }))} />
-      <dl className="flex flex-wrap gap-x-4 gap-y-1 text-caption text-muted">
-        {parts.map((p) => (
-          <div key={p.key} className="inline-flex items-center gap-1.5 tabular-nums" title={p.key === 'output' && total.consumed.reasoning ? `Includes ${total.consumed.reasoning.toLocaleString()} reasoning tokens` : undefined}>
-            <i aria-hidden="true" className={`inline-block h-2 w-2 shrink-0 rounded-sm ${p.className}`} />
-            <dt>{p.label}</dt>
-            <dd data-debug-id={`ticket-usage-channel-${p.key}`} className="m-0">{formatTokens(p.value)}</dd>
-          </div>
-        ))}
-      </dl>
-    </div>
-  );
-}
-
-/* Shared column template of the By attempt table (header, rows, sub-rows).
-   A compact card (narrow ticket column) drops the Cost column so the table
-   fits; the card follows the ticket column's width, not the viewport, because
-   a ticket tab can be a narrow pane on a wide screen. */
-const ATTEMPT_COLS = 'grid grid-cols-[minmax(0,1fr)_5rem_5rem_4.5rem_4.5rem] items-center gap-x-3';
-/* Compact: the name gets the full width on its own line and the figures sit
-   under it, each with its visible column name (a 4-column grid leaves ~40px
-   for the name at 360px). */
-const COMPACT_ROW = 'flex min-w-0 flex-col gap-0.5';
-const COMPACT_FIGURES = 'grid grid-cols-3 gap-x-2 text-caption';
-const CompactContext = React.createContext(false);
-/** Below this main-column width (px) the ticket view renders the card compact. */
-export const TICKET_USAGE_FULL_MIN_PX = 560;
+/* One column template for the header, the rows, the sub-rows and the Total
+   row. Three 3.75rem figure columns leave ~90px for the name in a 360px
+   viewport, so the same layout serves the phone (no compact variant). */
+const COLS = 'grid grid-cols-[minmax(0,1fr)_3.75rem_3.75rem_3.75rem] items-center gap-x-2';
+/* Rows are 44px tall on a phone (touch target), denser from sm. */
+const ROW_H = 'min-h-11 sm:min-h-9';
+const TOGGLE = 'w-full text-left rounded-md hover:bg-surface-raised focus-visible:outline-none focus-visible:shadow-focus';
 
 /**
- * One figure of the By attempt table. Its column name is part of the cell:
- * visible in compact rows, screen-reader only in the full table (whose header
- * row is decorative), so a row never reads as bare numbers (WCAG 1.3.1).
- * A missing figure shows a dash and is read as "none".
+ * One figure cell. Its column name is part of the cell for screen readers
+ * (the header row is decorative), so a row never reads as bare numbers (WCAG
+ * 1.3.1). An empty cell reads as "none": with a visible dash on attempt rows,
+ * blank on sub-rows (dash = false).
  */
-function Cell({ label, figures, className = '', debugId }: { label: string; figures: TaskTokenFigures | null; className?: string; debugId?: string }) {
-  const compact = React.useContext(CompactContext);
-  return (
-    <span data-debug-id={debugId} className={`min-w-0 tabular-nums ${compact ? 'truncate' : 'text-right'} ${className}`}>
-      <span className={compact ? 'text-faint' : 'sr-only'}>{`${label} `}</span>
-      {figures && figures.totalTokens > 0
-        ? formatTokens(figures.totalTokens)
-        : <><span aria-hidden="true" className="text-faint">—</span><span className="sr-only">none</span></>}
-    </span>
-  );
-}
-
-/** The Cost cell of the full table (compact rows leave cost to the cards above). */
-function CostCell({ figures, debugId }: { figures: TaskTokenFigures; debugId: string }) {
-  if (React.useContext(CompactContext)) return null;
-  return (
-    <span className="text-right">
-      <span className="sr-only">Cost </span>
-      {costLabel(figures.costUsd, figures.costSource, figures.pricedAll)
-        ? <CostText usd={figures.costUsd} source={figures.costSource} pricedAll={figures.pricedAll} debugId={debugId} className="tabular-nums text-faint" />
-        : <><span aria-hidden="true" className="text-faint">—</span><span className="sr-only">none</span></>}
-    </span>
-  );
-}
-
-/** Work, Review, Total (and Cost in the full table): grid cells, or a labelled line under the name when compact. */
-function FigureCells({ work, review, total, debugBase, tone = false, indent = false }: {
-  work: TaskTokenFigures | null; review: TaskTokenFigures | null; total: TaskTokenFigures; debugBase?: string; tone?: boolean; indent?: boolean;
+function Cell({ label, tokens, debugId, className = 'text-primary', dash = true, cost }: {
+  label: string; tokens: number | null; debugId?: string; className?: string; dash?: boolean; cost?: TaskTokenFigures;
 }) {
-  const compact = React.useContext(CompactContext);
-  const cells = (
-    <>
-      <Cell label="Work" figures={work} className={tone ? 'text-info' : 'text-primary'} debugId={debugBase && `${debugBase}-work`} />
-      <Cell label="Review" figures={review} className={tone ? 'text-review' : 'text-primary'} debugId={debugBase && `${debugBase}-review`} />
-      <Cell label="Total" figures={total} className="text-primary" debugId={debugBase && `${debugBase}-total`} />
-    </>
+  const has = tokens !== null && tokens > 0;
+  const c = cost ? costText(cost) : null;
+  return (
+    <span data-debug-id={debugId} className={`flex min-w-0 flex-col items-end text-right tabular-nums ${className}`}>
+      <span className="max-w-full truncate">
+        <span className="sr-only">{`${label} `}</span>
+        {has
+          ? formatTokens(tokens!)
+          : <>{dash ? <span aria-hidden="true" className="text-muted">—</span> : null}<span className="sr-only">none</span></>}
+      </span>
+      {c ? (
+        <span data-debug-id={debugId && `${debugId}-cost`} title={c.title} className="max-w-full truncate text-label font-normal text-muted">
+          <span className="sr-only">{`${label} cost `}</span>{c.text}
+        </span>
+      ) : null}
+    </span>
   );
-  if (compact) return <span className={`${COMPACT_FIGURES} ${indent ? 'pl-6' : ''}`}>{cells}</span>;
-  return cells;
 }
 
-function AttemptRow({ attempt, open }: { attempt: TaskTokenAttempt; open: boolean }) {
-  const compact = React.useContext(CompactContext);
+function plural(n: number, word: string): string {
+  return `${n} ${word}${n === 1 ? '' : 's'}`;
+}
+
+function AttemptRow({ attempt, working, open, onToggle }: { attempt: TaskTokenAttempt; working: boolean; open: boolean; onToggle: () => void }) {
   const n = attempt.attemptNo;
+  const base = `ticket-usage-attempt-${n}`;
   const workers = new Set(attempt.work.holders.map((h) => h.instanceId)).size;
   const reviewers = attempt.review.reviewers.length;
-  const base = `ticket-usage-attempt-${n}`;
-  const row = compact ? COMPACT_ROW : ATTEMPT_COLS;
   return (
-    <li className="border-t border-subtle first:border-t-0">
-      <details data-debug-id={base} open={open} className="group">
-        <summary
-          data-debug-id={`${base}-toggle`}
-          className={`${row} min-h-11 cursor-pointer list-none px-3 py-2 text-body-sm rounded-md hover:bg-surface-raised focus-visible:outline-none focus-visible:shadow-focus [&::-webkit-details-marker]:hidden`}
-        >
-          <span className="flex min-w-0 items-center gap-2">
-            <span aria-hidden="true" className="inline-flex shrink-0 text-faint transition-transform group-open:rotate-90 motion-reduce:transition-none"><Icon name="chevron-right" size="sm" /></span>
-            <span className="min-w-0">
-              <span className="block truncate font-medium text-primary">{`Attempt ${n}`}</span>
-              <span className="block truncate text-caption text-faint">{`${plural(workers, 'worker')} · ${plural(reviewers, 'reviewer')}`}</span>
+    <li data-debug-id={base} className="border-t border-subtle">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={onToggle}
+        data-debug-id={`${base}-toggle`}
+        title={`Attempt ${n}: ${plural(workers, 'worker')} · ${plural(reviewers, 'reviewer')}`}
+        className={`${COLS} ${ROW_H} ${TOGGLE} py-1.5 text-body-sm`}
+      >
+        <span className="flex min-w-0 flex-wrap items-center gap-x-1.5">
+          <Icon name={open ? 'chevron-down' : 'chevron-right'} size={12} className="shrink-0 text-muted" />
+          <span className="truncate font-medium text-primary">{`Attempt ${n}`}</span>
+          {working ? (
+            <span data-debug-id={`${base}-working`} className="inline-flex items-center gap-1 text-label text-info">
+              <i aria-hidden="true" className="inline-block size-1.5 shrink-0 rounded-full bg-info" />
+              Working
             </span>
-          </span>
-          <FigureCells work={attempt.work.figures} review={attempt.review.figures} total={attempt.total} debugBase={base} tone indent />
-          <CostCell figures={attempt.total} debugId={`${base}-cost`} />
-        </summary>
-        <ul className={`mb-2 border-l border-subtle ${compact ? 'ml-4 pl-2' : 'ml-7 pl-3'}`}>
+          ) : null}
+        </span>
+        <Cell label="Work" tokens={attempt.work.figures.totalTokens} debugId={`${base}-work`} />
+        <Cell label="Review" tokens={attempt.review.figures.totalTokens} debugId={`${base}-review`} />
+        <Cell label="Total" tokens={attempt.total.totalTokens} debugId={`${base}-total`} />
+      </button>
+      {open ? (
+        <ul data-debug-id={`${base}-people`} className="pb-1.5">
           {attempt.work.holders.map((h) => (
-            <li key={`w-${h.instanceId}`} data-debug-id={`${base}-holder-${h.instanceId}`} className={`${row} py-1 pr-3 text-body-sm text-muted`}>
-              <span className="min-w-0 truncate" title={`${h.name} (${h.instanceId})`}>
-                {h.name}
-                <span className="text-faint">{h.live ? ' · worker · live' : ' · worker'}</span>
-              </span>
-              <FigureCells work={h.figures} review={null} total={h.figures} />
-              <CostCell figures={h.figures} debugId={`${base}-holder-${h.instanceId}-cost`} />
+            <li key={`w-${h.instanceId}`} data-debug-id={`${base}-holder-${h.instanceId}`} className={`${COLS} py-1 text-body-sm text-muted`}>
+              <span className="min-w-0 truncate pl-5" title={`${h.name} (${h.instanceId})${h.live ? ' · live' : ''}`}>{h.name}</span>
+              <Cell label="Work" tokens={h.figures.totalTokens} className="text-muted" />
+              <Cell label="Review" tokens={null} dash={false} />
+              <span aria-hidden="true" />
             </li>
           ))}
-          {attempt.review.reviewers.map((r) => (
-            <li key={`r-${r.agentId}`} data-debug-id={`${base}-reviewer-${r.agentId}`} className={`${row} py-1 pr-3 text-body-sm text-muted`}>
-              <span className="min-w-0 truncate" title={`${r.name} (${r.holders.map((h) => `${h.name}, ${h.instanceId}`).join('; ') || r.agentId})`}>
-                {r.name}
-                <span className="text-faint">{r.holders.length ? ` · ${holderNames(r.holders)}${r.holders.some((h) => h.live) ? ' · live' : ''}` : ' · reviewer'}</span>
-              </span>
-              <FigureCells work={null} review={r.figures} total={r.figures} />
-              <CostCell figures={r.figures} debugId={`${base}-reviewer-${r.agentId}-cost`} />
-            </li>
-          ))}
-          {attempt.work.holders.length === 0 && attempt.review.reviewers.length === 0 && (
-            <li className="py-1 text-caption text-faint">No usage recorded on this attempt.</li>
-          )}
+          {attempt.review.reviewers.map((r) => {
+            const names = Array.from(new Set(r.holders.map((h) => h.name))).join(', ') || r.name;
+            return (
+              <li key={`r-${r.agentId}`} data-debug-id={`${base}-reviewer-${r.agentId}`} className={`${COLS} py-1 text-body-sm text-muted`}>
+                <span className="min-w-0 truncate pl-5" title={`${r.name} (${r.agentId})`}>{names}</span>
+                <Cell label="Work" tokens={null} dash={false} />
+                <Cell label="Review" tokens={r.figures.totalTokens} className="text-muted" />
+                <span aria-hidden="true" />
+              </li>
+            );
+          })}
+          {attempt.work.holders.length === 0 && attempt.review.reviewers.length === 0 ? (
+            <li className="py-1 pl-5 text-label text-muted">No usage recorded on this attempt.</li>
+          ) : null}
         </ul>
-      </details>
+      ) : null}
     </li>
   );
 }
 
-const FOOTNOTE =
-  'Usage is assigned to the ticket an agent holds a claim on when its usage report arrives, including time spent waiting on review. ' +
-  'What an agent spends after it posts its review, hands off or submits stays on this ticket until it picks up another ticket or its run ends. ' +
-  'Tokens not on a specific ticket are shown once, as Chain (no task), in the chain\u2019s token usage.';
+export const TICKET_USAGE_NOTE = 'Includes time waiting on review. Costs marked ~ are estimates.';
 
-/**
- * The card body for a normalized usage (or null). chainTotalTokens feeds
- * "Share of chain" (hidden when unknown). compact = a narrow ticket column:
- * stats in 2 columns, Work above Review, no Cost column in By attempt.
- */
-export function TicketUsageCardView({ usage, chainTotalTokens = null, started = true, compact = false }: {
-  usage: TaskTokenUsage | null; chainTotalTokens?: number | null; started?: boolean; compact?: boolean;
-}) {
-  if (!usage || !usage.hasData) {
-    return (
-      <div data-debug-id="ticket-usage-empty" className="flex flex-col gap-1 rounded-lg border border-subtle bg-surface p-4">
-        <span className={BIG_NUMBER} data-debug-id="ticket-usage-empty-total">0</span>
-        <Text as="p" role="body-sm" tone="muted">
-          {started
-            ? 'No tokens recorded on this ticket. Tickets that ran before per-ticket tracking show 0; their usage is in Chain (no task) on the chain\u2019s token usage.'
-            : 'No tokens yet. Usage appears here once an agent works on or reviews this ticket.'}
-        </Text>
+const PARTIAL_NOTE = 'Some of this usage came from an older bridge that reports context + output instead of consumption, with no cost.';
+
+/** Below this main-column width (px) the ticket view shows the Attempts row figure as tokens only. */
+export const TICKET_USAGE_FULL_MIN_PX = 560;
+
+export interface TicketUsageCardViewProps {
+  usage: TaskTokenUsage | null;
+  chainTotalTokens?: number | null;
+  loading?: boolean;
+  error?: boolean;
+  onRetry?: () => void;
+  /** The attempt a worker is on right now (its row says "Working"); 0 = none. */
+  workingAttempt?: number;
+  /* Initial toggle states (closed by default; tests and static renders open them). */
+  defaultOpen?: boolean;
+  defaultOpenAttempts?: number[];
+  defaultCacheOpen?: boolean;
+}
+
+/** The whole card: header (always) and, when opened, the split bar, the table and the footer. */
+export function TicketUsageCardView({
+  usage, chainTotalTokens = null, loading = false, error = false, onRetry, workingAttempt = 0,
+  defaultOpen = false, defaultOpenAttempts = [], defaultCacheOpen = false,
+}: TicketUsageCardViewProps) {
+  const [open, setOpen] = React.useState(defaultOpen);
+  const [openAttempts, setOpenAttempts] = React.useState<ReadonlySet<number>>(() => new Set(defaultOpenAttempts));
+  const [cacheOpen, setCacheOpen] = React.useState(defaultCacheOpen);
+  const hasData = !loading && !error && !!usage && usage.hasData;
+
+  const title = <Text as="h3" role="title" className="text-primary">Token usage</Text>;
+  const head = 'flex min-h-11 w-full items-center justify-between gap-2 px-4 py-2';
+  let header: React.ReactNode;
+  if (loading) {
+    header = (
+      <div className={head} aria-busy="true">
+        {title}
+        <span data-debug-id="ticket-usage-loading" className="text-body-sm text-muted">Loading…</span>
       </div>
     );
-  }
-  const t = usage.total;
-  const people = ticketPeople(usage);
-  const split = roleSplit(usage.work, usage.review);
-  const chainShare = chainTotalTokens && chainTotalTokens > 0 ? percentText(t.totalTokens, chainTotalTokens) : null;
-  const cost = costLabel(t.costUsd, t.costSource, t.pricedAll);
-  const lastAttempt = usage.attempts.length ? usage.attempts[usage.attempts.length - 1].attemptNo : 0;
-  return (
-    <CompactContext.Provider value={compact}>
-    <div data-debug-id="ticket-usage-body" data-compact={compact ? 'true' : undefined} className="flex flex-col gap-3.5 rounded-lg border border-subtle bg-surface p-4">
-      <div data-debug-id="ticket-usage-stats" className={`grid gap-3 ${compact ? 'grid-cols-2' : 'grid-cols-4'}`}>
-        <Stat
-          debugId="ticket-usage-total"
-          label="Consumed"
-          value={formatTokens(t.totalTokens)}
-          title={`${t.totalTokens.toLocaleString()} tokens consumed (uncached input + cache read + cache write + output)${t.toolCalls ? ` · ${t.toolCalls.toLocaleString()} tool calls` : ''}`}
-          caption={`${plural(people.attempts, 'attempt')} · ${plural(people.workers, 'worker')} · ${plural(people.reviewers, 'reviewer')}`}
-        />
-        <Stat
-          debugId="ticket-usage-cost"
-          label="Cost"
-          value={cost ? <CostText usd={t.costUsd} source={t.costSource} pricedAll={t.pricedAll} debugId="ticket-usage-cost-text" className="tabular-nums" /> : '—'}
-          caption={costCaption(t)}
-        />
-        <Stat
-          debugId="ticket-usage-cache-share"
-          label="Cache share"
-          value={`${percentText(t.consumed.cacheRead, t.totalTokens)}%`}
-          caption={`${formatTokens(t.consumed.cacheRead)} read from cache`}
-        />
-        {chainShare !== null && (
-          <Stat
-            debugId="ticket-usage-chain-share"
-            label="Share of chain"
-            value={`${chainShare}%`}
-            caption={`of ${formatTokens(chainTotalTokens || 0)}`}
-          />
-        )}
-      </div>
-      {t.partial && (
-        <span>
-          <Badge tone="warning" data-debug-id="ticket-usage-partial" title="Some usage on this ticket came from an older bridge that reports context + output instead of real consumption, with no cost">
-            Partial
-          </Badge>
+  } else if (error) {
+    header = (
+      <div className={head}>
+        {title}
+        <span data-debug-id="ticket-usage-error" className="flex items-center gap-2 text-body-sm text-muted">
+          Couldn&apos;t load
+          {onRetry ? (
+            <button
+              type="button"
+              onClick={onRetry}
+              data-debug-id="ticket-usage-retry-btn"
+              className="inline-flex min-h-11 items-center rounded-sm px-1 text-body-sm font-medium text-accent hover:underline focus-visible:outline-none focus-visible:shadow-focus sm:min-h-0"
+            >
+              Retry
+            </button>
+          ) : null}
         </span>
-      )}
-
-      <div data-debug-id="ticket-usage-role-split" className="flex flex-col gap-1.5">
-        <Text as="span" role="overline" tone="faint">Work and review</Text>
-        <SplitBar
-          debugId="ticket-usage-role-split-bar"
-          label={`Work ${split.work} percent, review ${split.review} percent`}
-          parts={[{ key: 'work', pct: split.workPct, className: 'bg-info' }, { key: 'review', pct: split.reviewPct, className: 'bg-review' }]}
-        />
-        <div className={`grid gap-3 ${compact ? 'grid-cols-1' : 'grid-cols-2'}`}>
-          <RoleCard role="work" figures={usage.work} share={split.work} debugId="ticket-usage-work" empty="No work usage yet.">
-            {usage.attempts.filter((a) => a.work.figures.totalTokens > 0).map((a) => (
-              <RoleLine
-                key={a.attemptNo}
-                debugId={`ticket-usage-work-attempt-${a.attemptNo}`}
-                label={`Attempt ${a.attemptNo}${a.work.holders.length ? ` · ${holderNames(a.work.holders)}` : ''}`}
-                title={`Attempt ${a.attemptNo}${a.work.holders.length ? ` · ${holderNames(a.work.holders)}` : ''}`}
-                figures={a.work.figures}
-              />
-            ))}
-          </RoleCard>
-          <RoleCard role="review" figures={usage.review} share={split.review} debugId="ticket-usage-review" empty="No review usage yet.">
-            {usage.reviewers.map((r) => (
-              <RoleLine
-                key={r.agentId}
-                debugId={`ticket-usage-reviewer-${r.agentId}`}
-                label={`${r.name} · ${plural(r.rounds.length, 'round')}`}
-                title={r.rounds.map((x) => `attempt ${x.attemptNo}: ${formatTokens(x.figures.totalTokens)}`).join(' · ')}
-                figures={r.figures}
-              />
-            ))}
-          </RoleCard>
-        </div>
       </div>
-
-      <Channels total={t} />
-
-      <div data-debug-id="ticket-usage-attempts" className="flex flex-col gap-1">
-        <Text as="span" role="overline" tone="faint">By attempt</Text>
-        {/* Decorative: each cell carries its own column name (visible when compact, sr-only otherwise). */}
-        {!compact && (
-          <div aria-hidden="true" className={`${ATTEMPT_COLS} px-3 text-caption text-faint`}>
-            <span className="pl-5">Attempt</span>
-            <span className="text-right">Work</span>
-            <span className="text-right">Review</span>
-            <span className="text-right">Total</span>
-            <span className="text-right">Cost</span>
-          </div>
-        )}
-        <ul className="overflow-hidden rounded-lg border border-subtle bg-surface">
-          {[...usage.attempts].reverse().map((a) => (
-            <AttemptRow key={a.attemptNo} attempt={a} open={a.attemptNo === lastAttempt} />
-          ))}
-        </ul>
+    );
+  } else if (!hasData) {
+    // Nothing recorded, or the ticket ran before per-ticket tracking: 0, nothing to open.
+    header = (
+      <div className={head}>
+        {title}
+        <span data-debug-id="ticket-usage-empty-total" title="No tokens recorded on this ticket" className="text-body-sm font-medium tabular-nums text-primary">0</span>
       </div>
+    );
+  } else {
+    header = (
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}
+        data-debug-id="ticket-usage-toggle"
+        className={`${head} text-left focus-visible:outline-none focus-visible:shadow-focus`}
+      >
+        {title}
+        <span className="flex min-w-0 items-center gap-2">
+          <UsageFigure figures={usage!.total} debugId="ticket-usage-total" />
+          <ToggleChevron open={open} />
+        </span>
+      </button>
+    );
+  }
 
-      <Text as="p" role="caption" tone="faint" data-debug-id="ticket-usage-footnote">{FOOTNOTE}</Text>
-    </div>
-    </CompactContext.Provider>
+  return (
+    <section data-debug-id="ticket-usage" className="rounded-lg border border-subtle bg-surface">
+      {header}
+      {hasData && open ? <TicketUsageBody usage={usage!} chainTotalTokens={chainTotalTokens} workingAttempt={workingAttempt}
+        openAttempts={openAttempts}
+        onToggleAttempt={(n) => setOpenAttempts((s) => { const next = new Set(s); if (next.has(n)) next.delete(n); else next.add(n); return next; })}
+        cacheOpen={cacheOpen} onToggleCache={() => setCacheOpen((o) => !o)} /> : null}
+    </section>
   );
 }
 
-/** The ticket's Token usage section (under Attempts). */
-export function TicketUsageCard({ data, started, compact = false }: { data: TicketTokenUsageData; started: boolean; compact?: boolean }) {
+function TicketUsageBody({ usage, chainTotalTokens, workingAttempt, openAttempts, onToggleAttempt, cacheOpen, onToggleCache }: {
+  usage: TaskTokenUsage; chainTotalTokens: number | null; workingAttempt: number;
+  openAttempts: ReadonlySet<number>; onToggleAttempt: (n: number) => void; cacheOpen: boolean; onToggleCache: () => void;
+}) {
+  const t = usage.total;
+  const split = roleSplit(usage.work, usage.review);
+  const chainShare = chainTotalTokens && chainTotalTokens > 0 ? wholePercent(t.totalTokens, chainTotalTokens) : null;
+  const channels: Array<[string, string, number, string?]> = [
+    ['cache-read', 'Cache read', t.consumed.cacheRead],
+    ['cache-write', 'Cache write', t.consumed.cacheWrite],
+    ['input', 'New input', t.consumed.input, 'Input not read from the cache'],
+    ['output', 'Output', t.consumed.output, t.consumed.reasoning ? `Includes ${t.consumed.reasoning.toLocaleString()} reasoning tokens` : undefined],
+  ];
   return (
-    <section data-debug-id="ticket-usage" className="flex flex-col gap-2">
-      <Text as="h3" role="title" className="text-primary">Token usage</Text>
-      {data.loading ? (
-        // A card-sized placeholder, so the sections below move less when the figures arrive.
-        <div data-debug-id="ticket-usage-loading" aria-busy="true" className="flex min-h-72 flex-col gap-3 rounded-lg border border-subtle bg-surface p-4">
-          <Text as="p" role="body-sm" tone="muted">Loading token usage…</Text>
-          <div aria-hidden="true" className="h-16 rounded-md bg-surface-raised motion-safe:animate-pulse" />
-          <div aria-hidden="true" className="h-28 rounded-md bg-surface-raised motion-safe:animate-pulse" />
-        </div>
-      ) : data.error ? (
-        <div data-debug-id="ticket-usage-error" className="flex flex-wrap items-center gap-2">
-          <Text as="p" role="body-sm" tone="danger">Could not load token usage.</Text>
-          {data.retry && (
-            <Button size="sm" variant="secondary" onClick={data.retry} data-debug-id="ticket-usage-retry-btn">Retry</Button>
-          )}
-        </div>
-      ) : (
-        <TicketUsageCardView usage={data.usage} chainTotalTokens={data.chainTotalTokens} started={started} compact={compact} />
-      )}
-    </section>
+    <div data-debug-id="ticket-usage-body" className="flex flex-col border-t border-subtle px-4 pb-1 pt-3">
+      <SplitBar
+        debugId="ticket-usage-split-bar"
+        label={`Work ${split.work} percent, review ${split.review} percent`}
+        parts={[{ key: 'work', pct: split.workPct, className: 'bg-info' }, { key: 'review', pct: split.reviewPct, className: 'bg-review' }]}
+      />
+      {/* Decorative: every cell carries its own column name for screen readers. */}
+      <div aria-hidden="true" className={`${COLS} pb-1 pt-2 text-label text-muted`}>
+        <span />
+        <span className="inline-flex items-center justify-end gap-1"><i className="inline-block size-1.5 rounded-full bg-info" />Work</span>
+        <span className="inline-flex items-center justify-end gap-1"><i className="inline-block size-1.5 rounded-full bg-review" />Review</span>
+        <span className="text-right">Total</span>
+      </div>
+      <ul data-debug-id="ticket-usage-attempts" className="flex flex-col">
+        {[...usage.attempts].reverse().map((a) => (
+          <AttemptRow key={a.attemptNo} attempt={a} working={a.attemptNo === workingAttempt} open={openAttempts.has(a.attemptNo)} onToggle={() => onToggleAttempt(a.attemptNo)} />
+        ))}
+      </ul>
+      <div data-debug-id="ticket-usage-total-row" className={`${COLS} border-t border-subtle py-2 text-body-sm font-medium`}>
+        <span className="pl-5 text-primary">Total</span>
+        <Cell label="Work" tokens={usage.work.totalTokens} cost={usage.work} debugId="ticket-usage-total-work" />
+        <Cell label="Review" tokens={usage.review.totalTokens} cost={usage.review} debugId="ticket-usage-total-review" />
+        <Cell label="Total" tokens={t.totalTokens} cost={t} debugId="ticket-usage-total-total" />
+      </div>
+      <div className="border-t border-subtle">
+        <button
+          type="button"
+          aria-expanded={cacheOpen}
+          onClick={onToggleCache}
+          data-debug-id="ticket-usage-cache-toggle"
+          className={`flex ${ROW_H} items-center justify-between gap-2 py-1.5 text-label text-muted ${TOGGLE}`}
+        >
+          <span data-debug-id="ticket-usage-cache-share" className="tabular-nums">{`${wholePercent(t.consumed.cacheRead, t.totalTokens)}% read from cache`}</span>
+          <span className="flex items-center gap-2">
+            {chainShare !== null ? <span data-debug-id="ticket-usage-chain-share" className="tabular-nums">{`${chainShare}% of chain`}</span> : null}
+            <ToggleChevron open={cacheOpen} />
+          </span>
+        </button>
+        {cacheOpen ? (
+          <div data-debug-id="ticket-usage-channels" className="flex flex-col gap-2 pb-2">
+            <dl className="grid grid-cols-2 gap-x-6 gap-y-1 text-label">
+              {channels.map(([key, label, value, title]) => (
+                <div key={key} className="flex items-baseline justify-between gap-2" title={title}>
+                  <dt className="text-muted">{label}</dt>
+                  <dd data-debug-id={`ticket-usage-channel-${key}`} className="m-0 tabular-nums text-primary">{formatTokens(value)}</dd>
+                </div>
+              ))}
+            </dl>
+            <p data-debug-id="ticket-usage-note" className="text-label text-muted">{TICKET_USAGE_NOTE}</p>
+          </div>
+        ) : null}
+      </div>
+      {t.partial ? <p data-debug-id="ticket-usage-partial" className="pb-2 text-label text-muted">{PARTIAL_NOTE}</p> : null}
+    </div>
+  );
+}
+
+/** The ticket's Token usage card (under Attempts). */
+export function TicketUsageCard({ data, workingAttempt = 0 }: { data: TicketTokenUsageData; workingAttempt?: number }) {
+  return (
+    <TicketUsageCardView
+      usage={data.usage}
+      chainTotalTokens={data.chainTotalTokens}
+      loading={data.loading}
+      error={data.error}
+      onRetry={data.retry}
+      workingAttempt={workingAttempt}
+    />
   );
 }
 

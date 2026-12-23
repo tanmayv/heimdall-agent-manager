@@ -97,7 +97,7 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
   const [rootEl, setRootEl] = useState<HTMLDivElement | null>(null);
   const width = useElementWidth(rootEl);
   const wide = !isMobile && width >= TICKET_TWO_COLUMN_MIN_PX;
-  // The usage card follows the main column's width (18rem side column + gap + padding when wide).
+  // The Attempts rows' usage figure follows the main column's width (18rem side column + gap + padding when wide).
   const usageCompact = isMobile || (wide ? width - 288 - 24 - 40 : width - 32) < TICKET_USAGE_FULL_MIN_PX;
   const now = useTicketClock();
   const reducedMotion = usePrefersReducedMotion();
@@ -496,7 +496,8 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
       />
       <TicketLinkedCard task={task} tasks={ctx.tasks} keys={ctx.keys} onOpenTicket={(id) => onOpenTicket(id, ticketTabTitle(keyFor(ctx.keys, id), ctx.tasks.find((t) => t.task_id === id)?.title || ''))} />
       <TicketAttemptsCard task={task} names={ctx.names} lease={lease} usage={tokenUsage.usage} usageCompact={usageCompact} />
-      <TicketUsageCard data={tokenUsage} compact={usageCompact} started={Boolean(task.started_at) || attempt.no > 1 || (state !== 'backlog' && state !== 'ready')} />
+      {/* "Working" on the current attempt's row: the same rule as the Attempts card's Working pill. */}
+      <TicketUsageCard data={tokenUsage} workingAttempt={state === 'in_progress' && lease?.phase !== 'waiting' ? attempt.no : 0} />
       <TicketChangesCard chainId={chainId} task={task} />
       <TicketRecallCard key={`recall-${taskId}`} task={task} />
       <div ref={activityRef}>
