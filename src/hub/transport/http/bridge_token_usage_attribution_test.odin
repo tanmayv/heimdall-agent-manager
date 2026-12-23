@@ -67,3 +67,35 @@ test_token_usage_attribution_reads_claim_by_holder_and_keeps_tail :: proc(t: ^te
 	testing.expect_value(t, attr_bucket(t, f, "task_held"), 160)
 	testing.expect_value(t, attr_bucket(t, f, "task_pointer"), 0)
 }
+
+// REQ-TTU-8: the bridge flushes a snapshot (and waits for its ack) before it
+// relays a claim-changing verb, so the hub applies the usage spent under the
+// old claim before the grant; it lands on the previous bucket, and only the
+// usage after the grant goes to the new task.
+@(test)
+test_token_usage_flushed_before_grant_lands_on_previous_bucket :: proc(t: ^testing.T) {
+	f := wire_setup(t, "token_flush_grant")
+	defer wire_teardown(f)
+	bus: events.User_Event_Bus
+	h := Bridge_Handlers{agents = &f.ag_svc, taskchains = &f.tc_svc, event_bus = &bus}
+	old := domain.Task_Lease{lease_id = "lease_old", phase = domain.LEASE_PHASE_ACTIVE, task_id = "task_old", chain_id = f.chain_id, owner_user_id = f.owner,
+		attempt_no = 1, holder_instance_id = f.instance_id, kind = "work", bridge_id = f.bridge_pin, granted_at = "2026-12-23T10:00:00Z", delivery = "wake"}
+	_, saved, serr := iface.taskchain_save_lease(&f.tc_repo, old)
+	if !testing.expect(t, saved, serr.message) do return
+	testing.expect(t, bridge_apply_token_usage_members(&h, f.bridge_pin, f.instance_id, attr_frame(f.instance_id, 100, "busy")))
+
+	// The flush frame: usage up to the verb, applied while the old claim holds.
+	testing.expect(t, bridge_apply_token_usage_members(&h, f.bridge_pin, f.instance_id, attr_frame(f.instance_id, 150, "busy")))
+
+	// The verb (lease next) ends the old claim and grants the next task to the
+	// same live instance in the same run.
+	_, _ = iface.taskchain_delete_lease(&f.tc_repo, "lease_old")
+	next := old
+	next.lease_id, next.task_id, next.granted_at = "lease_new", "task_new", "2026-12-23T10:05:00Z"
+	_, saved, serr = iface.taskchain_save_lease(&f.tc_repo, next)
+	if !testing.expect(t, saved, serr.message) do return
+	testing.expect(t, bridge_apply_token_usage_members(&h, f.bridge_pin, f.instance_id, attr_frame(f.instance_id, 190, "busy")))
+
+	testing.expect_value(t, attr_bucket(t, f, "task_old"), 150)
+	testing.expect_value(t, attr_bucket(t, f, "task_new"), 40)
+}
