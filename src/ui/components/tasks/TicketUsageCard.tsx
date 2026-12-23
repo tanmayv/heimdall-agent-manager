@@ -185,7 +185,7 @@ export function SplitBar({ parts, label, debugId }: { parts: Array<{ key: string
 const COLS = 'grid grid-cols-[minmax(0,1fr)_3.75rem_3.75rem_3.75rem] items-center gap-x-2';
 /* Rows are 44px tall on a phone (touch target), denser from sm. */
 const ROW_H = 'min-h-11 sm:min-h-9';
-const TOGGLE = 'w-full text-left rounded-md hover:bg-surface-raised focus-visible:outline-none focus-visible:shadow-focus';
+const TOGGLE = 'w-full text-left rounded-md hover:bg-neutral-soft focus-visible:outline-none focus-visible:shadow-focus';
 
 /**
  * One figure cell. Its column name is part of the cell for screen readers
@@ -197,7 +197,9 @@ function Cell({ label, tokens, debugId, className = 'text-primary', dash = true,
   label: string; tokens: number | null; debugId?: string; className?: string; dash?: boolean; cost?: TaskTokenFigures;
 }) {
   const has = tokens !== null && tokens > 0;
-  const c = cost ? costText(cost) : null;
+  // The short form fits the 3.75rem column: "~$0.85", or "~$0.85+" when some
+  // tokens had no price (read "at least ~$0.85"; the header keeps the words).
+  const c = cost ? costLabel(cost.costUsd, cost.costSource, cost.pricedAll) : null;
   return (
     <span data-debug-id={debugId} className={`flex min-w-0 flex-col items-end text-right tabular-nums ${className}`}>
       <span className="max-w-full truncate">
@@ -208,7 +210,8 @@ function Cell({ label, tokens, debugId, className = 'text-primary', dash = true,
       </span>
       {c ? (
         <span data-debug-id={debugId && `${debugId}-cost`} title={c.title} className="max-w-full truncate text-label font-normal text-muted">
-          <span className="sr-only">{`${label} cost `}</span>{c.text}
+          <span className="sr-only">{`${label} cost ${c.complete ? '' : 'at least '}`}</span>{c.text}
+          {c.complete ? null : <span aria-hidden="true">+</span>}
         </span>
       ) : null}
     </span>

@@ -216,6 +216,16 @@ test('states: some tokens unpriced = "at least ~$"; no cost known = tokens only;
   assert.doesNotMatch(noCost, /ticket-usage-total-cost/);
   const reported = { ...WIRE, total: { ...WIRE.total, cost_source: 'reported' as const } };
   assert.equal(textOf(await view({ usage: model.normalizeTaskTokenUsage(reported)! }), 'ticket-usage-toggle'), 'Token usage91M · $36.79');
+  // Opened: the Total-row cells use the short form "~$36.79+" so the 3.75rem column never
+  // truncates it, and still read "at least" to screen readers ("+" is aria-hidden).
+  const allUnpriced = { ...unpriced, work: { ...WIRE.work, priced_all: false }, review: { ...WIRE.review, priced_all: false } };
+  const opened = await view({ usage: model.normalizeTaskTokenUsage(allUnpriced)!, defaultOpen: true });
+  assert.equal(textOf(opened, 'ticket-usage-total-total-cost'), 'Total cost at least ~$36.79+');
+  assert.equal(textOf(opened, 'ticket-usage-total-work-cost'), 'Work cost at least ~$29.13+');
+  assert.match(opened, /data-debug-id="ticket-usage-total-review-cost"[^>]*><span class="sr-only">Review cost at least <\/span>~\$7\.66<span aria-hidden="true">\+<\/span><\/span>/);
+  const visibleBody = textOf(opened.replace(/<span class="sr-only">[^<]*<\/span>/g, ''), 'ticket-usage-body');
+  assert.doesNotMatch(visibleBody, /at least/, 'visible body text uses the short form; the words stay in the header and the screen-reader text');
+  assert.match(textOf(opened, 'ticket-usage-toggle'), /at least ~\$36\.79/);
   assert.equal(card.costText({ costUsd: 1.2, costSource: 'estimate', pricedAll: false })!.text, 'at least ~$1.20');
   assert.equal(card.costText({ costUsd: null, costSource: 'none', pricedAll: true }), null);
 });
