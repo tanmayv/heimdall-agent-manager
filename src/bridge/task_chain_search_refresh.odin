@@ -10,6 +10,13 @@ import httpc "odin_test:lib/httpc"
 import vault "odin_test:lib/vault"
 
 TASK_CHAIN_SEARCH_REFRESH_SECONDS :: 30
+// A cloud bridge is woken for a launch, a recall or an MCP call, and the
+// launch waits at most B (20 s) for the index (P-cloud4 RC1/RC2). Until its
+// first full refresh succeeds, it retries every 2 s for the first 30 s, then
+// falls back to the regular period, instead of waiting a whole period after a
+// failed first fetch. A hub that comes back is picked up within 2 s.
+TASK_CHAIN_SEARCH_FIRST_RETRY_SECONDS :: 2
+TASK_CHAIN_SEARCH_FIRST_RETRIES :: TASK_CHAIN_SEARCH_REFRESH_SECONDS / TASK_CHAIN_SEARCH_FIRST_RETRY_SECONDS
 
 Task_Chain_Document_Source_Fetch :: #type proc(after_revision: i64) -> (body: string, ok: bool)
 Task_Chain_Document_Source :: struct {
@@ -273,11 +280,24 @@ bridge_task_chain_search_refresh_async :: proc() {
 	thread.run(bridge_task_chain_search_refresh_once)
 }
 
+// The wait before the next refresh pass. retries counts the passes so far
+// that ended without a ready recall index; it resets once the index is ready.
+// Local bridges keep the regular period.
+bridge_task_chain_search_refresh_delay :: proc(remote, ready: bool, retries: int) -> time.Duration {
+	if remote && !ready && retries < TASK_CHAIN_SEARCH_FIRST_RETRIES do return TASK_CHAIN_SEARCH_FIRST_RETRY_SECONDS * time.Second
+	return TASK_CHAIN_SEARCH_REFRESH_SECONDS * time.Second
+}
+
 bridge_task_chain_search_refresh_worker :: proc() {
+	retries := 0
 	for {
 		if sync.atomic_load(&bridge_hub_traffic_stopped) do return
 		bridge_task_chain_search_refresh_once()
-		time.sleep(TASK_CHAIN_SEARCH_REFRESH_SECONDS * time.Second)
+		ready := bridge_recall_feed_ready()
+		remote := bridge_remote_mode_active()
+		delay := bridge_task_chain_search_refresh_delay(remote, ready, retries)
+		retries = 0 if ready else retries + 1
+		time.sleep(delay)
 	}
 }
 

@@ -190,6 +190,15 @@ bridge_recall_feed_apply_page :: proc(page: contracts.Recall_Feed_Page, owner: s
 	return recall_feed_apply_page(&state.index, page, owner, kr)
 }
 
+// True once a full feed pass has committed (an empty feed counts): the index
+// can answer recall. The refresh worker's first-pass retry waits on it.
+bridge_recall_feed_ready :: proc() -> bool {
+	state := &bridge_task_chain_search_state
+	sync.rw_mutex_shared_lock(&state.mutex)
+	defer sync.rw_mutex_shared_unlock(&state.mutex)
+	return state.index.db != nil && state.index.recall_ready
+}
+
 bridge_recall_feed_revision :: proc() -> i64 {
 	state := &bridge_task_chain_search_state
 	sync.rw_mutex_shared_lock(&state.mutex)
