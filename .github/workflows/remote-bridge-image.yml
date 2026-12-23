@@ -1,0 +1,89 @@
+name: Remote bridge image
+# The linux/amd64 cloud-bridge image Cloudflare Containers runs
+# (scripts/remote-bridge/Dockerfile; deploy/cloudflare/README.md "The image").
+#
+# Build only: natively on an amd64 runner, with a read-only token and no secrets.
+# Nothing is pushed to a registry or released. The image is a short-lived workflow
+# artifact that a person loads and pushes to their own Cloudflare registry:
+#
+#   gh run download <run-id> -n remote-bridge-image-linux-amd64
+#   shasum -a 256 -c SHA256SUMS && podman load -i remote-bridge-image.tar.gz
+#
+# Not release-local-binaries.yml: even with publishing off, a manual run of that
+# workflow commits a version bump to the branch and signs the macOS builds.
+on:
+  push:
+    branches: ['feat/sandboxed-agents', 'heimdall/**']
+    paths:
+      - 'scripts/remote-bridge/Dockerfile'
+      - '.github/workflows/remote-bridge-image.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: remote-bridge-image-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    name: build linux/amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Shared with the Native libraries and release workflows.
+      - name: Cache the static libraries
+        uses: actions/cache@v4
+        with:
+          path: native-libs
+          key: native-libs-linux-amd64-${{ hashFiles('scripts/unix/build-native-libs.sh', 'ci/pins.json', 'nix/libcurl-pin.json', 'nix/nats-windows-pin.json', 'nix/patches/**', 'src/lib/nats/adapter.c') }}
+
+      - name: Build the static binaries into the image's bundle
+        run: |
+          set -euo pipefail
+          bundle=scripts/remote-bridge/bundle
+          scripts/ci/build-unix-binaries.sh "$bundle/bin" ham-bridge ham-ctl ham-pty-host
+          # The same line build-bundle.sh writes; the Dockerfile accepts nothing else.
+          echo "source=$GITHUB_SHA" > "$bundle/BUNDLE"
+          for f in "$bundle"/bin/*; do
+            kind="$(file "$f")"
+            echo "$kind"
+            grep -q 'x86-64' <<< "$kind"
+            grep -qE 'statically linked|static-pie linked' <<< "$kind"
+          done
+
+      - name: Build the image (no push)
+        run: docker build --platform linux/amd64 -t "heimdall-remote-bridge:$GITHUB_SHA" scripts/remote-bridge
+
+      - name: Smoke test (architecture, bundle, users, tools)
+        run: |
+          set -euo pipefail
+          image="heimdall-remote-bridge:$GITHUB_SHA"
+          test "$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$image")" = linux/amd64
+          docker run --rm --network none --entrypoint sh "$image" -euc '
+            grep -qx "source=$1" /opt/heimdall/BUNDLE
+            test "$(id -u heimdall)" = 1000
+            test "$(id -u box)" = 1001
+            ham-bridge --version
+            ham-ctl --version
+            ham-pty-host --help > /dev/null
+            claude --version
+            git --version
+          ' sh "$GITHUB_SHA"
+
+      - name: Save the image
+        run: |
+          set -euo pipefail
+          mkdir out
+          docker save "heimdall-remote-bridge:$GITHUB_SHA" | gzip > out/remote-bridge-image.tar.gz
+          (cd out && sha256sum remote-bridge-image.tar.gz > SHA256SUMS && ls -l && cat SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-bridge-image-linux-amd64
+          path: out/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
