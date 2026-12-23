@@ -1,0 +1,59 @@
+Odin dev-2026-09 core:os: reap every child process_start forks (Darwin/BSD).
+
+Applied to the pinned Odin (ci/pins.json odin.patches) by flake.nix mkOdin and
+scripts/ci/install-odin.sh. Regression tests: src/lib/procreap.
+
+1. process_posix.odin: when the child fails after fork (chdir/execve), the
+   parent waited on process.pid, which is still 0, instead of the forked pid,
+   leaking one zombie per failed launch.
+2. process_posix.odin: the _process_open error was discarded together with the
+   pid. On Darwin it fails for a setuid child (proc_pid_rusage EPERM, e.g.
+   /bin/ps), so process_start returned pid 0 and process_wait returned
+   Permission_Denied without reaping. Keep the forked pid; the handle stays 0.
+3. process_posix_darwin.odin: _process_handle_still_valid accepts a zero
+   handle for a positive pid (our own unreaped child, which cannot be
+   recycled), so process_wait/kill/terminate work on such a child.
+
+--- a/core/os/process_posix.odin
++++ b/core/os/process_posix.odin
+@@ -205,7 +205,9 @@
+ 
+ 			for {
+ 				info: posix.siginfo_t
+-				wpid := posix.waitid(.P_PID, posix.id_t(process.pid), &info, {.EXITED})
++				// Reap the child that failed before/at execve. `process` is not
++				// filled in yet (its pid is 0), so wait on the forked `pid`.
++				wpid := posix.waitid(.P_PID, posix.id_t(pid), &info, {.EXITED})
+ 				if wpid == -1 && posix.errno() == .EINTR {
+ 					continue
+ 				}
+@@ -216,7 +218,13 @@
+ 			return
+ 		}
+ 
++		// The child exists and is ours to wait on even when _process_open
++		// cannot open a handle for it (Darwin: proc_pid_rusage fails with
++		// EPERM for a setuid child such as /bin/ps; other BSDs: Unsupported).
++		// Keep the real pid, so process_wait can still reap it; a zero handle
++		// means "unverified" to _process_handle_still_valid.
+ 		process, _ = _process_open(int(pid), {})
++		process.pid = int(pid)
+ 		return
+ 	}
+ }
+--- a/core/os/process_posix_darwin.odin
++++ b/core/os/process_posix_darwin.odin
+@@ -297,6 +297,13 @@
+ }
+ 
+ _process_handle_still_valid :: proc(p: Process) -> Error {
++	// A zero handle: _process_start could not read the child's start time
++	// (proc_pid_rusage EPERM for a setuid child). The pid is our own child,
++	// which cannot be recycled before we reap it, so trust it.
++	if p.handle == 0 && p.pid > 0 {
++		return nil
++	}
++
+ 	rusage: darwin.rusage_info_v0
+ 	if ret := darwin.proc_pid_rusage(posix.pid_t(p.pid), .V0, &rusage); ret != 0 {
+ 		return _get_platform_error()

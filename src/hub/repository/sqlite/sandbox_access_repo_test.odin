@@ -17,14 +17,14 @@ test_migration_391_rebuilds_sandbox_events_keeping_rows :: proc(t: ^testing.T) {
 	conn, opened, _ := open(":memory:")
 	if !testing.expect(t, opened) do return
 	defer close(&conn)
-	migrated, err := run_migrations(&conn, stop_before = "392_sandbox_access_decisions.sql")
+	migrated, err := run_migrations(&conn, stop_before = "sandbox_004_access_decisions.sql")
 	if !testing.expect(t, migrated, err.message) do return
 	testing.expect(t, exec(&conn, "INSERT INTO bridges (bridge_id, owner_user_id, created_at, updated_at) VALUES ('brg_mine','u_me','t','t');"))
 	testing.expect(t, exec(&conn, "INSERT INTO sandbox_events (id, bridge_id, agent_instance_id, chain_id, project_id, kind, decision, detail_sealed, count, ts_ms, received_at) VALUES (7,'brg_mine','inst_1','c','p','egress_deny','deny','vault:v2:x',3,100,200), (9,'brg_mine','inst_1','','','spawn','',  '',1,101,201);"))
 	testing.expect(t, !exec(&conn, "INSERT INTO sandbox_events (bridge_id, agent_instance_id, kind, decision, ts_ms, received_at) VALUES ('brg_mine','inst_1','boundary_access','asked',1,1);"), "old CHECK refuses the new kind")
 	migrated, err = run_migrations(&conn)
 	if !testing.expect(t, migrated, err.message) do return
-	testing.expect(t, migration_applied(&conn, "392_sandbox_access_decisions.sql"))
+	testing.expect(t, migration_applied(&conn, "sandbox_004_access_decisions.sql"))
 	impl := Sandbox_Event_Repo_SQLite{}
 	repo := new_sandbox_event_repository(&impl, &conn)
 	rows, lerr := iface.sandbox_event_list_by_instance(&repo, "u_me", "inst_1", 50, 0)

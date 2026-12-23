@@ -5,12 +5,16 @@ package agent
 // bridge renders from. A bridge ignores the Hub's copy and logs the mismatch,
 // so a difference here means agents and the Hub disagree about the scaffolding.
 
+import "core:sync"
 import "core:testing"
 import contracts "odin_test:contracts"
 import "odin_test:hub/domain"
 
 @(test)
 test_hub_scaffolding_matches_compiled_copies :: proc(t: ^testing.T) {
+	// Reads fragment-cache entries; the catalog eviction test overfills the cache.
+	sync.rw_mutex_shared_lock(&fragment_cache_test_lock)
+	defer sync.rw_mutex_shared_unlock(&fragment_cache_test_lock)
 	// AGENTS.md templates, served as a content-addressed blob.
 	for id in ([]string{"", domain.TEMPLATE_WORKER_ID, domain.TEMPLATE_COORDINATOR_ID, domain.TEMPLATE_BOT_ID, domain.TEMPLATE_BOT_WEB_ID, "tmpl_custom"}) {
 		compiled := contracts.agent_scaffold_agents_template(id)

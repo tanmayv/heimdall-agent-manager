@@ -52,11 +52,11 @@ export const resourceSpecs: Record<string, { fields: string[]; text: string[] }>
 };
 export const resourceToolKinds: Record<string, string> = { 'artifacts.list': 'artifact', 'artifacts.get': 'artifact', 'artifacts.versions': 'artifact_version', 'artifacts.comments.list': 'artifact_thread','memories.list': 'memory', 'memories.get': 'memory', 'projects.list': 'project', 'projects.get': 'project', 'issues.list': 'issue', 'issues.get': 'issue' };
 export async function sealResourceFields(tool: string, input: unknown, keyring: VaultKeyring): Promise<string> {
-  const kind = ({ 'artifacts.create': 'artifact', 'artifacts.update': 'artifact', 'artifacts.comments.create': 'artifact_comment','memories.create': 'memory', 'memories.update': 'memory', 'projects.create': 'project', 'projects.update': 'project', 'issues.create': 'issue', 'issues.update': 'issue', 'issues.comment': 'issue_comment', 'apps.create': 'app', 'apps.update': 'app' } as Record<string, string>)[tool];
+  const kind = ({ 'artifacts.create': 'artifact', 'artifacts.update': 'artifact', 'artifacts.comments.create': 'artifact_comment','memories.create': 'memory', 'memories.update': 'memory', 'projects.create': 'project', 'projects.update': 'project', 'issues.create': 'issue', 'issues.update': 'issue', 'issues.comment': 'issue_comment', 'apps.create': 'app', 'apps.update': 'app', 'instances.attach_external': 'external', 'instances.update_external': 'external' } as Record<string, string>)[tool];
   if (!kind || !input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid resource fields');
   // Matches vault.control_resource_limits: apps seal only name and description (CONTROL_SEAL_APP);
   // artifacts.update seals a rename or a new version (CONTROL_SEAL_ARTIFACT_UPDATE).
-  const allowed = kind === 'issue_comment' ? ['body'] : kind === 'artifact_comment' ? ['body', 'text_quote', 'prefix', 'suffix'] : tool === 'artifacts.update' ? ['name', 'description', 'content', 'change_summary'] : kind === 'project' || kind === 'app' ? ['name', 'description'] : resourceSpecs[kind].text;
+  const allowed = kind === 'issue_comment' ? ['body'] : kind === 'artifact_comment' ? ['body', 'text_quote', 'prefix', 'suffix'] : tool === 'artifacts.update' ? ['name', 'description', 'content', 'change_summary'] : kind === 'project' || kind === 'app' ? ['name', 'description'] : kind === 'external' ? ['label', 'conversation_url'] : resourceSpecs[kind].text;
   const output: Record<string, string> = {};
   if ('content_base64' in input) {
     if (tool !== 'artifacts.create' || 'content' in input) throw new Error('Invalid resource fields');
@@ -72,8 +72,8 @@ export async function sealResourceFields(tool: string, input: unknown, keyring: 
       archive.fill(0);
       continue;
     }
-    const limit = kind === 'artifact_comment' ? (key === 'body' ? 65536 : 8192) : key === 'change_summary' ? 16384 : key === 'title' || key === 'name' ? 500 : (kind === 'memory' && key === 'body' || kind === 'artifact' && key === 'content') ? 65536 : 20000;
-    if (!allowed.includes(key) || typeof value !== 'string' || value.includes('\0') || value !== new TextDecoder('utf-8', { fatal: true }).decode(new TextEncoder().encode(value)) || new TextEncoder().encode(value).length > limit || (['name', 'title', 'body', 'text_quote'].includes(key) && !value.trim())) throw new Error('Invalid resource text');
+    const limit = kind === 'external' ? (key === 'label' ? 200 : 2048) : kind === 'artifact_comment' ? (key === 'body' ? 65536 : 8192) : key === 'change_summary' ? 16384 : key === 'title' || key === 'name' ? 500 : (kind === 'memory' && key === 'body' || kind === 'artifact' && key === 'content') ? 65536 : 20000;
+    if (!allowed.includes(key) || typeof value !== 'string' || value.includes('\0') || value !== new TextDecoder('utf-8', { fatal: true }).decode(new TextEncoder().encode(value)) || new TextEncoder().encode(value).length > limit || ((['name', 'title', 'body', 'text_quote'].includes(key) || kind === 'external') && !value.trim())) throw new Error('Invalid resource text');
     output[key] = await encryptVaultText(value, keyring);
   }
   return JSON.stringify(output);

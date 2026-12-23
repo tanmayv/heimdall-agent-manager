@@ -720,7 +720,7 @@ acp_codex_tick :: proc(r: ^ACP_Runtime) {
 acp_codex_steer :: proc(r: ^ACP_Runtime) -> bool {
     acp_runtime_replace(&acp_codex(r).steering_turn_id,acp_codex(r).turn_id)
     raw := acp_event_json(struct{threadId,expectedTurnId:string,input:[1]struct{type,text:string}}{
-        r.session,acp_codex(r).turn_id,{{"text",r.d.steering_input.text}}})
+        r.session,acp_codex(r).turn_id,{{"text",acp_inbox_steering_text(r)}}})
     id,sent := acp_rpc_request(r.client,"turn/steer",raw,0,{acp_inbox_steering_result,r})
     delete(string(id),runtime.heap_allocator()); return sent
 }

@@ -631,6 +631,8 @@ pick_instance :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 		if claim.task_id != task.task_id || claim.phase != domain.LEASE_PHASE_WAITING || claim.kind != kind do continue
 		for inst in ctx.instances {
 			if inst.agent_instance_id != claim.holder_instance_id || inst.agent_id != fleet.agent_id do continue
+			// An external holder pulls its own work; nothing is woken or launched.
+			if domain.agent_instance_is_external(inst) do return {placement = base}
 			placement := placement_on_bridge(ctx, fleet, inst.bridge_id)
 			if restrict != "" && inst.bridge_id != restrict do return {placement = placement, why = launch_failure("assigned instance is on another bridge")}
 			// Its bridge being away or ineligible is queueing reported by the

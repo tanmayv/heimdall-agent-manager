@@ -40,10 +40,12 @@ export type TaskChainSearchResponse = {
 export function taskChainSearchErrorMessage(error: unknown): string {
   const code = String((error as any)?.code || '');
   switch (code) {
-    case 'bridge_offline': return 'No search Bridge is online.';
+    case 'bridge_offline': return 'No bridge is online, so task-chain search can’t run.';
+    case 'bridge_vault_locked': return 'Your bridge is online, but its vault is locked. Unlock it to search task chains.';
     case 'vault_locked': return "This device's vault keys are not installed; task-chain search is unavailable.";
     case 'search_key_unavailable': return 'The task-chain search key is not ready on this device yet; try again shortly.';
-    case 'search_not_ready': return 'Bridge search is still preparing.';
+    case 'search_not_ready': return 'The task-chain index on your bridge is still building; try again shortly.';
+    case 'search_index_error': return 'The task-chain index on your bridge failed to build; see the bridge’s log.';
     case 'search_stale': return 'Bridge search results may be stale.';
     case 'deadline_exceeded':
     case 'bridge_timeout': return 'Bridge search timed out.';
@@ -54,7 +56,10 @@ export function taskChainSearchErrorMessage(error: unknown): string {
   }
 }
 
-type SearchBridge = { bridge_id?: string; id?: string; status?: string; runtime_status?: string; runtime_connected?: boolean; vault_status?: string; task_chain_search_ready?: boolean };
+type SearchBridge = {
+  bridge_id?: string; id?: string; status?: string; runtime_status?: string; runtime_connected?: boolean; vault_status?: string;
+  task_chain_search_ready?: boolean; recall_ready?: boolean; task_chain_search_last_error?: string;
+};
 
 import { isValidAadId } from './vaultKeyring';
 
@@ -268,11 +273,73 @@ export async function fetchRecallCitationsEncrypted(
   }
 }
 
-/** Up to two online, unlocked bridges that can serve a task-chain search. */
-function searchCandidates(bridges: SearchBridge[]): SearchBridge[] {
-  return bridges.filter((bridge) => {
-    return isBridgeConnected(bridge) && String(bridge.vault_status || '').toLowerCase() === 'unlocked' && bridge.task_chain_search_ready === true && Boolean(bridge.bridge_id || bridge.id);
-  }).slice(0, 2);
+/** What a sealed relay asks a bridge for: recall, or task-chain (title) search. */
+export type SearchBridgePurpose = 'recall' | 'chain_search';
+
+/**
+ * Why no bridge can serve a purpose (REQ-SR-5), most fundamental first:
+ *  - `bridge_offline`: no bridge is connected at all;
+ *  - `bridge_vault_locked`: a bridge is connected, but none has an unlocked vault;
+ *  - `search_not_ready`: an unlocked bridge is connected, its index is still building;
+ *  - `search_index_error`: chain search only; the index failed to build on every
+ *    unlocked bridge (`task_chain_search_last_error`).
+ */
+export type SearchBridgeUnavailable = 'bridge_offline' | 'bridge_vault_locked' | 'search_not_ready' | 'search_index_error';
+
+export type SearchBridgeSelection = { candidates: SearchBridge[]; reason: SearchBridgeUnavailable | '' };
+
+function isUnlocked(bridge: SearchBridge): boolean {
+  return String(bridge.vault_status || '').toLowerCase() === 'unlocked';
+}
+
+/**
+ * Up to two connected, unlocked bridges that can serve `purpose` (REQ-SR-4), or
+ * the reason there is none.
+ *
+ * Recall uses `recall_ready`, never `task_chain_search_ready`: the two indexes are
+ * built separately, and recall works while the chain index is still failing (the
+ * 2026-12-19 incident). A bridge that does not report `recall_ready` (an older
+ * build) still qualifies; it answers `search_not_ready` itself when it cannot
+ * recall, and reporting bridges are tried first. Chain search keeps
+ * `task_chain_search_ready`.
+ */
+export function selectSearchBridges(bridges: SearchBridge[], purpose: SearchBridgePurpose): SearchBridgeSelection {
+  const connected = bridges.filter((bridge) => isBridgeConnected(bridge) && Boolean(bridge.bridge_id || bridge.id));
+  if (!connected.length) return { candidates: [], reason: 'bridge_offline' };
+  const unlocked = connected.filter(isUnlocked);
+  if (!unlocked.length) return { candidates: [], reason: 'bridge_vault_locked' };
+  if (purpose === 'recall') {
+    const reported = unlocked.filter((bridge) => bridge.recall_ready === true);
+    const legacy = unlocked.filter((bridge) => typeof bridge.recall_ready !== 'boolean');
+    const candidates = [...reported, ...legacy].slice(0, 2);
+    return { candidates, reason: candidates.length ? '' : 'search_not_ready' };
+  }
+  const candidates = unlocked.filter((bridge) => bridge.task_chain_search_ready === true).slice(0, 2);
+  if (candidates.length) return { candidates, reason: '' };
+  const failed = unlocked.some((bridge) => String(bridge.task_chain_search_last_error || '') !== '');
+  return { candidates: [], reason: failed ? 'search_index_error' : 'search_not_ready' };
+}
+
+/** Plain words for each SearchBridgeUnavailable reason, used in the thrown ApiError. */
+const UNAVAILABLE_TEXT: Record<SearchBridgeUnavailable, string> = {
+  bridge_offline: 'No bridge is online',
+  bridge_vault_locked: 'No bridge with an unlocked vault is online',
+  search_not_ready: 'The search index on your bridge is still building',
+  search_index_error: 'The search index on your bridge failed to build',
+};
+
+/**
+ * The bridges for `purpose` from the shared bridge-list cache: a search must not
+ * cost a GET /bridges each time, and WebSocket bridge events keep the rows current.
+ * Only when the cache offers no candidate is the list re-read, so a stale cache
+ * cannot report a bridge as unavailable. Throws an ApiError with the reason code.
+ */
+async function requireSearchBridges(purpose: SearchBridgePurpose): Promise<SearchBridge[]> {
+  let selection = selectSearchBridges(await readBridgeRows(), purpose);
+  if (!selection.candidates.length) selection = selectSearchBridges(await readBridgeRows({ fresh: true }), purpose);
+  if (selection.candidates.length) return selection.candidates;
+  const reason = selection.reason || 'bridge_offline';
+  throw new ApiError(UNAVAILABLE_TEXT[reason], 409, reason);
 }
 
 export async function searchTaskChainsEncrypted(
@@ -285,13 +352,7 @@ export async function searchTaskChainsEncrypted(
   const limit = options.limit ?? 20;
   if (limit < 1 || limit > MAX_LIMIT) throw new ApiError('Search limit exceeded', 400, 'limit_exceeded');
   const key = await activeSearchKey();
-  // The shared bridge-list cache: a search must not cost a GET /bridges each time;
-  // WebSocket bridge events keep status and vault_status current. Only when the
-  // cached list offers no candidate is it re-read, so a stale cache cannot report
-  // bridge_offline.
-  let candidates = searchCandidates(await readBridgeRows());
-  if (!candidates.length) candidates = searchCandidates(await readBridgeRows({ fresh: true }));
-  if (!candidates.length) throw new ApiError('No unlocked search Bridge is online', 409, 'bridge_offline');
+  const candidates = await requireSearchBridges('chain_search');
 
   const requestId = crypto.randomUUID();
   const expiresAtMs = Date.now() + DEADLINE_MS;
@@ -401,7 +462,7 @@ async function wakeCloudBridgeForRecall(ownerId: string, signal?: AbortSignal, o
       signal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
     });
     if (signal?.aborted) throw new ApiError('Recall cancelled', 499, 'cancelled');
-    const candidates = searchCandidates(await readBridgeRows({ fresh: true }));
+    const candidates = selectSearchBridges(await readBridgeRows({ fresh: true }), 'recall').candidates;
     if (candidates.length) return candidates;
   }
   throw new ApiError('The cloud bridge did not come online in time', 409, 'bridge_waking_timeout');
@@ -410,8 +471,8 @@ async function wakeCloudBridgeForRecall(ownerId: string, signal?: AbortSignal, o
 /**
  * Owner recall for the command palette (op `recall` on the sealed search relay).
  * Like task-chain search, the query and excerpts are sealed end to end, so the
- * Hub forwards them without reading them. Picks the first online, unlocked
- * search Bridge and hedges to a second.
+ * Hub forwards them without reading them. Picks the first connected, unlocked,
+ * recall-ready Bridge (selectSearchBridges) and fails over to a second.
  */
 export async function recallEncrypted(
   query: string,
@@ -423,9 +484,16 @@ export async function recallEncrypted(
   const limit = options.limit ?? 10;
   if (limit < 1 || limit > PALETTE_RECALL_MAX_LIMIT) throw new ApiError('Recall limit exceeded', 400, 'limit_exceeded');
   const key = await activeSearchKey();
-  let candidates = searchCandidates(await readBridgeRows());
-  if (!candidates.length) candidates = searchCandidates(await readBridgeRows({ fresh: true }));
-  if (!candidates.length) candidates = await wakeCloudBridgeForRecall(ownerId, options.signal, options.onWaking);
+  let candidates: SearchBridge[];
+  try {
+    candidates = await requireSearchBridges('recall');
+  } catch (error) {
+    // No bridge connected at all: a sleeping cloud bridge may answer after a wake
+    // (P-cloud4 RC3). Any other reason (locked, index not ready) is a bridge that
+    // is online, so it is reported as is.
+    if (!(error instanceof ApiError) || error.code !== 'bridge_offline') throw error;
+    candidates = await wakeCloudBridgeForRecall(ownerId, options.signal, options.onWaking);
+  }
 
   const requestId = crypto.randomUUID();
   const expiresAtMs = Date.now() + DEADLINE_MS;

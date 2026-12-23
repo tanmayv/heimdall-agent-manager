@@ -274,17 +274,23 @@ bridge_os_shell_argv :: proc(cmd: string) -> []string {
 }
 
 // bridge_os_ps lists every process as `ps -A -o pid=,ppid=,rss=,<cpu>=,args=`
-// rows (rss in KiB; cpu is cputime or %cpu per `cpu`).
+// rows (rss in KiB; cpu is cputime or %cpu per `cpu`). macOS reads the table in
+// process (os_ps_darwin.odin) and never execs ps: /bin/ps is setuid root there,
+// and core:os leaks a zombie for every setuid child it starts (REQ-ZL-1).
 bridge_os_ps :: proc(cpu: Bridge_Ps_Cpu_Column, allocator := context.allocator) -> (output: string, ok: bool) {
-	cols := "pid=,ppid=,rss=,cputime=,args=" if cpu == .Cputime else "pid=,ppid=,rss=,%cpu=,args="
-	cmd := [?]string{"ps", "-A", "-o", cols}
-	state, stdout, stderr, err := os.process_exec(os.Process_Desc{command = cmd[:], env = []string{"LC_ALL=C"}}, allocator)
-	if len(stderr) > 0 do delete(stderr, allocator)
-	if err != nil || !state.success {
-		if len(stdout) > 0 do delete(stdout, allocator)
-		return "", false
+	when ODIN_OS == .Darwin {
+		return bridge_os_ps_darwin(cpu, allocator)
+	} else {
+		cols := "pid=,ppid=,rss=,cputime=,args=" if cpu == .Cputime else "pid=,ppid=,rss=,%cpu=,args="
+		cmd := [?]string{"ps", "-A", "-o", cols}
+		state, stdout, stderr, err := os.process_exec(os.Process_Desc{command = cmd[:], env = []string{"LC_ALL=C"}}, allocator)
+		if len(stderr) > 0 do delete(stderr, allocator)
+		if err != nil || !state.success {
+			if len(stdout) > 0 do delete(stdout, allocator)
+			return "", false
+		}
+		return string(stdout), true
 	}
-	return string(stdout), true
 }
 
 // ---- self-update ----

@@ -226,7 +226,13 @@ browser_launch_args :: proc(binary, profile: string, port: u16, headless := true
 	return args[:]
 }
 
-Browser_Ensure :: enum {Ready, Foreign, No_Binary, Launch_Failed}
+// Unresponsive: a browser is there (its port times out, or its daemon entry
+// lives) but does not answer in time; nothing is launched over it.
+Browser_Ensure :: enum {Ready, Foreign, No_Binary, Launch_Failed, Unresponsive}
+
+// How long the second identity probe waits when the first one timed out: a busy
+// browser (a heavy page, a cold start) can take more than the usual 500 ms.
+BROWSER_SLOW_PROBE_MS :: 3000
 
 // Reap the launched process so it does not linger as a zombie. The browser
 // stays running when the bridge stops; it is shared with agents.
@@ -268,11 +274,20 @@ browser_private_port :: proc(profile: string, agent_port: u16) -> u16 {
 // configured mode, unless a shared session or an agent CDP connection is using
 // it (browser_settle_mode): then it is reused, and the mode changes the next
 // time the browser launches.
+//
+// The launch runs the browser under ham-pty-host (browser_launch,
+// hosted_process_browser.odin). A browser whose port times out is Unknown, not
+// absent: it is asked once more, more patiently, and otherwise the open fails
+// without launching a second browser on the profile (REQ-HP-5). A browser some
+// other bridge launched is used where it runs, whoever its parent is.
 browser_ensure :: proc(profile: string, port: u16, configured_binary: string, agent_port: u16 = 0, headless := true) -> (httpc.WebSocket, Browser_Ensure, string, u16) {
+	UNRESPONSIVE :: "the shared browser's debugging port does not answer in time; not launching another browser on its profile"
 	conn, identity := stream_cdp_verified(port, profile)
+	if identity == .Unknown do conn, identity = stream_cdp_verified(port, profile, BROWSER_SLOW_PROBE_MS)
 	switch identity {
 	case .Verified: if !browser_settle_mode(&conn, port, profile, headless) do return conn, .Ready, "", port
 	case .Foreign: return {}, .Foreign, "the browser port belongs to another browser profile; check browser_cdp_port", 0
+	case .Unknown: return {}, .Unresponsive, UNRESPONSIVE, 0
 	case .Absent:
 	}
 	// While the proxy holds the agent port, nothing else can listen there (and
@@ -283,28 +298,21 @@ browser_ensure :: proc(profile: string, port: u16, configured_binary: string, ag
 		}
 	}
 	if active := stream_cdp_profile_port(profile); active != 0 && active != port && active != agent_port && active != browser_proxy_bound_port() {
-		if existing, state := stream_cdp_verified(active, profile); state == .Verified {
-			if !browser_settle_mode(&existing, active, profile, headless) do return existing, .Ready, "", active
+		existing, state := stream_cdp_verified(active, profile)
+		if state == .Unknown do existing, state = stream_cdp_verified(active, profile, BROWSER_SLOW_PROBE_MS)
+		#partial switch state {
+		case .Verified: if !browser_settle_mode(&existing, active, profile, headless) do return existing, .Ready, "", active
+		case .Unknown: return {}, .Unresponsive, UNRESPONSIVE, 0
 		}
 	}
 	platform := browser_platform_current(context.temp_allocator)
 	binary, problem := browser_binary_resolve(configured_binary, platform, allocator = context.temp_allocator)
 	if binary == "" do return {}, .No_Binary, problem, 0
-	null_path := "NUL" when ODIN_OS == .Windows else "/dev/null"
-	null, null_err := os.open(null_path, os.O_WRONLY)
-	if null_err != nil do return {}, .Launch_Failed, "could not open the null device", 0
-	defer os.close(null)
-	process, start_err := os.process_start({command = browser_launch_args(binary, profile, port, headless), stdout = null, stderr = null})
-	if start_err != nil do return {}, .Launch_Failed, "could not start the browser binary", 0
-	fmt.eprintfln("bridge browser: launched the shared browser (%s)", browser_mode_name(headless))
+	if result, launch_problem := browser_launch_hook(binary, profile, port, headless); result != .Ready do return {}, result, launch_problem, 0
 	sync.atomic_store(&browser_mode_reuse_logged, false)
-	held := new(os.Process, runtime.heap_allocator())
-	held^ = process
-	if reaper := thread.create_and_start_with_data(held, browser_reap, self_cleanup = true); reaper == nil {
-		free(held, runtime.heap_allocator())
-	}
 	// Chromium may hand off to an already-running instance on the profile;
-	// only the verified endpoint establishes ownership.
+	// only the verified endpoint establishes ownership. A port that times out
+	// is a browser still starting.
 	start := time.tick_now()
 	for time.tick_since(start) < 15 * time.Second {
 		time.sleep(250 * time.Millisecond)
@@ -312,10 +320,53 @@ browser_ensure :: proc(profile: string, port: u16, configured_binary: string, ag
 		switch identity {
 		case .Verified: return conn, .Ready, "", port
 		case .Foreign: return {}, .Foreign, "the browser port belongs to another browser profile; check browser_cdp_port", 0
-		case .Absent:
+		case .Absent, .Unknown:
 		}
 	}
 	return {}, .Launch_Failed, "the browser did not open its debugging port", 0
+}
+
+// The launch seam: tests count launches through it. Production never swaps it.
+browser_launch_hook: proc(binary, profile: string, port: u16, headless: bool) -> (Browser_Ensure, string) = browser_launch_hosted
+
+// Starts the shared browser: under ham-pty-host (hosted_process_browser.odin),
+// or, when no daemon answers, as a direct child as before the hosted core; such
+// a browser moves under the daemon the next time it launches. Ready means
+// started, not yet answering.
+browser_launch_hosted :: proc(binary, profile: string, port: u16, headless: bool) -> (Browser_Ensure, string) {
+	args := browser_launch_args(binary, profile, port, headless)
+	browser_hosted_remember(profile, port)
+	code := "pty_host_unreachable"
+	pid: i32
+	if data_dir, ok := browser_hosted_data_dir(); ok {
+		defer delete(data_dir)
+		env := Hosted_Env{data_dir, hosted_daemon_provider()}
+		pid, code = browser_hosted_launch(&env, browser_hosted_argv(args), profile)
+	}
+	switch code {
+	case "":
+		fmt.eprintfln("bridge browser: launched the shared browser under pty-host (%s, pid %d)", browser_mode_name(headless), pid)
+		return .Ready, ""
+	case "pty_host_unreachable":
+		fmt.eprintln("bridge browser: no pty-host daemon answers; launching the shared browser directly")
+	case "browser_running":
+		return .Unresponsive, "the shared browser runs but its debugging port does not answer; not launching another browser on its profile"
+	case:
+		return .Launch_Failed, fmt.tprintf("could not launch the shared browser under pty-host (%s)", code)
+	}
+	null_path := "NUL" when ODIN_OS == .Windows else "/dev/null"
+	null, null_err := os.open(null_path, os.O_WRONLY)
+	if null_err != nil do return .Launch_Failed, "could not open the null device"
+	defer os.close(null)
+	process, start_err := os.process_start({command = args, stdout = null, stderr = null})
+	if start_err != nil do return .Launch_Failed, "could not start the browser binary"
+	fmt.eprintfln("bridge browser: launched the shared browser (%s)", browser_mode_name(headless))
+	held := new(os.Process, runtime.heap_allocator())
+	held^ = process
+	if reaper := thread.create_and_start_with_data(held, browser_reap, self_cleanup = true); reaper == nil {
+		free(held, runtime.heap_allocator())
+	}
+	return .Ready, ""
 }
 
 Browser_Mode :: enum {Unknown, Headless, Headed}
@@ -346,11 +397,20 @@ browser_mode :: proc(conn: ^httpc.WebSocket) -> Browser_Mode {
 // relayed by the proxy. An agent's HTTP requests (/json/*) are one-shot and
 // do not count; an idle Playwright connection does, since closing the browser
 // would drop the agent's open pages.
+//
+// After a restart the tabs of the previous bridge's sessions count too, from
+// the moment the ledger is loaded (browser_session_ledger.odin): the sessions
+// being restored, before their worker attached, and the ledger entries not yet
+// decided. Closing the browser then would lose the very tabs being taken back.
+// Those are counted for every profile: a restored session does not know its
+// endpoint before it attaches, and erring this way only keeps a browser open.
 browser_shared_users :: proc(profile: string) -> (sessions, agent_links: int) {
 	sync.mutex_lock(&browser_mu)
 	for s in browser_sessions {
-		if s != nil && !s.desktop && !s.ended && s.cdp_port != 0 && s.cdp_profile == profile do sessions += 1
+		if s == nil || s.desktop || s.ended do continue
+		if s.cdp_port != 0 && s.cdp_profile == profile || s.restored && s.cdp_port == 0 do sessions += 1
 	}
+	sessions += browser_ledger_pending_count_locked()
 	sync.mutex_unlock(&browser_mu)
 	return sessions, browser_proxy_agent_links()
 }
@@ -629,6 +689,16 @@ Browser_Session :: struct {
 	recording: ^Browser_Recording,
 	record_live: bool,
 	record_generation: int,
+	// Restored: a session a previous bridge process ran, taken back from the
+	// session ledger after a restart (browser_session_ledger.odin). The worker
+	// attaches to its existing tab (target) instead of creating one, and the
+	// tab is still the session's own unless it is adopted. endpoint_owned: the
+	// session owns profile (heap), restored from the ledger.
+	restored, endpoint_owned: bool,
+	// While a viewer holder restored from the ledger waits for a viewer to come
+	// back: past this tick with nobody attached, control is released.
+	// Under browser_mu.
+	restored_viewer_until: time.Tick,
 }
 
 browser_mu: sync.Mutex
@@ -662,6 +732,7 @@ browser_session_free :: proc(s: ^Browser_Session) {
 	delete(s.state.title, runtime.heap_allocator())
 	delete(s.target, runtime.heap_allocator())
 	delete(s.cdp_profile, runtime.heap_allocator())
+	if s.endpoint_owned do delete(s.profile, runtime.heap_allocator())
 	browser_record_discard(s.recording) // Normally taken by the worker as it ends.
 	browser_control_destroy(&s.control)
 	browser_pacer_destroy(&s.pacer)
@@ -714,6 +785,9 @@ browser_hub_receive :: proc(raw: string, start: Browser_Session_Start = browser_
 	if !ok do return strings.has_prefix(strings.trim_left_space(raw), `{"type":"browser_`)
 	enrolled := ""
 	if _, is_open := message.(contracts.Browser_Open); is_open do enrolled = owner(bridge_config.daemon_id)
+	// Declared before the unlock below, so it runs after it: a holder change (a person taking control)
+	// reaches the session ledger before the next Hub message is handled, not at the next drain.
+	defer browser_ledger_flush(only_dirty = true)
 	sync.mutex_lock(&browser_mu)
 	defer sync.mutex_unlock(&browser_mu)
 	#partial switch m in message {
@@ -767,6 +841,9 @@ browser_hub_receive :: proc(raw: string, start: Browser_Session_Start = browser_
 		// The person sees a desktop session's page natively: no frames.
 		if s := browser_find_locked(m.session_id); s != nil && !s.ended && !s.desktop {
 			browser_pacer_attach(&s.pacer, m.max_width, m.max_height)
+			// A viewer is back: a restored viewer holder now follows the usual
+			// rule (the last viewer leaving hands control back).
+			s.restored_viewer_until = {}
 		}
 	case contracts.Browser_Detach:
 		if s := browser_find_locked(m.session_id); s != nil do browser_pacer_detach(&s.pacer)
@@ -868,6 +945,9 @@ browser_connection :: proc(connected: bool) {
 		for r in browser_orphan_results do browser_result_free_owned(r)
 		clear(&browser_orphan_results)
 	}
+	// Tabs of a previous bridge process still waiting to be taken back: the
+	// Hub is here to receive their announcements now.
+	if connected do browser_ledger_reconcile_kick_locked()
 }
 
 @(private = "file")
@@ -890,6 +970,9 @@ browser_send_message :: proc(conn: ^ws.Connection, message: contracts.Browser_Me
 browser_hub_drain :: proc(conn: ^ws.Connection, send: Browser_Send = browser_send_message,
 	send_binary: Browser_Send_Binary = bridge_hub_send_binary, now: time.Tick = {}) -> (more: bool) {
 	tick := time.tick_now() if now._nsec == 0 else now
+	// Declared before the unlock below, so it runs after it: the ledger is
+	// written outside browser_mu.
+	defer browser_ledger_flush(only_dirty = true)
 	sync.mutex_lock(&browser_mu)
 	defer sync.mutex_unlock(&browser_mu)
 	for r in browser_orphan_results {
@@ -900,6 +983,12 @@ browser_hub_drain :: proc(conn: ^ws.Connection, send: Browser_Send = browser_sen
 	for &slot in browser_sessions {
 		s := slot
 		if s == nil do continue
+		// A viewer holder restored after a restart is released when no viewer
+		// came back for it in time.
+		if s.restored_viewer_until != {} && time.tick_diff(s.restored_viewer_until, tick) >= 0 {
+			s.restored_viewer_until = {}
+			browser_control_drop_viewer_locked(s)
+		}
 		for r in s.results {
 			_ = send(conn, r)
 			browser_result_free(r)
@@ -1393,6 +1482,10 @@ browser_session_worker :: proc(data: rawptr) {
 		clear(&s.commands)
 		s.ended = true
 		if s.end_reason == "" do s.end_reason = reason
+		// Off the ledger (written at the next drain). A restored session that
+		// never attached has already given its tab up (release_target runs
+		// before this defer): its pending ledger entry is decided too.
+		browser_ledger_session_ended_locked(s)
 		// The session is over: a recording nobody stopped is discarded.
 		recording := s.recording
 		s.recording, s.record_live = nil, false
@@ -1461,9 +1554,11 @@ browser_session_worker :: proc(data: rawptr) {
 	id := browser_next_id(&w)
 	if !stream_cdp_command(w.conn, id, "", "Target.setDiscoverTargets", struct {discover: bool}{true}) do return
 	if _, ok := browser_worker_wait(&w, id, &buf); !ok do return
-	if s.adopted || s.desktop {
+	if s.adopted || s.desktop || s.restored {
 		sync.mutex_lock(&browser_mu)
-		w.target = browser_clone(s.target) // Set before the worker starts, or bound by the desktop app.
+		// Set before the worker starts (an agent's shared tab, or a restored
+		// session's own tab), or bound by the desktop app.
+		w.target = browser_clone(s.target)
 		sync.mutex_unlock(&browser_mu)
 		if !stream_cdp_target_valid(w.target) do return
 	} else {
@@ -1478,6 +1573,9 @@ browser_session_worker :: proc(data: rawptr) {
 		sync.mutex_lock(&browser_mu)
 		s.target = browser_clone(w.target) // The CDP proxy maps agent commands to sessions by target.
 		sync.mutex_unlock(&browser_mu)
+		// On disk before the session opens: a restart from here on knows the
+		// tab is a session's (browser_session_ledger.odin).
+		browser_ledger_flush()
 		if !browser_worker_size_contents(&w, &buf) do return
 	}
 	id = browser_next_id(&w)
@@ -1496,6 +1594,9 @@ browser_session_worker :: proc(data: rawptr) {
 		s.announce_pending = true
 		s.control.dirty = true // Announce, then tab state, then control state.
 		browser_push_result_locked(s, open_command.command_id, true, "")
+		// Under the same lock as opened: the control gate goes from the
+		// ledger's pending entry straight to this session's holder.
+		browser_ledger_session_opened_locked(s)
 		sync.mutex_unlock(&browser_mu)
 	}
 	fmt.eprintln("bridge browser: session opened")

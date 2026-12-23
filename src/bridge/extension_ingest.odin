@@ -26,6 +26,12 @@ Bridge_Ext_Instance_State :: struct {
 	// agent_instance_status.token_usage_final; token_final_run = 0 means none.
 	token_final:       Bridge_Ext_Token_Usage,
 	token_final_run:   int,
+	// agent_instance_status frames built for sending on the current hub
+	// connection, and the hub's acks of them (it acks every frame, in order).
+	// A claim-changing verb waits until its flush frame is acked
+	// (extension_token_flush.odin); both are synced on every (re)connect.
+	status_frames_sent:  u64,
+	status_frames_acked: u64,
 	// From the launch command (context_window.odin resolves the window from
 	// these). Empty when the bridge has no launch record for the instance.
 	launch_provider:   string,
@@ -145,6 +151,8 @@ bridge_ext_ingest :: proc(rec: Bridge_Local_Agent_Token_Record, params: string, 
 		}
 		defer contracts.ext_event_destroy(&ev)
 		bridge_tool_live_event(rec, ev, raw)
+		// Skill loads (skill_usage.odin): tool.start of a delivered skill only.
+		_ = bridge_skill_usage_observe(rec, ev, raw, now)
 		if bridge_startup_event(ev) {
 			// A launch's first readiness completes a context rollover restart (T6).
 			if _, newly_ready := bridge_startup_accept(rec, now); newly_ready do bridge_rollover_on_start_success(instance_id)

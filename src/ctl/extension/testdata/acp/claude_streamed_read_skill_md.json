@@ -1,0 +1,30 @@
+[
+  {
+    "_meta": {"claudeCode": {"toolName": "Read"}},
+    "sessionUpdate": "tool_call",
+    "toolCallId": "toolu_acp_stream_read_01",
+    "name": "Read",
+    "rawInput": {},
+    "status": "pending",
+    "title": "Read File",
+    "kind": "read",
+    "content": [],
+    "locations": []
+  },
+  {
+    "_meta": {"claudeCode": {"toolName": "Read"}},
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "toolu_acp_stream_read_01",
+    "rawInput": {"file_path": "{{RUN_DIR}}/.claude/skills/deploy-notes/SKILL.md"},
+    "title": "Read .claude/skills/deploy-notes/SKILL.md",
+    "kind": "read",
+    "locations": [{"path": "{{RUN_DIR}}/.claude/skills/deploy-notes/SKILL.md", "line": 1}]
+  },
+  {
+    "_meta": {"claudeCode": {"toolName": "Read"}},
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "toolu_acp_stream_read_01",
+    "status": "completed",
+    "content": [{"type": "content", "content": {"type": "text", "text": "1\t---"}}]
+  }
+]

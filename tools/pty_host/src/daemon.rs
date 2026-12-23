@@ -2032,6 +2032,53 @@ mod tests {
         server.shutdown();
     }
 
+    /// N3 (REQ-HP-11): a piped child that was stopped (then continued, or left
+    /// stopped, as the restart drill does to Chrome) must not hang close or
+    /// daemon shutdown.
+    #[cfg(unix)]
+    #[test]
+    fn pipe_close_and_shutdown_complete_after_sigstop() {
+        let sh = shell().expect("shell");
+        let d = Arc::new(Daemon::new());
+        let mut pids = Vec::new();
+        for id in ["pipe-cont", "pipe-stopped"] {
+            let mut spec = sh_spec(id, &sh);
+            spec.mode = SpawnMode::Pipe;
+            // Like Chrome, ignore stdin EOF: `cat` would exit once close
+            // shuts its pipes and so hide a stuck reap.
+            spec.argv.extend(["-c".into(), "exec sleep 600".into()]);
+            pids.push(d.spawn(spec).unwrap());
+        }
+        for pid in &pids {
+            assert_eq!(unsafe { libc::kill(*pid, libc::SIGSTOP) }, 0);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(unsafe { libc::kill(pids[0], libc::SIGCONT) }, 0);
+        std::thread::sleep(Duration::from_millis(200));
+        let run = |what: &'static str, f: Box<dyn FnOnce() + Send>| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let started = std::time::Instant::now();
+            std::thread::spawn(move || {
+                f();
+                let _ = send.send(());
+            });
+            if receive.recv_timeout(Duration::from_secs(5)).is_err() {
+                for pid in &pids {
+                    unsafe { libc::killpg(*pid, libc::SIGKILL) };
+                }
+                panic!("{what} hung for {:?}", started.elapsed());
+            }
+        };
+        let daemon = d.clone();
+        run("close of a stopped then continued pipe child", Box::new(move || daemon.close("pipe-cont").unwrap()));
+        let daemon = d.clone();
+        run("shutdown with a stopped pipe child", Box::new(move || daemon.shutdown()));
+        assert!(d.agents.lock().unwrap().is_empty());
+        for pid in &pids {
+            assert!(wait_for(|| unsafe { libc::killpg(*pid, 0) } != 0, Duration::from_secs(5)), "group {pid} outlived close");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn pipe_timeout_preserves_exit_tail_and_ten_minute_tombstone() {

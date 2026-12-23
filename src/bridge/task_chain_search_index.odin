@@ -406,6 +406,15 @@ Task_Chain_Search_Filter :: struct {
 	// The owner's own palette: owner-scoped messages and topic sections are not
 	// narrowed to one conversation, project or template. Never set for an agent.
 	owner_view: bool,
+	// An agent asked for topics directly (by project or topic-only scope), so
+	// match every topic the owner has. Automatic hints leave this unset.
+	all_topics: bool,
+}
+
+// Broad recall keeps to the agent's own project and role, since matching topic
+// sections rank first and other projects' topics would crowd out its results.
+recall_wants_all_topics :: proc(filter: Task_Chain_Search_Filter) -> bool {
+	return filter.projects != "" || filter.kinds == "topic-section"
 }
 
 task_chain_search_index_query :: proc(index: ^Task_Chain_Search_Index, query, project_id, status: string, limit: int) -> ([]Task_Chain_Search_Hit, bool) {
@@ -497,7 +506,7 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
       AND (?11 = '' OR ?11 = CASE WHEN d.kind IN ('comment','handoff','decision','dead_end','hiccup') THEN coalesce(parent.status,'') ELSE d.status END)
       AND (?14 = '' OR (`, RECALL_PUBLIC_ID_SQL, `) = ?14)
       AND (?15 = 0 OR d.kind = 'task-chain')
-      AND (d.kind <> 'topic-section' OR (?23 <> 0 AND ?3 <> '') OR ((d.project_id = '' OR d.project_id = ?16)
+      AND (d.kind <> 'topic-section' OR ((?23 <> 0 OR ?24 <> 0) AND ?3 <> '') OR ((d.project_id = '' OR d.project_id = ?16)
         AND (d.template_id = '' OR d.template_id = ?17)))
       AND (d.kind <> 'message' OR (?18 <> '' AND d.conversation_id = ?18) OR (?23 <> 0 AND ?3 <> '' AND ?18 = ''))
       AND (?19 = '' OR d.id <> ?19)
@@ -521,7 +530,8 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
 	   !task_chain_search_bind_text(stmt, 14, query if arm == .Citation else filter.id) ||
 	   sqlite3_bind_int(stmt, 15, c.int(1 if filter.chains_only else 0)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
 	   sqlite3_bind_int(stmt, 21, c.int(1 if filter.include_archived else 0)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
-	   sqlite3_bind_int(stmt, 23, c.int(1 if filter.owner_view else 0)) != TASK_CHAIN_SEARCH_SQLITE_OK {
+	   sqlite3_bind_int(stmt, 23, c.int(1 if filter.owner_view else 0)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
+	   sqlite3_bind_int(stmt, 24, c.int(1 if filter.all_topics else 0)) != TASK_CHAIN_SEARCH_SQLITE_OK {
 		return nil, false
 	}
 
@@ -636,8 +646,12 @@ task_chain_search_set_vault_locked :: proc(state: ^Task_Chain_Search_State, lock
 bridge_task_chain_search_set_vault_locked :: proc(locked: bool) {
 	if locked do bridge_hint_wipe(&bridge_hint_queue, false)
 	task_chain_search_set_vault_locked(&bridge_task_chain_search_state, locked)
+	// The index the skip count and last error described is gone.
+	task_chain_search_health_reset(&bridge_task_chain_search_health)
 	if !locked do bridge_hint_wipe(&bridge_hint_queue, true)
 	bridge_bootstrap_forget_topic_context()
+	// REQ-SR-3: an unlock or keyring change (new vault generation) rebuilds now.
+	if !locked do bridge_task_chain_search_refresh_kick()
 }
 
 bridge_task_chain_search_admission :: proc() -> (generation: i64, unlocked: bool) {

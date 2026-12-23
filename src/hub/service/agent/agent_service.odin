@@ -21,6 +21,7 @@ import providergroup "odin_test:hub/service/providergroup"
 import fleet_settings "odin_test:hub/service/fleet_settings"
 import ownership "odin_test:hub/service/ownership"
 import project_service "odin_test:hub/service/project"
+import skill_service "odin_test:hub/service/skill"
 import events "odin_test:hub/service/events"
 import platform "odin_test:hub/platform"
 import jsonx "odin_test:lib/jsonx"
@@ -40,6 +41,8 @@ Agent_Service :: struct {
 	catalogue_request_ctx: rawptr,
 	// A project with no folder launches in a checkout of its primary repo.
 	delivery_repos: ^iface.Delivery_Records_Repository,
+	// External instances (external_agents.odin); nil refuses attach.
+	externals: ^iface.External_Agent_Repository,
 	reconfiguration_mutex: sync.Mutex,
 	// Instances with a force stop or force restart in flight (force_reset.odin).
 	force_reset_mutex: sync.Mutex,
@@ -50,6 +53,8 @@ Agent_Service :: struct {
 	// launches it (C4.2a; tests re-enter the launcher here to prove the CAS).
 	fixture_pending_launch: proc(service: ^Agent_Service, instance_id: string),
 	liveness_cache: Agent_Liveness_Cache,
+	// Bridge roster-loss hints waiting for their probe (roster_loss_hint.odin).
+	roster_loss_hints: Roster_Loss_Hints,
 	// Unit fixtures only. The observer is ignored in non-test builds.
 	fixture_start_fact: proc(domain.Agent_Instance) -> Agent_Liveness,
 	// Unit fixtures only: receives each "agent lifecycle: start" log line.
@@ -61,6 +66,9 @@ Agent_Service :: struct {
 	content: ^iface.Content_Repository,
 	taskchains: ^iface.Taskchain_Repository,
 	providers: ^iface.Provider_Repository,
+	// Catalog skills for the bootstrap manifest and their blobs (skills plan
+	// §4.1). nil = no catalog entries and no database blob fallback.
+	skills: ^skill_service.Skill_Service,
 	// Shared with the provider service: launch gates ask the bridge to
 	// re-detect a non-ready ACP report (G5). nil disables it.
 	acp_redetector: ^provider_service.ACP_Redetector,
@@ -687,6 +695,8 @@ verify_instance_token :: proc(service: ^Agent_Service, token: string) -> (contra
 	if instance_id == "" do return contracts.Auth_Context{}, domain.Agent_Instance{}, false, domain.domain_error(.Unauthenticated, "instance bearer token is invalid")
 	inst, ok, err := iface.agent_get_instance(service.agents, instance_id)
 	if !ok do return contracts.Auth_Context{}, domain.Agent_Instance{}, false, err
+	// No bridge ever issued a token for an external instance (X2).
+	if domain.agent_instance_is_external(inst) do return {}, {}, false, domain.domain_error(.Unauthenticated, "instance bearer token is invalid")
 	expected := instance_assertion_token(inst); defer delete(expected)
 	if token != expected do return {}, {}, false, domain.domain_error(.Unauthenticated, "superseded launch token")
 	return contracts.Auth_Context{kind = .Instance_Token, user_id = string(inst.owner_user_id), agent_instance_id = inst.agent_instance_id, bridge_id = inst.bridge_id}, inst, true, domain.Domain_Error{}
@@ -960,6 +970,8 @@ write_bootstrap_messages :: proc(b: ^strings.Builder, service: ^Agent_Service, i
 }
 
 stop_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, input: Stop_Instance_Input, guard_ctx:rawptr=nil, guard:proc(ctx:rawptr)->domain.Domain_Error=nil) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
+	// X2: detach is the external equivalent of a stop.
+	if e := refuse_external_id(service, instance_id); e.code != .None do return {}, false, e
 	lock_tok := dbt.timed_lock(&service.reconfiguration_mutex, .Reconfig)
 	defer dbt.timed_unlock(&service.reconfiguration_mutex, .Reconfig, lock_tok)
 	if guard!=nil {if err:=guard(guard_ctx);err.code!=.None do return {},false,err}
@@ -1064,6 +1076,7 @@ stop_instance_withdraw_reason :: proc(service: ^Agent_Service, instance_id: stri
 // releasing its user's task. Neither the lifecycle lock nor a DB transaction
 // may be held across a Bridge round trip: the websocket reader needs the lock.
 stop_instance_confirmed :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, input: Stop_Instance_Input, guard_ctx: rawptr = nil, guard: proc(ctx: rawptr) -> domain.Domain_Error = nil) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
+	if e := refuse_external_id(service, instance_id); e.code != .None do return {}, false, e
 	lock_tok := dbt.timed_lock(&service.reconfiguration_mutex, .Reconfig)
 	held := true
 	defer if held do dbt.timed_unlock(&service.reconfiguration_mutex, .Reconfig, lock_tok)
@@ -1157,6 +1170,8 @@ start_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, in
 get_instance_pane :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, since_hash: string, width, line_limit: int) -> (string, bool, domain.Domain_Error) {
 	inst, ok, err := get_instance(service, auth, instance_id)
 	if !ok do return "", false, err
+	// An external agent has no terminal; the UI shows its chat instead.
+	if e := refuse_external(inst); e.code != .None do return "", false, e
 
 	if inst.runtime_status == "stopped" || inst.runtime_status == "failed" {
 		b := strings.builder_make()
@@ -1248,6 +1263,10 @@ shell_pty_input_command_json :: agent_pty_input_command_json
 agent_service_send_pty_input :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, data: string, enc_b64: string = "", wait_for_result := false) -> (bool, domain.Domain_Error) {
 	inst, ok, err := get_instance(service, auth, instance_id)
 	if !ok do return false, err
+	if e := refuse_external(inst); e.code != .None {
+		domain.agent_instance_destroy(&inst)
+		return false, e
+	}
 
 	if strings.trim_space(inst.bridge_id) == "" {
 		return false, domain.domain_error(.Bridge_Offline, "agent instance has no bridge")
@@ -1276,6 +1295,10 @@ send_pty_input :: agent_service_send_pty_input
 cancel_turn :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, input: contracts.Agent_Turn_Cancel_Input) -> (bool, domain.Domain_Error) {
 	inst, ok, err := get_instance(service, auth, instance_id)
 	if !ok do return false, err
+	if e := refuse_external(inst); e.code != .None {
+		domain.agent_instance_destroy(&inst)
+		return false, e
+	}
 	if strings.trim_space(input.reason) == "" || len(input.reason) > 80 {
 		return false, domain.domain_error(.Validation_Failed, "reason must be between 1 and 80 bytes")
 	}
@@ -1346,6 +1369,10 @@ shell_pty_resize_command_json :: agent_pty_resize_command_json
 agent_service_send_pty_resize :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, rows, cols: int) -> (bool, domain.Domain_Error) {
 	inst, ok, err := get_instance(service, auth, instance_id)
 	if !ok do return false, err
+	if e := refuse_external(inst); e.code != .None {
+		domain.agent_instance_destroy(&inst)
+		return false, e
+	}
 	defer domain.agent_instance_destroy(&inst)
 
 	if strings.trim_space(inst.bridge_id) == "" {
@@ -1381,6 +1408,7 @@ reconfigure_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Conte
 	observed, observed_ok, probe_err := get_instance(service, auth, instance_id)
 	if !observed_ok do return {}, false, probe_err
 	defer domain.agent_instance_destroy(&observed)
+	if e := refuse_external(observed); e.code != .None do return {}, false, e
 	fact := agent_liveness(service, observed)
 	if fact.state == .Unknown && fact.reason != .never_started {
 		return {}, false, domain.domain_error(.Bridge_Busy, "instance process could not be verified")
@@ -2467,11 +2495,41 @@ bootstrap_template_identity_fields :: proc(service: ^Agent_Service, agent: domai
 }
 
 bootstrap_bridge_structured_skills :: proc(service: ^Agent_Service, bridge_id: string) -> bool {
-	if service == nil || service.bridges == nil do return false
+	structured, _ := bootstrap_bridge_skill_features(service, bridge_id)
+	return structured
+}
+
+// bootstrap_bridge_skill_features reads the bridge's skill features with one
+// lookup: dynamic_skill_v2 (structured memory skills) and catalog_skill_v1
+// (catalog entries, skills plan §4.1 step 2).
+bootstrap_bridge_skill_features :: proc(service: ^Agent_Service, bridge_id: string) -> (structured, catalog: bool) {
+	if service == nil || service.bridges == nil do return false, false
 	bridge, ok, _ := iface.bridge_get_bridge(service.bridges, bridge_id)
-	if !ok do return false
+	if !ok do return false, false
 	defer domain.bridge_destroy(&bridge)
-	return placement.bridge_has_feature(bridge, contracts.BRIDGE_FEATURE_DYNAMIC_SKILL_V2)
+	return placement.bridge_has_feature(bridge, contracts.BRIDGE_FEATURE_DYNAMIC_SKILL_V2), placement.bridge_has_feature(bridge, contracts.BRIDGE_FEATURE_CATALOG_SKILL_V1)
+}
+
+// bootstrap_append_catalog_skills appends the agent's effective catalog skills
+// after the static and memory entries (skills plan §4.1), only for a bridge
+// advertising catalog_skill_v1. Each entry's hash is the revision's blob_hash;
+// the blob is never put in the fragment cache (resolve_single_blob reads it
+// from the database). Memory and catalog skills share the per-agent cap
+// (§2.5): memory entries are kept and the catalog fills the rest in slug
+// order. The returned slice owns the appended strings; free it with
+// skill_service.manifest_catalog_skills_destroy after the manifest is written.
+bootstrap_append_catalog_skills :: proc(service: ^Agent_Service, skills_list: ^[dynamic]Skill_Manifest_Item, catalog: bool, owner: domain.User_ID, agent: domain.Agent, project_id: domain.Project_ID) -> []skill_service.Catalog_Manifest_Skill {
+	if !catalog || service == nil || service.skills == nil do return nil
+	memory_count := len(skills_list) - len(contracts.AGENT_SCAFFOLD_SKILLS)
+	items, err := skill_service.manifest_catalog_skills(service.skills, domain.Skill_Install_Scope_Set{
+		owner_user_id = owner, agent_id = agent.agent_id, template_id = agent.template_id, project_id = string(project_id),
+	}, contracts.SKILL_DELIVERED_PER_AGENT_MAX - memory_count)
+	if err.code != .None {
+		fmt.eprintln("bootstrap manifest: catalog skills unavailable for agent", agent.agent_id, "-", err.message)
+		return nil
+	}
+	for item in items do append(skills_list, Skill_Manifest_Item{name = item.slug, hash = item.blob_hash})
+	return items
 }
 
 render_skill :: proc(m: domain.Memory, structured := true) -> (string, string) {
@@ -2599,7 +2657,7 @@ bootstrap_manifest_json_for_bridge :: proc(service: ^Agent_Service, owner: domai
 	// contracts.AGENT_SCAFFOLD_SKILLS is generated by tools/gen_static_skills from
 	// src/prompts/skills/<slug>/SKILL.md (see contracts/agent_scaffold_skills_gen.odin).
 	bootstrap_append_static_skills(&skills_list)
-	structured := bootstrap_bridge_structured_skills(service, bridge_id)
+	structured, catalog := bootstrap_bridge_skill_features(service, bridge_id)
 	if service != nil && service.content != nil {
 		memories, err := iface.content_list_memories(service.content, owner)
 		if err.code == .None {
@@ -2612,6 +2670,8 @@ bootstrap_manifest_json_for_bridge :: proc(service: ^Agent_Service, owner: domai
 			}
 		}
 	}
+	catalog_items := bootstrap_append_catalog_skills(service, &skills_list, catalog, owner, agent, inst.project_id)
+	defer skill_service.manifest_catalog_skills_destroy(catalog_items)
 
 	// REQ-37 (B1): the instance descriptor the bridge's scheduler wake path reads to
 	// build an enriched launch command (it only knows the instance_id locally). role
@@ -2735,11 +2795,16 @@ resolve_blobs_json :: proc(service: ^Agent_Service, request_body: string) -> str
 // resolve_single_blob returns one immutable content-addressed fragment body by
 // hash (HUB-3). Fragment bodies are populated in the in-process cache during
 // manifest render, so a per-hash GET always follows a manifest render for the
-// same agent and finds its blob. Returns ("", false) for an unknown hash.
-resolve_single_blob :: proc(service: ^Agent_Service, hash: string) -> (string, bool) {
-	_ = service
+// same agent and finds its blob. Catalog skill blobs are never cached: on a
+// cache miss the hash is looked up in skill_revisions among the skills of
+// owner (the calling bridge's owner) and the blob is rendered from that row
+// and checked against the hash (skills plan §4.1). Returns ("", false) for an
+// unknown hash.
+resolve_single_blob :: proc(service: ^Agent_Service, hash: string, owner: domain.User_ID = "") -> (string, bool) {
 	if strings.trim_space(hash) == "" do return "", false
-	return hub_fragment_cache_get(hash)
+	if body, found := hub_fragment_cache_get(hash); found do return body, true
+	if service == nil || service.skills == nil || owner == "" do return "", false
+	return skill_service.catalog_blob_by_hash(service.skills, owner, hash)
 }
 
 // -----------------------------------------------------------------------------
@@ -2810,7 +2875,9 @@ bootstrap_manifest_conditional :: proc(service: ^Agent_Service, owner: domain.Us
 	is_coordinator := norm_role == "coordinator"
 
 	current_epoch := bootcache.content_epoch()
-	capability_key := strings.concatenate({bridge_id, "|dynamic_skill_v2"}) if bootstrap_bridge_structured_skills(service, bridge_id) else strings.clone(bridge_id)
+	// Each skill feature changes the rendered skills[], so both are in the key.
+	structured_feature, catalog_feature := bootstrap_bridge_skill_features(service, bridge_id)
+	capability_key := strings.concatenate({bridge_id, "|dynamic_skill_v2" if structured_feature else "", "|catalog_skill_v1" if catalog_feature else ""})
 	defer delete(capability_key)
 	key := bootstrap_manifest_cache_key(agent_id, norm_role, provider, project, capability_key)
 	defer delete(key)
@@ -2901,7 +2968,7 @@ render_agent_manifest :: proc(service: ^Agent_Service, owner: domain.User_ID, ag
 	// BT-6: the SAME static skill set goes to every agent (no role gating),
 	// generated by tools/gen_static_skills from src/prompts/skills/.
 	bootstrap_append_static_skills(&skills_list)
-	structured := bootstrap_bridge_structured_skills(service, bridge_id)
+	structured, catalog := bootstrap_bridge_skill_features(service, bridge_id)
 	if service != nil && service.content != nil {
 		memories, err := iface.content_list_memories(service.content, owner)
 		if err.code == .None {
@@ -2914,6 +2981,10 @@ render_agent_manifest :: proc(service: ^Agent_Service, owner: domain.User_ID, ag
 			}
 		}
 	}
+	// Catalog entries fold into the version below like every other skill, so an
+	// install, disable, pin, revision or archive changes it (§4.1).
+	catalog_items := bootstrap_append_catalog_skills(service, &skills_list, catalog, owner, agent, domain.Project_ID(project_id))
+	defer skill_service.manifest_catalog_skills_destroy(catalog_items)
 
 	// BT-2/BT-2a: single-template blob + all DB-derived variables (project_* + identity).
 	template_hash := bootstrap_template_hash(agent.template_id)

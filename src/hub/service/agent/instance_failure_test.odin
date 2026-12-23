@@ -50,7 +50,7 @@ test_err_proto_retry_delay_is_capped_and_floored :: proc(t: ^testing.T) {
 
 @(test)
 test_err_proto_last_error_record_counts_attempts :: proc(t: ^testing.T) {
-	err := `{"code":"bridge_busy","class":"retriable","cause":"pty_host_unreachable","message":"daemon unavailable"}`
+	err := `{"code":"internal_error","class":"retriable","cause":"agent_exited_early","message":"exited"}`
 	first := instance_last_error_record("", err)
 	defer delete(first)
 	testing.expect(t, strings.contains(first, `"attempt":1`), first)
@@ -60,11 +60,59 @@ test_err_proto_last_error_record_counts_attempts :: proc(t: ^testing.T) {
 	werr, found := instance_last_error(domain.Agent_Instance{last_error_json = second})
 	testing.expect(t, found)
 	testing.expect_value(t, werr.class, contracts.Bridge_Error_Class.retriable)
-	testing.expect_value(t, werr.cause, "pty_host_unreachable")
+	testing.expect_value(t, werr.cause, "agent_exited_early")
 
 	garbage := instance_last_error_record("", `{"no":"code"}`)
 	defer delete(garbage)
 	testing.expect_value(t, garbage, "")
+}
+
+// REQ-HP-7: a refusal by the bridge's own hosting started nothing, so however
+// often it repeats it does not count a failure attempt, and the instance is
+// re-woken on the base backoff rather than a growing one.
+@(test)
+test_infra_refusals_do_not_spend_failure_attempts :: proc(t: ^testing.T) {
+	failed_ms, _ := platform.rfc3339_to_unix_ms(failed_at)
+	crash := `{"code":"internal_error","class":"retriable","cause":"agent_exited_early","message":"exited"}`
+	infra := []string {
+		`{"code":"bridge_busy","class":"retriable","cause":"pty_host_unreachable","message":"daemon unavailable"}`,
+		`{"code":"bridge_busy","class":"retriable","cause":"spawn_collision","message":"already exists"}`,
+		`{"code":"bridge_busy","class":"retriable","cause":"bridge_reconciling","message":"reconciling"}`,
+	}
+	// None before any real failure.
+	record := instance_last_error_record("", infra[0])
+	for _ in 0 ..< 10 {
+		for e in infra {
+			next := instance_last_error_record(record, e)
+			delete(record)
+			record = next
+		}
+	}
+	testing.expect_value(t, instance_last_error_attempt(failed_instance(record)), 0)
+	testing.expect_value(t, failed_instance_disposition(failed_instance(record), failed_ms + 59_000), Failed_Instance_Disposition.Hold)
+	testing.expect_value(t, failed_instance_disposition(failed_instance(record), failed_ms + 60_000), Failed_Instance_Disposition.Retry_Now)
+
+	// A real failure counts; refusals after it keep its count.
+	next := instance_last_error_record(record, crash)
+	delete(record)
+	record = next
+	for _ in 0 ..< 10 {
+		next = instance_last_error_record(record, infra[1])
+		delete(record)
+		record = next
+	}
+	testing.expect_value(t, instance_last_error_attempt(failed_instance(record)), 1)
+	next = instance_last_error_record(record, crash)
+	delete(record)
+	record = next
+	testing.expect_value(t, instance_last_error_attempt(failed_instance(record)), 2)
+	delete(record)
+
+	// Wait and retry even when a bridge classed the refusal otherwise.
+	held := failed_instance(`{"code":"bridge_busy","class":"recoverable","cause":"bridge_reconciling","message":"","attempt":1}`)
+	testing.expect_value(t, failed_instance_disposition(held, failed_ms + 60_000), Failed_Instance_Disposition.Retry_Now)
+	testing.expect(t, contracts.bridge_infra_refusal("spawn_collision") && contracts.bridge_infra_refusal("bridge_reconciling") && contracts.bridge_infra_refusal("pty_host_unreachable"))
+	testing.expect(t, !contracts.bridge_infra_refusal("agent_exited_early") && !contracts.bridge_infra_refusal("") && !contracts.bridge_infra_refusal("app_start_failed"))
 }
 
 @(private = "file")

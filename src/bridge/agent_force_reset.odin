@@ -223,6 +223,7 @@ bridge_hub_cmd_force_reset_agent :: proc(conn: ^ws.Connection, text: string) {
 	}
 	instance_id := extract_json_string(text, "agent_instance_id", "")
 	defer delete(instance_id)
+	agent_start_hold_drop(instance_id) // the reset came after a start still waiting for the gate
 	result := bridge_agent_force_reset(instance_id, extract_json_int(text, "run_count", 0))
 	if result.ok do _ = bridge_ext_token_capture_final(instance_id, bridge_agent_instance_run_count(instance_id))
 	fmt.println("bridge force reset", "instance=", instance_id, "ok=", result.ok, "outcome=", result.outcome, "pid=", result.pid, "cause=", result.cause, "warning=", result.warning)

@@ -403,7 +403,7 @@ ports: [dynamic]App_Port
 
 // app_port_free reports that nothing listens on the loopback port now.
 app_port_free :: proc(port: int) -> bool {
-	listener, err := net.listen_tcp({address = net.IP4_Loopback, port = port})
+	listener, err := bridge_listen_tcp({address = net.IP4_Loopback, port = port})
 	if err != nil do return false
 	net.close(listener)
 	return true
@@ -439,7 +439,7 @@ app_port_reserve :: proc(m: ^Bridge_Shell_Session_Map, run_id, process: string) 
 		unordered_remove(&ports, i)
 	}
 	search: for _ in 0 ..< APP_PORT_ATTEMPTS {
-		listener, err := net.listen_tcp({address = net.IP4_Loopback, port = 0})
+		listener, err := bridge_listen_tcp({address = net.IP4_Loopback, port = 0})
 		if err != nil do continue
 		bound, bound_err := net.bound_endpoint(listener)
 		net.close(listener)
@@ -766,17 +766,6 @@ app_start_run :: proc(gate: ^App_Gate, start: ^App_Start, kr: ^vault.Vault_Keyri
 	defer app_plan_destroy(&plan)
 	session_ref, timeout := plan.session, plan.timeout
 	bridge_shell_output_sweep_if_due()
-	socket, daemon_ok := bridge_pty_host_ensure_daemon()
-	if !daemon_ok do return 0, 0, "pty_host_unreachable", ""
-	// REQ-VOICE-1: .New and .Restart both mean this bridge runs nothing it knows under this id, yet
-	// the pty-host may still hold an entry for it (a surviving daemon keeps an exited one for an hour
-	// after the bridge forgot the session, and a daemon without REQ-VOICE-2 refuses to spawn over
-	// it). Close it first; the daemon refusing to close an id it does not know is harmless.
-	_ = bridge_pty_host_close(socket, start.session_id)
-	if plan.port > 0 && !app_port_wait_free(plan.port) {
-		app_port_forget(start.run_id, start.process)
-		return 0, 0, "app_port_in_use", ""
-	}
 	port = plan.port
 	req := app_spawn_request(&plan, start.session_id)
 	defer {
@@ -785,10 +774,44 @@ app_start_run :: proc(gate: ^App_Gate, start: ^App_Start, kr: ^vault.Vault_Keyri
 	}
 	if slash := strings.last_index_byte(req.tee_path, '/'); slash > 0 do _ = bridge_make_directory_all(req.tee_path[:slash])
 	if !os.is_dir(req.cwd) do return 0, 0, "app_not_prepared", "" // pty-host would run it in $HOME
-	// A script is started at most once, even if this bridge forgets the session.
-	if session_ref.script && !app_script_claim(gate.data_dir, start) do return 0, 0, "app_run_ended", ""
-	child, spawned := bridge_pty_host_spawn(socket, req)
-	if !spawned do return 0, 0, "app_start_failed", ""
+	// The one spawn path (hosted_process.odin). .New and .Restart both mean this bridge runs nothing
+	// it knows under this id, yet the pty-host may still hold an entry for it: the run this restart
+	// replaces, or an exited one a surviving daemon keeps for an hour after the bridge forgot the
+	// session (REQ-VOICE-1). The core closes it; then `ready` waits for the port and claims a script.
+	App_Spawn_Ready :: struct {
+		gate:   ^App_Gate,
+		start:  ^App_Start,
+		port:   int,
+		script: bool,
+	}
+	ready :: proc(data: rawptr) -> string {
+		r := (^App_Spawn_Ready)(data)
+		if r.port > 0 && !app_port_wait_free(r.port) {
+			app_port_forget(r.start.run_id, r.start.process)
+			return "app_port_in_use"
+		}
+		// A script is started at most once, even if this bridge forgets the session.
+		if r.script && !app_script_claim(r.gate.data_dir, r.start) do return "app_run_ended"
+		return ""
+	}
+	readiness := App_Spawn_Ready{gate, start, port, session_ref.script}
+	// The ledger and the session specs live where reconcile reads them: the expanded data directory.
+	data_dir := bridge_shell_data_dir()
+	defer delete(data_dir)
+	hosted := App_Hosted{m, data_dir}
+	adapter := app_hosted_adapter(&hosted)
+	env := Hosted_Env{data_dir, hosted_daemon_provider()}
+	child, _, spawn_code := hosted_spawn(&env, &adapter, {
+		key = start.session_id, generation = start.run_seq, spec_digest = app_hosted_digest(session_ref),
+		request = &req, ready = ready, ready_data = &readiness,
+	})
+	// spawn_collision (a live entry still holds the key) passes through like every other refusal: the
+	// Hub waits it out without spending a restart. Only a genuine failure is app_start_failed.
+	switch spawn_code {
+	case "":
+	case "spawn_failed", "storage_failed": return 0, 0, "app_start_failed", ""
+	case: return 0, 0, spawn_code, ""
+	}
 
 	heap := bridge_shell_session_map_allocator(m)
 	now := bridge_now_unix_ms()
@@ -829,6 +852,7 @@ app_start_run :: proc(gate: ^App_Gate, start: ^App_Start, kr: ^vault.Vault_Keyri
 	{"app_already_running", "This process of the run is already running."},
 	{"busy", "Another step for this app is still running."},
 	{"bridge_reconciling", "The bridge is still finding the processes that survived its restart."},
+	{"spawn_collision", "The process host still runs an earlier start of this process."},
 	{"app_volume_in_use", "Another process or script uses the volume."},
 	{"app_service_not_running", "A service this script needs is not running."},
 	{"inputs_invalid", "An input is not valid."},

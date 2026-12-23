@@ -146,7 +146,9 @@ const MemoryViewPage = lazy(() => import('../memory/MemoryViewPage'));
 const MemoryFormPage = lazy(() => import('../memory/MemoryFormPage'));
 const IssueListPage = lazy(() => import('../issues/IssueListPage'));
 const IssueFormPage = lazy(() => import('../issues/IssueFormPage'));
-const SkillViewerPage = lazy(() => import('../skills/SkillViewerPage'));
+const SkillListPage = lazy(() => import('../skills/SkillListPage'));
+const SkillDetailPage = lazy(() => import('../skills/SkillDetailPage'));
+const SkillFormPage = lazy(() => import('../skills/SkillFormPage'));
 const NotificationsPanel = lazy(() => import('../settings/NotificationsPanel'));
 const ExperimentalPanel = lazy(() => import('../settings/ExperimentalPanel'));
 const SettingsModal = lazy(() => import('../settings/SettingsModal'));
@@ -226,6 +228,7 @@ const NAV_ROUTES: ShellRoute[] = [
   { path: '/projects', label: 'Projects', icon: 'grid', description: 'Projects, their agents, memory and bridge paths', group: 'primary' },
   { path: '/agents', label: 'Agents', icon: 'bot', description: 'Agent identities and sessions', group: 'primary' },
   { path: '/memory', label: 'Memory', icon: 'spark', description: 'Durable facts, habits & skills for your agents', group: 'primary' },
+  { path: '/skills', label: 'Skills', icon: 'zap', description: 'Browse, add and install skills for your agents', group: 'primary' },
   { path: '/knowledge', label: 'Knowledge', icon: 'layers', description: 'Current answers and the sources behind them', group: 'primary' },
   { path: '/issues', label: 'Issues', icon: 'alert', description: 'Reported issues across projects, agents, and bridges', group: 'primary' },
 ];
@@ -260,6 +263,7 @@ function isRouteActive(currentPath: string, itemPath: string): boolean {
   if (itemPath === '/actions') return currentPath === '/actions' || currentPath.startsWith('/actions/');
   if (itemPath === '/settings/bridges') return currentPath.startsWith('/settings');
   if (itemPath === '/memory') return currentPath === '/memory' || currentPath.startsWith('/memory/');
+  if (itemPath === '/skills') return currentPath === '/skills' || currentPath.startsWith('/skills/');
   return currentPath === itemPath || currentPath.startsWith(`${itemPath}/`);
 }
 
@@ -308,7 +312,10 @@ function routeTitle(path: string): string {
   if (path.startsWith('/memory/') && path.endsWith('/edit')) return 'Edit memory';
   if (path.startsWith('/memory/')) return 'Memory detail';
   if (path.startsWith('/memory')) return 'Memory';
+  if (path === '/skills/new') return 'New skill';
+  if (path.startsWith('/skills/') && path.endsWith('/edit')) return 'Edit skill';
   if (path.startsWith('/skills/')) return 'Skill';
+  if (path === '/skills') return 'Skills';
   if (path.startsWith('/settings/bridges')) return 'Bridge settings';
   if (path.startsWith('/settings/appearance')) return 'Appearance settings';
   if (path.startsWith('/settings/projects')) return 'Project settings';
@@ -339,6 +346,8 @@ function routeDescription(path: string): string {
   if (path.startsWith('/projects/')) return 'One project: its description, per-bridge paths, and the chains, agents and memory attached to it.';
   if (path.startsWith('/memory/')) return 'Full memory record with body, scope, and its status actions.';
   if (path.startsWith('/memory')) return 'Durable facts, habits and skills targeted to agents, projects, bridges, and templates. Empty scope applies to all.';
+  if (path.startsWith('/skills/')) return 'One skill: its SKILL.md, who receives it and its revisions.';
+  if (path === '/skills') return 'Built-in, memory and added skills, and which agents receive them.';
   if (path.startsWith('/settings/devices')) return 'The browsers, phones and apps you sign in from, and your recovery key.';
   if (path.startsWith('/settings')) return 'Settings for Bridges, Appearance, Devices, Projects, and Defaults.';
   return 'Chat-first home with the routed main region ready for conversation surfaces.';
@@ -1133,7 +1142,7 @@ function RouteOutlet({
   const lspFlagPending = isLspRoute && experimentsQuery.data === undefined && !experimentsQuery.isError;
   const isMappedRoute = useMemo(() => {
     return [
-      '/home', '/new', '/cards', '/conversations', '/conversations/new', '/actions', '/apps', '/projects', '/chains', '/chains/new', '/agents', '/agents/new', '/library', '/memory', '/knowledge', '/settings', '/issues',
+      '/home', '/new', '/cards', '/conversations', '/conversations/new', '/actions', '/apps', '/projects', '/chains', '/chains/new', '/agents', '/agents/new', '/library', '/memory', '/skills', '/knowledge', '/settings', '/issues',
     ].some((known) => path === known || path.startsWith(`${known}/`)) ||
       path.startsWith('/c/') ||
       path === BOT_CHAT_ROUTE ||
@@ -1314,8 +1323,14 @@ function RouteOutlet({
           <MemoryFormPage memoryId={decodeURIComponent(path.slice('/memory/'.length, -'/edit'.length))} />
         ) : path.startsWith('/memory/') ? (
           <MemoryViewPage memoryId={decodeURIComponent(path.slice('/memory/'.length))} />
+        ) : path === '/skills' ? (
+          <SkillListPage />
+        ) : path === '/skills/new' ? (
+          <SkillFormPage />
+        ) : path.startsWith('/skills/') && path.endsWith('/edit') ? (
+          <SkillFormPage slug={decodeURIComponent(path.slice('/skills/'.length, -'/edit'.length))} />
         ) : path.startsWith('/skills/') ? (
-          <SkillViewerPage slug={decodeURIComponent(path.slice('/skills/'.length))} />
+          <SkillDetailPage key={path} slug={decodeURIComponent(path.slice('/skills/'.length))} />
         ) : path === '/library' ? (
           <LibraryPage session={{ clientToken: 'v1', daemonUrl: '' }} />
         ) : path === '/issues' ? (

@@ -66,6 +66,8 @@ import {
   useFetchAgentIdentityQuery,
 } from '../../api/endpoints/agents';
 import { ComposerRuntimeButton } from '../chat/ComposerRuntimeButton';
+import { ExternalAgentPanel } from '../chat/ExternalAgentPanel';
+import { isExternalRuntimeStatus } from '../../api/externalAgent';
 import { composerRuntimeAction, type ComposerRuntimeKind } from '../chat/composerRuntimeAction';
 import { useGetAgentsLiveQuery } from '../../api/endpoints/agentsLive';
 import {
@@ -957,6 +959,10 @@ export function AgentChatPane({
     needsStart, runtimeStopping, runtimeActionBusy,
     toggleRuntime: toggleRuntimeConfig, stopRuntime: stopRuntimeConfig, forceRuntime,
   } = runtimeConfig;
+  // An external agent (docs/plans/external-agents.md): it pulls its inbox, so
+  // there is no start, stop or interrupt, and the strip above the composer
+  // carries its conversation link.
+  const externalAgent = isExternalRuntimeStatus(runtimeStatus);
   // A group-backed run (REQ-PG-6): the model pill reads "<group> · <model>" and marks a failover.
   const runGroup = runtimeConfig.instanceGroupId
     ? runtimeConfig.providerGroups.find((g) => g.provider_group_id === runtimeConfig.instanceGroupId) : undefined;
@@ -2229,6 +2235,7 @@ export function AgentChatPane({
       operationBlocksInput,
       runtimeActionBusy,
       isWorking: isWorking || Boolean(interrupt?.pending),
+      external: externalAgent,
     });
     const composerActions = {
       debugPrefix: 'conversation',
@@ -2253,7 +2260,9 @@ export function AgentChatPane({
         : null,
       // Terminal and Tickets live in the side pane and the chain overview, not the composer.
     };
-    const runtimeLabel = needsStart
+    const runtimeLabel = externalAgent
+      ? 'External'
+      : needsStart
       ? 'Stopped'
       : runtimeStopping
       ? 'Stopping…'
@@ -2262,7 +2271,13 @@ export function AgentChatPane({
       : isWorking
       ? 'Working…'
       : 'Running';
-    const runtimeStatusMenu = (
+    // An external agent has no runtime to start or stop: a plain status chip.
+    const runtimeStatusMenu = externalAgent ? (
+      <span data-debug-id="conversation-runtime-status-chip" data-status="external" title="Works outside Heimdall"
+        className={`grid shrink-0 place-items-center ${isMobile ? '-my-2.5 -mr-2.5 h-10 w-10' : '-my-2 -mr-2 h-9 w-9'}`}>
+        <MessageComposerStatus debugPrefix="conversation" tone={runtimeStatusToTone(runtimeStatus)} label={runtimeLabel} />
+      </span>
+    ) : (
       <Menu
         side="top"
         align="end"
@@ -2310,6 +2325,7 @@ export function AgentChatPane({
 >
         <div className="mx-auto w-full max-w-4xl">
           {!isAuxSubagent && <CallStrip conversationId={conversationId} />}
+          {externalAgent && agentInstanceId && <ExternalAgentPanel instanceId={agentInstanceId} debugPrefix="conversation" />}
           {writeBlockReason && (
             <div data-debug-id="conversation-write-policy-blocked" role="status"
               className="mb-2 flex flex-wrap gap-2 rounded-xl border border-subtle bg-surface-raised px-3 py-2 text-xs text-secondary">

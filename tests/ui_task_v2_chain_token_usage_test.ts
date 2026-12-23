@@ -1,7 +1,9 @@
-// Task chain overview token usage (T10): normalization of
-// GET /task-chains/{id}/token-usage, the per-agent rows (lifetime total, current
-// context %), per-instance rows, the chain total, the empty state, and that
-// token_usage_changed on a chain instance refreshes the chain's usage.
+// Task chain overview token usage (T10; By agent redesigned in REQ-TTU-10):
+// normalization of GET /task-chains/{id}/token-usage, the one-line per-agent
+// rows (lifetime total and cost, % context for a live agent), the opened
+// agent's instances, runs and tool calls, the header's chain total and its 0
+// state, and that token_usage_changed on a chain instance refreshes the
+// chain's usage.
 //
 // RUN: node --import ./tests/helpers/vaultEndpointHarness.ts --test tests/ui_task_v2_chain_token_usage_test.ts
 
@@ -43,6 +45,18 @@ async function render(element: any): Promise<string> {
   return renderToStaticMarkup(React.createElement(React.Fragment, null, element));
 }
 
+/** The By agent list (every agent opened), as the Progress panel renders it. */
+async function agents(usage: any): Promise<string> {
+  const React = await import('react');
+  return render(React.createElement(view.ChainTokenUsageAgentsView, { usage, defaultOpen: usage.agents.map((a: any) => a.agentId || a.name) }));
+}
+
+/** The header figure of the panel's Token usage row. */
+async function header(usage: any): Promise<string> {
+  const React = await import('react');
+  return render(React.createElement(view.ChainTokenUsageFigure, { data: { usage, byTask: null, loading: false, error: false, retry: () => {} } }));
+}
+
 test('normalizes the payload (and its {data} envelope); per-agent and per-instance figures', () => {
   const u = model.normalizeChainTokenUsage(PAYLOAD)!;
   assert.ok(u.hasData);
@@ -68,13 +82,13 @@ test('normalizes the payload (and its {data} envelope); per-agent and per-instan
   assert.deepEqual(model.normalizeChainTokenUsage({ data: PAYLOAD }), u);
 });
 
-test('missing / malformed data yields the empty state, never a crash', async () => {
+test('missing / malformed data yields the 0 header (nothing to open), never a crash', async () => {
   for (const raw of [undefined, null, 'x', [], {}, { has_data: false, agents: [] }, { has_data: true, agents: [{ agent_id: 'a', has_data: false, instances: [] }] }]) {
     const u = model.normalizeChainTokenUsage(raw);
     assert.ok(!u || !u.hasData, JSON.stringify(raw));
-    const html = await render(view.ChainTokenUsageView({ usage: u }));
-    assert.match(html, /data-debug-id="chain-token-usage-empty"/);
-    assert.match(html, /No token usage reported yet/);
+    assert.match(await header(u), /data-debug-id="chain-token-usage-empty"[^>]*>0</);
+    assert.equal(view.chainTokenUsageOpenable({ usage: u, loading: false, error: false }), false);
+    assert.equal(await render(view.ChainTokenUsageGroupedView({ usage: u, byTask: null, grouping: 'task', onGroupingChange: () => {} })), '');
   }
   // Partial figures default to 0, total derived from context + output.
   const none = { consumed: null, costUsd: null, costSource: 'none', pricedAll: true, partial: false, consumptionRuns: 0, legacyRuns: 0 };
@@ -82,27 +96,26 @@ test('missing / malformed data yields the empty state, never a crash', async () 
   assert.deepEqual(model.normalizeFigures({ context_tokens: -3, runs: 'x', tool_calls: -1 }), { totalTokens: 0, contextTokens: 0, estToolTokens: 0, outputTokens: 0, toolCalls: null, runs: 0, ...none });
 });
 
-test('renders per-agent rows (lifetime + context %), instance rows and the chain total', async () => {
-  const html = await render(view.ChainTokenUsageView({ usage: model.normalizeChainTokenUsage(PAYLOAD) }));
-  assert.match(html, /data-debug-id="chain-token-usage-table"/);
+test('renders one-line agent rows (lifetime, % context of a live agent), opened instance rows; the chain total is the header', async () => {
+  const usage = model.normalizeChainTokenUsage(PAYLOAD);
+  const html = await agents(usage);
+  assert.match(html, /data-debug-id="chain-token-usage-agents"/);
   assert.match(html, /data-debug-id="chain-token-usage-agent-agt_worker"/);
-  assert.match(html, /data-debug-id="chain-token-usage-agent-total-agt_worker"[^>]*>514K</);
-  assert.match(html, /data-debug-id="chain-token-usage-agent-context-agt_worker" data-context-tone="danger"/);
-  assert.match(html, />85%</);
-  assert.match(html, /96% of chain/);
-  assert.match(html, /data-debug-id="chain-token-usage-agent-context-agt_coord"[^>]*>—</);
+  assert.match(html, /data-debug-id="chain-token-usage-agent-agt_worker-figure"[^>]*><span class="font-medium text-primary">514K</);
+  // 85% with the 40/70 thresholds: danger.
+  assert.match(html, /data-debug-id="chain-token-usage-agent-context-agt_worker" data-context-tone="danger"[^>]*>85% context</);
+  assert.doesNotMatch(html, /agent-context-agt_coord/, 'no live instance: no context');
+  assert.doesNotMatch(html, /% of chain|Chain total|warn 40%|Context now|Consumed/);
   assert.match(html, /data-debug-id="chain-token-usage-instance-inst_w1"/);
   assert.match(html, /data-debug-id="chain-token-usage-instance-inst_w3"/);
-  assert.match(html, /data-debug-id="chain-token-usage-total-value"[^>]*>534K</);
-  assert.match(html, /Chain total/);
-  assert.match(html, /warn 40%, rollover 70%/);
+  assert.match(await header(usage), /data-debug-id="chain-token-usage-total"[^>]*><span class="font-medium text-primary">534K</);
 });
 
 test('token usage lives in the chain panel beside the conversation, not the ticket board; token_usage_changed refreshes the chain usage tag', () => {
   const read = (rel: string) => fs.readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
   const panel = read('../src/ui/components/chat/ChainSidePanel.tsx');
   assert.match(panel, /data-debug-id="chain-side-panel-token-usage-toggle"/);
-  assert.match(panel, /<ChainTokenUsageSection chainId=\{chainId\} embedded \/>/);
+  assert.match(panel, /<ChainTokenUsageSection\s+data=\{tokenUsage\}/);
   assert.doesNotMatch(read('../src/ui/components/taskchain/TaskChainOverview.tsx'), /ChainTokenUsage|footerSlot/);
   assert.doesNotMatch(read('../src/ui/components/tasks/TicketBoardView.tsx'), /footerSlot|ChainTokenUsage/);
   const ws = read('../src/ui/api/wsInvalidation.ts');
@@ -134,15 +147,11 @@ test('chain rows: waiting / unavailable(provider) come from LIVE instances only'
   assert.deepEqual(cap, { a_wait: 'waiting', a_off: 'unsupported', a_mixed1: 'unsupported', a_mixed2: 'unknown', a_stopped: 'none' });
   assert.deepEqual(u.agents.find((a: any) => a.agentId === 'a_mixed1')!.unsupportedProviders, ['antigravity']);
 
-  const html = await render(view.ChainTokenUsageView({ usage: u }));
-  const cell = (id: string) => html.match(new RegExp(`data-debug-id="${id}"[^>]*>[^<]*`))![0];
-  assert.match(cell('chain-token-usage-agent-context-a_wait'), /data-context-state="waiting"[^>]*title="Waiting for signal"/);
-  assert.match(cell('chain-token-usage-agent-context-a_off'), /data-context-state="unsupported"[^>]*title="Context tracking unavailable for antigravity"/);
-  assert.match(cell('chain-token-usage-agent-context-a_mixed1'), /unavailable for antigravity/);
-  assert.match(cell('chain-token-usage-agent-context-a_mixed2'), />—$/);
-  assert.match(cell('chain-token-usage-agent-context-a_stopped'), />—$/);
-  assert.match(cell('chain-token-usage-instance-context-o1'), /unavailable for antigravity/);
-  assert.match(cell('chain-token-usage-instance-context-w1'), /data-context-state="waiting"/);
+  // REQ-TTU-10: the row shows % context only for a live agent with a figure;
+  // waiting, unavailable and unknown agents show nothing beside the name.
+  const html = await agents(u);
+  assert.doesNotMatch(html, /chain-token-usage-agent-context-|data-context-state|n\/a/);
+  for (const id of ['a_wait', 'a_off', 'a_mixed1', 'a_mixed2', 'a_stopped']) assert.match(html, new RegExp(`data-debug-id="chain-token-usage-agent-${id}"`));
 });
 
 test('contexts use their own snapshot thresholds, not the first/historical pair', () => {
@@ -184,22 +193,29 @@ test('chain context carries estimate provenance and effective tokens', async () 
   assert.equal(u.agents[0].context!.tokens, 150000);
   assert.equal(u.agents[0].instances[0].context!.isEstimate, true);
   assert.equal(u.agents[0].instances[0].context!.tokens, 150000);
-  const html = await render(view.ChainTokenUsageView({ usage: u }));
-  assert.match(html, /~75%/);
+  const html = await agents(u);
+  assert.match(html, />~75% context</);
   assert.match(html, /estimated from tool traffic/);
   assert.match(html, /~150K/);
 });
 
-// Hidden panes stay mounted (PaneVisibilityProvider), and ChainTokenUsageSection holds a
-// viewer registration (retainChainTokenUsageView) until unmount. The overview therefore
-// mounts the section only while the panel is visible AND the section is expanded, so a
-// hidden pane releases the viewer (no token-usage refetch) and re-mounting catches up
-// via the stale-on-mount refetch. Source-level check, like the sibling relocation test.
-test('chain panel mounts token usage only while its section is open (closed = no viewer, no refetch)', () => {
+// REQ-TTU-10: the panel's Token usage row shows the chain total while closed,
+// so the panel reads the chain's usage whenever it is mounted. Hidden panes stay
+// mounted (PaneVisibilityProvider), so the viewer registration
+// (retainChainTokenUsageView) follows the pane's visibility: a hidden pane has
+// no viewer (token events cause no refetch) and showing it again catches up via
+// the stale-on-show refetch. The opened list mounts only while the row is open.
+// Source-level check, like the sibling relocation test.
+test('chain panel reads the total while closed; its viewer follows pane visibility; the list mounts only while open', () => {
   const panel = fs.readFileSync(fileURLToPath(new URL('../src/ui/components/chat/ChainSidePanel.tsx', import.meta.url)), 'utf8');
-  assert.match(panel, /\{showTokens \? \([\s\S]{0,200}<ChainTokenUsageSection chainId=\{chainId\} embedded \/>/);
+  assert.match(panel, /const tokenUsage = useChainTokenUsage\(chainId, usePaneVisible\(\)\);/);
+  assert.match(panel, /const tokensOpen = showTokens && tokensOpenable;/);
+  assert.match(panel, /\{tokensOpen \? \([\s\S]{0,200}<ChainTokenUsageSection\s+data=\{tokenUsage\}/);
+  // The figure is in the row in both forms (button when it opens, plain row when loading, failed or 0).
+  assert.equal((panel.match(/<ChainTokenUsageFigure data=\{tokenUsage\} \/>/g) || []).length, 2);
+  assert.match(panel, /\{tokensOpenable \? \(\s*<button[\s\S]{0,120}aria-expanded=\{tokensOpen\}/);
   const section = fs.readFileSync(fileURLToPath(new URL('../src/ui/components/taskchain/ChainTokenUsage.tsx', import.meta.url)), 'utf8');
-  assert.match(section, /retainChainTokenUsageView\(chainId\)[\s\S]{0,200}if \(view\.stale && !fetchingRef\.current\) refetch\(\)[\s\S]{0,60}return view\.release/);
+  assert.match(section, /if \(!chainId \|\| !viewing\) return undefined;\s*const view = retainChainTokenUsageView\(chainId\);\s*if \(view\.stale && !fetchingRef\.current\) refetch\(\);\s*return view\.release;\s*\}, \[chainId, viewing\]\);/);
 });
 
 
@@ -274,53 +290,43 @@ test('consumption fields degrade gracefully when missing or malformed', () => {
   assert.deepEqual([derived.legacyRuns, derived.partial, derived.pricedAll, derived.consumed!.cacheRead], [1, true, true, 0]);
 });
 
-test('renders consumed totals with the cache breakdown, ~$ estimate vs provider $, and partial/legacy badges', async () => {
-  const html = await render(view.ChainTokenUsageView({ usage: model.normalizeChainTokenUsage(consumptionPayload()) }));
-  assert.match(html, /<span class="min-w-16 text-right">Consumed<\/span>/);
-  // Chain total and its breakdown.
-  assert.match(html, /data-debug-id="chain-token-usage-total-value"[^>]*>986K</);
-  assert.match(html, /data-debug-id="chain-token-usage-total-breakdown"/);
-  assert.match(html, /data-debug-id="chain-token-usage-total-input"[^>]*>13K</);
-  assert.match(html, /data-debug-id="chain-token-usage-total-cache-read"[^>]*>820K</);
-  assert.match(html, /data-debug-id="chain-token-usage-total-cache-write"[^>]*>64K</);
-  assert.match(html, /data-debug-id="chain-token-usage-total-output"[^>]*>9.5K</);
-  assert.doesNotMatch(html, /chain-token-usage-total-legacy"/);
-  // The breakdown plus the legacy remainder add up to the total (906.5K + 80K = 986.5K).
-  assert.match(html, /data-debug-id="chain-token-usage-total-legacy-remainder"[^>]*>\+ 80K legacy \(context \+ output of 3 older runs, no cost\)</);
-  // Mixed cost with unpriced tokens: "~", a lower-bound marker and its provenance.
-  assert.match(html, /data-debug-id="chain-token-usage-total-value-cost" data-cost-source="mixed" data-cost-complete="false" title="Cost partly reported by the provider, partly estimated from the pricing table; at least this much[^"]*"[^>]*>~\$1\.73</);
-  // Estimate vs provider-reported per agent.
-  assert.match(html, /data-debug-id="chain-token-usage-agent-total-agt_w-cost" data-cost-source="estimate" title="Estimated cost from the pricing table"[^>]*>~\$1\.23</);
-  assert.match(html, /data-debug-id="chain-token-usage-agent-total-agt_c-cost" data-cost-source="reported" title="Cost reported by the provider"[^>]*>\$0\.50</);
-  assert.doesNotMatch(html, /chain-token-usage-agent-total-agt_o-cost/, 'no cost without a cost source');
-  // Partial / legacy badges carry an Icon (svg), never a text glyph or emoji.
-  assert.match(html, /data-debug-id="chain-token-usage-total-basis" data-consumption-basis="partial"[^>]*><svg[^>]*>[\s\S]*?<\/svg>Partial</);
-  assert.match(html, /data-debug-id="chain-token-usage-agent-basis-agt_w" data-consumption-basis="partial"/);
-  assert.match(html, /data-debug-id="chain-token-usage-agent-basis-agt_o" data-consumption-basis="legacy"[^>]*>[\s\S]*?Legacy</);
-  assert.doesNotMatch(html, /chain-token-usage-agent-basis-agt_c/, 'no badge when every run reported consumption');
-  assert.match(html, /Consumed = uncached input \+ cache read \+ cache write \+ output/);
+test('renders consumed totals: ~$ estimate vs provider $, "at least" when some tokens had no price, one legacy note', async () => {
+  const usage = model.normalizeChainTokenUsage(consumptionPayload());
+  const html = await agents(usage);
+  // The header: the chain total; mixed cost with unpriced tokens is a lower bound.
+  const head = await header(usage);
+  assert.match(head, /data-debug-id="chain-token-usage-total"[^>]*><span class="font-medium text-primary">986K</);
+  assert.match(head, /data-debug-id="chain-token-usage-total-cost" title="Cost partly reported by the provider, partly estimated from the pricing table; at least this much[^"]*"[^>]*> · at least ~\$1\.73</);
+  // Estimate vs provider-reported per agent; no cost without a cost source.
+  assert.match(html, /data-debug-id="chain-token-usage-agent-agt_w-figure-cost" title="Estimated cost from the pricing table"[^>]*> · ~\$1\.23</);
+  assert.match(html, /data-debug-id="chain-token-usage-agent-agt_c-figure-cost" title="Cost reported by the provider"[^>]*> · \$0\.50</);
+  assert.doesNotMatch(html, /chain-token-usage-agent-agt_o-figure-cost/, 'no cost without a cost source');
+  // REQ-TTU-10: no chain total block, channel totals, badges or paragraph; legacy runs are one muted line.
+  assert.doesNotMatch(html, /breakdown|legacy-remainder|data-consumption-basis|Consumed = /);
+  const grouped = await render(view.ChainTokenUsageGroupedView({ usage, byTask: null, grouping: 'agent', onGroupingChange: () => {} }));
+  assert.match(grouped, /data-debug-id="chain-token-usage-note"[^>]*>Some runs come from older bridges that report context \+ output instead of consumption, with no cost\.</);
   // Tooltip explains the legacy remainder.
   assert.match(view.figuresTitle(model.normalizeChainTokenUsage(consumptionPayload())!.agents[0].lifetime), /931,000 tokens consumed = input 12K · cache read 800K · cache write 60K · output 9K \(reasoning 2K\) \+ legacy 50K \(context \+ output of 1 older run\) · ~\$1\.23: Estimated cost/);
 });
 
-test('an older hub (no consumed) shows the legacy context + output figure with a Legacy badge', async () => {
-  const html = await render(view.ChainTokenUsageView({ usage: model.normalizeChainTokenUsage(PAYLOAD) }));
-  assert.match(html, /data-debug-id="chain-token-usage-total-basis" data-consumption-basis="legacy"/);
-  assert.match(html, /data-debug-id="chain-token-usage-total-legacy"[^>]*>context 530K \(sum of runs\) \+ output 4\.9K</);
-  assert.doesNotMatch(html, /chain-token-usage-total-breakdown|data-cost-source/);
-  assert.match(view.figuresTitle(model.normalizeChainTokenUsage(PAYLOAD)!.total), /legacy figure, not consumption/);
+test('an older hub (no consumed) shows the legacy figure with no cost, the legacy note and the legacy tooltip', async () => {
+  const usage = model.normalizeChainTokenUsage(PAYLOAD);
+  assert.match(await header(usage), /data-debug-id="chain-token-usage-total"[^>]*><span class="font-medium text-primary">534K<\/span><\/span>$/, 'tokens only: no cost known');
+  const html = await render(view.ChainTokenUsageGroupedView({ usage, byTask: null, grouping: 'task', onGroupingChange: () => {} }));
+  assert.match(html, /data-debug-id="chain-token-usage-note"/);
+  assert.doesNotMatch(html, /figure-cost/);
+  assert.match(view.figuresTitle(usage!.total), /legacy figure, not consumption/);
 });
 
-test('a new hub whose runs are all legacy (consumption_runs 0) shows the legacy line, not an all-zero breakdown', async () => {
+test('a new hub whose runs are all legacy (consumption_runs 0) shows the legacy note, not an all-zero breakdown', async () => {
   const old = { total_tokens: 30000, context_tokens: 28000, est_tool_tokens: 10, output_tokens: 2000, runs: 2, consumed: { input: 0, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 }, cost_usd: 0, cost_source: 'none', priced_all: true, partial: true, consumption_runs: 0, legacy_runs: 2 };
   const payload = { has_data: true, total: old, agents: [{ agent_id: 'a', agent_name: 'a', has_data: true, live_instances: 0, lifetime: old, instances: [] }] };
-  const html = await render(view.ChainTokenUsageView({ usage: model.normalizeChainTokenUsage(payload) }));
-  assert.doesNotMatch(html, /chain-token-usage-total-breakdown|legacy-remainder/);
-  assert.match(html, /data-debug-id="chain-token-usage-total-legacy"[^>]*>context 28K \(sum of runs\) \+ output 2K</);
-  assert.match(html, /data-debug-id="chain-token-usage-total-basis" data-consumption-basis="legacy"/);
+  const html = await render(view.ChainTokenUsageGroupedView({ usage: model.normalizeChainTokenUsage(payload), byTask: null, grouping: 'agent', onGroupingChange: () => {} }));
+  assert.doesNotMatch(html, /breakdown|Cache read/);
+  assert.match(html, /data-debug-id="chain-token-usage-note"/);
 });
 
-test('tool calls: chain total activity line, agent caption and tooltip; absent from an older hub', async () => {
+test('tool calls: the opened agent line and the tooltips; absent from an older hub', async () => {
   const withCalls = (f: Record<string, unknown>, calls: number) => ({ ...f, tool_calls: calls });
   const payload = {
     ...PAYLOAD,
@@ -331,14 +337,13 @@ test('tool calls: chain total activity line, agent caption and tooltip; absent f
   assert.equal(u.total.toolCalls, 1234);
   assert.equal(u.agents[1].lifetime.toolCalls, 1);
   assert.equal(model.normalizeFigures({ tool_calls: 0 }).toolCalls, 0);
-  const html = await render(view.ChainTokenUsageView({ usage: u }));
-  assert.match(html, /data-debug-id="chain-token-usage-total-activity"[^>]*>1,234 tool calls · ~7\.8K tool tokens · 5 runs</);
-  assert.match(html, /4 runs · 1,233 tool calls · 96% of chain/);
-  assert.match(html, /1 run · 1 tool call · 4% of chain/);
+  const html = await agents(u);
+  assert.match(html, /data-debug-id="chain-token-usage-agent-activity-agt_worker"[^>]*>3 instances · 2 live · 4 runs · 1,233 tool calls</);
+  assert.match(html, /data-debug-id="chain-token-usage-agent-activity-agt_coord"[^>]*>1 instance · 1 run · 1 tool call</);
   assert.match(view.figuresTitle(u.total), / · 1,234 tool calls · ~7,840 est\. tool tokens · 5 runs$/);
   // An older hub sends no tool_calls: no count is invented.
-  const old = await render(view.ChainTokenUsageView({ usage: model.normalizeChainTokenUsage(PAYLOAD) }));
-  assert.match(old, /data-debug-id="chain-token-usage-total-activity"[^>]*>~7\.8K tool tokens · 5 runs</);
+  const old = await agents(model.normalizeChainTokenUsage(PAYLOAD));
+  assert.match(old, /data-debug-id="chain-token-usage-agent-activity-agt_worker"[^>]*>3 instances · 2 live · 4 runs</);
   assert.doesNotMatch(old, /tool call/);
   assert.doesNotMatch(view.figuresTitle(model.normalizeChainTokenUsage(PAYLOAD)!.total), /tool call/);
 });

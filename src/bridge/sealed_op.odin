@@ -178,6 +178,11 @@ bridge_command_authority :: proc(command_type: string) -> (authority: Bridge_Com
 		return .Sealed, "sealed_op: downgrade to the sealed version"
 	case "taskv2_merge_worktree":
 		return .Exempt, "Hub automation without a browser (task merge-back); residual risk"
+	case contracts.SKILLS_SYNC_FRAME:
+		// Live skill sync (skill_sync.odin): ids only. The bridge refetches each
+		// instance's own manifest and writes only under its provider skills dir,
+		// with the launch's sealing rules; nothing is spawned.
+		return .Exempt, "residual risk: Hub chooses when running instances refetch their skills; content stays vault-sealed and paths are bridge-chosen"
 	case "set_telemetry":
 		// Turning telemetry off needs nothing; turning it on follows the account
 		// switch, relayed at every connect, so a per-boot seal cannot carry it.

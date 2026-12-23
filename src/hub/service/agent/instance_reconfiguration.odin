@@ -195,6 +195,7 @@ begin_instance_reconfiguration :: proc(service: ^Agent_Service, auth: contracts.
 	inst, found, err := get_instance(service, auth, instance_id)
 	if !found do return {}, false, err
 	defer domain.agent_instance_destroy(&inst)
+	if e := refuse_external(inst); e.code != .None do return {}, false, e
 	input := input
 	// REQ-SBX-1: an instance cannot move its sandboxed chain out of the sandbox.
 	// Changing the project of an instance whose chain resolves sandbox needs the

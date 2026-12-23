@@ -21,6 +21,8 @@ import jsonx "odin_test:lib/jsonx"
 //   fatal       -> hold as well: the same launch would fail the same way, so neither
 //                  a re-wake nor a replacement is attempted until the user acts.
 // A failure with no typed error (a crash) is dead and replaceable, as before.
+// A bridge infrastructure refusal (contracts.bridge_infra_refusal) is always
+// retriable and never adds a failure attempt (REQ-HP-7).
 
 INSTANCE_RETRY_BASE_MS :: 60_000
 INSTANCE_RETRY_MAX_MS :: 1_800_000
@@ -49,7 +51,10 @@ failure_disposition_from_process :: proc(inst: domain.Agent_Instance, fact: Agen
 failure_disposition_for_error :: proc(inst: domain.Agent_Instance, now_ms: i64) -> Failed_Instance_Disposition {
 	werr, found := instance_last_error(inst)
 	if !found do return .Dead
-	switch werr.class {
+	// The bridge's hosting refused (REQ-HP-7): wait and retry, whatever class the bridge sent.
+	class := werr.class
+	if contracts.bridge_infra_refusal(werr.cause) do class = .retriable
+	switch class {
 	case .fatal, .recoverable:
 		return .Hold
 	case .retriable:
@@ -84,12 +89,16 @@ instance_last_error_attempt :: proc(inst: domain.Agent_Instance) -> int {
 
 // instance_last_error_record is the stored last_error for a new failed report:
 // the bridge's error object plus a consecutive-failure "attempt" count, which only
-// a successful start (or a deliberate stop) resets. Caller owns the result.
+// a successful start (or a deliberate stop) resets. A bridge infrastructure refusal
+// (contracts.bridge_infra_refusal: pty-host unreachable, spawn collision, bridge
+// reconciling) started nothing, so it keeps the previous count instead of adding
+// one (REQ-HP-7): its backoff stays where it was. Caller owns the result.
 instance_last_error_record :: proc(prev_last_error_json, error_json: string) -> string {
 	werr, found := contracts.wire_error_parse(strings.concatenate({"{\"error\":", error_json, "}"}, context.temp_allocator), context.temp_allocator)
 	if !found do return strings.clone("")
-	attempt := 1
-	if prev_last_error_json != "" do attempt = jsonx.extract_int(prev_last_error_json, "attempt", 1, true) + 1
+	previous := 0
+	if prev_last_error_json != "" do previous = jsonx.extract_int(prev_last_error_json, "attempt", 1, true)
+	attempt := previous if contracts.bridge_infra_refusal(werr.cause) else previous + 1
 	obj := contracts.wire_error_json(werr, context.temp_allocator)
 	return fmt.aprintf("%s,\"attempt\":%d}", obj[:len(obj) - 1], attempt)
 }

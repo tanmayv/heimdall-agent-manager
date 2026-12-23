@@ -22,6 +22,11 @@ test('MCP capabilities are canonical, explicit and versioned without implicit es
   assert.ok(validMcpScopes('mcp:chains mcp:artifacts:write mcp:chains:message'));
   assert.equal(validMcpScopes('mcp:chains mcp:apps:read mcp:chains:message'), false);
   assert.equal(mcpScopeSubset('mcp:chains mcp:apps:read', 'mcp:chains mcp:apps:write'), false);
+  // Skills capabilities are appended after topics, read and write independent.
+  assert.equal(selectedMcpScopes(all, ['mcp:skills:write', 'mcp:topics:read', 'mcp:skills:read']), 'mcp:chains mcp:topics:read mcp:skills:read mcp:skills:write');
+  assert.equal(validMcpScopes('mcp:chains mcp:skills:read mcp:topics:write'), false);
+  assert.equal(mcpScopeSubset('mcp:chains mcp:skills:read', 'mcp:chains mcp:skills:write'), false);
+  assert.deepEqual(mcpScopeLabels('mcp:chains mcp:skills:read mcp:skills:write'), ['Read chains', 'Read skills and their usage', 'Install, disable and pin skills for your agents']);
   for (const bad of ['', 'mcp:tasks:read', 'mcp:chains ', 'mcp:chains  mcp:tasks:read', 'mcp:chains mcp:tasks:read mcp:tasks:read', 'mcp:chains mcp:tasks:write mcp:tasks:read', 'mcp:chains mcp:unknown', 'mcp:chains mcp:messages:write']) {
     assert.equal(validMcpScopes(bad), false, bad);
     assert.equal(mcpConsentVersion(bad), 0, bad);

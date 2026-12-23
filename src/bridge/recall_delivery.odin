@@ -212,6 +212,7 @@ recall_delivery_valid_hit :: proc(hit: Task_Chain_Search_Hit) -> bool {
 	switch hit.kind {
 	case "task": return recall_delivery_typed_id(id, "task_")
 	case "memory": return recall_delivery_typed_id(id, "mem_")
+	case "comment": return recall_delivery_typed_id(id, "cmt_") && recall_delivery_typed_id(hit.task_id, "task_")
 	case "message":
 		return recall_delivery_typed_id(id, "msg_") ||
 		       recall_delivery_typed_id(id, "msg_channel_", 64) ||

@@ -22,8 +22,9 @@ ACP_Runtime_IO :: struct {
     endpoint: proc() -> (string, bool),
     connect: proc(r: ^ACP_Runtime, socket: string, after_seq: u64, checkpoint: string) -> bool,
 }
+// Spawns go through the hosted-process core (acp_hosted_spawn_pipe, hosted_process_agent.odin).
 acp_runtime_io := ACP_Runtime_IO{bridge_pty_host_ensure_daemon, pty_host_request_deadline, bridge_pty_host_close,
-    pty_host_spawn_pipe, bridge_runtime_ensure_local_endpoint, acp_runtime_connect}
+    acp_hosted_spawn_pipe, bridge_runtime_ensure_local_endpoint, acp_runtime_connect}
 
 acp_runtime_terminal_error :: proc(d: ^ACP_Runtime_Durable) -> bool {
     return d.error != "" && !d.auth_required
@@ -92,8 +93,9 @@ acp_runtime_recovery_worker :: proc(data: rawptr) {
         return
     }
     same, alive, present := false, false, false
+    pid: i32
     for pipe in pipes.pipes {
-        if pipe.instance == r.instance { present = true; same = pipe.generation == r.generation; alive = pipe.alive }
+        if pipe.instance == r.instance { present = true; same = pipe.generation == r.generation; alive = pipe.alive; pid = pipe.pid }
     }
     lost_confirmed := !present && bridge_agent_roster_loss_confirmed(r.instance, r.rec.run_count)
     if !present && !lost_confirmed {
@@ -103,11 +105,13 @@ acp_runtime_recovery_worker :: proc(data: rawptr) {
     }
     connected := false
     if daemon && listed && pipes.kind == .Pipe_List && r.d.stream_retries <= 3 {
-        if same && alive && !job.force_load { connected = acp_runtime_connect(r, socket, saved.last_stdout_seq, string(raw)) }
+        if same && alive && !job.force_load { connected = acp_runtime_io.connect(r, socket, saved.last_stdout_seq, string(raw)) }
         else if same || lost_confirmed { connected = acp_runtime_recover_lost(r, socket) }
     }
     if connected {
         acp_runtimes[r.instance] = r
+        // A re-attached live child keeps its pid; a recovery's spawn already bound the new one.
+        if same && alive && !job.force_load do _ = bridge_startup_bind_reattached(r.rec, pid)
         acp_runtime_publish_restored(r)
         work := ACP_RPC_Command{kind = .Runtime, a = "resume", runtime_work = acp_runtime_work, runtime_data = r}
         acp_rpc_call(r.client, &work)
@@ -125,6 +129,9 @@ acp_runtime_lost_status :: proc(instance: string, closed: bool, reason: string =
     // reattach or respawn): the agent is gone, so it must not keep a launch record
     // that holds the auto-update quiet window (T16d).
     if closed do bridge_runtime_remove_launch(instance)
+    // The ACP child's exit is this path's to report (the hosted agent pass defers it here): fence the
+    // launch and drop its ledger record, so no pass decides it again.
+    if closed do agent_hosted_acp_exit_handed_on(instance)
     sync.mutex_lock(&bridge_runtime_mutex)
     for &inst in bridge_runtime_instances do if inst.agent_instance_id == instance do bridge_runtime_replace_acp_error(&inst, reason)
     sync.mutex_unlock(&bridge_runtime_mutex)
@@ -159,7 +166,7 @@ acp_runtime_retry_launch :: proc(instance, epoch: string, run_count: int, provid
     intents := make(map[string]ACP_Hub_Intent, allocator = context.temp_allocator)
     intents[instance] = {status = "starting", epoch = epoch, transport = "acp", run_count = run_count, provider = provider, profile = profile_effective_id(provider, profile)}
     // Launch caller already holds this instance's lifecycle gate.
-    acp_runtime_reconcile(socket, reply.pipes, intents, lifecycle_held = true)
+    acp_runtime_reconcile(socket, reply.pipes, intents, lifecycle_held = true, recover_dead = true)
     snap, present := bridge_runtime_instance_snapshot(instance)
     return true, acp_runtime_owned(instance) && present && snap.stopped_intent_unix_ms == 0 && snap.pty_process_alive
 }
@@ -353,7 +360,10 @@ acp_runtime_recover_lost :: proc(r: ^ACP_Runtime, socket: string) -> bool {
 
 // Requires a complete Hub listing and ListPipes. Return all ACP identities so
 // the legacy PTY reconcile never marks them ready or reaps them independently.
-acp_runtime_reconcile :: proc(socket: string, pipes: []Pty_Host_Pipe_Info, intents: map[string]ACP_Hub_Intent, lifecycle_held := false) -> map[string]bool {
+// A live child of the current launch is re-attached. A dead one is reported exited (the reconnect
+// after a bridge restart), unless recover_dead: an explicit retry of the same launch
+// (acp_runtime_retry_launch) recovers it in place under the same run with session/load.
+acp_runtime_reconcile :: proc(socket: string, pipes: []Pty_Host_Pipe_Info, intents: map[string]ACP_Hub_Intent, lifecycle_held := false, recover_dead := false) -> map[string]bool {
     context.allocator = runtime.heap_allocator()
     handled := make(map[string]bool, allocator = context.temp_allocator)
     for id, intent in intents do if intent.transport == "acp" do handled[strings.clone(id, context.temp_allocator)] = true
@@ -387,6 +397,7 @@ acp_runtime_reconcile :: proc(socket: string, pipes: []Pty_Host_Pipe_Info, inten
                     bridge_agent_token_invalidate_instance(id)
                     bridge_runtime_set_pty_process_alive(id, false)
                     bridge_runtime_set_status(id, "stopped", "idle", .acp_stop_confirmed)
+                    agent_hosted_forget_all(id)
                 }
             }
             acp_runtime_leave_lifecycle(lifecycle); continue
@@ -426,13 +437,28 @@ acp_runtime_reconcile :: proc(socket: string, pipes: []Pty_Host_Pipe_Info, inten
                 } else { valid = false; restart_reason = migration_reason }
             }
         }
-        if !acp_runtime_owned(id) {
+        // A child confirmed dead: its daemon's tombstone, or gone together with its daemon.
+        dead := absent_confirmed || matching_child && !pipe.alive
+        if !acp_runtime_owned(id) && dead && !recover_dead {
+            // Died while the bridge was away: reported exited with the daemon's evidence
+            // (REQ-HP-4, drill step 3), never recovered in place or left blocked. A later
+            // start is a new run.
+            if matching_child do _ = acp_runtime_close_child(&ACP_Runtime{instance = id, generation = pipe.generation})
+            code_set := matching_child && pipe.has_exit_code
+            agent_hosted_acp_outage_exit(id, rec.run_count, {code = int(pipe.exit_code), code_set = code_set, lost = !code_set})
+            // No launch record may outlive the run (it would hold the auto-update quiet window, T16d).
+            bridge_runtime_remove_launch(id)
+            sync.mutex_lock(&bridge_runtime_mutex)
+            for &inst in bridge_runtime_instances do if inst.agent_instance_id == id do bridge_runtime_replace_acp_error(&inst, restart_reason if restart_reason != "" else "acp_pipe_lost")
+            sync.mutex_unlock(&bridge_runtime_mutex)
+        } else if !acp_runtime_owned(id) {
             r: ^ACP_Runtime; built := false
             if valid do r, built = acp_runtime_from_state(&saved, rec)
             if built && acp_runtime_terminal_error(&r.d) {
                 closed := absent_confirmed || matching_child && !pipe.alive
                 if closed do bridge_runtime_set_pty_process_alive(id, false)
                 bridge_runtime_set_status(id, "stopped" if closed else "blocked", "idle", .acp_terminal_checkpoint)
+                if closed do agent_hosted_acp_exit_handed_on(id)
                 sync.mutex_lock(&bridge_runtime_mutex)
                 fault, _ := acp_fault_record_get(r.d.fault)
                 for &inst in bridge_runtime_instances do if inst.agent_instance_id == id do bridge_runtime_replace_acp_error(&inst, r.d.error, fault)
@@ -451,8 +477,11 @@ acp_runtime_reconcile :: proc(socket: string, pipes: []Pty_Host_Pipe_Info, inten
                     sync.mutex_unlock(&bridge_runtime_mutex)
                     // Restore pending semantic roles/framing before enabling
                     // the reader. No initialize/new/load for this live child.
-                    success = acp_runtime_connect(r, socket, saved.last_stdout_seq, string(raw))
+                    success = acp_runtime_io.connect(r, socket, saved.last_stdout_seq, string(raw))
                     if success {
+                        // Bind the child's pid and run, so its exit is published like a fresh child's
+                        // (N2): the hosted pass skips a child whose lifecycle lock this holds.
+                        _ = bridge_startup_bind_reattached(r.rec, pipe.pid)
                         acp_runtime_publish_restored(r)
                         work := ACP_RPC_Command{kind = .Runtime, a = "resume", runtime_work = acp_runtime_work, runtime_data = r}
                         acp_rpc_call(r.client, &work)

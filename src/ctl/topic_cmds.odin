@@ -31,8 +31,10 @@ ham-ctl topic pin <topic-id> [--unpin]
 ham-ctl topic archive <topic-id>... [--reason <text>]
 ham-ctl topic unarchive <topic-id> [--reason <text>]
 
-The vault must be unlocked. Agents use their current project if --project is
-omitted. Operator-mode project creation requires --project. An unanswered
+The vault must be unlocked. An agent can read and add to any topic of its owner,
+in any project. Its plain list shows global topics and those for its current
+project and role; --project <id> lists every topic of that project plus global
+ones. Create uses the current project if --project is omitted. Operator-mode project creation requires --project. An unanswered
 question needs no content file. Agent edits, pin and archive changes return a card ID. An archive batch
 (up to 64 topics) returns one card. Archived topics can be restored.
 

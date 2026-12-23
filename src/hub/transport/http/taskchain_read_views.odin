@@ -150,6 +150,9 @@ Task_Claim_Summary_Wire :: struct {
 
 // The listing exposes current claims and a few scalars the board needs, but
 // never lease rows, review history, requirements, merge details or prose.
+// In-review rows add the submitted attempt's review binding (requirements
+// revision and head) so an inline verdict carries the same context as the
+// opened ticket; see make_task_summary_wire.
 Task_List_Summary_Wire :: struct {
 	task_id, chain_id, title, state, priority, assignee, publish_state, kind: string,
 	reviewers, depends_on: []string,
@@ -159,6 +162,9 @@ Task_List_Summary_Wire :: struct {
 	comment_count, attempt_no, max_attempts, workflow_execution_no, stage_index: int,
 	workflow_run_id, stage_key, bridge_id, ready_since, created_at, updated_at, completed_at: string,
 	blocked_on: json.Value,
+	// Maybe: core:encoding/json omitempty never omits a zero integer.
+	submitted_revision: Maybe(i64) `json:"submitted_revision,omitempty"`,
+	submitted_head: string `json:"submitted_head,omitempty"`,
 }
 
 make_task_summary_wire :: proc(h: ^Taskchain_Handlers, task: domain.Task, batch: ^Chain_Task_Read) -> Task_List_Summary_Wire {
@@ -176,6 +182,17 @@ make_task_summary_wire :: proc(h: ^Taskchain_Handlers, task: domain.Task, batch:
 		if r.attempt_no == task.attempt_no && r.reviewer_kind == "user" && r.verdict == "approve" do user_approved = true
 	}
 	merge := batch.graph.merges[task.task_id]
+	submitted_revision: Maybe(i64)
+	submitted_head: string
+	if task.state == .In_Review {
+		// The summary batch (task_read_event_list_sqlite) loads only
+		// MERGE_EVENT_KINDS: no submission_withdrawn or requirements_changed.
+		// Only the submitted event's revision and head are reliable here;
+		// never derive the current revision or replaces_withdrawn from it.
+		// requirements_review_guard still compares them with the full history.
+		submitted := taskv2.requirements_submission(batch_slice(batch.events, task.task_id), task.attempt_no)
+		submitted_revision, submitted_head = submitted.revision, submitted.head
+	}
 	return Task_List_Summary_Wire{
 		task_id = string(task.task_id), chain_id = string(task.chain_id), title = task.title,
 		state = domain.task_state_string(task.state), priority = domain.task_priority_string(task.priority),
@@ -189,6 +206,7 @@ make_task_summary_wire :: proc(h: ^Taskchain_Handlers, task: domain.Task, batch:
 		stage_key = task.stage_key, stage_index = task.stage_index, bridge_id = task.bridge_id, ready_since = task.ready_since,
 		created_at = task.created_at, updated_at = task.updated_at, completed_at = task.completed_at,
 		blocked_on = task_summary_block(task.blocked_on_json),
+		submitted_revision = submitted_revision, submitted_head = submitted_head,
 	}
 }
 

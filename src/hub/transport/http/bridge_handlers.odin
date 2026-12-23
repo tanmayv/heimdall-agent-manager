@@ -2758,10 +2758,9 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 		   !project_service.bridge_diagnostics_owns_generation(bridge_id, connection_generation) {
 			bridge_apply_heartbeat_reliability(bridge_id, text)
 		}
+		search_status := bridge_heartbeat_search_status(text, context.temp_allocator)
 		project_service.bridge_runtime_registry_set_task_chain_search_status(
-			h.bridge_runtime_registry, bridge_id, connection_generation,
-			json_bool_value(text, "task_chain_search_ready"), json_bool_value(text, "task_chain_search_stale"),
-			i64(json_int(text, "task_chain_search_revision", 0)),
+			h.bridge_runtime_registry, bridge_id, connection_generation, search_status,
 		)
 		// Durable liveness on EVERY accepted heartbeat, metadata or not (plan T1): it
 		// used to ride on the capabilities save, so a beat without "capabilities" left
@@ -3038,6 +3037,11 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 	// moves the conversation's message high-water mark and the UI refetches Send now.
 	case contracts.AGENT_NOTICE_TYPED_FRAME:
 		bridge_ws_agent_notice_typed(h, bridge_id, text)
+	// A hint, never evidence: the run is queued for the Hub's own generation-bound
+	// probe, which the task engine timer runs (the probe's reply arrives on this
+	// reader). Scoped to the authenticated bridge_id.
+	case contracts.AGENT_ROSTER_LOSS_FRAME:
+		bridge_ws_agent_roster_loss(h, bridge_id, text)
 	// REQ-EXT-BLK-2: a full per-instance agent blocker snapshot. Scoped to the
 	// authenticated bridge_id; the hub replaces its in-memory list wholesale.
 	case "agent_blockers":
@@ -3188,12 +3192,45 @@ bridge_apply_token_usage_members :: proc(h: ^Bridge_Handlers, bridge_id, instanc
 	usage_raw, _ := jsonx.extract_raw_object(text, "token_usage", true, context.temp_allocator)
 	final_raw, _ := jsonx.extract_raw_object(text, "token_usage_final", true, context.temp_allocator)
 	if usage_raw == "" && final_raw == "" do return
-	res, err := agent_service.apply_bridge_token_usage(h.agents, bridge_id, instance_id, usage_raw, final_raw)
+	attribution := bridge_token_usage_attribution(h, instance_id, json_string(text, "activity_status", context.temp_allocator))
+	res, err := agent_service.apply_bridge_token_usage(h.agents, bridge_id, instance_id, usage_raw, final_raw, attribution)
 	if err.code != .None {
 		fmt.eprintln("token usage:", err.message)
 		return
 	}
 	return res.snapshot_saved || res.totals_added
+}
+
+// bridge_token_usage_attribution reads what task-level attribution needs
+// (REQ-TTU-2, plan 4.1.2-4.1.3) before the recording transaction: the claim the
+// instance holds (task_leases by holder, any phase; agent_instances.
+// current_task_id is a UI pointer and is never used), and whether it is its
+// chain's coordinator. The coordinator flag only matters for a frame without a
+// claim that reports idle (it cuts a coordinator's tail), so the instance and
+// chain are read only then. All reads are temp-allocated.
+bridge_token_usage_attribution :: proc(h: ^Bridge_Handlers, instance_id, activity_status: string) -> agent_service.Token_Usage_Attribution {
+	out := agent_service.Token_Usage_Attribution{activity_status = activity_status}
+	if h.taskchains == nil || h.taskchains.repo == nil || instance_id == "" do return out
+	context.allocator = context.temp_allocator
+	if lease, held, _ := iface.taskchain_get_lease_by_holder(h.taskchains.repo, instance_id); held && lease.task_id != "" {
+		out.claim = domain.Task_Token_Claim{task_id = string(lease.task_id), attempt_no = lease.attempt_no, kind = lease.kind}
+		return out
+	}
+	if activity_status != domain.TASK_TOKEN_ACTIVITY_IDLE || h.agents == nil do return out
+	inst, found, _ := iface.agent_get_instance(h.agents.agents, instance_id)
+	if !found || inst.chain_id == "" do return out
+	chain, chain_found, _ := iface.taskchain_get_chain(h.taskchains.repo, domain.Task_Chain_ID(inst.chain_id))
+	if !chain_found do return out
+	// Same test as taskv2.is_coordinator: the chain's coordinator instance,
+	// else a member row with role coordinator.
+	if chain.coordinator_agent_instance_id != "" {
+		out.coordinator = chain.coordinator_agent_instance_id == instance_id
+		return out
+	}
+	members, merr := iface.taskchain_list_members_by_chain(h.taskchains.repo, chain.chain_id, chain.owner_user_id)
+	if merr.code != .None do return out
+	for m in members do if m.agent_instance_id == instance_id && m.role == "coordinator" do out.coordinator = true
+	return out
 }
 
 // bridge_publish_status_frame_change announces one agent_instance_status frame
@@ -3423,12 +3460,14 @@ bridge_blobs_handler :: proc(ctx: rawptr, req: Request) -> Response {
 bridge_blob_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Bridge_Handlers)(ctx)
 	if rejected, resp := reject_query_or_body_token(req); rejected do return resp
-	_, bridge_ok, refusal := require_bridge_bearer(h, req)
+	bridge_auth, bridge_ok, refusal := require_bridge_bearer(h, req)
 	if !bridge_ok do return refusal
 	// /api/v1/bridge/blobs/{hash} -> hash at index 5. Hashes are url-encoded
 	// ("sha256%3A..") since they contain a colon; decode before lookup.
 	hash := query_component_decode(path_part(req.path, 5))
-	body, found := agent_service.resolve_single_blob(h.agents, hash)
+	// Catalog skill blobs come from the database, only among the skills of the
+	// calling bridge's owner.
+	body, found := agent_service.resolve_single_blob(h.agents, hash, domain.User_ID(bridge_auth.user_id))
 	if !found {
 		fmt.println("bootstrap-blob MISS (404)", "hash=", hash)
 		return respond_error(domain.domain_error(.Not_Found, "blob not found"), req.request_id)
@@ -3722,13 +3761,12 @@ write_bridge_json :: proc(b: ^strings.Builder, br: domain.Bridge, agents: ^agent
 	// enrolled; the UI shows it as "Enrolling…" and never offers it as a target.
 	strings.write_string(b, "\",\"enrollment_state\":\""); strings.write_string(b, "pending" if domain.bridge_is_pending(br) else "enrolled")
 	strings.write_string(b, "\",\"enrollment_pending_until\":\""); write_handler_json_string(b, br.enrollment_pending_until)
-	search_ready, search_stale, search_revision := false, false, i64(0)
+	search: project_service.Bridge_Search_Status
 	if agents != nil && agents.bridge_runtime_registry != nil {
-		search_ready, search_stale, search_revision = project_service.bridge_runtime_registry_task_chain_search_status(agents.bridge_runtime_registry, br.bridge_id)
+		search, _ = project_service.bridge_runtime_registry_task_chain_search_status(agents.bridge_runtime_registry, br.bridge_id, context.temp_allocator)
 	}
-	strings.write_string(b, `","task_chain_search_ready":`); strings.write_string(b, "true" if search_ready else "false")
-	strings.write_string(b, `,"task_chain_search_stale":`); strings.write_string(b, "true" if search_stale else "false")
-	strings.write_string(b, `,"task_chain_search_revision":`); strings.write_string(b, fmt.tprintf("%d", search_revision))
+	strings.write_string(b, `"`)
+	write_bridge_search_status_fields(b, search)
 	pub_key := ""
 	unseal: project_service.Bridge_Unseal_Identity
 	defer project_service.bridge_unseal_identity_destroy(&unseal)
@@ -3780,6 +3818,40 @@ bridge_capabilities_json :: proc(br: domain.Bridge) -> string {
 
 json_key_present :: proc(body, key: string) -> bool {
 	return jsonx.has_key(body, key)
+}
+
+// bridge_heartbeat_search_status reads the search health members of a
+// bridge_heartbeat (REQ-SR-4). recall_ready counts as known only when it is a
+// JSON boolean, so an older Bridge (no member) keeps the connected + unlocked
+// fallback. last_error is allocated with allocator; the registry stores a
+// sanitised copy.
+bridge_heartbeat_search_status :: proc(text: string, allocator := context.allocator) -> project_service.Bridge_Search_Status {
+	recall_ready, recall_known := json_bool_literal(text, contracts.BRIDGE_HEARTBEAT_RECALL_READY)
+	return project_service.Bridge_Search_Status{
+		ready = json_bool_value(text, "task_chain_search_ready"),
+		stale = json_bool_value(text, "task_chain_search_stale"),
+		revision = i64(json_int(text, "task_chain_search_revision", 0)),
+		recall_ready_known = recall_known,
+		recall_ready = recall_known && recall_ready,
+		skipped = i64(max(json_int(text, contracts.BRIDGE_HEARTBEAT_SEARCH_SKIPPED, 0), 0)),
+		last_error = json_string(text, contracts.BRIDGE_HEARTBEAT_SEARCH_LAST_ERROR, allocator),
+	}
+}
+
+// write_bridge_search_status_fields writes the bridge row's search health members,
+// each prefixed by a comma. recall_ready is omitted when the Bridge never reported
+// it (older build, or no live connection), so the UI can apply the fallback;
+// skipped and last_error are always present (0 and "" when healthy or unknown).
+write_bridge_search_status_fields :: proc(b: ^strings.Builder, s: project_service.Bridge_Search_Status) {
+	strings.write_string(b, `,"task_chain_search_ready":`); strings.write_string(b, "true" if s.ready else "false")
+	strings.write_string(b, `,"task_chain_search_stale":`); strings.write_string(b, "true" if s.stale else "false")
+	strings.write_string(b, `,"task_chain_search_revision":`); strings.write_i64(b, s.revision)
+	if s.recall_ready_known {
+		strings.write_string(b, `,"recall_ready":`); strings.write_string(b, "true" if s.recall_ready else "false")
+	}
+	strings.write_string(b, `,"task_chain_search_skipped":`); strings.write_i64(b, s.skipped)
+	strings.write_string(b, `,"task_chain_search_last_error":"`); write_handler_json_string(b, s.last_error)
+	strings.write_string(b, `"`)
 }
 
 // BRIDGE_HEARTBEAT_INTERVAL_SECONDS is the heartbeat cadence bridge_ready asks for

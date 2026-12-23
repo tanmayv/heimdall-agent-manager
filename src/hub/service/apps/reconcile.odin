@@ -17,8 +17,9 @@ import budget "odin_test:lib/budget"
 
 HEALTH_TIMEOUT_SECONDS :: 120 // from start to the first healthy check
 UNHEALTHY_SECONDS :: 60 // a running process that stays unhealthy is restarted
-RESTART_MAX :: 5
+RESTART_MAX :: 5 // restarts the bridge took; a refusal that started nothing spends none
 RESTART_STABLE_SECONDS :: 600 // after this long a process has its whole budget again
+RESTART_SLOW_SECONDS :: 600 // a `restart: always` process whose budget is spent is tried this often
 INPUTS_WAIT_SECONDS :: 15 * 60
 TIMEOUT_GRACE_SECONDS :: 30 // the bridge enforces a script's timeout itself
 
@@ -135,10 +136,12 @@ Refusal :: enum {
 
 @(private)
 refusal :: proc(code: string) -> Refusal {
+	// The bridge's own hosting was in the way (REQ-HP-7): spawn_collision, pty_host_unreachable, bridge_reconciling.
+	if contracts.bridge_infra_refusal(code) do return .Wait
 	switch code {
 	case "vault_locked", "grant_missing", "grant_mismatch", "grant_unreadable", "grant_changed", "commit_not_published",
 	     REASON_VOLUME_IN_USE, REASON_VOLUME_MISSING, REASON_SECRET_LOCKED, REASON_SECRET_UNREADABLE, REASON_INPUTS_MISSING, "app_service_not_running", shells.APP_BRIDGE_MISSING, shells.APP_BRIDGE_TOO_OLD,
-	     REASON_BRIDGE_OFFLINE, REASON_BRIDGE_UNAVAILABLE, shells.APP_BRIDGE_NO_STREAMS, "invalid_reply", "busy", "bridge_busy", "bridge_reconciling", "pty_host_unreachable",
+	     REASON_BRIDGE_OFFLINE, REASON_BRIDGE_UNAVAILABLE, shells.APP_BRIDGE_NO_STREAMS, "invalid_reply", "busy", "bridge_busy",
 	     "deadline_exceeded", "response_backpressure", "host_unavailable", "bridge_timeout", "app_already_running":
 		return .Wait
 	case "app_not_prepared": return .Prepare
@@ -574,19 +577,18 @@ observe :: proc(v: ^View, p: ^domain.App_Process, reported: Maybe(shells.App_Ses
 		return
 	}
 	if !seen.live {
-		if p.started_at == "" do p.started_at = v.now
+		started(v, p)
 		code: Maybe(int)
 		if seen.exit_code_set && !seen.killed do code = seen.exit_code
 		ended(v, p, code)
 		return
 	}
-	if p.started_at == "" do p.started_at = v.now
+	started(v, p)
 	if seen.healthy {
 		p.status, p.unhealthy_since = .Running, ""
 		return
 	}
-	restarts := false
-	if process := package_process(&v.reported, p.name); process != nil do restarts = process.restart != "never"
+	restarts := restart_policy(v, p.name) != "never"
 	if p.status == .Running {
 		if p.unhealthy_since == "" do p.unhealthy_since = v.now
 		if restarts && seconds_since(v, p.unhealthy_since) >= UNHEALTHY_SECONDS do again(v, p)
@@ -594,6 +596,17 @@ observe :: proc(v: ^View, p: ^domain.App_Process, reported: Maybe(shells.App_Ses
 		if restarts do again(v, p)
 		else do p.status = .Failed
 	}
+}
+
+// started records that the bridge took the process's current start: it runs, or it ran and ended. Only
+// such a start spends the restart budget. A refusal that started nothing (the bridge reconciling, its
+// pty-host unreachable, a spawn collision, a locked vault) leaves started_at empty, spends nothing, and the
+// same generation is sent again.
+@(private)
+started :: proc(v: ^View, p: ^domain.App_Process) {
+	if p.started_at != "" do return
+	p.started_at = v.now
+	if p.generation > 1 do p.restart_count += 1
 }
 
 // again marks a live process for a restart: a higher generation replaces it on the bridge.
@@ -607,13 +620,19 @@ again :: proc(v: ^View, p: ^domain.App_Process) {
 ended :: proc(v: ^View, p: ^domain.App_Process, code: Maybe(int)) {
 	p.finished_at, p.exit_code, p.unhealthy_since = v.now, code, ""
 	clean := code != nil && code.? == 0
-	policy := "never"
-	if process := package_process(&v.reported, p.name); process != nil do policy = process.restart
+	policy := restart_policy(v, p.name)
 	switch {
 	case policy == "always", policy != "never" && !clean: p.status = .Pending
 	case clean: p.status = .Stopped
 	case: p.status = .Failed
 	}
+}
+
+// restart_policy is a process's restart policy from its package; "never" when it is not known.
+@(private)
+restart_policy :: proc(v: ^View, name: string) -> string {
+	if process := package_process(&v.reported, name); process != nil do return process.restart
+	return "never"
 }
 
 @(private)
@@ -642,13 +661,18 @@ start_process :: proc(svc: ^Service, v: ^View, p: ^domain.App_Process, app_run: 
 			lived := 0
 			if p.started_at != "" && p.finished_at != "" do lived = seconds_since(v, p.started_at) - seconds_since(v, p.finished_at)
 			if lived >= RESTART_STABLE_SECONDS do p.restart_count = 0
+			waited := seconds_since(v, p.finished_at)
 			if p.restart_count >= RESTART_MAX {
-				v.run.status = .Failed
-				set_reason(v, REASON_RESTART_BUDGET, p.name)
-				return "", ""
-			}
-			if seconds_since(v, p.finished_at) < 1 << uint(p.restart_count) do return REASON_RESTARTING, detail
-			p.restart_count += 1
+				// A service that must always run is not given up on: it is tried again now and then.
+				// Anything else that ends this often ends the run.
+				if restart_policy(v, p.name) != "always" {
+					v.run.status = .Failed
+					set_reason(v, REASON_RESTART_BUDGET, p.name)
+					return "", ""
+				}
+				if waited < RESTART_SLOW_SECONDS do return REASON_RESTART_BUDGET, detail
+			} else if waited < 1 << uint(p.restart_count) do return REASON_RESTARTING, detail
+			// The restart is counted once the bridge takes it (started), not here.
 		}
 		p.generation += 1
 		p.status, p.started_at, p.finished_at, p.exit_code, p.unhealthy_since = .Starting, "", "", nil, ""
@@ -669,7 +693,7 @@ start_process :: proc(svc: ^Service, v: ^View, p: ^domain.App_Process, app_run: 
 		secrets = data.secrets, volumes = data.volumes, remote_needs = remote if v.run.script != "" else remote_needs(v, p),
 	})
 	if err.code == .None {
-		p.started_at = v.now
+		started(v, p)
 		return "", ""
 	}
 	code := error_reason(err)
@@ -693,7 +717,7 @@ start_process :: proc(svc: ^Service, v: ^View, p: ^domain.App_Process, app_run: 
 			set_reason(v, REASON_LOST if refusal(code) == .Ended else code, p.name)
 			return "", ""
 		}
-		p.started_at = v.now
+		started(v, p) // an attempt that failed on the bridge counts against the budget
 		ended(v, p, nil)
 		if p.status == .Failed {
 			v.run.status = .Failed
@@ -728,7 +752,8 @@ settle :: proc(svc: ^Service, v: ^View, grant, grant_detail, blocked, blocked_de
 	}
 	if v.run.status != .Starting do v.run.status = .Degraded
 	set_reason(v, reason, detail)
-	return keep(svc, v, .Later if all_good else .Soon)
+	// A process waiting out its spent budget is not looked at every few seconds.
+	return keep(svc, v, .Later if all_good || reason == REASON_RESTART_BUDGET else .Soon)
 }
 
 // remote_needs are the needs of a process that run on another machine. Its bridge gives it a

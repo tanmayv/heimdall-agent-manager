@@ -504,11 +504,12 @@ fts_emit_term :: proc(b: ^strings.Builder, q: string, start, end: int, wrote: ^b
 	wrote^ = true
 }
 
-// run_skill_search scans the compiled-in contracts.AGENT_SCAFFOLD_SKILLS (slug + SKILL.md contents).
-// Skills are GLOBAL: no owner filter and typed parent filters do NOT apply (a
-// skill has no task/chain/project/conversation containment), so they are matched
-// by q only. matched_field is "name" (slug) or "content"; the hit routes to the
-// skills viewer (SEARCH-5).
+// run_skill_search scans the compiled-in contracts.AGENT_SCAFFOLD_SKILLS (slug + SKILL.md contents)
+// and the caller's catalog skills (slug only; owner-scoped). Built-ins are
+// GLOBAL (no owner filter). Typed parent filters do NOT apply (a skill has no
+// task/chain/project/conversation containment), so skills are matched by q
+// only. matched_field is "name" (slug) or "content"; the hit routes to the
+// skill detail page (SEARCH-5). Memory skills stay under the memory scope.
 run_skill_search :: proc(impl: ^Search_Repo_SQLite, query: iface.Search_Query) -> ([]iface.Search_Hit, bool, domain.Domain_Error) {
 	q := strings.trim_space(query.q)
 	if q == "" do return nil, false, domain.Domain_Error{}
@@ -558,7 +559,57 @@ run_skill_search :: proc(impl: ^Search_Repo_SQLite, query: iface.Search_Query) -
 			matched_field = matched_field,
 		})
 	}
+	catalog_err := append_catalog_skill_hits(impl, query.owner_user_id, q, tokens[:], &raw_rows)
+	if catalog_err.code != .None {
+		delete(raw_rows)
+		return nil, false, catalog_err
+	}
 	return raw_rows[:], false, domain.Domain_Error{}
+}
+
+// SEARCH_SQL_CATALOG_SKILLS lists the caller's catalog skills (docs/plans/
+// skills-catalog-and-usage.md §3.6). Only the plaintext slug is searchable:
+// title, description and body are sealed, so full-text search over them runs
+// in the browser. The per-owner cap (SKILL_CATALOG_PER_OWNER_MAX, 500) bounds
+// the scan; the LIMIT only guards against a corrupt table.
+SEARCH_SQL_CATALOG_SKILLS :: "SELECT slug, status FROM skills WHERE owner_user_id = ? ORDER BY slug LIMIT 1000"
+
+// append_catalog_skill_hits adds the owner's catalog skills whose slug holds
+// every query token, ranked on the same slug tiers as the built-ins. A catalog
+// slug never equals a built-in slug (reserved), so ids do not collide.
+append_catalog_skill_hits :: proc(impl: ^Search_Repo_SQLite, owner: domain.User_ID, q: string, tokens: []string, out: ^[dynamic]iface.Search_Hit) -> domain.Domain_Error {
+	if owner == "" do return {}
+	stmt: sqlite3_stmt = nil
+	if sqlite3_prepare_v2(impl.conn.db, SEARCH_SQL_CATALOG_SKILLS, -1, &stmt, nil) != SQLITE_OK do return domain.domain_error(.Internal_Error, "failed to prepare catalog skill search query")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(owner))
+	for sqlite3_step(stmt) == SQLITE_ROW {
+		slug := column_text(stmt, 0)
+		matched := true
+		for tok in tokens do if ci_index(slug, tok) < 0 {matched = false; break}
+		if !matched {
+			delete(slug)
+			continue
+		}
+		status := column_text(stmt, 1)
+		defer delete(status)
+		score := 70
+		if ci_equal(slug, q) {
+			score = 100
+		} else if ci_index(slug, q) == 0 {
+			score = 90
+		}
+		append(out, iface.Search_Hit{
+			resource_type = "skill",
+			id = slug,
+			label = slug,
+			sublabel = "archived catalog skill" if status == "archived" else "catalog skill",
+			route = strings.concatenate({"/skills/", slug}),
+			score = score,
+			matched_field = "name",
+		})
+	}
+	return {}
 }
 
 ci_equal :: proc(a, b: string) -> bool {

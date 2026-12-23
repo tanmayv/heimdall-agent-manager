@@ -395,6 +395,9 @@ lease_stop_reason :: proc(stored: string) -> bool {
 // `reported_live`: its bridge has just reported it active, which outranks the
 // stored status (still `unreachable` from the disconnect during on_bridge_hello).
 stop_instance_in_uow :: proc(svc: ^Service, u: ^Uow, inst: domain.Agent_Instance, chain_id: string, reason: agent.Stop_Reason, reported_live := false) -> (bool, domain.Domain_Error) {
+	// X2: nothing to stop for an external agent; its session is the client's to
+	// close. Record no intent and emit no bridge command.
+	if domain.agent_instance_is_external(inst) do return true, {}
 	if !reported_live {
 		fact := match_process_fact(svc, nil, inst, domain.Task_Chain_ID(chain_id))
 		if fact.state == .Exited || fact.reason == .never_started do return true, {}
@@ -642,6 +645,49 @@ drain_instance_terminal_probes :: proc(svc: ^Service) {
 		exited := fact.reason == .pty_child_exited && fact.pid > 0
 		if !lost && !exited do continue
 		on_instance_terminal(svc, id, &inst, lease.lease_id, absence = fact.reason if lost else .not_observed)
+	}
+}
+
+// Bridge roster-loss hints (agent/roster_loss_hint.odin) are probed here, on the
+// timer, never on the bridge reader. A hint is not evidence: a lease holder goes
+// to the terminal probe above, which keeps its claim rules (only a confirmed
+// holder is released on absence). Any other row is projected exited only on the
+// probe's own absence answer, guarded by the probed generation, and is then
+// reported terminal like any other observed exit. Run before
+// drain_instance_terminal_probes so a holder's probe goes out in the same tick.
+drain_roster_loss_hints :: proc(svc: ^Service) {
+	if svc == nil || svc.repo == nil || svc.agent_service == nil do return
+	for hint in agent.roster_loss_hints_take(svc.agent_service) {
+		if _, held, _ := iface.taskchain_get_lease_by_holder(svc.repo, hint.instance_id); held {
+			queue_instance_terminal_probe(svc, hint.instance_id)
+			continue
+		}
+		probed, fact, current := agent.roster_loss_hint_probe(svc.agent_service, hint)
+		if !current do continue
+		defer domain.agent_instance_destroy(&probed)
+		absence, lost := agent.roster_loss_absence(fact)
+		if !lost do continue
+		u, opened, _ := begin_uow(svc)
+		if !opened do continue
+		changed := false
+		leased_meanwhile := false
+		if fresh, found, _ := iface.agent_get_instance(svc.agents, hint.instance_id); found {
+			defer domain.agent_instance_destroy(&fresh)
+			_, leased_meanwhile, _ = iface.taskchain_get_lease_by_holder(svc.repo, hint.instance_id)
+			same := fresh.bridge_id == probed.bridge_id && fresh.run_count == probed.run_count &&
+				fresh.launch_epoch == probed.launch_epoch && fresh.last_applied_seq == probed.last_applied_seq &&
+				fresh.configuration_revision == probed.configuration_revision
+			if same && !leased_meanwhile && agent.roster_loss_hint_eligible(fresh) {
+				changed = agent.apply_observed_absent_projection(svc.agent_service, fresh, absence)
+			}
+		}
+		if changed do effect_instance_changed(&u, hint.instance_id)
+		committed, _ := end_uow(svc, &u, changed)
+		if changed && committed {
+			agent.notify_instance_terminal(svc.agent_service, hint.instance_id)
+		} else if leased_meanwhile {
+			queue_instance_terminal_probe(svc, hint.instance_id)
+		}
 	}
 }
 

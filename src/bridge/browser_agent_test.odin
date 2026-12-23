@@ -232,7 +232,7 @@ test_browser_agent_tabs_visibility_and_control :: proc(t: ^testing.T) {
 	sync.mutex_lock(&browser_mu)
 	browser_sessions[1].agent_opened, browser_sessions[1].run_count = true, 1
 	sync.mutex_unlock(&browser_mu)
-	stream_share_sweep(agent_test_never_live)
+	stream_share_sweep(agent_test_never_live, stream_test_gate_open)
 	sync.mutex_lock(&browser_mu)
 	testing.expect_value(t, browser_sessions[1].end_reason, "instance_ended")
 	testing.expect(t, len(browser_sessions[1].commands) == 1 && browser_sessions[1].commands[0].action == "close", "its tab is closed")

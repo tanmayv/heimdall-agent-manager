@@ -47,6 +47,7 @@ scope_allows_tool :: proc(scope,tool:string)->bool {
 	switch tool {
 	case "chains.list","chains.get","events.wait":capability=DELEGATION_SCOPE
 	case "chains.message":capability="mcp:chains:message"
+	case "instances.attach_external","instances.update_external","instances.detach_external","instances.get_external","inbox.read","inbox.send":capability="mcp:claims"
 	case "tasks.list","tasks.get":capability="mcp:tasks:read"
 	case "tasks.create","tasks.update","tasks.comment","tasks.control","chains.configure","chains.update":capability="mcp:tasks:write"
 	case "agents.list","agents.get":capability="mcp:agents:read"
@@ -68,6 +69,9 @@ scope_allows_tool :: proc(scope,tool:string)->bool {
 	// Neither apps capability implies the other.
 	case "apps.list","apps.get","apps.runs":capability="mcp:apps:read"
 	case "apps.create","apps.update","apps.configure","apps.control":capability="mcp:apps:write"
+	// Neither skills capability implies the other.
+	case "skills.list","skills.get","skills.usage":capability="mcp:skills:read"
+	case "skills.install":capability="mcp:skills:write"
 	case:return false
 	}
 	return vault.control_scope_has(scope,capability)

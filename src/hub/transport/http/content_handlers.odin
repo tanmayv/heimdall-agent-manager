@@ -715,6 +715,8 @@ restart_stopped_conversation_instance :: proc(h:^Content_Handlers, auth:contract
  c, got, err := content_service.get_conversation(h.content, auth, cid)
  if !got do return false, err
  if c.agent_instance_id == "" || h.agents == nil do return true, {}
+ // An external agent is never started here; the message waits for its pull.
+ if agent_service.instance_is_external(h.agents, c.agent_instance_id) do return true, {}
  if h.content.agent_configuration_service != nil {
   if valid, validity_err := agent_service.validate_instance_message_configuration(h.agents,c.owner_user_id,c.agent_instance_id); !valid do return false,validity_err
  }

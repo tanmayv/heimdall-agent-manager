@@ -37,6 +37,12 @@ MCP_Control_Handlers :: struct {
 	mutate_resource:mcp.Resource_Mutate_Proc,
 	apps:mcp.Apps_Proc,
 	mutate_apps:mcp.Apps_Write_Proc,
+	skills:mcp.Skills_Proc,
+	mutate_skills:mcp.Skills_Write_Proc,
+	mutate_external:mcp.External_Write_Proc,
+	inbox_read:mcp.External_Inbox_Read_Proc,
+	inbox_ack:mcp.External_Inbox_Ack_Proc,
+	inbox_send:mcp.External_Inbox_Send_Proc,
 	// Optional approved enrolled-bridge transport. It receives no client token.
 	bridge_ctx:rawptr,
 	// result, ok, and a fixed hint phrase (C7b) shown after the device fallback fails.
@@ -86,6 +92,9 @@ mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool
 	if name=="chains.message" do return mcp_message_arguments(value)
 	if mcp.resource_tool(name) do return mcp_resource_arguments(name,value)
 	if mcp.apps_tool(name) || mcp.apps_write(name) do return mcp_apps_arguments(name,value)
+	if mcp.skills_tool(name) || mcp.skills_write(name) do return mcp_skills_arguments(name,value)
+	if mcp.external_tool(name) do return mcp_external_arguments(name,value)
+	if mcp.inbox_tool(name) do return mcp_inbox_arguments(name,value)
 	if mcp.runtime_tool(name) do return mcp_runtime_arguments(name,value)
 	if mcp.catalog_tool(name) do return mcp_catalog_arguments(name,value)
 	if name=="tasks.create" || name=="tasks.update" || name=="tasks.control" || name=="chains.configure" || name=="chains.update" do return mcp_task_write_arguments(name,value)
@@ -203,6 +212,12 @@ mcp_unauthorized :: proc(h:^MCP_Control_Handlers)->Response {
 mcp_large_body_plausible :: proc(body:string)->bool {
 	return strings.contains(body,"\"artifacts.create\"") && strings.contains(body,"\"files\"") && strings.contains(body,"\"tools/call\"")
 }
+
+// Purpose first so a model reaches for Ninjy on questions about the user's work;
+// the safety rules follow unchanged.
+MCP_CONTROL_RULES :: "Act as the connected user within the tools and permissions advertised by tools/list. Task and runtime writes can dispatch work on owned machines. Reuse a stable request_id with identical arguments after ambiguous task/runtime-write results; refresh tasks.get or instances.get revision, or chains.get configuration_revision before a new update. Runtime acceptance is not readiness; poll instances.operations. Hold and checkpoint active task leases before lifecycle changes. Chain creation launches a fresh coordinator on an explicitly selected bridge. Coordinator messages appear as the connected user and can wake the coordinator with explicit messaging consent. No external leases or review approval authority. Poll events.wait only while actively monitoring with a stopping condition and budget; no background wake. Use catalog_cursor to resume retained catalog events. Never automatically retry an ambiguous chains.create result. Default decryption requires an approved unlocked device; hosted decryption requires explicit connection consent."
+MCP_CONTROL_INSTRUCTIONS :: "Ninjy is the user's system of record for work they track and delegate across AI providers (Claude Code, Codex and others) and across their machines: task chains, tasks, reviews, comments, projects, issues, artifacts and the user's memory. Use only the tools in tools/list; which ones appear depends on the permissions the user granted this connection. Use Ninjy first when the user asks about work they track in Ninjy, including work their agents did outside this conversation: 'what am I working on', 'what did I do this week', 'what is in flight', 'status of X', 'what did we decide about X', 'remember this' or 'do you remember'. Start with chains.list for recent activity (most recently updated first), then chains.get, and tasks.list and tasks.get when available, for status, decisions and comments. For past context use the user's memory when available (memories.list, then memories.get). These tools browse and filter; this connection has no free-text search or recall tool, so read titles and open the likely records. Search and recall run only on the user's own bridges; the user can use the Recall tab of the Cmd+K palette in Ninjy. If nothing relevant is found, say so rather than guessing. When the user asks you to remember something, propose it with memories.create and tell them it stays pending until they approve it in Ninjy (it expires after 24 hours otherwise). Rules: " + MCP_CONTROL_RULES
+
 mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 	h:=(^MCP_Control_Handlers)(ctx)
 	started:=time.tick_now()
@@ -242,7 +257,7 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		if !ok do return mcp_rpc_error(id,-32602,"Invalid initialization")
 		protocol:="2025-11-25"
 		if requested=="2025-03-26" || requested=="2025-06-18" || requested=="2024-11-05" do protocol=string(requested)
-		return mcp_rpc_result(id,json.Object{"protocolVersion"=json.String(protocol),"capabilities"=json.Object{"tools"=json.Object{}},"serverInfo"=json.Object{"name"=json.String("heimdall-control"),"version"=json.String("0.2.0")},"instructions"=json.String("Act as the connected user within the tools and permissions advertised by tools/list. Task and runtime writes can dispatch work on owned machines. Reuse a stable request_id with identical arguments after ambiguous task/runtime-write results; refresh tasks.get or instances.get revision, or chains.get configuration_revision before a new update. Runtime acceptance is not readiness; poll instances.operations. Hold and checkpoint active task leases before lifecycle changes. Chain creation launches a fresh coordinator on an explicitly selected bridge. Coordinator messages appear as the connected user and can wake the coordinator with explicit messaging consent. No external leases or review approval authority. Poll events.wait only while actively monitoring with a stopping condition and budget; no background wake. Use catalog_cursor to resume retained catalog events. Never automatically retry an ambiguous chains.create result. Default decryption requires an approved unlocked device; hosted decryption requires explicit connection consent.")})
+		return mcp_rpc_result(id,json.Object{"protocolVersion"=json.String(protocol),"capabilities"=json.Object{"tools"=json.Object{}},"serverInfo"=json.Object{"name"=json.String("heimdall-control"),"version"=json.String("0.2.0")},"instructions"=json.String(MCP_CONTROL_INSTRUCTIONS)})
 	case "ping":return mcp_rpc_result(id,json.Object{})
 	case "tools/list":
 		tools,err:=json.parse_string(#load("mcp_tools.json",string),parse_integers=true,allocator=context.temp_allocator)
@@ -299,6 +314,17 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 	}
 	if mcp.resource_write(string(name)) do return mcp_resource_write_call(h,id,raw,view,string(name),args.resource,handle,started)
 	if mcp.apps_write(string(name)) do return mcp_apps_write_call(h,id,raw,view,string(name),args.apps,handle,started)
+	if mcp.skills_write(string(name)) {
+		// An install seals nothing and is an idempotent upsert by (skill, scope),
+		// so a retry with the same arguments converges on the same install row.
+		if h.mutate_skills==nil do return mcp_tool_result(id,"request_failed",true)
+		result,code:=h.mutate_skills(h.create_ctx,raw,view,string(name),args.skills)
+		if code=="invalid_token" do return mcp_unauthorized(h)
+		if code!="" do return mcp_tool_error(id,string(name),code)
+		return mcp_tool_result(id,result,false)
+	}
+	if mcp.external_tool(string(name)) do return mcp_external_call(h,id,raw,view,string(name),args.external,handle,started)
+	if mcp.inbox_tool(string(name)) do return mcp_inbox_call(h,id,raw,view,string(name),args.external,handle,started)
 	if mcp.runtime_tool(string(name)) {
 		if h.runtime==nil do return mcp_tool_result(id,"request_failed",true)
 		cancellation:=MCP_Runtime_Cancellation{h=h,handle=handle,started=started}
@@ -371,20 +397,24 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 	if mcp.catalog_tool(string(name)) do op.tool=string(name)
 	if mcp.resource_tool(string(name)) do op.tool=string(name)
 	is_apps:=mcp.apps_tool(string(name))
+	is_skills:=mcp.skills_tool(string(name))
 	apps_read:mcp.Apps_Read
-	if is_apps do op.tool=string(name)
+	if is_apps || is_skills do op.tool=string(name)
 	defer if mcp.resource_kind(string(name))=="artifact" {for row in data.records {for key in ([]string{"name","description","content","content_base64"}) {if text,typed:=row[key].(json.String);typed && len(text)>0 do crypto.zero_explicit(raw_data(text),len(text))}}}
 	if !op.seal {
 		code:string
-		if is_apps {
-			if h.apps==nil do return mcp_tool_result(id,"request_failed",true)
-			apps_read,code=h.apps(h.create_ctx,view,string(name),args.apps)
+		if is_apps || is_skills {
+			// Both build the reply on the Hub and relay only their sealed text.
+			if is_apps && h.apps==nil || is_skills && h.skills==nil do return mcp_tool_result(id,"request_failed",true)
+			if is_apps {apps_read,code=h.apps(h.create_ctx,view,string(name),args.apps)} else {apps_read,code=h.skills(h.create_ctx,view,string(name),args.skills)}
 			if code=="invalid_token" do return mcp_unauthorized(h)
 			if code!="" do return mcp_tool_error(id,string(name),code)
 			// Nothing sealed to open (apps.runs, or no apps): no decrypting party needed.
 			if len(apps_read.names.records)==0 {
 				encoded,eerr:=json.marshal(apps_read.body,allocator=context.temp_allocator)
 				if eerr!=nil do return mcp_tool_result(id,"request_failed",true)
+				// Skills relay every sealed field, so none may remain here.
+				if is_skills && strings.contains(string(encoded),vault.VAULT_V2_PREFIX) do return mcp_tool_result(id,"decryption_unavailable",true)
 				return mcp_tool_result(id,string(encoded),false)
 			}
 			data=apps_read.names
@@ -431,8 +461,9 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		return mcp_tool_result(id,string(encoded),code!="")
 	}
 	if !mcp.control_result_ok(data,result.response) do return mcp_tool_result(id,"decryption_unavailable",true)
-	if is_apps {
-		merged,merged_ok:=mcp.apps_merge(apps_read,result.response)
+	if is_apps || is_skills {
+		merged:string;merged_ok:bool
+		if is_apps {merged,merged_ok=mcp.apps_merge(apps_read,result.response)} else {merged,merged_ok=mcp.skills_merge(apps_read,result.response)}
 		if !merged_ok do return mcp_tool_result(id,"decryption_unavailable",true)
 		defer crypto.zero_explicit(raw_data(merged),len(merged))
 		return mcp_tool_result(id,merged,false)

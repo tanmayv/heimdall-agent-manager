@@ -28,6 +28,7 @@ tool_revision :: proc(tool:string)->(read,field:string) {
 	case "chains.configure","chains.update":return "chains.get","configuration_revision"
 	case "fleet.apply":return "fleet.read","revision"
 	case "instances.create":return "agents.get","revision"
+	case "instances.update_external","instances.detach_external":return "instances.get_external","revision"
 	}
 	if dot:=strings.index_byte(tool,'.');dot>0 do return strings.concatenate({tool[:dot],".get"},context.temp_allocator),"revision"
 	return tool,"revision"
@@ -49,6 +50,8 @@ tool_not_found :: proc(tool:string)->(arguments,tools:string) {
 	case "instances.operations":return "operation_tool, request_id and agent_instance_id","instances.list"
 	case "instances.list":return "agent_id and bridge_id","agents.list and bridges.list"
 	case "instances.get","instances.start","instances.stop":return "agent_instance_id","instances.list"
+	case "instances.attach_external":return "agent_id and chain_id","agents.list and chains.list"
+	case "instances.update_external","instances.detach_external","instances.get_external","inbox.read","inbox.send":return "agent_instance_id","instances.list"
 	case "providers.list":return "bridge_id, agent_id and provider_profile","bridges.list, agents.list and providers.list"
 	case "chains.list","agents.list","bridges.list","projects.list":return "cursor",tool
 	case "memories.create","memories.update":return "project_id, template_id or agent_id","projects.list, agents.get or agents.list"
@@ -70,6 +73,9 @@ tool_not_found :: proc(tool:string)->(arguments,tools:string) {
 	case "apps.configure":return "app_id and bridge_id","apps.list and bridges.list"
 	case "apps.control":return "app_id, env, version and run_id","apps.get and apps.runs"
 	case "fleet.status","fleet.retry":return "bridge_id and application_id","bridges.list and fleet.apply"
+	case "skills.get","skills.list":return "slug","skills.list"
+	case "skills.usage":return "slug and agent_id","skills.list and agents.list"
+	case "skills.install":return "slug and scope_id","skills.list, projects.list, agents.list and agents.get"
 	}
 	// chains.get, chains.update, chains.message and events.wait.
 	return "chain_id","chains.list"

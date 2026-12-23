@@ -18,6 +18,7 @@ import bots_service "odin_test:hub/service/bots"
 import content_service "odin_test:hub/service/content"
 import taskchain_service "odin_test:hub/service/taskchain"
 import search_service "odin_test:hub/service/search"
+import skill_service "odin_test:hub/service/skill"
 import events "odin_test:hub/service/events"
 import push_service "odin_test:hub/service/push"
 import provider_service "odin_test:hub/service/provider"
@@ -48,6 +49,8 @@ Agent_Action_Handlers :: struct {
 	// task_engine: Task System v2 lease verbs + implicit heartbeat on every
 	// instance-token call. nil in unit tests that do not exercise leases.
 	task_engine: ^taskv2.Service,
+	// Skill catalog reads for agent.skill.list/show (agent_action_skill_handlers.odin).
+	skills: ^skill_service.Skill_Service,
 }
 
 // Lease_Next_Wire is the `lease.next` response: status ∈ granted|current|waiting|none.

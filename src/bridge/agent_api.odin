@@ -246,7 +246,7 @@ bridge_agent_route :: proc(method, params: string) -> Bridge_Agent_Route {
 	case "agent.review.post":
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "review", "post")}
 	case "agent.task.fetch":
-		// {task_id, ref} with ref "#<event_id>" | "facet:<task>:<attempt>:<kind>".
+		// {task_id, ref} with ref "#<event_id>" | "facet:<task>:<attempt>:<kind>" | recall citation id | ... (hub fetch_ref).
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "task", "fetch")}
 	case "agent.task.readiness":
 		// {task_id}: read-only per-edge readiness (REQ-TV2-3b).
@@ -382,6 +382,13 @@ bridge_agent_route :: proc(method, params: string) -> Bridge_Agent_Route {
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "memory", "show")}
 	case "agent.memory.content":
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "memory", "content")}
+	// Skill catalog reads (REQ-SKILL-9): no install or write method exists for
+	// agents. Sealed fields are relayed as stored; ham-ctl opens them with the
+	// bridge keyring, exactly as for memory content.
+	case "agent.skill.list":
+		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "skill", "list")}
+	case "agent.skill.show":
+		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "skill", "show")}
 	case contracts.AGENT_RECALL_METHOD:
 		return Bridge_Agent_Route{kind = .Local, local_op = "recall"}
 	case "agent.search":
@@ -504,6 +511,7 @@ bridge_agent_method_allowed :: proc(method: string) -> bool {
 	     "agent.context.get", "agent.conversation.set_title",
 	     "agent.topic.list", "agent.topic.show", "agent.topic.create", "agent.topic.append", "agent.topic.edit", "agent.topic.pin", "agent.topic.archive", "agent.topic.unarchive", "agent.topic.batch",
 	     "agent.memory.propose", "agent.memory.list", "agent.memory.show", "agent.memory.content",
+	     "agent.skill.list", "agent.skill.show",
 	     "agent.search", contracts.AGENT_RECALL_METHOD,
 	     "agent.artifact.create", "agent.artifact.list", "agent.artifact.show",
 	     "agent.artifact.content", "agent.artifact.update", "agent.artifact.versions",

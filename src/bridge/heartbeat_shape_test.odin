@@ -67,7 +67,7 @@ expect_golden :: proc(t: ^testing.T, frame: Bridge_Heartbeat_Frame, shape: Bridg
 test_heartbeat_golden_core_matches_plan_examples :: proc(t: ^testing.T) {
 	// Plan §2.1: idle Bridge, no instances. Both arrays stay present when empty.
 	expect_golden(t, golden_frame("locked", false, false, 0, nil), SHAPE_CORE,
-		`{"type":"bridge_heartbeat","protocol_version":1,"vault_status":"locked","task_chain_search_ready":false,"task_chain_search_stale":false,"task_chain_search_revision":0,"active_instance_ids":[],"instances":[]}`)
+		`{"type":"bridge_heartbeat","protocol_version":1,"vault_status":"locked","task_chain_search_ready":false,"task_chain_search_stale":false,"task_chain_search_revision":0,"recall_ready":false,"active_instance_ids":[],"instances":[]}`)
 
 	// Plan §2.1: two running agents.
 	running := []Bridge_Heartbeat_Instance{
@@ -75,7 +75,7 @@ test_heartbeat_golden_core_matches_plan_examples :: proc(t: ^testing.T) {
 		{agent_instance_id = "inst_18e1aa00000000b2", launch_epoch = "ep_18e1aa0000000002", state_seq = 1729940000456, runtime_status = "running", activity_status = "idle"},
 	}
 	expect_golden(t, golden_frame("unlocked", true, false, 412, running), SHAPE_CORE,
-		`{"type":"bridge_heartbeat","protocol_version":1,"vault_status":"unlocked","task_chain_search_ready":true,"task_chain_search_stale":false,"task_chain_search_revision":412,` +
+		`{"type":"bridge_heartbeat","protocol_version":1,"vault_status":"unlocked","task_chain_search_ready":true,"task_chain_search_stale":false,"task_chain_search_revision":412,"recall_ready":false,` +
 		`"active_instance_ids":["inst_18e1aa00000000a1","inst_18e1aa00000000b2"],` +
 		`"instances":[` +
 		`{"agent_instance_id":"inst_18e1aa00000000a1","launch_epoch":"ep_18e1aa0000000001","state_seq":1729940000123,"runtime_status":"running","activity_status":"busy"},` +
@@ -89,7 +89,7 @@ test_heartbeat_golden_core_matches_plan_examples :: proc(t: ^testing.T) {
 		{agent_instance_id = "inst_18e1aa00000000c3", runtime_status = " "},
 	}
 	expect_golden(t, golden_frame("unlocked", true, true, 412, terminal), SHAPE_CORE,
-		`{"type":"bridge_heartbeat","protocol_version":1,"vault_status":"unlocked","task_chain_search_ready":true,"task_chain_search_stale":true,"task_chain_search_revision":412,` +
+		`{"type":"bridge_heartbeat","protocol_version":1,"vault_status":"unlocked","task_chain_search_ready":true,"task_chain_search_stale":true,"task_chain_search_revision":412,"recall_ready":false,` +
 		`"active_instance_ids":["inst_18e1aa00000000b2"],` +
 		`"instances":[` +
 		`{"agent_instance_id":"inst_18e1aa00000000a1","launch_epoch":"ep_18e1aa0000000001","state_seq":1729940009001,"runtime_status":"failed","activity_status":"idle"},` +
@@ -102,7 +102,7 @@ test_heartbeat_golden_each_flag_is_independent :: proc(t: ^testing.T) {
 		{agent_instance_id = "inst_a", launch_epoch = "ep_a", state_seq = 7, runtime_status = "running", activity_status = "busy"},
 	}
 	frame := golden_frame("unlocked", true, false, 9, instances)
-	HEAD :: `{"type":"bridge_heartbeat","protocol_version":1,"vault_status":"unlocked","task_chain_search_ready":true,"task_chain_search_stale":false,"task_chain_search_revision":9`
+	HEAD :: `{"type":"bridge_heartbeat","protocol_version":1,"vault_status":"unlocked","task_chain_search_ready":true,"task_chain_search_stale":false,"task_chain_search_revision":9,"recall_ready":false`
 	METADATA :: `,"capabilities":[],"features":` + GOLDEN_FEATURES
 	DIAGNOSTICS :: `,"command_dispatch":` + GOLDEN_DISPATCH + `,"dependency_breakers":` + GOLDEN_BREAKERS + `,"http_retries":` + GOLDEN_RETRIES + `,"operation_recovery":` + GOLDEN_RECOVERY
 	TAIL :: `,"active_instance_ids":["inst_a"],"instances":[{"agent_instance_id":"inst_a","launch_epoch":"ep_a","state_seq":7,"runtime_status":"running","activity_status":"busy"}]}`
@@ -113,15 +113,39 @@ test_heartbeat_golden_each_flag_is_independent :: proc(t: ^testing.T) {
 	expect_golden(t, frame, SHAPE_METADATA, HEAD + DIAGNOSTICS + TAIL)
 	// Diagnostics omission alone removes only the diagnostic members.
 	expect_golden(t, frame, SHAPE_DIAGNOSTICS, HEAD + METADATA + TAIL)
-	// Both: the eight-member core.
+	// Both: the nine-member core.
 	expect_golden(t, frame, SHAPE_CORE, HEAD + TAIL)
 
-	// The core has exactly eight top-level members.
+	// The core has exactly nine top-level members (recall_ready joined the eight of
+	// plan §2.1, REQ-SR-2).
 	core := bridge_heartbeat_frame_json(frame, SHAPE_CORE)
 	defer delete(core)
 	value, _ := json.parse_string(core, .JSON, true, context.temp_allocator)
 	obj, _ := value.(json.Object)
-	testing.expect_value(t, len(obj), 8)
+	testing.expect_value(t, len(obj), 9)
+}
+
+// REQ-SR-2: recall_ready is its own member, and the skip count and last error ride
+// the heartbeat only when there is something to say.
+@(test)
+test_heartbeat_golden_search_health_members :: proc(t: ^testing.T) {
+	frame := golden_frame("unlocked", true, false, 9, nil)
+	frame.recall_ready = true
+	expect_golden(t, frame, SHAPE_CORE,
+		`{"type":"bridge_heartbeat","protocol_version":1,"vault_status":"unlocked","task_chain_search_ready":true,"task_chain_search_stale":false,"task_chain_search_revision":9,"recall_ready":true,"active_instance_ids":[],"instances":[]}`)
+
+	// A degraded index: ready, one document skipped, the cause named.
+	frame.search_skipped = 1
+	frame.search_last_error = "decrypt"
+	expect_golden(t, frame, SHAPE_CORE,
+		`{"type":"bridge_heartbeat","protocol_version":1,"vault_status":"unlocked","task_chain_search_ready":true,"task_chain_search_stale":false,"task_chain_search_revision":9,"task_chain_search_skipped":1,"task_chain_search_last_error":"decrypt","recall_ready":true,"active_instance_ids":[],"instances":[]}`)
+
+	// Chain search failing while recall works: the incident's state, now visible.
+	frame.search_ready = false
+	frame.search_skipped = 0
+	frame.search_last_error = "fetch_status_503"
+	expect_golden(t, frame, SHAPE_CORE,
+		`{"type":"bridge_heartbeat","protocol_version":1,"vault_status":"unlocked","task_chain_search_ready":false,"task_chain_search_stale":false,"task_chain_search_revision":9,"task_chain_search_last_error":"fetch_status_503","recall_ready":true,"active_instance_ids":[],"instances":[]}`)
 }
 
 // ---- live builder ----
@@ -176,7 +200,10 @@ METADATA_MEMBERS := [?]string{"capabilities", "features"}
 @(private = "file")
 DIAGNOSTIC_MEMBERS := [?]string{"command_dispatch", "dependency_breakers", "http_retries", "operation_recovery"}
 @(private = "file")
-CORE_MEMBERS := [?]string{"type", "protocol_version", "vault_status", "task_chain_search_ready", "task_chain_search_stale", "task_chain_search_revision", "active_instance_ids", "instances"}
+CORE_MEMBERS := [?]string{"type", "protocol_version", "vault_status", "task_chain_search_ready", "task_chain_search_stale", "task_chain_search_revision", "recall_ready", "active_instance_ids", "instances"}
+// Present only when the live search index has skips or an error (REQ-SR-2).
+@(private = "file")
+OPTIONAL_SEARCH_MEMBERS := [?]string{"task_chain_search_skipped", "task_chain_search_last_error"}
 
 @(private = "file")
 expect_members :: proc(t: ^testing.T, obj: json.Object, metadata, diagnostics: bool, loc := #caller_location) {
@@ -184,6 +211,7 @@ expect_members :: proc(t: ^testing.T, obj: json.Object, metadata, diagnostics: b
 	for m in METADATA_MEMBERS do testing.expectf(t, (m in obj) == metadata, "metadata member %s present=%v", m, metadata, loc = loc)
 	for m in DIAGNOSTIC_MEMBERS do testing.expectf(t, (m in obj) == diagnostics, "diagnostic member %s present=%v", m, diagnostics, loc = loc)
 	want := len(CORE_MEMBERS)
+	for m in OPTIONAL_SEARCH_MEMBERS do if m in obj do want += 1
 	if metadata do want += len(METADATA_MEMBERS)
 	if diagnostics do want += len(DIAGNOSTIC_MEMBERS) // stats are off in these tests
 	testing.expect_value(t, len(obj), want, loc)

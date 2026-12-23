@@ -76,6 +76,7 @@ stream_cdp_list :: proc(profile: string) -> (tabs: []Stream_Tab, port: u16, occu
 		conn, state := stream_cdp_verified(candidate, profile)
 		if state == .Foreign do return nil, 0, true, false
 		if state == .Absent do continue
+		if state == .Unknown do return nil, candidate, false, false // slow, not gone: no list this time
 		defer httpc.websocket_close(&conn)
 		tabs, ok = stream_cdp_tabs(&conn)
 		return tabs, candidate, false, ok
@@ -91,7 +92,9 @@ stream_cdp_target_valid :: proc(id: string) -> bool {
 	return true
 }
 
-Stream_Identity :: enum {Absent, Foreign, Verified}
+// Unknown: the browser's /json/version did not answer in time. A slow browser
+// is not an absent one: nothing may be launched over it (browser_ensure).
+Stream_Identity :: enum {Absent, Foreign, Verified, Unknown}
 Stream_CDP_Message :: struct {
 	id: int,
 	method, sessionId: string,
@@ -231,11 +234,14 @@ stream_cdp_wait :: proc(conn: ^httpc.WebSocket, id: int, on_event: Stream_CDP_Ev
 	return {}, false
 }
 
-stream_cdp_verified :: proc(port: u16, profile: string) -> (httpc.WebSocket, Stream_Identity) {
+// Absent means nothing answers on the port (refused); a request that times out
+// is Unknown, never Absent (REQ-HP-5).
+stream_cdp_verified :: proc(port: u16, profile: string, timeout_ms := 500) -> (httpc.WebSocket, Stream_Identity) {
 	url, url_err := httpc.url_from_parts("http", "127.0.0.1", int(port))
 	if url_err != .None do return {}, .Absent
-	resp, err := httpc.send({method = .GET, url = url, path = {"json", "version"}, timeout_ms = 500, max_response_bytes = 16 * 1024})
+	resp, err := httpc.send({method = .GET, url = url, path = {"json", "version"}, timeout_ms = timeout_ms, max_response_bytes = 16 * 1024})
 	defer httpc.response_destroy(&resp)
+	if err == .Timeout do return {}, .Unknown
 	if err != .None do return {}, .Absent
 	if resp.status != 200 do return {}, .Foreign
 	info: struct { webSocketDebuggerUrl: string }

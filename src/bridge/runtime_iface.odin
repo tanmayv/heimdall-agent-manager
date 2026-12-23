@@ -186,6 +186,9 @@ bridge_runtime_effective_mode :: proc(rt: ^Agent_Runtime, instance: string, kind
 
 bridge_runtime_submit_to :: proc(rt: ^Agent_Runtime, instance: string, input: Runtime_Input, mode: Runtime_Mode = .Queue) -> bool {
 	if rt == nil || rt.submit == nil || strings.trim_space(instance) == "" do return false
+	// Input to an agent waits for the first hosted pass (hosted_process_agent.odin): before it, an
+	// adopted child's runtime state is not restored yet. Not delivered; the caller keeps it.
+	if bridge_agent_gate() != "" do return false
 	return rt.submit(instance, input, bridge_runtime_effective_mode(rt, instance, input.kind, mode))
 }
 

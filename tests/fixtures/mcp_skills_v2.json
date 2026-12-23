@@ -1,0 +1,60 @@
+{
+  "synthetic_fixture": true,
+  "now_ms": 1793430000000,
+  "request": {
+    "owner": "usr_mcp_task_fixture",
+    "client": "client-task-fixture",
+    "redirect": "https://client.example/callback",
+    "resource": "https://hub.example/api/v1/mcp",
+    "scope": "mcp:chains mcp:tasks:read mcp:tasks:write mcp:skills:read",
+    "grant": "grant-task-fixture",
+    "family": "family-task-fixture",
+    "revision": 1,
+    "expires_ms": 1793430300000
+  },
+  "directory": {
+    "version": 1,
+    "current_epoch": 1,
+    "root_device_id": "dev_0d106bd4d07a9afbef27bf74dd1c26fc",
+    "head_hash": "ced43adc53d936bfc0c89f2f0d8513e937ceb97ca906f0628544c81b0dd7b473",
+    "log": [
+      {
+        "seq": 1,
+        "statement": "heimdall-vault-statement/v2\ntype=genesis\nuser_id=usr_mcp_task_fixture\nseq=1\nprev_hash=\nissuer_device_id=dev_0d106bd4d07a9afbef27bf74dd1c26fc\nissued_at_ms=1797879463354\nsubject_device_id=dev_0d106bd4d07a9afbef27bf74dd1c26fc\nsubject_kind=browser\nsubject_sign_pub=04715090950d9f0a9b725ef22e08f8714a284c8c92a0cf1bd7fe03b0a53110da42d4b8d9c6530a2691a78507509f89bb53f00b6257c38ebdc6acd70b02152a4ac6\nsubject_ecdh_pub=0416150a51ff41cb71d2e6ec63a8cc44be12c427b42c978eb923f3761f0eb46eeebe9376847e1622e739dded0232cf6656f1cfc78cd6a142d243b1f0de3f5379b5\nsubject_sign_alg=ecdsa-p256-sha256\nsubject_wrap_alg=ecdh-p256-hkdf-sha256-aes256gcm\nsubject_label_b64=Um9vdCBicm93c2Vy\nepoch=1\nepoch_commit=d52f824248391d432519b2ec0b187fcf2791951ad149cf8275ebc677c94df17b\nwrap_sha256=4831e6b6702323c1850c5d65ed90cd26b1b989d58cae42f00807b995200eb6ce",
+        "signature": {
+          "alg": "ecdsa-p256-sha256",
+          "sig": "101b409e2a344f259ab863eb88e4d6e725ddec524f941aaf645b050811d3efa0b75c8e7a14114a3c5f872cb43f7219ab46d0c818bbfeb76c15087f3e563dc0e7"
+        }
+      }
+    ],
+    "devices": [
+      {
+        "device_id": "dev_0d106bd4d07a9afbef27bf74dd1c26fc",
+        "kind": "browser",
+        "label": "Root browser",
+        "fingerprint": "750e 1238 c336 cfd8",
+        "status": "approved",
+        "sign_alg": "ecdsa-p256-sha256",
+        "wrap_alg": "ecdh-p256-hkdf-sha256-aes256gcm",
+        "sign_public_key": "04715090950d9f0a9b725ef22e08f8714a284c8c92a0cf1bd7fe03b0a53110da42d4b8d9c6530a2691a78507509f89bb53f00b6257c38ebdc6acd70b02152a4ac6",
+        "ecdh_public_key": "0416150a51ff41cb71d2e6ec63a8cc44be12c427b42c978eb923f3761f0eb46eeebe9376847e1622e739dded0232cf6656f1cfc78cd6a142d243b1f0de3f5379b5"
+      }
+    ],
+    "retired_hints": [],
+    "reset": null
+  },
+  "hosted": {
+    "request": "ticket-task-fixture",
+    "consent": "{\"v\":2,\"owner\":\"usr_mcp_task_fixture\",\"vault_id\":\"0d106bd4d07a9afb\",\"client\":\"client-task-fixture\",\"resource\":\"https://hub.example/api/v1/mcp\",\"scope\":\"mcp:chains mcp:tasks:read mcp:tasks:write mcp:skills:read\",\"grant\":\"grant-task-fixture\",\"family\":\"family-task-fixture\",\"revision\":1,\"mode\":\"hosted\",\"recipient\":\"mcp_aacc7f5a-8588-488e-a0be-7c905a639dd2\",\"recipient_public_key\":\"04e6d1a84c00e17bda3e88563697285e3f592dd9ecb7276d6d74bf0afb3c3ef38f21e1bc2ed6da4165f992201916a4e6fd173072f4bb107c3574a283a62b3fab05\",\"approver\":\"dev_0d106bd4d07a9afbef27bf74dd1c26fc\",\"directory_version\":1,\"directory_head\":\"ced43adc53d936bfc0c89f2f0d8513e937ceb97ca906f0628544c81b0dd7b473\",\"epoch\":1,\"issued_ms\":1793430000000,\"wrap_sha256\":\"b05e35c6eae7febd198f2762c712be04bcde2227d4af208082bcf9a01adab327\"}",
+    "signature": "{\"alg\":\"ecdsa-p256-sha256\",\"sig\":\"1e964d32ea1211b3ac26266d064a2774c64f81092999ba7d4a609e0e37053391c05ea13e3565563975a1fdd02d2f3658bc229b99a110505963664abaf1cebd57\"}",
+    "wrap_json": "{\"v\":1,\"alg\":\"ecdh-p256-hkdf-sha256-aes256gcm\",\"recipient_device_id\":\"mcp_aacc7f5a-8588-488e-a0be-7c905a639dd2\",\"directory_version\":1,\"current_epoch\":1,\"ephemeral_public_key\":\"04ed11ffb282cd44f954cd7a898c574b47b1e344a7a6c39ce54e8de9071b710d352b77bafcc869cc291560d83d9c9510c6a4912e687c773c207097110b66ad0f10\",\"iv\":\"7776a5e55610b96fcdbac3d6\",\"ciphertext\":\"4119b2a7814c576202484a13ae1bb95ffe16e92563195fa920813cb573d61bb305918408b544d3c2ee0a4b07af3c1a104dc6e19d9a6ec0007bc592dfca2e6b0c674328b912dae7bc0c32a3f8e9213ea997a9bde82519556adbfe2eee\",\"wrapped_by_device_id\":\"dev_0d106bd4d07a9afbef27bf74dd1c26fc\",\"signature\":{\"alg\":\"ecdsa-p256-sha256\",\"sig\":\"5e9e19219090708d2f50d3b8fbc04f3a84cb4706ac0891a5be5eaa5672ba431f38c89652767f3bbdff5615b24209372279bc48b3d9ed793028a393e898372ae3\"}}",
+    "private_capability": "d1d21bc8cb9402705b3764cbf260af44b5c8e168271ce956a6cac84d5f6bd658"
+  },
+  "device": {
+    "request": "ticket-task-fixture",
+    "consent": "{\"v\":2,\"owner\":\"usr_mcp_task_fixture\",\"vault_id\":\"0d106bd4d07a9afb\",\"client\":\"client-task-fixture\",\"resource\":\"https://hub.example/api/v1/mcp\",\"scope\":\"mcp:chains mcp:tasks:read mcp:tasks:write mcp:skills:read\",\"grant\":\"grant-task-fixture\",\"family\":\"family-task-fixture\",\"revision\":1,\"mode\":\"device\",\"recipient\":\"\",\"recipient_public_key\":\"\",\"approver\":\"dev_0d106bd4d07a9afbef27bf74dd1c26fc\",\"directory_version\":1,\"directory_head\":\"ced43adc53d936bfc0c89f2f0d8513e937ceb97ca906f0628544c81b0dd7b473\",\"epoch\":1,\"issued_ms\":1793430000000,\"wrap_sha256\":\"\"}",
+    "signature": "{\"alg\":\"ecdsa-p256-sha256\",\"sig\":\"acefd43ef98e0750855e441e2657d568cec13e2cdcc944f0baa2e60420df9e65d45731aa21c86f479965b51bdc476350b9eb6b31c73f1cee47082438d5ae7234\"}",
+    "wrap_json": "",
+    "private_capability": ""
+  }
+}

@@ -107,6 +107,15 @@ ACP_Runtime :: struct {
     notice_interval_ms: i64,
     inbox_started: bool, // dispatcher enables ticks only after begin/restore
     hint_dispatch_pending: []string, // borrowed within one synchronous prompt call
+    // Bounded join (acp_inbox_hint_hold): the front user input held for its
+    // own recall hint, and since when (dispatcher clock). In memory only.
+    hint_hold_id: string,
+    hint_hold_since_ms: i64,
+    // Hint notices riding the steer in flight. They stay queued (armored)
+    // until the steer resolves: injected removes them, rejected keeps them
+    // for the prompt that then carries their message.
+    steering_hints: [dynamic]string,
+    steering_text: string, // borrowed within one synchronous steer call (acp_inbox_steering_text)
     // Usage (acp_runtime_usage_emit). usage_model: the concrete model the
     // protocol named for this session (Codex thread/start|resume `model`,
     // generic ACP usage_update _meta[usage_meta_model_key]), "" = unknown;
@@ -529,9 +538,10 @@ acp_runtime_work :: proc(data: rawptr, c: ^ACP_RPC_Client, argument: string) -> 
         acp_runtime_drain(r)
         return true
     case "exit":
-        socket, ok := bridge_pty_host_ensure_daemon(); if !ok do return false
+        // Through the daemon seam (acp_runtime_io), as reconcile and recovery list pipes.
+        socket, ok := acp_runtime_io.ensure_daemon(); if !ok do return false
         frame := pty_host_encode_pipe_request({kind = .List}); defer delete(frame)
-        reply, got := pty_host_request_deadline(socket, frame, 2000); defer pty_host_reply_delete(reply)
+        reply, got := acp_runtime_io.request(socket, frame, 2000); defer pty_host_reply_delete(reply)
         if !got || reply.kind != .Pipe_List do return false
         for pipe in reply.pipes {
             if pipe.instance == r.instance && (pipe.generation != r.generation || pipe.alive) do return true
@@ -628,6 +638,8 @@ acp_runtime_destroy :: proc(r: ^ACP_Runtime) {
     acp_turn_outcome_destroy(&r.turn_outcome)
     bridge_inbox_input_delete(r.d.steering_input)
     for id in r.d.dispatched do delete(id); delete(r.d.dispatched)
+    delete(r.hint_hold_id)
+    for id in r.steering_hints do delete(id); delete(r.steering_hints)
     acp_runtime_durable_free_driver_state(acp_runtime_driver(r), &r.d)
     bridge_inbox_release(r.inbox)
     free(r)
@@ -800,7 +812,7 @@ acp_runtime_launch :: proc(command, instance, epoch, etag, run_dir, endpoint, pr
     sync.mutex_lock(&bridge_runtime_mutex)
     for &inst in bridge_runtime_instances do if inst.agent_instance_id == instance { inst.runtime_transport = "acp"; inst.acp_session_ready = false; bridge_runtime_replace_acp_error(&inst, "") }
     sync.mutex_unlock(&bridge_runtime_mutex)
-    reply, spawned := pty_host_spawn_pipe(socket, req)
+    reply, spawned := acp_hosted_spawn_pipe(socket, req)
     defer pty_host_reply_delete(reply)
     if !spawned || reply.kind != .Spawned || reply.generation == "" { acp_runtime_destroy(r); return false, "acp_spawn_failed", bridge_error(.agent_launch_failed, .spawn) }
     r.generation = strings.clone(reply.generation)

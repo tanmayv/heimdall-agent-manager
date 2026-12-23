@@ -1,0 +1,71 @@
+package taskv2
+
+import "core:testing"
+import domain "odin_test:hub/domain"
+import iface "odin_test:hub/repository/iface"
+import agent "odin_test:hub/service/agent"
+
+// The shared fixture reads an unknown status as never started; answer an
+// external row the way production liveness does.
+@(private = "file")
+external_process_fact :: proc(inst: domain.Agent_Instance) -> agent.Agent_Liveness {
+	if domain.agent_instance_is_external(inst) do return agent.agent_liveness(nil, inst, cache_only = true)
+	return fixture_process_fact(inst)
+}
+
+// An external instance of a fleet agent is inert for the matcher: it takes
+// no capacity slot, is never woken, granted or stopped, and a bridge instance
+// of the same agent still gets the work (docs/plans/external-agents.md X2).
+@(test)
+test_matcher_ignores_external_instance_of_fleet_agent :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "m_external")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	fx.svc.fixture_process_fact = external_process_fact
+	chain := seed_live_chain(t, fx, "chain_x")
+	seed_fleet(fx, chain, "agt_w", capacity = 1)
+	ext := seed_instance(fx, chain, "inst_ext", "agt_w", "", domain.RUNTIME_STATUS_EXTERNAL)
+	testing.expect(t, domain.agent_instance_is_external(ext), "seeded an external row")
+	seed_instance(fx, chain, "inst_w1", "agt_w", "br_1", "idle")
+
+	t1 := publish_task(t, fx, chain, "task_1")
+	testing.expect_value(t, t1.state, domain.Task_State.In_Progress)
+	lease, held := lease_of(fx, "inst_w1")
+	testing.expect(t, held, "the bridge instance holds the lease")
+	testing.expect_value(t, lease.task_id, t1.task_id)
+	_, ext_held := lease_of(fx, "inst_ext")
+	testing.expect(t, !ext_held, "the external instance is never granted work")
+	testing.expect(t, !wake_log_has_run(log, "inst_ext"), "the external instance is never woken")
+
+	// Completing the work stops the bridge holder only.
+	submit_via_release(t, fx, lease)
+	testing.expect(t, wake_log_has_stop(log, "inst_w1"), "the holder is stopped")
+	testing.expect(t, !wake_log_has_stop(log, "inst_ext"), "the external instance is never stopped")
+	row, _, _ := iface.agent_get_instance(&fx.agents, "inst_ext")
+	testing.expect_value(t, row.runtime_status, domain.RUNTIME_STATUS_EXTERNAL)
+	testing.expect_value(t, row.bridge_id, "")
+}
+
+// The capacity scan alone: an external instance (attached or detached) never
+// occupies a slot, so it cannot block a JIT launch for its agent.
+@(test)
+test_reuse_scan_does_not_count_external_instance :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "m_external_scan")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	fx.svc.fixture_process_fact = external_process_fact
+	chain := seed_live_chain(t, fx, "chain_xs")
+	seed_fleet(fx, chain, "agt_w", capacity = 1)
+	seed_instance(fx, chain, "inst_ext", "agt_w", "", domain.RUNTIME_STATUS_EXTERNAL)
+	ctx, cok, cerr := load_match_context(&fx.svc, chain, with_tasks = false)
+	defer destroy_match_context(&ctx)
+	if !testing.expect(t, cok, cerr.message) do return
+	found := false
+	for inst in ctx.instances do if inst.agent_instance_id == "inst_ext" do found = true
+	testing.expect(t, found, "the external member is in the match context")
+	fleet := domain.Task_Chain_Fleet{task_chain_id = chain.chain_id, agent_id = "agt_w", capacity = 1}
+	scan := reuse_scan(&fx.svc, nil, &ctx, domain.Task{task_id = "task_x", chain_id = chain.chain_id}, fleet, "", "br_1", domain.LEASE_KIND_WORK, "")
+	testing.expect_value(t, scan.occupied, 0)
+	testing.expect_value(t, scan.verification_wait, "")
+	testing.expect(t, !scan.have_live && !scan.have_warm, "an external instance is never a reuse candidate")
+}

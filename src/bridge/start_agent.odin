@@ -169,6 +169,8 @@ bridge_start_wrap_launch :: proc(text: string) -> string {
 bridge_hub_handle_start_agent :: proc(conn: ^ws.Connection, text: string) {
 	command_id := extract_json_string(text,"command_id","")
 	defer delete(command_id)
+	// Before the first hosted pass: held, and run when the gate opens (agent_start_hold.odin).
+	if agent_start_hold(contracts.START_AGENT_FRAME, command_id, text) do return
 	// The failed result carries why the launch failed (the hub shows it, E8-F3).
 	detail := ""
 	defer delete(detail)

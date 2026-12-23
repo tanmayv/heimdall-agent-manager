@@ -7,7 +7,7 @@ CONTROL_SCOPE_BASE :: "mcp:chains"
 // write does not silently add read, runtime control or approval authority.
 // Append-only: a new capability goes last, so every signed scope string keeps
 // its exact meaning (an existing grant never gains one it did not list).
-CONTROL_SCOPE_CAPABILITIES :: [19]string{
+CONTROL_SCOPE_CAPABILITIES :: [22]string{
 	"mcp:tasks:read", "mcp:tasks:write",
 	"mcp:agents:read", "mcp:agents:write",
 	"mcp:instances:read", "mcp:instances:control",
@@ -18,6 +18,10 @@ CONTROL_SCOPE_CAPABILITIES :: [19]string{
 	"mcp:chains:message",
 	"mcp:apps:read", "mcp:apps:write",
 	"mcp:topics:read", "mcp:topics:write",
+	"mcp:skills:read", "mcp:skills:write",
+	// External agents (docs/plans/external-agents.md 6.3): attach this
+	// connection as an agent of a chain, edit its link, detach, and its inbox.
+	"mcp:claims",
 }
 control_scopes_valid :: proc(scope:string)->bool {
 	if scope==CONTROL_SCOPE_BASE do return true

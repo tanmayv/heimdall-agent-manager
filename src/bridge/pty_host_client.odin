@@ -901,49 +901,75 @@ bridge_pty_host_signal :: proc(client: ^Pty_Host_Client, shell_id: string, signa
 	return result == .Delivered
 }
 
+// Pty_Host_Request_Status says how a deadline-bounded request ended. Timed_Out is the
+// wedged-daemon signature (F5): the socket accepted the connection (a stopped daemon's
+// listen backlog still does) but no complete reply arrived before the deadline. It is
+// kept apart from Unreachable/Failed because a caller must not treat a daemon that may
+// still be alive like a dead one (retire it, start a replacement, report its children lost).
+Pty_Host_Request_Status :: enum {
+	Ok,          // a control reply arrived (the caller still checks its kind)
+	Unreachable, // nothing accepted the connection (no socket, refused, test fence)
+	Failed,      // the connection closed or errored, or the reply did not decode
+	Timed_Out,   // connected, but the request or its reply did not complete in time
+}
+
+// Bounds for READ-ONLY daemon queries (ping, list, capture). A request that changes
+// the daemon (spawn, restart, close, signal, startup launch, input) is not bounded
+// this way: the daemon would still act on it after the bridge gave up, and a retry
+// would then launch or report twice. ensure_daemon's bounded ping fails fast in front
+// of those, so a daemon that is already wedged never receives one.
+PTY_HOST_PING_TIMEOUT_MS :: 2000
+PTY_HOST_QUERY_TIMEOUT_MS :: 5000
+
 // One nonblocking socket, owned entirely by this caller, and one monotonic
 // deadline for all writes and every frame read (including unsolicited frames).
 pty_host_request_deadline :: proc(socket_path: string, request: []byte, timeout_ms: int) -> (Pty_Host_Reply, bool) {
-	if timeout_ms <= 0 do return {}, false
+	reply, status := pty_host_request_deadline_status(socket_path, request, timeout_ms)
+	return reply, status == .Ok
+}
+
+// pty_host_request_deadline_status is pty_host_request_deadline that also says why a
+// request produced no reply. Caller owns the reply when status == .Ok.
+pty_host_request_deadline_status :: proc(socket_path: string, request: []byte, timeout_ms: int) -> (Pty_Host_Reply, Pty_Host_Request_Status) {
+	if timeout_ms <= 0 do return {}, .Failed
 	start := time.tick_now()
-	if !pty_host_test_socket_allowed(socket_path) do return {}, false
+	if !pty_host_test_socket_allowed(socket_path) do return {}, .Unreachable
 	fd, dial_ok := local_socket.dial_nonblocking(strings.trim_prefix(socket_path, "unix:"))
-	if !dial_ok do return {}, false
+	if !dial_ok do return {}, .Unreachable
 	defer local_socket.close(fd)
 	duration := time.Duration(timeout_ms)*time.Millisecond
 	sent := 0
 	for sent < len(request) && time.tick_since(start) < duration {
 		n, err := local_socket.send_ex(fd, request[sent:])
 		if err == .Would_Block || err == .Interrupted { time.sleep(time.Millisecond); continue }
-		if err != .None || n <= 0 do return {}, false
+		if err != .None || n <= 0 do return {}, .Failed
 		sent += n
 	}
-	if sent != len(request) do return {}, false
-	read_exact :: proc(fd: local_socket.Socket, bytes: []byte, start: time.Tick, duration: time.Duration) -> bool {
+	if sent != len(request) do return {}, .Timed_Out
+	read_exact :: proc(fd: local_socket.Socket, bytes: []byte, start: time.Tick, duration: time.Duration) -> Pty_Host_Request_Status {
 		got := 0
 		for got < len(bytes) && time.tick_since(start) < duration {
 			n, err := local_socket.recv_ex(fd, bytes[got:])
 			if err == .Would_Block || err == .Interrupted { time.sleep(time.Millisecond); continue }
-			if err != .None || n <= 0 do return false
+			if err != .None || n <= 0 do return .Failed
 			got += n
 		}
-		return got == len(bytes)
+		return .Ok if got == len(bytes) else .Timed_Out
 	}
 	for _ in 0..<PTY_HOST_REQUEST_MAX_SKIP {
 		prefix: [4]byte
-		if !read_exact(fd, prefix[:], start, duration) do return {}, false
+		if status := read_exact(fd, prefix[:], start, duration); status != .Ok do return {}, status
 		length := u32(prefix[0])<<24 | u32(prefix[1])<<16 | u32(prefix[2])<<8 | u32(prefix[3])
-		if length > PTY_HOST_MAX_FRAME_BYTES do return {}, false
+		if length > PTY_HOST_MAX_FRAME_BYTES do return {}, .Failed
 		payload := make([]byte, int(length))
-		ok := read_exact(fd, payload, start, duration)
-		if !ok { delete(payload); return {}, false }
+		if status := read_exact(fd, payload, start, duration); status != .Ok { delete(payload); return {}, status }
 		reply, decoded := pty_host_decode_reply(payload)
 		delete(payload)
-		if !decoded do return {}, false
+		if !decoded do return {}, .Failed
 		if pty_host_reply_is_async(reply.kind) { pty_host_reply_delete(reply); continue }
-		return reply, true
+		return reply, .Ok
 	}
-	return {}, false
+	return {}, .Failed
 }
 
 // pty_host_test_socket_allowed is the test-only fence around the pty-host socket:

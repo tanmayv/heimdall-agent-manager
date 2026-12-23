@@ -917,18 +917,44 @@ bridge_shell_session_load_specs :: proc(data_dir: string, allocator: runtime.All
 		if !strings.has_suffix(info.name, ".json") || strings.has_suffix(info.name, ".tmp.json") do continue
 		// skip .tmp files (from an interrupted write)
 		if strings.has_suffix(info.name, ".tmp") do continue
-
 		path := strings.concatenate({dir, "/", info.name})
+		defer delete(path)
+		if s, ok := bridge_shell_session_read_spec(path, allocator); ok do append(&result, s)
+	}
+	return result[:]
+}
+
+// bridge_shell_session_load_spec reads the spec of one session, like load_specs (the same ownership
+// rule: the strings come from `allocator`).
+bridge_shell_session_load_spec :: proc(data_dir, session_id: string, allocator: runtime.Allocator) -> (Bridge_Shell_Session, bool) {
+	if session_id == "" || strings.contains_any(session_id, "/\\") || strings.has_prefix(session_id, ".") do return {}, false
+	dir := bridge_shell_session_spec_dir(data_dir)
+	defer delete(dir)
+	path := strings.concatenate({dir, "/", session_id, ".json"})
+	defer delete(path)
+	s, ok := bridge_shell_session_read_spec(path, allocator)
+	if ok && s.session_id != session_id {
+		bridge_shell_session_free_fields(s, allocator)
+		return {}, false
+	}
+	return s, ok
+}
+
+// bridge_shell_session_read_spec parses one spec file. A corrupt one is logged and skipped; one of a
+// retired kind is removed.
+@(private = "file")
+bridge_shell_session_read_spec :: proc(path: string, allocator: runtime.Allocator) -> (Bridge_Shell_Session, bool) {
+	{
 		raw, ferr := os.read_entire_file(path, context.allocator)
-		delete(path)
-		if ferr != nil do continue
+		if ferr != nil do return {}, false
 		defer delete(raw)
+		name := path[strings.last_index_byte(path, '/') + 1:]
 
 		spec: Shell_Session_Spec
 		jerr := json.unmarshal(raw, &spec, allocator = context.temp_allocator)
 		if jerr != nil {
-			fmt.eprintln("bridge shell session: corrupt spec, skipping:", info.name)
-			continue
+			fmt.eprintln("bridge shell session: corrupt spec, skipping:", name)
+			return {}, false
 		}
 
 		kind, kind_ok := bridge_shell_session_kind_from_str(spec.kind)
@@ -936,11 +962,9 @@ bridge_shell_session_load_specs :: proc(data_dir: string, allocator: runtime.All
 			// A spec of a retired kind (kind=run, from before agent_run replaced Hub
 			// run sessions). Nothing here can run or report it any more, and reconcile
 			// would otherwise re-read it on every reconnect, so it is dropped once.
-			fmt.eprintln("bridge shell session: dropping spec of retired kind", spec.kind, info.name)
-			stale := strings.concatenate({dir, "/", info.name})
-			_ = os.remove(stale)
-			delete(stale)
-			continue
+			fmt.eprintln("bridge shell session: dropping spec of retired kind", spec.kind, name)
+			_ = os.remove(path)
+			return {}, false
 		}
 
 		s: Bridge_Shell_Session
@@ -975,13 +999,10 @@ bridge_shell_session_load_specs :: proc(data_dir: string, allocator: runtime.All
 			s.pty_host_provenance_known = true
 		}
 
-		if s.session_id != "" {
-			append(&result, s)
-		} else {
-			bridge_shell_session_free_fields(s, allocator)
-		}
+		if s.session_id != "" do return s, true
+		bridge_shell_session_free_fields(s, allocator)
+		return {}, false
 	}
-	return result[:]
 }
 
 bridge_shell_session_delete_spec :: proc(data_dir: string, session_id: string) {
@@ -1019,9 +1040,38 @@ bridge_shell_reconcile_end :: proc() {
 	_bridge_shell_reconcile_running = false
 }
 
-// bridge_shell_sessions_known: a pass has compared the specs with the pty-host's roster, so a session
-// missing from the map is really gone. Until then absence proves nothing (app_status, app_start).
-bridge_shell_sessions_known: bool
+// bridge_hosted_reconcile_apps runs the hosted-process core's pass for apps, then for the shared
+// browser (hosted_process_browser.odin), and tells the gate how it went (hosted_process.odin): it opens
+// only once every kind was decided. A session missing from the map is really gone only after a
+// completed pass; until then absence proves nothing (app_status, app_start). The return value is the
+// app pass's: the inventory and kill-intent resolution that follow it read the app sessions only.
+bridge_hosted_reconcile_apps :: proc(m: ^Bridge_Shell_Session_Map, data_dir: string) -> bool {
+	ctx := App_Hosted{m, data_dir}
+	adapter := app_hosted_adapter(&ctx)
+	env := Hosted_Env{data_dir, hosted_daemon_provider()}
+	pass, ok := hosted_reconcile_pass(&env, &adapter)
+	if ok && pass != {} do fmt.println("hosted: app pass —", pass)
+	browser_ok := ok && bridge_hosted_reconcile_browser(data_dir)
+	hosted_gate_record(browser_ok, !browser_ok)
+	return ok
+}
+
+// bridge_hosted_watch_daemon reconciles when the pty-host daemon was replaced since the last pass. A
+// bridge with no hosted record never dials (or starts) a daemon for it.
+bridge_hosted_watch_daemon :: proc() {
+	if !hosted_gate_open() do return // the first pass is still due; the gate and the reconnect ask for it
+	data_dir := bridge_shell_data_dir()
+	defer delete(data_dir)
+	recorded := len(hosted_ledger_load(data_dir, APP_HOSTED_KIND)) + len(hosted_ledger_load(data_dir, AGENT_HOSTED_KIND)) +
+		len(hosted_ledger_load(data_dir, BROWSER_HOSTED_KIND))
+	if recorded == 0 do return
+	daemon := hosted_daemon_provider()
+	daemon_id, reachable := daemon.identity(daemon.data)
+	if reachable && hosted_daemon_changed(daemon_id) {
+		fmt.println("hosted: the pty-host daemon was replaced; reconciling")
+		bridge_shell_session_reconcile_now()
+	}
+}
 
 // bridge_shell_session_reconcile_now resolves the data dir and the live pty-host
 // agent list, then runs a reconcile pass. Intended to be launched on a background
@@ -1054,7 +1104,10 @@ bridge_shell_session_reconcile_now :: proc() {
 	bridge_shell_output_sweep_if_due()
 
 	socket, sock_ok := bridge_pty_host_ensure_daemon()
-	if !sock_ok do return
+	if !sock_ok {
+		hosted_gate_record(false, true) // a start waiting on the gate learns it after HOSTED_GATE_TIMEOUT
+		return
+	}
 
 	// SUBSCRIBE TO THE DAEMON'S EVENT STREAM ON EVERY RECONNECT, not only after a spawn
 	// (REQ-SHELL-23).
@@ -1084,7 +1137,10 @@ bridge_shell_session_reconcile_now :: proc() {
 	// an intent recorded DURING the read be judged against a roster that predates it.
 	roster_at := time.tick_now()
 	reply, list_ok := bridge_pty_host_list(socket)
-	if !list_ok do return
+	if !list_ok {
+		hosted_gate_record(false, true)
+		return
+	}
 	defer pty_host_reply_delete(reply)
 
 	// REQ-BR-1: finalize the IN-MEMORY sessions whose process is gone first, through
@@ -1096,7 +1152,20 @@ bridge_shell_session_reconcile_now :: proc() {
 	bridge_shell_session_sweep(&bridge_shell_session_map, reply.agents, data_dir)
 
 	bridge_shell_session_reconcile(&bridge_shell_session_map, reply.agents, data_dir)
-	sync.atomic_store(&bridge_shell_sessions_known, true)
+	// Agents (PTY and ACP), then apps: the hosted-process core decides each kind from its own complete
+	// roster read; the app pass opens the gate, so the gate opens only once both were decided. An agent
+	// pass that cannot complete keeps the gate closed (and skips what the app failure below skips).
+	if !bridge_hosted_reconcile_agents(data_dir) {
+		hosted_gate_record(false, true)
+		return
+	}
+	// Apps: the hosted-process core decides from its own complete roster read, and opens the gate.
+	//
+	// When that pass fails, the inventory and the kill-intent resolution below are skipped too, on
+	// purpose: both reason from the session map, which then lacks the apps that survived the restart.
+	// An inventory without them would have the Hub reap live apps, and the resolver would discard an
+	// old kill intent for an app it cannot see. The gate stays closed, so the next attempt runs both.
+	if !bridge_hosted_reconcile_apps(&bridge_shell_session_map, data_dir) do return
 
 	// REQ-SHELL-10: hand the hub this bridge's WHOLE live truth, so it can diff its
 	// rows against it instead of waiting for an event per divergence.
@@ -1289,6 +1358,10 @@ bridge_shell_session_reconcile :: proc(m: ^Bridge_Shell_Session_Map, daemon_agen
 		// string set, forever, on a non-arena background thread.
 		transferred := false
 		defer if !transferred do bridge_shell_session_free_fields(s, allocator)
+
+		// An app is a hosted process: the core adopts it or reports its exit
+		// (hosted_reconcile_pass, from bridge_shell_session_reconcile_now).
+		if s.kind == .App do continue
 
 		// A KNOWN direct child (a spec from the retired bridge-local exec path) is never
 		// in the roster, so it skips the roster lookup. It cannot be in this bridge's

@@ -53,8 +53,9 @@ sequenceDiagram
   `browser_control_state` for every live session, so the Hub can rebuild its
   registry. A viewer holder of control does not survive the disconnect (see
   Control).
-- Sessions do not survive a bridge restart. Their tabs stay in the shared
-  browser, unowned; a restarted bridge does not adopt them.
+- Sessions survive a bridge restart (see Bridge restart below): the
+  restarted bridge takes their tabs back and announces them again; until it
+  has, agents cannot drive those tabs.
 - A session ends with `browser_session_ended` when it is closed, its tab is
   closed outside Heimdall (`tab_closed`), the browser goes away
   (`browser_exited`) or CDP fails (`source_error`). `instance_ended` ends an
@@ -64,6 +65,57 @@ sequenceDiagram
 - When a session ends for any reason other than its tab closing, the bridge
   closes the tab, over a fresh verified connection if the session's own
   connection broke, so no unowned tabs pile up in the shared browser.
+
+## Bridge restart
+
+The shared browser runs under `ham-pty-host` (docs/hosted-processes.md,
+"Shared browser"), so it outlives a bridge restart. Its sessions do too,
+through the **session ledger** (`browser_session_ledger.odin`,
+`<data_dir>/hosted/browser-sessions.json`): session id, tab target, owner,
+agent instance and run, holder, and whether the tab is an agent's own shared
+tab. Desktop sessions are not recorded (their pages are the desktop app's).
+
+- **Written** when a session's tab exists (right after `Target.createTarget`,
+  before the session opens), and after the next hub drain on a holder change
+  or the session's end.
+- **Loaded** at bridge start, before the Hub runtime dials and before the CDP
+  proxy serves. Every recorded tab is **pending** from then on.
+- **Fail closed.** `browser_agent_command_check` refuses gated agent input
+  (`Input.*`, navigation, closing) to a pending tab, whoever held it before the
+  restart. Reads still pass.
+- **Taken back** on Hub connect. `Target.getTargets` on the session's browser
+  decides each pending tab:
+
+  | Tab | Outcome |
+  |---|---|
+  | still there, same owner | re-adopted: a session attached to that tab (not a new one), owner, instance and holder restored, announced again. It stays pending until the session opened. |
+  | still there, can't be owned here (the bridge has another owner now, no free slot) | closed if Heimdall opened it; let go if it is an agent's own shared tab (never closed) |
+  | gone | dropped |
+  | the bridge's enrolled owner cannot be read (keystore not readable yet, enrollment not committed) | stays pending; an unknown owner never closes a tab |
+  | browser slow, foreign, or absent while its daemon entry lives | stays pending; tried again with backoff (and on the next Hub connect) |
+
+- **Holder changes** are written right after the Hub message that made them
+  (a person taking control is on disk before the next message is handled).
+- **An unreadable ledger** (it exists but does not parse) is renamed to
+  `browser-sessions.json.unreadable-<unix time>` and logged as an ERROR; the
+  bridge starts without it, so that run's tabs are not protected from agents.
+  Refusing every tab instead would block agents' own tabs with nothing that
+  could ever tell them apart again. Writes are atomic, so this needs a damaged
+  disk or a hand edit.
+
+- **A restored viewer holder** means a person had the tab. Control stays theirs
+  until a viewer attaches again, after which the usual rule applies (the last
+  viewer leaving hands control back). If nobody comes back within 2 minutes
+  (`BROWSER_RESTORED_VIEWER_GRACE`), control is released.
+- Agent sessions (`ham-ctl browser open`) and shared agent tabs are restored
+  with their instance and run; `stream_share_sweep` ends them as usual once
+  that run is gone. The sweep judges nothing before the first hosted pass
+  completed (`hosted_gate_open()`, REQ-HP-9): only the hosted agent pass gives
+  a surviving agent its runtime state back, and the take-back above can
+  restore that agent's session first. Sessions of agents that did not survive
+  end on the first hub-loop turn after the pass.
+- While tabs are pending or being restored, `browser_shared_users` counts them,
+  so mode settling never closes the browser they live in.
 
 ## Starting the shared browser
 

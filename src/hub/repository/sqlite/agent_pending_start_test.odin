@@ -22,7 +22,7 @@ test_migration_399_pending_start_column_and_launcher_cas :: proc(t: ^testing.T) 
 	conn, opened, _ := open(":memory:")
 	if !testing.expect(t, opened) do return
 	defer close(&conn)
-	ok, err := run_migrations(&conn, "/missing-pending-start-migration", "399_agent_pending_start.sql")
+	ok, err := run_migrations(&conn, "/missing-pending-start-migration", "remote_bridge_006_agent_pending_start.sql")
 	if !testing.expect(t, ok && err.code == .None) do return
 	testing.expect(t, !table_column_exists(&conn, "agent_instances", "pending_start_reason"), "absent before 399")
 	for _ in 0 ..< 2 {

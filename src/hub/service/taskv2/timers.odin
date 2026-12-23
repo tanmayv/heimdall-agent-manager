@@ -774,6 +774,7 @@ timer_thread_proc :: proc(t: ^thread.Thread) {
 		dbt.scope_begin(.Timer)
 		_ = fire_due(svc, now, jump)
 		drain_pending_touches(svc)
+		drain_roster_loss_hints(svc)
 		drain_instance_terminal_probes(svc)
 		drain_match_probe(svc)
 		drain_coordinator_wakes(svc)

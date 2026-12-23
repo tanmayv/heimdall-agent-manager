@@ -11,7 +11,7 @@ package main
 //   agent.lease.handoff  {lease_id?, summary, handoff?}                            (bridge adds vcs)
 //   agent.lease.block    {lease_id?, waiting_on:{kind, ref?, reason}, summary?, user_ask?}
 //   agent.review.post    {task_id?, verdict: approve|request_changes, findings?}
-//   agent.task.fetch     {task_id, ref}   ref = "#<event_id>" | "facet:<task>:<attempt>:<kind>"
+//   agent.task.fetch     {task_id, ref}   ref = "#<event_id>" | "facet:<task>:<attempt>:<kind>" | recall citation id | ...
 //
 // Configured verification commands were removed (REQ-TV2-1): workers choose and
 // report their own checks, and an independent reviewer judges them. For one
@@ -1033,7 +1033,7 @@ ctl_v2_task_fetch :: proc(endpoint, token: string, tokens, args: []string) {
 	ref := pos(tokens, 2)
 	if ref == "" do ref = option_value(args, "--ref", "")
 	if tid == "" || ref == "" {
-		fmt.println(`{"ok":false,"message":"task fetch requires <task_id> <ref>; ref is #<event_id>, output:<task_id>, facet:<task_id>:<attempt_no>:<kind>, dir:<dir_id>:<rev>:<path>, <path>@<rev>, or <path>"}`)
+		fmt.println(`{"ok":false,"message":"task fetch requires <task_id> <ref>; ref is #<event_id>, output:<task_id>, facet:<task_id>:<attempt_no>:<kind>, a recall citation id (task_<id>, task_<id>#<attempt>, task_<id>:<attempt>:<kind>:<part>, task_<id>:event|scope:<n>:<signal>, cmt_<id>), dir:<dir_id>:<rev>:<path>, <path>@<rev>, or <path>"}`)
 		os.exit(1)
 	}
 	ctl_agent_call_task(endpoint, token, "agent.task.fetch", json_object(json_kv("task_id", tid), json_kv("ref", ref)), args)

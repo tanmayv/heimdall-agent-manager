@@ -279,6 +279,10 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 	// queued job is dropped as stale when the connection ends.
 	case "bridge_enrollment_result":
 		return Bridge_Command_Spec{priority = .Control, queued = false, timeout_ms = 1000, cost_units = 1}, true
+	// Live skill sync (skill_sync.odin): inline on the reader, because the handler
+	// only pushes ids into the sync queue; its worker does the HTTP and file work.
+	case contracts.SKILLS_SYNC_FRAME:
+		return Bridge_Command_Spec{priority = .Control, queued = false, timeout_ms = 1000, cost_units = 1}, true
 	// REQ-EXT-PERM-1: resolves an in-memory permission waiter. Queued at interactive
 	// priority, not inline: an allow is sealed (sealed_op.odin) and opening it reads
 	// the keyring, which must not stall the hub reader.
@@ -750,6 +754,46 @@ bridge_command_dispatch :: proc(conn: ^ws.Connection, text: string, generation: 
 	accepted := bridge_command_result_json(command_id, "accepted", "")
 	defer delete(accepted)
 	_ = bridge_hub_send(conn, accepted)
+	return true
+}
+
+// bridge_command_dispatch_requeue puts back a command a handler held instead of running
+// (agent_start_hold.odin), as if it had just arrived on the current connection: same ordering
+// key, a fresh budget from its spec. Its claim is queued again, so a Hub retry of the same id is
+// answered "accepted" until it has run. false when the dispatcher never started (no connection
+// ever delivered a command) or the type is not a queued one.
+bridge_command_dispatch_requeue :: proc(command_type, command_id, text: string) -> bool {
+	spec, known := bridge_command_spec(command_type)
+	if !known || !spec.queued || command_id == "" do return false
+	ordering_key := bridge_command_ordering_key(command_type, text)
+	defer delete(ordering_key)
+	now_ns := time.to_unix_nanoseconds(time.now())
+	sync.mutex_lock(&bridge_dispatch_mu)
+	defer sync.mutex_unlock(&bridge_dispatch_mu)
+	if !bridge_dispatch_initialized do return false
+	job := Bridge_Dispatch_Job{
+		text = strings.clone(text, runtime.default_allocator()),
+		command_id = strings.clone(command_id, runtime.default_allocator()),
+		command_type = strings.clone(command_type, runtime.default_allocator()),
+		ordering_key = strings.clone(ordering_key, runtime.default_allocator()),
+		class = spec.class,
+		generation = bridge_dispatch_generation,
+		deadline_ns = now_ns + i64(time.Duration(spec.timeout_ms) * time.Millisecond),
+		enqueued_ns = now_ns,
+		owned_bytes = len(text) + len(command_id) + len(command_type),
+		cost_units = spec.cost_units,
+	}
+	if i := bridge_command_dispatch_claim_index_locked(command_id); i >= 0 {
+		bridge_dispatch_claims[i].state = .Queued
+		delete(bridge_dispatch_claims[i].result_json, runtime.default_allocator())
+		bridge_dispatch_claims[i].result_json = ""
+	} else if bridge_command_dispatch_prune_claim_locked() {
+		append(&bridge_dispatch_claims, Bridge_Dispatch_Claim{command_id = strings.clone(command_id, runtime.default_allocator()), state = .Queued})
+	}
+	bridge_command_dispatch_enqueue_locked(job)
+	bridge_command_dispatch_account_job_locked(job, 1)
+	bridge_dispatch_queued_cost += spec.cost_units
+	bridge_dispatch_metrics.accepted += 1
 	return true
 }
 

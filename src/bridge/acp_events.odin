@@ -11,6 +11,10 @@ import contracts "odin_test:contracts"
 ACP_Tool_State :: struct {
     id, name, kind, title, input, output, status, content: string,
     started, ended, payload_truncated: bool,
+    // Skill usage was decided for this call (skill_usage.odin): matched on the
+    // first non-terminal update with a non-empty rawInput, or given up at the
+    // terminal update. Journaled so a recovered runtime cannot count it again.
+    skill_checked: bool,
     diffs: [dynamic]string,
     // Pre-clip JSON sizes of the latest rawInput, rawOutput and content. They
     // survive the 64 KiB cache clip and telemetry pressure, so tool.end can
@@ -186,6 +190,11 @@ acp_tools_checkpoint :: proc(r:^ACP_Runtime,state:^ACP_State) -> bool {
 
 acp_events_ingest := bridge_ext_ingest
 
+// ext_version of every event the ACP runtimes emit. Skill usage tells these
+// apart from provider hook events by the ACP_EXT_VERSION_PREFIX.
+ACP_EXT_VERSION_PREFIX :: "acp-"
+ACP_EXT_VERSION :: ACP_EXT_VERSION_PREFIX + "0.108.0"
+
 acp_event_string :: proc(obj: json.Object,key: string) -> string {
     value,_ := obj[key].(json.String); return string(value)
 }
@@ -217,7 +226,7 @@ acp_events_emit :: proc(r: ^ACP_Runtime,event: string,payload: json.Object,tool:
     if r.d.replay_only do return
     obj:=make(json.Object,allocator=context.temp_allocator)
     obj["schema"]=json.String(contracts.EXT_SCHEMA_V1); obj["provider"]=json.String(r.provider)
-    obj["ext_version"]=json.String("acp-0.108.0"); obj["event"]=json.String(event)
+    obj["ext_version"]=json.String(ACP_EXT_VERSION); obj["event"]=json.String(event)
     stamp:=acp_events_timestamp(time.now());if stamp=="" do return
     obj["ts"]=json.String(stamp)
     obj["session_id"]=json.String(r.session); obj["payload"]=payload
@@ -323,6 +332,47 @@ acp_events_config :: proc(r:^ACP_Runtime,update:json.Object) {
     }
 }
 
+// acp_events_native_tool is the ham.ext.v1 tool object of an ACP tool call
+// (temp-allocated): the name falls back to the kind, then the title. Skill
+// usage (skill_usage.odin) matches the ACP form of its rules on the kind,
+// title and the update's file locations as well, so those ride along.
+acp_events_native_tool :: proc(id,name,kind,title,input_json: string,update: json.Object) -> json.Object {
+    native:=make(json.Object,allocator=context.temp_allocator)
+    shown:=name; if shown=="" do shown=kind; if shown=="" do shown=title
+    native["name"]=json.String(shown);native["use_id"]=json.String(id)
+    if kind!="" do native["kind"]=json.String(kind)
+    if title!="" do native["title"]=json.String(title)
+    if locations,present:=update["locations"].(json.Array);present && len(locations)>0 {
+        paths:=make(json.Array,0,min(len(locations),16),context.temp_allocator)
+        for loc in locations {
+            if len(paths)>=16 do break
+            entry,_:=loc.(json.Object)
+            path:=acp_event_string(entry,"path")
+            if path!="" && len(path)<=4096 do append(&paths,json.Value(json.String(path)))
+        }
+        if len(paths)>0 do native["locations"]=paths
+    }
+    input:=acp_event_object(input_json)
+    if input==nil do input=make(json.Object,allocator=context.temp_allocator)
+    native["input"]=input
+    return native
+}
+
+// acp_events_skill_usage hands one tool call, as the tool.start-shaped event
+// the runtime would emit, to the skill usage matcher and reports whether a
+// rule matched (queued or coalesced). bridge_ext_ingest skips ACP events for
+// skill usage, so this is the ACP path's only match; a plugin hook event for
+// the same load coalesces with it (same instance and skill, within 60 s).
+acp_events_skill_usage :: proc(r:^ACP_Runtime,native:json.Object) -> (matched: bool) {
+    if r.d.replay_only do return false
+    obj:=make(json.Object,allocator=context.temp_allocator)
+    obj["schema"]=json.String(contracts.EXT_SCHEMA_V1); obj["provider"]=json.String(r.provider)
+    obj["ext_version"]=json.String(ACP_EXT_VERSION); obj["event"]=json.String("tool.start")
+    obj["session_id"]=json.String(r.session); obj["tool"]=native
+    _=bridge_skill_usage_observe_tool(r.rec,r.provider,acp_event_json(obj),bridge_runtime_now_ms(),&matched)
+    return
+}
+
 acp_events_tool :: proc(r: ^ACP_Runtime,update: json.Object) {
     id:=acp_event_string(update,"toolCallId")
     if id=="" || len(id)>1024 do return
@@ -370,16 +420,22 @@ acp_events_tool :: proc(r: ^ACP_Runtime,update: json.Object) {
             }
         }
     }
-    native:=make(json.Object,allocator=context.temp_allocator)
-    name:=tool.name; if name=="" do name=tool.kind; if name=="" do name=tool.title
-    native["name"]=json.String(name);native["use_id"]=json.String(id)
-    input:=acp_event_object(tool.input)
-    if input==nil do input=make(json.Object,allocator=context.temp_allocator)
-    native["input"]=input
+    native:=acp_events_native_tool(id,tool.name,tool.kind,tool.title,tool.input,update)
     payload:=make(json.Object,allocator=context.temp_allocator)
     terminal:=tool.status=="completed" || tool.status=="failed"
     if !tool.started && !tool.ended && (terminal || tool.status=="pending" || tool.status=="in_progress") {
         tool.started=true; acp_events_emit(r,"tool.start",payload,native)
+    }
+    // Skill usage (plan §5.2). claude-agent-acp streams tool input: its first
+    // tool_call (and so tool.start) carries rawInput {}, then partial
+    // tool_call_updates add one complete top-level field at a time. Match from
+    // the first non-terminal update whose rawInput is non-empty, and on each
+    // later one until a rule matches (a first partial field may not be the
+    // skill, path or command yet); one match per call. The terminal update
+    // ends the search: completion never counts as a load.
+    if !tool.skill_checked && !tool.ended {
+        if terminal do tool.skill_checked=true
+        else if tool.input!="" && tool.input!="{}" do tool.skill_checked=acp_events_skill_usage(r,native)
     }
     if terminal && !tool.ended {
         tool.ended=true
