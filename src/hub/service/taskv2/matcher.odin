@@ -773,7 +773,10 @@ grant_inline_for_instance :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_Cha
 	ctx, ok, _ := load_match_context(svc, chain, with_tasks = false)
 	if !ok do return {}, {}, false, refusal
 	defer destroy_match_context(&ctx)
-	if ctx.held[inst.agent_instance_id] do return {}, {}, false, refusal
+	// A live claim ends the pull. A waiting one does not: lease_next re-activates it once
+	// its task is ready again (the bridge dropped and came back), and grant_in_uow refuses
+	// any other task while it is held.
+	for l in ctx.leases do if l.holder_instance_id == inst.agent_instance_id && l.phase != domain.LEASE_PHASE_WAITING do return {}, {}, false, refusal
 	fleet, has_fleet := puller_fleet_row(&ctx, inst, is_coordinator(svc, chain, inst.agent_instance_id))
 	if !has_fleet do return {}, {}, false, refusal
 	actor := Actor{kind = ACTOR_AGENT, id = inst.agent_instance_id}
