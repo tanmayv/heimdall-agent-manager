@@ -1,7 +1,7 @@
 image bundle: source=994b95568c0a5eef3625031a949d38e7e2237f8e
 recovery key: created dev_e3da3078f4cef4fcac2a03ec32a6bbe0
 [local-run 21:21:11] hub up (owner tanmay), state server on :18391
-drew a pairing for http://host.containers.internal:18381 (/Users/tanmayvijayvargiya/.heimdall/worktrees/heimdall-docker-hub-acac54/task_18f3e7f3201e8fd5/scripts/remote-bridge/.run/pairing.json)
+drew a pairing for http://host.containers.internal:18381 (~/.heimdall/worktrees/heimdall-docker-hub-acac54/task_18f3e7f3201e8fd5/scripts/remote-bridge/.run/pairing.json)
 enable: marker recorded, expires 2026-12-23T16:00:11Z
 approved and pinned brg_18f3ecd4a9b116e8
 [local-run 21:21:19] enrolment start: hello after 7156 ms (includes the approval)

@@ -195,6 +195,10 @@ test_host_chain_soloist_task_still_pulled_by_coordinator :: proc(t: ^testing.T) 
 	defer lease_fixture_close(fx, log)
 	if !ok do return
 	chain := seed_live_chain(t, fx, "chain_sbx_host_default")
+	// Off by default (merge to main): nothing set on the chain or a project
+	// resolves to host, so local launches are unchanged.
+	testing.expect_value(t, chain.execution_mode, "")
+	testing.expect_value(t, chain_execution_mode(&fx.svc, chain, ""), domain.EXECUTION_MODE_HOST)
 	publish_task(t, fx, chain, "task_sbx_host_default", brief = `{"goal":"g","assignee":"agt_c"}`)
 	testing.expect_value(t, len(sbx_holders(fx, chain, "task_sbx_host_default")), 0)
 }

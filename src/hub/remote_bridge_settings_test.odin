@@ -676,3 +676,36 @@ test_remote_bridge_plan_gate_free_refused_hobbyist_admitted_http :: proc(t: ^tes
 	testing.expect(t, pv.kind == .Refused && pv.failure == rb.ADMISSION_PLAN_REQUIRED, pv.failure)
 	testing.expect_value(t, w.kicks, 1)
 }
+
+// Off by default (merge to main): a hub with no Worker configured (no
+// remote_worker_url / key, no ticket signer) offers no cloud bridge. Status says
+// so, Enable is refused, Start and Wake answer off, and nothing is started.
+@(test)
+test_remote_bridge_off_by_default_without_a_worker_http :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	graph: app.App_Graph
+	db_path, built := attach_test_graph(t, &graph, "rbs-off-by-default")
+	defer _ = os.remove(db_path)
+	if !built do return
+	defer app.shutdown_graph(&graph)
+	testing.expect(t, !graph.remote_worker.enabled, "no Worker client without configuration")
+	testing.expect(t, !graph.remote_ticket_signer.configured, "no ticket signer without configuration")
+	alice := hub_test_user_headers(&graph, "alice")
+	user_id, _, vault_ok := vt_ensure_vault(&graph, alice[:])
+	if !testing.expect(t, vault_ok, "vault") do return
+
+	st := rbs_status(t, &graph, alice[:])
+	testing.expect(t, !st.worker_configured, "status: not configured")
+	testing.expect_value(t, st.state, "disabled")
+	enable := rbs_call(&graph, "POST", "/api/v1/remote-bridge/enable", alice[:], "req_off_en")
+	testing.expectf(t, enable.status >= 400, "Enable refused without a Worker: %d %s", enable.status, enable.body)
+	// Start and Wake have nothing to start: they answer off and call no Worker.
+	for call in ([]struct {path, id: string}{{"/api/v1/remote-bridge/start", "req_off_st"}, {"/api/v1/remote-bridge/wake", "req_off_wk"}}) {
+		resp := rbs_call(&graph, "POST", call.path, alice[:], call.id)
+		testing.expectf(t, resp.status == 200 && strings.contains(resp.body, `"status":"off"`), "%s: %d %s", call.path, resp.status, resp.body)
+	}
+	// At most a disabled record: no bridge, no start, no enrolment.
+	r, found, _ := iface.remote_bridge_get(&graph.remote_bridge_repo, domain.User_ID(user_id))
+	if found do testing.expectf(t, r.state == .Disabled && r.bridge_id == "" && r.start_id == "" && r.enrol_nonce == "", "record stays disabled: %v", r)
+	testing.expect(t, !rbs_status(t, &graph, alice[:]).worker_configured)
+}
