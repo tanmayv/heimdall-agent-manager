@@ -2,21 +2,34 @@
 
 Date: 2026-12-23. Requirement: REQ-CLD-20 (the cold start is the user's wait). Target: connected and eligible for MCP in under 8 s.
 
+**Verdict (acceptance item 2, "or a recorded reason and the best achieved"):**
+
+- **Met on the local Cloudflare dev run: 0.42 s.**
+- **Not shown on `standard-1`.** There, only the platform phase was measured (0.70–0.87 s). The in-container leg on Cloudflare is unmeasured: restore of real state, standing-wrap unlock, hub connect and hello. That leg is where C0 spent ~15 s.
+- The reason is under "Cloudflare `standard-1`". The remaining check is C10's, below.
+
 ## Result
 
 | | Before (C0, Cloudflare `standard-1`, spike image) | Now (local run at ½ vCPU, 4 GiB; Cloudflare row on `standard-1`) |
 |---|---|---|
 | Bridge boot inside the container | ~15 s idle; 22.7–27.9 s with 1.5 MB of state (`docs/spikes/cloud-c0/README.md:143`) | **0.16–0.17 s** from container start to `bridge hub runtime ready` |
 | From `podman run` to hello (`local-run.sh start`) | — | **0.51–0.59 s** |
-| Hub view: start → `online/connected`, vault `unlocked` (MCP-eligible) | — | **0.42 s** (3 runs: 420, 420, 418 ms) |
-| Cloudflare `standard-1`: Worker `start` → bridge's first request | C0 container start → `onStart` p50 0.83 s, p95 6.1 s | **0.70–0.87 s** (7 wakes, p50 0.80 s) |
+| Hub view: start → `online/connected`, `runtime_connected` (see note) | — | **0.42 s** (3 runs: 420, 420, 418 ms) |
+| Cloudflare `standard-1`, **platform phase only**: Worker `start` → bridge's first request | C0 container start → `onStart`: p50 0.83 s, p95 6.1 s (18 starts) | 0.70–0.87 s (7 wakes, p50 0.80 s). Too few for a p95, and all on nodes that had cached the image |
+| Cloudflare `standard-1`: bridge's first request → hub `online/connected` | C0: ~15 s of bridge startup (`docs/spikes/cloud-c0/README.md:61`) | **not measured** (no hub reachable from Cloudflare; see below) |
 | Image size | — | 1,017 MB → **982 MB** (−35.5 MB; see change) |
 
-- **Inside the box, the target is met by a factor of about 20.** Most of the gap from C0 was already closed by C3:
+- **Inside the box, on the local run, the target is met by a factor of about 20.**
+- **Before and after.** C0's ~15 s was never split into phases inside the bridge, so "before" is C0's coarse numbers. That the drop comes from C3's changes is an **inference**, not a per-phase measurement. Those changes are:
   - restore before exec;
   - unlock from the standing wrap with no device and no keystore round trip;
   - a provider-home bootstrap with no npm work at boot.
-- **On Cloudflare `standard-1` (measured 2026-12-23, below), the platform's part is 0.70–0.87 s.** That is Worker `start` to the container's first call back, over 7 wakes. Together with the ~0.25 s hub handshake measured locally, a wake is about **1–1.2 s to MCP-eligible**. C0's p95 6.1 s for this phase is not reproduced. C10 still owns the full round trip with a real hub on Cloudflare.
+
+  The first local measurement after C3 is in `scripts/remote-bridge/RESULTS.md` (C3.5): 618, 645 and 664 ms from `podman run` to `bridge hub runtime ready`. M2's own before and after for the image change are the local-tests runs `local-tests-m2-before.log` (hello 532 and 545 ms) and `local-tests-m2b-after.log`.
+- **On Cloudflare `standard-1` (measured 2026-12-23, below), only the platform phase was measured: 0.70–0.87 s** from Worker `start` to the container's first call back, over 7 wakes.
+  - C0 already found this phase fast (p50 0.83 s).
+  - The leg C0 found slow was not run on Cloudflare: real restore, unlock, hub connect and hello. The local 0.16 s for that leg cannot rule out a Cloudflare-only cause such as egress, DNS or the hub route.
+  - **C10 check (owner: C10):** on `standard-1`, an enrolled cloud bridge with real state, from the hub's start request to the hub's view `online/connected` and MCP-eligible (the field `mcp_bridge_eligible` reads in `src/hub/app/mcp_bridge.odin`). Target: under 8 s. Include at least one wake right after a new image push (first pull).
 
 ## Per-phase profile (after, ½ vCPU)
 
@@ -44,7 +57,7 @@ hello_ms_from_run=566
 | ACP runtime probe | ~50 ms |
 | Hub connect + hello | ~30–90 ms |
 
-There are three runs before the image change (`m2`) and three after (`m2b`), all at ½ vCPU. The boot phases are identical within noise (hello at 162–196 ms in the container), as expected: the change only removes a duplicate layer.
+Only the after runs (`m2b`, ½ vCPU) are committed with per-phase timings: `boot-profile-after.log` and `boot-profile-full.log`. The three per-phase runs on `m2` before the image change were not kept. The committed before/after comparison is the local-tests pair: `local-tests-m2-before.log` and `local-tests-m2b-after.log`, both 13/13. The change only removes a duplicate layer, so the boot phases are not expected to move.
 
 ## Hub-side readiness
 
@@ -56,7 +69,9 @@ There are three runs before the image change (`m2`) and three after (`m2b`), all
 {"before":"offline/sleeping/false","transitions_ms":{"offline/sleeping/false/unlocked":2,"online/connected/true/unlocked":418},"local_run_hello_ms":"543"}
 ```
 
-The hub shows the bridge connected and unlocked before `local-run.sh`'s own log poll sees the hello line.
+The hub shows the bridge connected before `local-run.sh`'s own log poll sees the hello line.
+
+**Note (review):** the probe's unlock test matches `/unlock/` anywhere in the JSON. The vault already reads `unlocked` while the bridge sleeps (the transition at 1–2 ms, before the container starts). So the 0.42 s is the time to `runtime_connected` with `remote_state` `connected`; the vault part of the stop condition was already true. The C10 check above uses the field MCP eligibility actually reads.
 
 ## Change: no duplicate binary layer (`scripts/remote-bridge/Dockerfile`)
 
@@ -111,7 +126,7 @@ The hub connect and hello is ~0.25 s at ½ vCPU in the local profile above (hell
 | 6 | 300 s | 804 ms | 1,553 ms |
 | 7 | 300 s | 724 ms | 1,661 ms |
 
-- Range **698–874 ms** (p50 804 ms). A 300 s idle made no difference.
+- Range **698–874 ms** (p50 804 ms). Seven wakes give no meaningful p95. A 300 s idle made no difference.
 - The client column includes the round trip from this Mac (India) to the Worker, plus the library waiting for the container port.
 - Not covered: a node that has never pulled the image. Every wake here could land on a node that had cached it after the push. A first pull of the 982 MB image is the remaining tail risk. C10 should record at least one wake after a new image push.
 
