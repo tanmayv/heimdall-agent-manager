@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # RC1: one stop + start under the cloud limits (--cpus 0.5 --memory 4g); samples the
-# bridge's CPU time and RSS (from the host, via podman top) for 60 s after the start.
+# bridge's CPU time and RSS (podman exec on /proc/3) every 2 s, 15 samples (~30 s).
+# Needs .run/local-run-limited.sh: local-run.sh with --cpus 0.5 --memory 4g added to pm run (README, Reproduce).
 set -uo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 export C35_IMAGE=localhost/heimdall-remote-bridge:rc1

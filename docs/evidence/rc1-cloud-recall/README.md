@@ -7,12 +7,12 @@ Date: 2026-12-23. Requirements: REQ-CLD-16, REQ-CLD-17. Evidence only; no produc
 | Question | Answer |
 |---|---|
 | Does the recall feed refresh after the standing-wrap boot unlock? | **Yes.** No device was online. |
-| 5k rebuild time on ½ vCPU | **4.3 s** for decode, open and index. **About 15 s** end to end from container start against the local debug hub. |
+| 5k rebuild time on ½ vCPU | **4.3 s** for decode, open and index (bench at 1k, 5k and 20k). **14–16 s** end to end from container start against the local debug hub (live runs at 2,821 and 5,000 documents; no live 1k run). |
 | 5k index RAM | **+25 MiB** in the bench. **+27 MiB** in the live bridge (16.9 → 43.9 MiB RSS). |
-| `box` on `bridge.sock` | The socket admits `box` (`srw-rw---- heimdall:box`). A process that is not an agent is refused by design. Recall from a live agent could not be run here (see Gaps). |
+| `box` on `bridge.sock` (R-gap-3, REQ-CLD-17) | **Unverified.** The socket admits `box` (`srw-rw---- heimdall:box`), and a process that is not an agent is refused by design. `agent.recall` from a live `box` agent was not run: no agent can launch here without a Claude login. **Owner: C10** (plan §7 step 3). |
 | BGE small on ½ vCPU | **21 items/s** for short rows. **14 docs/s** for 256 sealed task titles. A warm sealed cache restores 256 vectors in 13 ms. |
-| Cold `MEMORY.md` | Checked from the code, not live: a cold index writes the "Prior work not loaded (index warming up)" line (`src/bridge/prompt_recall.odin:303`, `:330-338`). |
-| **B** | **20 s.** The 5k rebuild (4.3 s) is under 15 s and RAM (+25 MiB) is under 512 MiB. |
+| Cold `MEMORY.md` | **Manifest order, unranked** (focused test, §6). With a cold index the selection is not current, so `bridge_bootstrap_order_recall_memory` returns before ranking (`src/bridge/bootstrap_memory.odin:170-171`, via `prompt_recall_current` at `prompt_recall.odin:185-191`, status `.Cold` at `recall_delivery.odin:184`). `TASK.md` gets the "Prior work not loaded (index warming up)" line instead (`prompt_recall.odin:303`, `:330-338`). |
+| **B** | **20 s, provisional; re-measured in C10.** The rule passes on the bench figure: the 5k rebuild (4.3 s) is under 15 s and RAM (+25 MiB) is under 512 MiB. The live time from connected to index ready (14–16 s, arm64, debug hub) sits at the rule's 15 s threshold. |
 
 ## Setup
 
@@ -64,7 +64,7 @@ The container log for the same start reads `bridge remote mode: vault unlocked f
 
 - The refresh starts at boot. `main.odin:365` unlocks from the standing wrap before `bridge_task_chain_search_start()` at `main.odin:369`, and the worker's first pass runs at once with the keyring admitted (`unseal_protocol.odin:886-887`).
 - The bridge spent 3.1 s of CPU on 5k documents (2.5 s user, 0.6 s system). At ½ vCPU that is about 6 s of wall time.
-- The remaining ~9 s of the ~15 s is waiting on ten feed pages from the debug local hub. A release hub should be faster, but this has not been measured.
+- **Inference, not a measurement:** the remaining ~9 s of the ~15 s is most likely waiting on ten feed pages from the debug local hub. The evidence is that the bridge used 3.1 s of CPU over ~15 s of wall time, so it was not CPU-bound. Per-page timing was not measured, and neither was a release hub.
 
 ## 3. `box` and `bridge.sock`
 
@@ -96,10 +96,11 @@ The rows are short: one sentence. The 200-word seeded descriptions have about 20
 
 No measured path failed. These are the gaps and risks to carry forward:
 
-1. **Agent recall was not run from a live agent, and the cold `MEMORY.md` check was not run live.**
+1. **R-gap-3 is unverified: `agent.recall` was not run from a live `box` agent.**
    - Launching any agent on the test cloud bridge fails with `503 provider_unavailable`, cause `claude_auth_required`. Claude is the only provider installed in the image.
-   - Putting the owner's Claude login into a test container is outside the RC1 scope. Fold this check into C10 (on `standard-1` with a login).
-   - The code path for the cold check is `prompt_recall.odin:303` and `:330-338`.
+   - Putting the owner's Claude login into a test container is outside the RC1 scope.
+   - **Owner: C10** (plan §7 step 3, on `standard-1` with a login). C10 runs `ham-ctl recall` from the live agent and checks that it returns the seeded task.
+   - The identity path a live run must pass is the process-tree match in `caller_identity.odin:157-176` and `caller_identity_linux.odin:12-17`.
 2. **The first refresh has no fast retry.**
    - If the worker's first pass at boot fails to fetch (hub not reachable yet), the next pass is 30 s later. See `TASK_CHAIN_SEARCH_REFRESH_SECONDS` at `src/bridge/task_chain_search_refresh.odin:12` and the worker loop at `:276-281`.
    - That alone would exceed B = 20 s. RC1b or RC2: on a remote bridge, retry sooner until the first full refresh succeeds. Alternatively, kick `bridge_task_chain_search_refresh_async()` on the hello, as the delivery path already does (`hub_runtime_client.odin:1851`).
@@ -108,7 +109,27 @@ No measured path failed. These are the gaps and risks to carry forward:
    - C10 should re-measure on `standard-1` against the test hub.
    - If that measures over 20 s, use the rule's fallback: warm the index before connected, and set B = 45 s.
 
-## 6. Cost per user (replaces the plan §8 estimate)
+## 6. Cold `MEMORY.md` ordering (focused test)
+
+The existing test `prompt_recall_unavailable_preserves_all_original_sections` (`src/bridge/prompt_recall_test.odin:263`) covers this.
+
+- It renders `MEMORY.md` with recall from a cold index (no rows, so `recall_ready` is false).
+- It asserts the output is byte-identical to the unranked render: the manifest order "Unrelated newest" before "Relevant older".
+- It asserts `TASK.md` gets the "Prior work not loaded (index warming up)" line.
+
+`prompt_recall_ranked_memory_preserves_exact_fit_overflow_lookup` (`:132`) is the warm counterpart: the pertinent older memory is ranked first.
+
+```
+$ N=$HOME/heimdall-agent-manager/native-libs/lib
+$ odin test src/bridge -collection:odin_test=src \
+    -define:ODIN_TEST_NAMES=main.prompt_recall_unavailable_preserves_all_original_sections,main.prompt_recall_ranked_memory_preserves_exact_fit_overflow_lookup \
+    -extra-linker-flags:"-L$N $N/libham_nats.a $N/libnats_static.a $N/libssl.a $N/libcrypto.a $N/libcurl.a $N/libz.a -framework SystemConfiguration -framework CoreFoundation"
+Finished 2 tests in 101.599ms. All tests were successful.
+```
+
+This is the behaviour RC2 relies on beyond B: an unranked `MEMORY.md` and the not-loaded line, never stale ranking.
+
+## 7. Cost per user (replaces the plan §8 estimate)
 
 The prices are from `art_18f342ae647927db`: CPU $0.000020 per vCPU-s (active) and memory $0.0000025 per GiB-s. While running, `standard-1` (½ vCPU, 4 GiB) costs $0.00002 per second of extra work. Assume 5,000 documents and 10 wakes a day (300 a month).
 

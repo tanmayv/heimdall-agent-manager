@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# usage: rc1-bench.sh <root> <docs...>
+# usage: wake-bench.sh <root> <docs...>
 set -euo pipefail
 root=$1; shift
 out=$root/scripts/remote-bridge/.run/bench; mkdir -p "$out"
