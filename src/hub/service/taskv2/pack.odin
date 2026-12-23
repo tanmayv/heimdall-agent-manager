@@ -173,19 +173,30 @@ build_pack_json :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.Ta
 
 	// The block this attempt resumes from was answered: the question and the
 	// answer (a human's note, or the hub's auto-answer when the referenced task
-	// finished), until the task submits again.
+	// finished), until the task submits again. The answer that cleared an
+	// agent_not_running block (the hub's agent_ready auto-answer, or Start
+	// agent) carries nothing for the agent: it must not hide an earlier answer
+	// since the last submit (E8-F4). Without such an answer it is shown as before.
+	answer_at := -1
+	fold_in := fold_input_for_task(task, true)
 	for i := len(evs) - 1; i >= 0; i -= 1 {
 		if evs[i].kind == EV_SUBMITTED do break
 		if evs[i].kind != EV_ANSWERED do continue
+		if answer_at < 0 do answer_at = i
+		if i > 0 && is_agent_not_running_block(fold_task(evs[:i], fold_in).blocked_on_json) do continue
+		answer_at = i
+		break
+	}
+	if answer_at >= 0 {
+		i := answer_at
 		a := json_begin()
-		json_str(&a, "question", answered_question(evs, i, fold_input_for_task(task, true)))
+		json_str(&a, "question", answered_question(evs, i, fold_in))
 		json_str(&a, "note", jsonx.extract_string(evs[i].payload_json, "note", "", true, context.temp_allocator))
 		json_str(&a, "by", evs[i].actor_kind)
 		if jsonx.extract_string(evs[i].payload_json, contracts.BLOCK_QUESTION_ANSWER_KEY, "", true, context.temp_allocator) != "" {
 			json_str(&a, "fetch_ref", contracts.BLOCK_QUESTION_ANSWER_FETCH)
 		}
 		json_raw(&o, "answer", json_end(&a))
-		break
 	}
 
 	// A coordinator/owner put this leased task on hold (REQ-TV2-5): ask the
