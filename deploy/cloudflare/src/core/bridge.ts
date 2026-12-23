@@ -17,7 +17,9 @@
 // lost storage) is always hard-stopped before anything else happens.
 // Destroy hard-stops and deletes OUR keys only, never storage.deleteAll() (C0 change 5).
 // Activity expiry renews while the hub is active; after HUB_SILENCE_LIMIT of hub
-// silence it stops the container (a backstop; C5 owns the idle policy).
+// silence it stops the container (a backstop; C5 owns the idle policy). Only start
+// and status count as hub activity; the hub reads status every 5 min while it wants
+// a bridge up (its keepalive), and the next check is set for when the limit would pass.
 // Every env name has the HEIMDALL_ prefix, which ham-bridge strips from agent
 // environments (C0 change 7). Nothing from a request reaches the container.
 
@@ -33,6 +35,9 @@ export const CONTROL_KEYS = ['phase', 'state_token_sha256', 'boot_verifier', 'st
 
 /** Where the owner id is kept so lifecycle hooks work after a DO restart. Not a secret. */
 export const OWNER_KEY = 'owner';
+
+/** The longest wait between activity checks (the Container's sleepAfter, 30 min). */
+export const ACTIVITY_CHECK_MAX_MS = 30 * 60 * 1000;
 
 /**
  * The owner of this DO for lifecycle hooks (exit, error, activity expiry), which run
@@ -361,6 +366,20 @@ export class RemoteBridgeCore {
       if (this.now() - seen <= this.config.hubSilenceLimitMs) return 'renew';
       await this.stopLocked();
       return 'stop';
+    });
+  }
+
+  /**
+   * When the next activity check is due (ms from now): the moment the hub's silence
+   * would pass the limit, at most ACTIVITY_CHECK_MAX_MS and at least 1 s away. So a
+   * silent hub's container stops at the limit, not up to one check interval after it,
+   * and a hub that keeps calling (keepalive, C5.2) moves the check on each time.
+   */
+  nextActivityCheckMs(): Promise<number> {
+    return this.serial(async () => {
+      const seen = (await this.storage.get<number>('hub_seen_at')) ?? 0;
+      const left = seen + this.config.hubSilenceLimitMs - this.now() + 1;
+      return Math.min(ACTIVITY_CHECK_MAX_MS, Math.max(1000, left));
     });
   }
 }

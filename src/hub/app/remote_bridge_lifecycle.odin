@@ -67,6 +67,15 @@ reaper_reconcile_remote_bridges :: proc(graph: ^App_Graph) {
 	}
 }
 
+// reaper_keepalive_remote_bridges reads the Worker status of every starting or
+// connected cloud bridge every 5 min (E8-F1), so the Worker's hub-silence backstop does
+// not stop a bridge the hub still wants. Every reaper sweep; the service paces it.
+reaper_keepalive_remote_bridges :: proc(graph: ^App_Graph) {
+	if _, err := remote_bridge_service.keepalive_all(&graph.remote_bridges, &graph.remote_worker); err.code != .None {
+		fmt.eprintfln("hub: remote bridge keepalive failed: %s", err.message)
+	}
+}
+
 // remote_bridge_live is the lifecycle service's liveness source (the runtime registry).
 remote_bridge_live :: proc(ctx: rawptr, bridge_id: string) -> bool {
 	graph := (^App_Graph)(ctx)

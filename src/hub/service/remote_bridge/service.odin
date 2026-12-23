@@ -69,6 +69,10 @@ Service :: struct {
 	// status_mu.
 	status_mu:    sync.Mutex,
 	status_reads: map[string][dynamic]i64,
+	// Keepalive (keepalive.odin): owner -> when (unix ms) its last keepalive read was
+	// made. Heap-owned, guarded by keepalive_mu.
+	keepalive_mu: sync.Mutex,
+	keepalive_at: map[string]i64,
 	// Enable's rate limit (enable.odin): owner -> the times (unix ms) of its Enable
 	// calls in the last hour. Heap-owned, guarded by enable_mu.
 	enable_mu:    sync.Mutex,

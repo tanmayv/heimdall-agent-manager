@@ -7,7 +7,7 @@
 // Logging: never log request bodies, headers, keys or tokens.
 
 import { Container } from '@cloudflare/containers';
-import { OWNER_KEY, RemoteBridgeCore, resolveOwner, type OpResult } from './core/bridge.ts';
+import { ACTIVITY_CHECK_MAX_MS, OWNER_KEY, RemoteBridgeCore, resolveOwner, type OpResult } from './core/bridge.ts';
 import { parseStateKey } from './core/crypto.ts';
 import { handleRequest, type ControlOp, type StateOp } from './core/router.ts';
 import { parseOrigins } from './core/enrol.ts';
@@ -53,8 +53,9 @@ function config(env: Env): WorkerConfig {
 }
 
 export class RemoteBridge extends Container<Env> {
-  // Activity expiry is checked every 30 min; the core decides (renew or backstop stop).
-  sleepAfter = '30m';
+  // Activity expiry is checked at most every 30 min (ACTIVITY_CHECK_MAX_MS); the core
+  // decides (renew or backstop stop) and when the next check is due.
+  sleepAfter: string = `${ACTIVITY_CHECK_MAX_MS / 1000}s`;
   enableInternet = true;
   private cores = new Map<string, RemoteBridgeCore>();
 
@@ -110,7 +111,11 @@ export class RemoteBridge extends Container<Env> {
       if (this.ctx.container?.running) await this.stop('SIGTERM');
       return;
     }
-    if ((await c.onActivityExpired()) === 'renew') this.renewActivityTimeout();
+    const decision = await c.onActivityExpired();
+    // The library renews with sleepAfter right after this hook returns: set it to when
+    // the silence limit would pass, so a silent hub's container stops at the limit.
+    this.sleepAfter = decision === 'renew' ? `${Math.ceil((await c.nextActivityCheckMs()) / 1000)}s` : `${ACTIVITY_CHECK_MAX_MS / 1000}s`;
+    this.renewActivityTimeout();
   }
 
   // Exit, crash or rollout restart: the tokens of that start die with it. Hooks may

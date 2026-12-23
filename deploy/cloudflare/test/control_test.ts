@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { handleControl, routeControl } from '../src/core/router.ts';
 import { constantTimeEqual, isHub, sha256Hex } from '../src/core/auth.ts';
-import { CONTROL_KEYS, OWNER_KEY, RemoteBridgeCore, resolveOwner } from '../src/core/bridge.ts';
+import { ACTIVITY_CHECK_MAX_MS, CONTROL_KEYS, OWNER_KEY, RemoteBridgeCore, resolveOwner } from '../src/core/bridge.ts';
 import type { ContainerControl, WorkerConfig } from '../src/core/types.ts';
 import { memStorage, TEST_STATE_KEY } from './helpers.ts';
 
@@ -400,6 +400,75 @@ test('activity expiry renews while the hub is active and stops after HUB_SILENCE
   assert.equal(await core.onActivityExpired(), 'stop');
   assert.equal(fc.calls.at(-1)!.op, 'signal', 'stops through the normal drain path');
   assert.equal((await core.status()).body.state, 'draining');
+});
+
+/**
+ * Drives activity checks the way index.ts and @cloudflare/containers 0.3.7 do: a check
+ * runs when its time comes, and after a renew the next one is nextActivityCheckMs away.
+ * hubEveryMs: the hub's status reads (its keepalive) until hubUntil; 0 = none.
+ * Returns when the backstop stopped the container, or null if it never did by `end`.
+ */
+async function runActivity(core: RemoteBridgeCore, clock: { t: number }, opts: { end: number; hubEveryMs: number; hubUntil: number }): Promise<number | null> {
+  let nextCheck = clock.t + ACTIVITY_CHECK_MAX_MS; // the first renew after start uses sleepAfter (30 min)
+  let nextHub = opts.hubEveryMs > 0 ? clock.t + opts.hubEveryMs : Infinity;
+  while (clock.t < opts.end) {
+    const hubDue = nextHub <= opts.hubUntil ? nextHub : Infinity;
+    clock.t = Math.min(nextCheck, hubDue, opts.end);
+    if (clock.t === hubDue) {
+      await core.status();
+      nextHub += opts.hubEveryMs;
+    }
+    if (clock.t === nextCheck) {
+      if ((await core.onActivityExpired()) === 'stop') return clock.t;
+      nextCheck = clock.t + (await core.nextActivityCheckMs());
+    }
+  }
+  return null;
+}
+
+// E8-F1: a connected bridge makes no control calls, so before the hub's keepalive it
+// was stopped one limit after its last control call (30 min in E8, 08:27:50 -> 08:57:49).
+test('a hub reading status every 5 min keeps a bridge up far past a short silence limit', async () => {
+  const s = memStorage();
+  const fc = fakeContainer();
+  const clock = { t: 1_000_000 };
+  const short = { ...config, hubSilenceLimitMs: 15 * 60_000 };
+  const core = new RemoteBridgeCore('usr_a', s, fc.c, short, random, () => clock.t);
+  await core.start();
+  const t0 = clock.t;
+  const stoppedAt = await runActivity(core, clock, { end: t0 + 8 * 3600_000, hubEveryMs: 5 * 60_000, hubUntil: Infinity });
+  assert.equal(stoppedAt, null, 'eight hours connected with a 15 min limit: never stopped');
+  assert.equal((await core.status()).body.state, 'running');
+  assert.ok(!fc.calls.some((c) => c.op === 'signal'), 'no stop signal');
+});
+
+test('a container whose hub goes silent is stopped at the silence limit, not one check interval later', async () => {
+  for (const limitMin of [15, 30, 45, 360]) {
+    const s = memStorage();
+    const fc = fakeContainer();
+    const clock = { t: 1_000_000 };
+    const limit = limitMin * 60_000;
+    const core = new RemoteBridgeCore('usr_a', s, fc.c, { ...config, hubSilenceLimitMs: limit }, random, () => clock.t);
+    await core.start();
+    // The hub keeps the bridge up for 2 h 3 min, then disappears.
+    const hubUntil = clock.t + 123 * 60_000;
+    const stoppedAt = await runActivity(core, clock, { end: clock.t + 24 * 3600_000, hubEveryMs: 5 * 60_000, hubUntil });
+    const lastRead = hubUntil - (hubUntil - 1_000_000) % (5 * 60_000);
+    assert.ok(stoppedAt !== null, `${limitMin} min: stopped`);
+    assert.ok(stoppedAt! > lastRead + limit, `${limitMin} min: not before the limit`);
+    assert.ok(stoppedAt! <= lastRead + limit + 1000, `${limitMin} min: within 1 s of the limit (stopped ${(stoppedAt! - lastRead - limit)} ms after)`);
+    assert.equal(fc.calls.at(-1)!.op, 'signal', 'stops through the normal drain path');
+  }
+});
+
+test('nextActivityCheckMs is due when the silence limit passes, between 1 s and 30 min away', async () => {
+  const { clock, core } = setup(); // 6 h limit
+  await core.start();
+  assert.equal(await core.nextActivityCheckMs(), ACTIVITY_CHECK_MAX_MS, 'capped at 30 min');
+  clock.t += config.hubSilenceLimitMs - 10 * 60_000;
+  assert.equal(await core.nextActivityCheckMs(), 10 * 60_000 + 1, 'just past the limit');
+  clock.t += 10 * 60_000 + 5;
+  assert.equal(await core.nextActivityCheckMs(), 1000, 'never sooner than 1 s');
 });
 
 test('status returns the full schema and no secret', async () => {

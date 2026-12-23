@@ -55,8 +55,10 @@ matches 'https://[A-Za-z0-9.-]+(:[0-9]+)?' "$WORKER_ORIGIN" || die "--worker-ori
 matches "($ORIGIN_RE)(,($ORIGIN_RE))*" "$UI_ORIGINS" \
   || die "--ui-origins must be comma-separated https origins (http only for localhost)"
 matches '[A-Za-z0-9_-]{80,100}' "$TICKET_KEY" || die "--ticket-public-key must be the base64url P-256 point"
-[ -z "$SILENCE_MS" ] || matches '[1-9][0-9]{4,8}' "$SILENCE_MS" \
-  || die "--hub-silence-limit-ms must be whole milliseconds, 10000 or more"
+# The hub reads each connected bridge's status every 5 min (KEEPALIVE_INTERVAL_MS in
+# src/hub/service/remote_bridge/keepalive.odin); a shorter limit would stop healthy bridges.
+[ -z "$SILENCE_MS" ] || { matches '[1-9][0-9]{5,8}' "$SILENCE_MS" && [ "$SILENCE_MS" -ge 900000 ]; } \
+  || die "--hub-silence-limit-ms must be whole milliseconds, 900000 (15 min) or more"
 [ -f "$HUB_KEY_FILE" ] || die "--hub-key-file must name a file"
 [ -f "$STATE_KEY_FILE" ] || die "--state-key-file must name a file"
 # wrangler trims surrounding whitespace from a secret read on stdin: count without it.
