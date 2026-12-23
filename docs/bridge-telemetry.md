@@ -199,8 +199,9 @@ Each run's ledger is an odometer. For every frame
    - a promoted stale snapshot adds nothing: it was attributed when it arrived.
 2. **Delta.** The reading minus the stored reading of the same run; with no
    stored reading (a first reading of an uncounted run, or a final the hub
-   never saw a snapshot of) the whole reading. An unchanged snapshot writes
-   nothing.
+   never saw a snapshot of) the whole reading. An unchanged snapshot adds
+   nothing to any bucket (its reading is still saved when its tail state or
+   last bucket changed, e.g. a coordinator's idle frame closing the tail).
 3. **Bucket**, chosen when the frame arrives:
    1. the instance holds a claim (`task_leases` by holder, any phase, so
       including `waiting`): `(task_id, attempt_no, role = claim kind)`.
@@ -214,7 +215,7 @@ Each run's ledger is an odometer. For every frame
 4. Store the new reading, its tail state and the bucket it went to.
 
 **Tail rule.** A claim-ending verb (`review post`, `lease handoff`, a
-coordinator's `lease submit`, completion) deletes the claim while the agent is
+coordinator's `lease submit` or `lease block`, completion) deletes the claim while the agent is
 still mid-turn; every model request after it (reading the tool result, a
 comment, a chat reply) re-reads the context and is counted. After the claim is
 gone, deltas of **the same run** keep going to the run's last bucket until:
@@ -242,8 +243,14 @@ no_task = lifetime - sum(task buckets of the instance) + reset_excess
 
 summed over the chain's `kind = 'agent'` instances. It contains coordinator
 time between tickets (and after its tail is cut), agents that held no claim,
-and usage recorded before per-task tracking. Ticket rows plus `no_task` equal
-the chain total of the endpoint without `include=tasks`.
+and usage recorded before per-task tracking. Summed over the chain:
+
+```
+ticket rows + no_task = chain_total + reset_excess
+```
+
+so they equal the chain total of the endpoint without `include=tasks`, plus
+`reconciliation.reset_excess` when it is present.
 
 `reconciliation: {chain_total, attributed_total, reset_excess, unexplained}`
 appears only when the two differ:
@@ -265,7 +272,7 @@ appears only when the two differ:
 | Rework after `request_changes` | The new grant has the next `attempt_no`, so usage lands in the new attempt. A handoff continuation keeps the attempt number. |
 | Reviews | `role = review` on the attempt under review, one row per reviewer instance; per-reviewer and per-round figures come from the row key (`reviewers[].rounds`). |
 | User review | No instance, no tokens. |
-| Coordinator self-work | While it holds the claim: that task. After its submit deletes the claim: still that task until the frame that reports idle, then *Chain (no task)*. |
+| Coordinator self-work | While it holds the claim: that task. After its submit or block deletes the claim: still that task until the frame that reports idle, then *Chain (no task)*. |
 | Worker or reviewer without a claim | After a claim in the same run: the tail keeps it on that task. A run that never held a claim: *Chain (no task)*. |
 | Usage before the upgrade, runs in flight at the upgrade | Not split, not backfilled: the seeded reading makes old tasks show 0; the old usage stays in *Chain (no task)*. |
 | Legacy run (the bridge reports no consumption) | No snapshot deltas. Attributed once, when the totals guard counts the run, to the run's last task (even after a coordinator's idle cut), marked `partial`. A run that never held a task stays in *Chain (no task)*. |
