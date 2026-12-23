@@ -125,7 +125,9 @@ pages directly. This fallback does not run during chat delivery.
 Recall gives text-matching sections priority over ordinary results, while
 a copied citation ID still opens its exact source first. For example,
 `ham-ctl recall "How do we recover the WAL?" --scope topic` searches
-topic sections. The Bridge resolves audience metadata from the Hub
+topic sections in all of the owner's projects. Add `--project-ids` to pick
+projects; a broader recall that names projects includes their topics too. Other
+recalls and automatic hints keep to the agent's current project and role. The Bridge resolves audience metadata from the Hub
 without sending the query, and falls back to global topics if routing
 metadata is unavailable. Chat citations are limited to the agent's own
 conversation. Topic usage ordering resets with the vault index.

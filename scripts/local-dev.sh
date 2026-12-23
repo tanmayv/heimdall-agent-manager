@@ -82,6 +82,8 @@ native_build() {
   done
   lr_log "native libraries (pinned; cached in $native)"
   "$SCRIPTS/unix/build-native-libs.sh" "$native" | sed "s/^/[$LR_TAG] /"
+  # Pinned Odin with ci/pins.json odin.patches applied; an install that
+  # predates a patch change is replaced (install-odin.sh's .pinned-sha256).
   odin_dir="$("$SCRIPTS/ci/install-odin.sh" "$CI_CACHE/odin" | tail -n 1)"
   export PATH="$odin_dir:$PATH"
   lr_log "building ham-hub ham-bridge ham-ctl into $bin"

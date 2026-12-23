@@ -296,6 +296,7 @@ bridge_agent_search_rpc_via :: proc(request_id, params: string, rec: Bridge_Loca
 		audience := bridge_recall_audience(rec, audience_for, timing)
 		plan.filter.viewer_project = audience.project_id
 		plan.filter.viewer_template = audience.template_id
+		plan.filter.all_topics = recall_wants_all_topics(plan.filter)
 		plan.filter.conversation = audience.conversation_id
 		includes := agent_search_csv(object, "conversation_ids")
 		excludes := agent_search_csv(object, "not_in_conversation_ids")

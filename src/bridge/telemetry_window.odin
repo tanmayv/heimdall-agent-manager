@@ -73,6 +73,7 @@ bridge_telemetry_add_resources :: proc(w: ^Bridge_Telemetry_Window, stats: Heart
 	}
 	if stats.has_load1 do bridge_telemetry_add(w, "resource.load1", stats.load1)
 	if stats.has_disk_free do bridge_telemetry_add(w, "resource.disk_free_bytes", f64(stats.disk_free))
+	if stats.has_zombie_children do bridge_telemetry_add(w, "resource.zombie_children", f64(stats.zombie_children))
 	for instance in stats.instances {
 		// Return the catalog's stable string, not one owned by the sampler arena.
 		provider := contracts.provider_telemetry_name(instance.provider)

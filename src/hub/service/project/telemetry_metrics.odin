@@ -30,6 +30,7 @@ fleet_metrics_init_telemetry :: proc(reg: ^metrics.Registry, m: ^Fleet_Metrics) 
 	m.telemetry_host_memory = metrics.new_gauge(reg, "heimdall_bridge_telemetry_host_memory_bytes", "Mean bridge host memory (kind=total|available) over the latest telemetry window. Replaces heimdall_bridge_host_memory_bytes.", {"bridge_id", "kind"})
 	m.telemetry_host_load1 = metrics.new_gauge(reg, "heimdall_bridge_telemetry_host_load1", "Mean bridge host 1-minute load average over the latest telemetry window. Replaces heimdall_bridge_host_load1.", {"bridge_id"}, 2)
 	m.telemetry_disk_free = metrics.new_gauge(reg, "heimdall_bridge_telemetry_disk_free_bytes", "Mean free bytes on the bridge's scratch filesystem over the latest telemetry window. Replaces heimdall_bridge_disk_free_bytes.", {"bridge_id"})
+	m.telemetry_zombie_children = metrics.new_gauge(reg, "heimdall_bridge_telemetry_zombie_children", "Most unreaped (zombie) children of the bridge process seen in one sample of the latest telemetry window. Nonzero for long means a process the bridge started is never waited for.", {"bridge_id"})
 	m.recall_queries = metrics.new_gauge(reg, "heimdall_bridge_recall_queries", "Successful agent.recall (kind=recall) and agent.search (kind=search) queries in the latest telemetry window.", {"bridge_id", "kind"})
 	m.recall_latency_p50 = metrics.new_gauge(reg, "heimdall_bridge_recall_latency_p50_milliseconds", "Median query latency in the latest telemetry window, interpolated from the bridge histogram. Absent when the window had no queries of that kind.", {"bridge_id", "kind"}, TELEMETRY_LATENCY_DECIMALS)
 	m.recall_latency_p95 = metrics.new_gauge(reg, "heimdall_bridge_recall_latency_p95_milliseconds", "95th percentile query latency in the latest telemetry window, interpolated from the bridge histogram. Absent when the window had no queries of that kind.", {"bridge_id", "kind"}, TELEMETRY_LATENCY_DECIMALS)
@@ -41,14 +42,14 @@ fleet_metrics_init_telemetry :: proc(reg: ^metrics.Registry, m: ^Fleet_Metrics) 
 }
 
 @(private = "file")
-telemetry_families :: proc() -> [16]^metrics.Family {
+telemetry_families :: proc() -> [17]^metrics.Family {
 	m := &fleet_metrics
 	return {
 		m.telemetry_window_start, m.telemetry_resident, m.telemetry_cpu_cores,
 		m.telemetry_instance_resident, m.telemetry_instance_cpu_cores, m.telemetry_host_memory,
 		m.telemetry_host_load1, m.telemetry_disk_free, m.recall_queries, m.recall_latency_p50,
 		m.recall_latency_p95, m.recall_semantic_queries, m.recall_hints, m.recall_index_entries,
-		m.recall_worker_state, m.recall_task_prompts,
+		m.recall_worker_state, m.recall_task_prompts, m.telemetry_zombie_children,
 	}
 }
 
@@ -151,6 +152,9 @@ fleet_metrics_apply_telemetry :: proc(bridge_id: string, window_start_ms: i64, r
 		case "recall.worker_state":
 			metrics.gauge_set(metrics.with(m.recall_worker_state, bridge_id, "min"), scaled(row.min, 0))
 			metrics.gauge_set(metrics.with(m.recall_worker_state, bridge_id, "max"), scaled(row.max, 0))
+		case "resource.zombie_children":
+			// The peak, not the mean: one window at a leak's height is the signal.
+			metrics.gauge_set(metrics.with(m.telemetry_zombie_children, bridge_id), scaled(row.max, 0))
 		}
 	}
 }

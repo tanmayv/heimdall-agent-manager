@@ -409,6 +409,25 @@ test_prompts_do_not_teach_roles_or_solo_mode :: proc(t: ^testing.T) {
 	testing.expect(t, !strings.contains(strings.to_lower(domain.TEMPLATE_MD_SOLOIST, context.temp_allocator), "waiting claim"), "soloist.md must not teach a waiting claim")
 }
 
+// The coordinator template states when to look beyond its chain and when to save
+// a lesson; the skill it names holds the steps. The pointers must not dangle.
+@(test)
+test_coordinator_project_awareness_and_learning_pointers :: proc(t: ^testing.T) {
+	skill, ok := find_static_skill("coordinator-task-management")
+	testing.expect(t, ok, "coordinator-task-management")
+	for heading in ([]string{"10. Know the project around your chain", "11. Learn from the chain"}) {
+		testing.expectf(t, strings.contains(domain.TEMPLATE_MD_COORDINATOR, heading), "coordinator.md must name %q", heading)
+		testing.expectf(t, skill_has_heading_line(skill, strings.concatenate({"## ", heading}, context.temp_allocator)), "coordinator-task-management must have heading %q", heading)
+	}
+	for rule in ([]string{
+		"task-chain list --project <project-id>",
+		"Do not edit, hold, cancel or publish their work unless the user asked for it.",
+		"approval card expires after 24 hours",
+	}) {
+		testing.expectf(t, strings.contains(skill, rule), "coordinator-task-management must keep %q", rule)
+	}
+}
+
 // Plan v7: every prompt that teaches the ask also asks for a short body, or none.
 @(test)
 test_prompts_ask_for_a_short_body :: proc(t: ^testing.T) {

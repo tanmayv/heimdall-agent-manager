@@ -154,6 +154,7 @@ bridge_recall_run :: proc(params, owner: string, state: ^Task_Chain_Search_State
 		plan.filter.viewer_template = audience.template_id
 		plan.filter.conversation = audience.conversation_id
 		plan.filter.owner_view = owner_view
+		plan.filter.all_topics = recall_wants_all_topics(plan.filter)
 		plan.filter.include_archived = bool(object["include_archived"].(json.Boolean) or_else false)
 		found: bool
 		hits, found = recall_hybrid_query(&state.index, plan.query, plan.filter, plan.limit, vector, time.now(), recall_query_closeness(object),

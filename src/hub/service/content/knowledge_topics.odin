@@ -13,6 +13,9 @@ Topic_Viewer :: struct {
 	owner: domain.User_ID,
 	project, role: string,
 	agent: bool,
+	// Only the automatic enrichment pilot is held to one project. Agents may
+	// use every topic their owner has; project and role are routing defaults.
+	confined: bool,
 }
 
 topic_viewer :: proc(s: ^Content_Service, auth: contracts.Auth_Context) -> (Topic_Viewer, domain.Domain_Error) {
@@ -39,20 +42,24 @@ topic_not_found :: proc() -> domain.Domain_Error {
 }
 
 topic_applies :: proc(viewer: Topic_Viewer, row: contracts.Topic_Sealed) -> bool {
-	return !viewer.agent ||
+	return !viewer.confined ||
 		((row.project_id == "" || row.project_id == viewer.project) &&
 		 (row.template_id == "" || row.template_id == viewer.role))
 }
 
-// The same paged, sealed read is available to Bridge consumers like K2.
+// The same paged, sealed read is available to Bridge consumers like K2. Without
+// a project, an agent gets the topics meant for it (its project and role, plus
+// global), which is also what bootstrap loads. Naming any owned project lists
+// all of that project's topics plus global ones, whatever their role.
 list_topics :: proc(s: ^Content_Service, auth: contracts.Auth_Context, project, after: string, include_archived := false) -> (contracts.Topic_Page, domain.Domain_Error) {
 	viewer, err := topic_viewer(s, auth)
 	if err.code != .None do return {}, err
-	if project != "" && ((viewer.agent && project != viewer.project) || !project_owned(s, viewer.owner, domain.Project_ID(project))) {
+	if project != "" && !project_owned(s, viewer.owner, domain.Project_ID(project)) {
 		return {}, topic_not_found()
 	}
-	effective := viewer.project if viewer.agent else project
-	page, list_err := s.content.list_topics(s.content.ctx, viewer.owner, effective, viewer.role, after, viewer.agent, include_archived)
+	for_agent := viewer.agent && project == ""
+	effective := viewer.project if for_agent else project
+	page, list_err := s.content.list_topics(s.content.ctx, viewer.owner, effective, viewer.role, after, for_agent, include_archived)
 	page.project_id = effective
 	return page, list_err
 }
@@ -189,7 +196,7 @@ topic_automation_list :: proc(s: ^Content_Service, auth: contracts.Auth_Context,
 }
 
 topic_automation_find :: proc(s: ^Content_Service, auth: contracts.Auth_Context, project, id: string) -> (contracts.Topic_Sealed, domain.Domain_Error) {
-	row, err := topic_read(s.content, {owner=domain.User_ID(auth.user_id), project=project, agent=true}, id)
+	row, err := topic_read(s.content, {owner=domain.User_ID(auth.user_id), project=project, agent=true, confined=true}, id)
 	if err.code == .None && row.archived do return {}, topic_not_found()
 	return row, err
 }

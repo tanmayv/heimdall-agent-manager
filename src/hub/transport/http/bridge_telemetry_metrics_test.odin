@@ -44,6 +44,7 @@ test_telemetry_window_metrics_names_labels_and_values :: proc(t: ^testing.T) {
 		{metric = "resource.host_mem_avail_bytes", count = 2, sum = 8000, min = 3000, max = 5000},
 		{metric = "resource.load1", count = 2, sum = 1.14, min = 0.5, max = 0.64},
 		{metric = "resource.disk_free_bytes", count = 1, sum = 999, min = 999, max = 999},
+		{metric = "resource.zombie_children", count = 3, sum = 21, min = 0, max = 20},
 		{metric = "recall.query_count", count = 12, sum = 12, min = 1, max = 1},
 		{metric = "recall.latency_ms", count = 10, sum = 150, min = 2, max = 40, buckets = {0, 2, 6, 2, 0, 0, 0, 0}},
 		{metric = "recall.search_latency_ms", count = 2, sum = 3000, min = 1500, max = 1500, buckets = {0, 0, 0, 0, 0, 0, 0, 2}},
@@ -75,6 +76,8 @@ test_telemetry_window_metrics_names_labels_and_values :: proc(t: ^testing.T) {
 		`heimdall_bridge_telemetry_host_memory_bytes{bridge_id="brg_telemetry_metrics",kind="available"} 4000`,
 		`heimdall_bridge_telemetry_host_load1{bridge_id="brg_telemetry_metrics"} 0.57`,
 		`heimdall_bridge_telemetry_disk_free_bytes{bridge_id="brg_telemetry_metrics"} 999`,
+		// The window peak, not the mean (7).
+		`heimdall_bridge_telemetry_zombie_children{bridge_id="brg_telemetry_metrics"} 20`,
 		`heimdall_bridge_recall_queries{bridge_id="brg_telemetry_metrics",kind="recall"} 10`,
 		`heimdall_bridge_recall_queries{bridge_id="brg_telemetry_metrics",kind="search"} 2`,
 		`heimdall_bridge_recall_latency_p50_milliseconds{bridge_id="brg_telemetry_metrics",kind="recall"} 12.5`,
