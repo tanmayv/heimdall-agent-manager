@@ -31,7 +31,9 @@ Use the item's `source.id` as a citation or exact lookup. Use the plural
 `--project-ids`, `--chain-ids` and `--task-ids` flags for hard filters, and
 the singular `--near-*-id` flags for rank boosts. For durable knowledge, recall
 active memories with `--scope memory`; read named knowledge topics separately
-with `ham-ctl topic list` and `ham-ctl topic show <topic-id>`. Check
+with `ham-ctl topic list [--project <id>]` and `ham-ctl topic show <topic-id>`.
+You can read and add to topics of any project. `--scope topic` recall covers
+every project; narrow it with `--project-ids`. Check
 `memory-management-workflow` before proposing a replacement or choosing a
 project/global audience and optional role.
 
