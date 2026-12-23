@@ -70,9 +70,10 @@ bridge_start_agent_apply :: proc(conn: ^ws.Connection, text: string, deadline_ns
 	return bridge_start_agent_apply_detail(conn, text, deadline_ns, nil)
 }
 
-// The legacy launch adapter also needs the launcher's original detail text.
-// A non-nil detail lets that adapter send its one status frame on either result.
-bridge_start_agent_apply_detail :: proc(conn: ^ws.Connection, text: string, deadline_ns: i64, failure_detail: ^string) -> (ok: bool, err: Bridge_Error) {
+// failure_detail (non-nil) receives the first failed launch's detail text, for the
+// command_result's message. send_status=false: the caller sends the status frame
+// itself (the legacy launch adapter sends its one frame on either result).
+bridge_start_agent_apply_detail :: proc(conn: ^ws.Connection, text: string, deadline_ns: i64, failure_detail: ^string, send_status := true) -> (ok: bool, err: Bridge_Error) {
 	result_allocator := context.allocator
 	saved_context := context
 	defer context = saved_context
@@ -141,7 +142,7 @@ bridge_start_agent_apply_detail :: proc(conn: ^ws.Connection, text: string, dead
 		if launched {
 			bridge_runtime_set_launch_role(id, role)
 		} else {
-			if failure_detail == nil do bridge_start_status_proc(conn, id)
+			if send_status do bridge_start_status_proc(conn, id)
 			if ok {
 				err = launch_err
 				if failure_detail != nil do failure_detail^ = strings.clone(detail, result_allocator)
@@ -168,8 +169,11 @@ bridge_start_wrap_launch :: proc(text: string) -> string {
 bridge_hub_handle_start_agent :: proc(conn: ^ws.Connection, text: string) {
 	command_id := extract_json_string(text,"command_id","")
 	defer delete(command_id)
-	ok, err := bridge_start_agent_apply(conn, text, bridge_command_worker_deadline_ns(conn))
-	final := bridge_command_result_json(command_id,"succeeded","") if ok else bridge_command_failed_json(command_id,bridge_error_wire(err,""),"failed")
+	// The failed result carries why the launch failed (the hub shows it, E8-F3).
+	detail := ""
+	defer delete(detail)
+	ok, err := bridge_start_agent_apply_detail(conn, text, bridge_command_worker_deadline_ns(conn), &detail)
+	final := bridge_command_result_json(command_id,"succeeded","") if ok else bridge_command_failed_json(command_id,bridge_error_wire(err,detail),"failed")
 	defer delete(final)
 	_ = bridge_start_send_proc(conn, final)
 }

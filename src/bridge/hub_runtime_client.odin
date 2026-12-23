@@ -1333,7 +1333,7 @@ bridge_hub_cmd_launch_agent :: proc(conn: ^ws.Connection, text: string) {
 		wrapped := bridge_start_wrap_launch(text)
 		defer delete(wrapped)
 		detail := ""
-		ok, launch_err := bridge_start_agent_apply_detail(conn, wrapped, bridge_command_worker_deadline_ns(conn), &detail)
+		ok, launch_err := bridge_start_agent_apply_detail(conn, wrapped, bridge_command_worker_deadline_ns(conn), &detail, send_status = false)
 		defer delete(detail)
 		instance_id := extract_json_string(text, "agent_instance_id", "")
 		defer delete(instance_id)

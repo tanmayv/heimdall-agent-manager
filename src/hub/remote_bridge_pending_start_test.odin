@@ -524,6 +524,56 @@ test_c42a_launch_failure_for_another_reason_no_claude_login_raises_the_start_err
 	testing.expectf(t, failed.runtime_status == "failed" && strings.contains(failed.last_error_json, "provider_not_logged_in"), "start error: %s %s", failed.runtime_status, failed.last_error_json)
 }
 
+// pending_launch_command: the id of the last launch command sent for instance_id.
+@(private = "file")
+pending_launch_command :: proc(env: ^Pending_Env, instance_id: string) -> string {
+	id := ""
+	for body, i in env.bodies {
+		if strings.has_prefix(env.command_ids[i], agent_service.LAUNCH_COMMAND_PREFIX) && strings.contains(body, instance_id) do id = env.command_ids[i]
+	}
+	return id
+}
+
+E8F3_REFUSAL :: "Conversations in a private repository need a task on a cloud bridge for now: start the work as a task, or start this conversation on a local bridge"
+
+@(private = "file")
+e8f3_failed_result :: proc(command_id: string, runtime_status := "failed", message := E8F3_REFUSAL) -> string {
+	result := fmt.tprintf(`,"result":{{"runtime_status":"%s"}}`, runtime_status) if runtime_status != "" else ""
+	return fmt.tprintf(`{{"type":"command_result","protocol_version":1,"command_id":"%s","ok":false,"error":{{"code":"internal_error","class":"fatal","cause":"agent_launch_failed","message":"%s"}},"payload":{{"status":"failed"%s}}}}`, command_id, message, result)
+}
+
+// E8-F3: a conversation in a private-repo project, started on a sleeping cloud
+// bridge: the bridge cannot check the repo out (no repo token without a task) and
+// answers the launch with a failed command_result. The instance leaves "launching"
+// with the bridge's reason on the existing pending-start card.
+@(test)
+test_e8f3_a_failed_launch_on_a_cloud_bridge_raises_the_card_with_the_bridges_reason :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	env, ok := pending_env(t, "e8f3-launch-refused")
+	defer pending_env_close(env)
+	if !ok do return
+	id := pending_id_of(pending_create(env).body)
+	pending_run_jobs(env)
+	gen := pending_hello(t, env)
+	_ = pending_report(env, gen)
+	testing.expect_value(t, pending_instance(env, id).runtime_status, "launching")
+	command := pending_launch_command(env, id)
+	if !testing.expectf(t, command != "", "a launch command was sent: %v", env.command_ids) do return
+	// Not this launch's failure, or not a failed launch: nothing changes.
+	stop_command := strings.concatenate({"cmd_stop_x_", id})
+	testing.expect(t, !agent_service.apply_remote_launch_command_result(&env.graph.agents, env.box.bridge_id, stop_command, e8f3_failed_result(stop_command)), "a stop result is not a launch")
+	testing.expect(t, !agent_service.apply_remote_launch_command_result(&env.graph.agents, env.box.bridge_id, command, e8f3_failed_result(command, runtime_status = "")), "a start the bridge could not confirm is not a failed launch")
+	testing.expect(t, !agent_service.apply_remote_launch_command_result(&env.graph.agents, "brg_other", command, e8f3_failed_result(command)), "another bridge's answer")
+	ok_result := fmt.tprintf(`{{"type":"command_result","protocol_version":1,"command_id":"%s","ok":true,"payload":{{"status":"succeeded"}}}}`, command)
+	testing.expect(t, !agent_service.apply_remote_launch_command_result(&env.graph.agents, env.box.bridge_id, command, ok_result), "a successful launch")
+	testing.expect_value(t, pending_instance(env, id).runtime_status, "launching")
+	// The bridge's failed launch: the card, with its reason.
+	testing.expect(t, agent_service.apply_remote_launch_command_result(&env.graph.agents, env.box.bridge_id, command, e8f3_failed_result(command)), "the failed launch is applied")
+	expect_card(t, env, id, "remote_launch_failed", E8F3_REFUSAL)
+	// A repeat of the same answer changes nothing more (no longer launching).
+	testing.expect(t, !agent_service.apply_remote_launch_command_result(&env.graph.agents, env.box.bridge_id, command, e8f3_failed_result(command)), "applied once")
+}
+
 @(test)
 test_c42a_no_report_within_60_s_raises_the_card :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator

@@ -2899,6 +2899,8 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 			if stop_err.code != .None do fmt.eprintln("ownership stop confirmation:", stop_err.message)
 		}
 		if type == "command_result" && h.agents != nil do agent_service.apply_reconfiguration_command_result(h.agents, bridge_id, command_id, text)
+		// E8-F3: a cloud bridge's failed launch leaves "launching" with its reason.
+		if type == "command_result" && current_connection && h.agents != nil do _ = agent_service.apply_remote_launch_command_result(h.agents, bridge_id, command_id, text)
 		if type == "command_result" && h.agents != nil {
 			restored: domain.Agent_Instance
 			if agent_service.apply_stop_command_result(h.agents, bridge_id, command_id, text, &restored) {

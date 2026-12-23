@@ -58,3 +58,6 @@ remote_git_mirror_url :: proc(mirror: string) -> string {return ""}
 remote_git_shared_run :: proc(argv: []string, timeout: time.Duration) -> (out: string, code: int, handled: bool) {return "", 0, false}
 
 remote_git_note_work :: proc(repo_id, clone_url: string) {}
+
+// Named by delivery_workspace.odin; a Windows bridge is never remote.
+REMOTE_GIT_NO_WORK :: "a cloud bridge can reach this repo only while it has work for it"

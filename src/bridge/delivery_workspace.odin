@@ -746,6 +746,8 @@ delivery_git :: proc() -> WD_Git {
 // (domain.PROJECT_REPO_PATH_PREFIX) is the machine's own checkout of the repo
 // when one is linked and is a working tree, else a worktree of the managed
 // clone on its own branch heimdall/project-<project>, made once and reused.
+PROJECT_REPO_CONVERSATION_NEEDS_TASK :: "Conversations in a private repository need a task on a cloud bridge for now: start the work as a task, or start this conversation on a local bridge"
+
 bridge_project_repo_workdir :: proc(project_path, project_id: string) -> (path: string, is_repo: bool, ok: bool, detail: string) {
 	return bridge_project_repo_workdir_with(delivery_git(), delivery_home(), project_path, project_id)
 }
@@ -771,6 +773,9 @@ bridge_project_repo_workdir_with :: proc(g: WD_Git, home, project_path, project_
 	if hint != "" && clone == hint && bridge_taskv2_is_checkout_root(clone) do return strings.clone(clone, context.temp_allocator), true, true, ""
 	workdir := delivery_worktree_path(home, spec, strings.concatenate({"project-", project_id}, context.temp_allocator))
 	if _, eok, edetail := delivery_ensure_worktree(g, home, spec, "", clone, workdir); !eok {
+		// E8-F3: a cloud bridge gets a repo token only for a task's work, so a
+		// conversation cannot clone or fetch the project's private repo.
+		if bridge_remote_mode_active() && strings.contains(edetail, REMOTE_GIT_NO_WORK) do return "", true, false, PROJECT_REPO_CONVERSATION_NEEDS_TASK
 		return "", true, false, strings.concatenate({"could not prepare a checkout of ", spec.name, ": ", edetail}, context.temp_allocator)
 	}
 	return workdir, true, true, ""

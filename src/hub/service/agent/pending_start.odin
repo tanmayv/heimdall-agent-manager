@@ -39,6 +39,7 @@ import project_service "odin_test:hub/service/project"
 import remote_bridge_service "odin_test:hub/service/remote_bridge"
 import events "odin_test:hub/service/events"
 import platform "odin_test:hub/platform"
+import jsonx "odin_test:lib/jsonx"
 
 PENDING_START_REMOTE :: "remote_start"
 // A connected remote bridge that has not reported its catalogue this long after its
@@ -271,6 +272,16 @@ pending_start_launch_one :: proc(service: ^Agent_Service, bridge: domain.Bridge,
 pending_start_fail :: proc(service: ^Agent_Service, instance_id, reason, message: string) {
 	inst, found, _ := iface.agent_get_instance(service.agents, instance_id)
 	if !found do return
+	pending_start_fail_row(service, inst, reason, message, guarded = false)
+}
+
+// pending_start_fail_row records the card on inst (as read by the caller). guarded:
+// only while the row is still the generation the caller checked.
+@(private = "file")
+pending_start_fail_row :: proc(service: ^Agent_Service, inst: domain.Agent_Instance, reason, message: string, guarded: bool) -> bool {
+	inst := inst
+	instance_id := inst.agent_instance_id
+	run_count, epoch, revision := inst.run_count, inst.launch_epoch, inst.configuration_revision
 	werr := contracts.wire_error(.Conflict, reason, message)
 	werr.class = .recoverable
 	inst.runtime_status = "failed"
@@ -279,13 +290,69 @@ pending_start_fail :: proc(service: ^Agent_Service, instance_id, reason, message
 	inst.last_error_json = contracts.wire_error_json(werr, context.temp_allocator)
 	inst.updated_at = platform.clock_now(service.clock)
 	inst.stopped_at = inst.updated_at
-	saved, ok, err := iface.agent_save_instance(service.agents, inst)
+	saved: domain.Agent_Instance
+	ok: bool
+	err: domain.Domain_Error
+	if guarded {
+		saved, ok, err = iface.agent_save_instance_guarded(service.agents, inst, run_count, epoch, revision)
+	} else {
+		saved, ok, err = iface.agent_save_instance(service.agents, inst)
+	}
 	if !ok {
-		fmt.eprintfln("hub: pending start %s: card not recorded: %s", instance_id, err.message)
-		return
+		if err.code != .None do fmt.eprintfln("hub: pending start %s: card not recorded: %s", instance_id, err.message)
+		return false
 	}
 	fmt.eprintfln("hub: pending start %s cleared: %s", instance_id, reason)
 	pending_start_publish(service, saved)
+	return true
+}
+
+// The launch commands start_ticket_for_row names: cmd_launch_<id>_<instance id>.
+LAUNCH_COMMAND_PREFIX :: "cmd_launch_"
+// A bridge's failure text is shown on the card; longer text is cut.
+REMOTE_LAUNCH_MESSAGE_MAX :: 512
+
+// apply_remote_launch_command_result (E8-F3): a cloud bridge's failed answer to a
+// launch the hub sent it raises the same card as a pending start that could not
+// launch (pending_start_fail: failed, recoverable, the bridge's reason).
+// Without it the instance stayed "launching": the async start() of a pending start
+// returns once the command is sent, and a bridge cannot report "failed" for a launch
+// that never spawned (apply_bridge_status_report needs a child's exit evidence).
+//
+// Applied only when all hold: a launch command (LAUNCH_COMMAND_PREFIX); the bridge
+// answered ok=false with payload.result.runtime_status "failed" (the bridge's own
+// "this launch failed", never a start it could not confirm in time); the bridge is
+// kind=remote; the instance is on that bridge, still "launching", and holds no task
+// (a task's launch failure stays the task engine's). The save is guarded on the
+// generation read here, so a newer launch or status report wins.
+apply_remote_launch_command_result :: proc(service: ^Agent_Service, bridge_id, command_id, result: string) -> bool {
+	if service == nil || service.agents == nil || !strings.has_prefix(command_id, LAUNCH_COMMAND_PREFIX) do return false
+	if jsonx.extract_bool(result, "ok", fallback = true, top_level_only = true) do return false
+	payload, has_payload := jsonx.extract_raw_object(result, "payload", true, context.temp_allocator)
+	if !has_payload || jsonx.extract_string(payload, "status", "", true, context.temp_allocator) != "failed" do return false
+	outcome, has_outcome := jsonx.extract_raw_object(payload, "result", true, context.temp_allocator)
+	if !has_outcome || jsonx.extract_string(outcome, "runtime_status", "", true, context.temp_allocator) != "failed" do return false
+	at := strings.index(command_id, "_inst_")
+	if at < 0 do return false
+	instance_id := command_id[at + 1:]
+	bridge, bridge_found, _ := iface.bridge_get_bridge(service.bridges, bridge_id)
+	if !bridge_found do return false
+	defer domain.bridge_destroy(&bridge)
+	if bridge.kind != "remote" do return false
+	inst, found, _ := iface.agent_get_instance(service.agents, instance_id)
+	if !found do return false
+	if inst.bridge_id != bridge_id || inst.runtime_status != "launching" || inst.current_task_id != "" do return false
+	message := "The agent could not start on your cloud bridge."
+	if failure, has_error := jsonx.extract_raw_object(result, "error", true, context.temp_allocator); has_error {
+		text := strings.trim_space(jsonx.extract_string(failure, "message", "", true, context.temp_allocator))
+		if len(text) > REMOTE_LAUNCH_MESSAGE_MAX {
+			cut := REMOTE_LAUNCH_MESSAGE_MAX
+			for cut > 0 && text[cut] & 0xC0 == 0x80 do cut -= 1 // never inside a UTF-8 sequence
+			text = text[:cut]
+		}
+		if text != "" do message = text
+	}
+	return pending_start_fail_row(service, inst, placement.REASON_REMOTE_LAUNCH_FAILED, message, guarded = true)
 }
 
 @(private = "file")
