@@ -28,6 +28,11 @@ remote_image_dockerfile_pins_the_bridge_acp_adapter :: proc(t: ^testing.T) {
 		fmt.tprintf("ARG ACP_ADAPTER_VERSION=%s\n", d.pkg.version),
 		fmt.tprintf("ARG ACP_ADAPTER_INTEGRITY=%s\n", d.pkg.integrity),
 		fmt.tprintf("ARG ACP_ADAPTER_ROOT=%s/%s/%s-r%d/%s\n", REMOTE_ACP_RUNTIMES_DIR, d.provider, d.id, d.revision, d.pkg.version),
+		// The canonical profile's probe receipt (acp_adapter_marker_path), or every launch
+		// falls back to the terminal (E8-F5).
+		// (concatenated: braces are fmt syntax)
+		strings.concatenate({`"${ACP_ADAPTER_ROOT}" "${ACP_ADAPTER_PACKAGE}" "${ACP_ADAPTER_VERSION}" "${ACP_ADAPTER_INTEGRITY}" `, d.id, fmt.tprintf(" %d", d.revision)}, context.temp_allocator),
+		`"${ACP_ADAPTER_ROOT}/heimdall-probes/claude.json"`,
 		`ENTRYPOINT ["/usr/local/bin/ham-bridge", "remote-entry"]`,
 	}
 	for w in want do testing.expectf(t, strings.contains(text, w), "the Dockerfile has %q", strings.trim_space(w))

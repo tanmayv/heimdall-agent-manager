@@ -17,7 +17,8 @@
 #   /opt/heimdall/acp-runtimes/claude/claude-acp-r1/0.108.0
 #                     the Claude ACP adapter, installed at build time with the bridge's
 #                     own install command and checked against the pinned integrity
-#                     (C0 change 6); heimdall:box, box reads, only the bridge writes
+#                     (C0 change 6); heimdall:box, box reads, only the bridge writes;
+#                     with the canonical claude profile's probe receipt (E8-F5)
 #   users             heimdall (1000): the bridge; box (1001): ham-pty-host and agents
 #   entrypoint        `ham-bridge remote-entry` as root (PID 1): starts the uid helper,
 #                     runs the bridge as heimdall with the boot values on fd 3 and
@@ -69,6 +70,46 @@ RUN mkdir -p "${ACP_ADAPTER_ROOT}" \
     && chmod -R u+rwX,g+rX,g-w,o-rwx /opt/heimdall/acp-runtimes \
     && find /opt/heimdall/acp-runtimes -type d -exec chmod g+s {} + \
     && chmod 0755 /opt/heimdall
+
+# The probe receipt for the canonical claude profile (acp_adapter_marker_write's
+# heimdall-probes/claude.json, an ACP_Runtime_Binding). The bridge reports the adapter
+# ready only with a receipt, and only Install/Re-check writes one; the hub's automatic
+# re-detect for an adapter provider is a discovery that never probes. /opt comes fresh
+# from the image on every start, so without this every launch fell back to the terminal
+# (agent_acp_fallback reason=adapter_error). The receipt is written only after the same
+# check the bridge's probe makes: the adapter, run as box, answers initialize with
+# protocol 1. A profile the user changes needs a Re-check, as on any bridge.
+RUN cd /tmp && node -e ' \
+      const { spawn, execFileSync } = require("child_process"); const fs = require("fs"); \
+      const [root, name, version, integrity, descriptor, revision] = process.argv.slice(1); \
+      const cli = /^(\d+\.\d+\.\d+)/.exec(execFileSync("claude", ["--version"], { encoding: "utf8" }).trim()); \
+      if (!cli) { console.error("claude --version printed no version"); process.exit(1); } \
+      const child = spawn("su", ["-s", "/bin/sh", "box", "-c", `cd /tmp && HOME=/home/box exec ${root}/node_modules/.bin/claude-agent-acp`], { stdio: ["pipe", "pipe", "inherit"] }); \
+      const fail = (why) => { console.error(`ACP probe failed: ${why}`); child.kill("SIGKILL"); process.exit(1); }; \
+      const timer = setTimeout(() => fail("no initialize answer within 30 s"), 30000); \
+      child.on("exit", (code) => fail(`adapter exited (${code})`)); \
+      let buf = ""; \
+      child.stdout.on("data", (chunk) => { \
+        buf += chunk; let nl; \
+        while ((nl = buf.indexOf("\n")) >= 0) { \
+          const line = buf.slice(0, nl); buf = buf.slice(nl + 1); let m; \
+          try { m = JSON.parse(line); } catch { continue; } \
+          if (m.id !== 1) continue; \
+          if (m.result?.protocolVersion !== 1) fail("initialize did not answer protocol 1"); \
+          clearTimeout(timer); child.removeAllListeners("exit"); child.kill("SIGKILL"); \
+          const arch = process.arch === "x64" ? "amd64" : process.arch; \
+          fs.mkdirSync(`${root}/heimdall-probes`, { recursive: true }); \
+          fs.writeFileSync(`${root}/heimdall-probes/claude.json`, JSON.stringify({ provider: "claude", descriptor_id: descriptor, \
+            descriptor_revision: Number(revision), package_name: name, package_version: version, package_integrity: integrity, \
+            cli_version: cli[1], profile: "claude", platform: `Linux/${arch}`, bootstrap_filename: "CLAUDE.md", profile_revision: 0 })); \
+          process.exit(0); \
+        } \
+      }); \
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, \
+        clientInfo: { name: "heimdall", version: "image-build" }, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } } }) + "\n");' \
+      "${ACP_ADAPTER_ROOT}" "${ACP_ADAPTER_PACKAGE}" "${ACP_ADAPTER_VERSION}" "${ACP_ADAPTER_INTEGRITY}" claude-acp 1 \
+    && chown -R heimdall:box "${ACP_ADAPTER_ROOT}/heimdall-probes" \
+    && chmod 2750 "${ACP_ADAPTER_ROOT}/heimdall-probes" && chmod 0640 "${ACP_ADAPTER_ROOT}/heimdall-probes/claude.json"
 
 COPY bundle/bin/ham-bridge bundle/bin/ham-ctl bundle/bin/ham-pty-host /usr/local/bin/
 COPY bundle/BUNDLE /opt/heimdall/BUNDLE
