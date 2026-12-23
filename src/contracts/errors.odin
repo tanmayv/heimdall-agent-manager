@@ -175,6 +175,7 @@ BRIDGE_LOG_CODE_ERROR_CODE :: [Bridge_Log_Code]Error_Code{
 	.telemetry_collector_failed = .Internal_Error,
 	.search_index_error         = .Internal_Error,
 	.internal                   = .Internal_Error,
+	.zombie_children_high       = .Internal_Error,
 }
 
 bridge_log_code_error_code :: proc(code: Bridge_Log_Code) -> Error_Code {

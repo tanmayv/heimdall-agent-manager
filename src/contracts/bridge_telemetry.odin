@@ -48,6 +48,9 @@ TELEMETRY_METRICS :: [?]Telemetry_Metric {
 	{"resource.disk_free_bytes", .Gauge, .Bridge, true, false},
 	{"resource.instance_rss_bytes", .Gauge, .Bridge, true, true},
 	{"resource.instance_cpu_seconds", .Gauge, .Bridge, true, true},
+	// Unreaped (zombie) children of the bridge process (REQ-ZL-2). A Hub older
+	// than this entry skips the row (bridge_telemetry_decode), so it is additive.
+	{"resource.zombie_children", .Gauge, .Bridge, true, false},
 	{"recall.query_count", .Counter, .Bridge, true, false},
 	{"recall.semantic_count", .Counter, .Bridge, true, false},
 	{"recall.hint_fired_count", .Counter, .Bridge, true, false},
