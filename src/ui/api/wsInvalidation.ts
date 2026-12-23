@@ -45,6 +45,7 @@ import { handleVaultDirectoryEvent } from '../services/deviceVaultEvents';
 import { queueAttentionChange, resetAttentionChanges } from './attentionChanges';
 import { clearDirtyMarks, deferIfHidden } from './paneDeferral';
 import { requestChainTokenUsageRefresh } from './chainTokenUsageRefresh';
+import { requestTaskTokenUsageRefresh } from './taskTokenUsageRefresh';
 
 // Focus context read at WS-event time (populated by the shell from the live
 // route). Only focusedChainId is consumed — it lets a resource/chat/agent event
@@ -904,6 +905,13 @@ function handleInstanceChanged(dispatch: any, payload: any, ctx: WsCtx, instance
   const tokenChainId = String(summary?.chain_id || '');
   if (tokenChainId && (tokenChanged || change === 'created')) {
     requestChainTokenUsageRefresh(tokenChainId, (id) => queueInvalidation(dispatch, [{ type: 'ChainTokenUsage', id }]));
+  }
+  // A ticket's usage card (REQ-TTU-5) is a hub aggregate too: refresh the ticket
+  // the delta went to (summary.task_id), or the chain's viewed tickets when the
+  // hub sent none; paced per viewed ticket (taskTokenUsageRefresh).
+  const tokenTaskId = String(summary?.task_id || '');
+  if (tokenChanged && (tokenTaskId || tokenChainId)) {
+    requestTaskTokenUsageRefresh({ taskId: tokenTaskId, chainId: tokenChainId }, (id) => queueInvalidation(dispatch, [{ type: 'TaskTokenUsage', id }]));
   }
   // Legacy caches + the "identity missing from the catalogue" check (agents.ts).
   handleAgentEvent(dispatch, { ...payload, type: 'agent_update', agent_instance_id: instanceId, summary }, ctx);

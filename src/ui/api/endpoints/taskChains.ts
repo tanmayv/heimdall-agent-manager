@@ -1,6 +1,7 @@
 import { announceTaskChainCreated } from '../taskChainCreationEvents';
 import { heimdallApi } from '../heimdallApi';
 import { cookieJsonFetch, cookieMutation } from '../cookieFetch';
+import { TASK_TOKEN_USAGE_INCLUDE_TASKS, type TaskTokenUsageWire } from '../taskTokenUsage';
 import { encryptVaultText, isVaultArmored, getActiveVaultKey } from '../../utils/vaultContent';
 import { decryptChainRecord, decryptChainList } from '../../utils/vaultChains';
 
@@ -167,6 +168,38 @@ export const taskChainsApi = heimdallApi.injectEndpoints({
         }
       },
       providesTags: (_result, _error, { chainId }) => [{ type: 'ChainTokenUsage' as const, id: chainId }],
+    }),
+
+    // The same chain read with ?include=tasks (REQ-TTU-5): the payload above plus
+    // by_task (normalized by components/taskchain/taskTokenUsageModel.ts
+    // normalizeChainTaskTokenUsage). One fetch per chain serves the By task and
+    // By agent views and the ticket board figures (joined by task_id). Shares the
+    // ChainTokenUsage tag, so the chain pacer refreshes it while a view of the
+    // chain retains it (retainChainTokenUsageView).
+    getTaskChainTokenUsageByTask: build.query<unknown, { chainId: string }>({
+      queryFn: async ({ chainId }) => {
+        try {
+          return { data: await cookieJsonFetch(`/task-chains/${encodeURIComponent(chainId)}/token-usage?include=${TASK_TOKEN_USAGE_INCLUDE_TASKS}`) };
+        } catch (error: any) {
+          return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
+        }
+      },
+      providesTags: (_result, _error, { chainId }) => [{ type: 'ChainTokenUsage' as const, id: chainId }],
+    }),
+
+    // One ticket's token usage (REQ-TTU-5): GET /tasks/{id}/token-usage, raw wire
+    // (api/taskTokenUsage.ts), normalized by normalizeTaskTokenUsage. Refreshed by
+    // token events keyed by task_id, paced per viewed ticket
+    // (api/taskTokenUsageRefresh.ts, wsInvalidation.ts).
+    getTaskTokenUsage: build.query<TaskTokenUsageWire, { taskId: string }>({
+      queryFn: async ({ taskId }) => {
+        try {
+          return { data: await cookieJsonFetch(`/tasks/${encodeURIComponent(taskId)}/token-usage`) };
+        } catch (error: any) {
+          return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
+        }
+      },
+      providesTags: (_result, _error, { taskId }) => [{ type: 'TaskTokenUsage' as const, id: taskId }],
     }),
 
     getTaskChainFleets: build.query<TaskChainFleet[], { chainId: string }>({
@@ -472,6 +505,8 @@ export const {
   useGetTaskChainFleetsQuery,
   useLazyGetTaskChainFleetsQuery,
   useGetTaskChainTokenUsageQuery,
+  useGetTaskChainTokenUsageByTaskQuery,
+  useGetTaskTokenUsageQuery,
   useUpdateTaskChainFleetMutation,
   useDeleteTaskChainFleetMutation,
   useListFlatTaskChainsQuery,
