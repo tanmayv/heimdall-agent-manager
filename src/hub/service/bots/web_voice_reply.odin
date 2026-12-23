@@ -32,7 +32,7 @@ web_voice_reply_worker_start :: proc(s: ^Bots_Service) {
 	worker.allocator=runtime.heap_allocator()
 	worker.temp_allocator=runtime.heap_allocator()
 	context.allocator=worker.allocator
-	// thread-spawn: one bounded observer per Hub, joined with Bots_Runtime.
+	// thread-spawn: startup (heap allocator set above; one bounded observer per Hub, joined with Bots_Runtime).
 	q.thread=thread.create_and_start_with_data(s,web_voice_reply_worker,init_context=worker)
 }
 
