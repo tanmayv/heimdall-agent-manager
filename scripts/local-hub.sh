@@ -204,9 +204,13 @@ start() {
 
   # Users authenticate only with OIDC. Locally that is tools/mock-oidc (TEST key,
   # auto-approve, http on loopback only), never a real identity provider.
+  # The default signing key is committed in this public repository: anyone can forge a
+  # sign-in with it. Before the hub port is reachable from outside this machine (a
+  # tunnel), set HEIMDALL_LOCAL_OIDC_KEY_FILE to a private key file of the same JSON form
+  # (kid, n, e, d; base64url).
   lr_log "starting mock OIDC provider on 127.0.0.1:$OIDC_PORT (dev only)"
   lr_spawn "$DIR" oidc "$DIR/logs/mock-oidc.log" python3 "$LR_ROOT/tools/mock-oidc/mock_oidc.py" \
-    --port "$OIDC_PORT" --username "$DEV_USER"
+    --port "$OIDC_PORT" --username "$DEV_USER" ${HEIMDALL_LOCAL_OIDC_KEY_FILE:+--key "$HEIMDALL_LOCAL_OIDC_KEY_FILE"}
   lr_wait_http "http://127.0.0.1:$OIDC_PORT/application/o/heimdall-native/jwks/" 15 || { tail -20 "$DIR/logs/mock-oidc.log" >&2 || true; stop_all; lr_die "mock OIDC provider did not come up"; }
   local issuer="http://127.0.0.1:$OIDC_PORT/application/o/heimdall-native/"
   local oidc_env=("HAM_OIDC_ALLOW_INSECURE_LOCALHOST=1" "HAM_OIDC_ISSUER=$issuer" "HAM_OIDC_JWKS_URL=${issuer}jwks/"
