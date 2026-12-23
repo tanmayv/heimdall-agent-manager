@@ -220,6 +220,9 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
   }
 }
 
+/** A permission answer is sealed for the agent's bridge, which needs an unlocked device and the bridge's boot id. */
+const SEALED = { unlocked: true, routes: { '/agent-instances/inst_t': { agent_instance_id: 'inst_t', bridge_id: 'brg_t' }, '/bridges/brg_t/public-key': { unseal_boot_id: '0a1b2c3d' } } };
+
 test('hidden cards: an action hides at once, sends once, and a refusal restores it with the error and draft', async () => {
   let now = 1000;
   const s = createHiddenCards({ timers: { setTimeout: () => 0, now: () => now } });
@@ -676,7 +679,7 @@ test('every card action is sent so that it survives closing the page', async () 
       await settle(h);
       assert.ok(h.inits.length > 0);
       assert.ok(h.inits.every((init) => init.keepalive === true), posts(h).join());
-    });
+    }, SEALED);
   }
   const { cookieMutation } = await import('../src/ui/api/cookieFetch.ts');
   const prev = globalThis.fetch;
@@ -711,7 +714,7 @@ test('a failure reaches the user after they moved to another card', async () => 
       assert.match(h.q('[data-debug-id="attention-deck-counter"]').textContent, /\/ 2/, 'the card is back');
       await press(h, 'ArrowLeft');
       assert.match(h.q('[data-debug-id$="-failure"]').textContent, new RegExp(`^${label} failed`));
-    }, { refuse });
+    }, { ...SEALED, refuse });
   }
 });
 

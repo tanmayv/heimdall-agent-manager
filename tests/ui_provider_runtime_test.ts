@@ -4,7 +4,7 @@ import React, { act, useState } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { AcpAuthInstructions } from '../src/ui/components/chat/AcpAuthInstructions.tsx';
 import { JSDOM } from 'jsdom';
-import { makeVaultStore } from './helpers/vaultEndpointHarness.ts';
+import { lockVaultFully, makeVaultStore, unlockVault } from './helpers/vaultEndpointHarness.ts';
 
 const { providerSetupApi } = await import('../src/ui/components/providers/providerSetupApi.ts');
 const { normalizeProviderRuntime, acpDisabledReason, acpAdapterSummary } = await import('../src/ui/components/providers/providerRuntime.ts');
@@ -383,6 +383,8 @@ test('ACP pane reuses attention permission cards: Allow/Deny, failure recovery, 
   const { createHiddenCards } = await import('../src/ui/services/attention/hiddenCards.ts');
   const { hideKey } = await import('../src/ui/components/attention/attentionModel.ts');
   const store = await makeVaultStore();
+  // An allow is sealed for the agent's bridge, so the device must be unlocked.
+  await unlockVault(store, '00'.repeat(32));
   const h = await browser();
   const previous = globalThis.fetch;
   const calls: any[] = [];
@@ -401,6 +403,8 @@ test('ACP pane reuses attention permission cards: Allow/Deny, failure recovery, 
       if (path.includes('/deny/') && fail) return new Response(JSON.stringify({ error: { message: 'Try again' } }), { status: 503 });
       return response({ resolved: true, delivered: true });
     }
+    if (path.endsWith('/agent-instances/i')) return response({ agent_instance_id: 'i', bridge_id: 'brg_t' });
+    if (path.endsWith('/bridges/brg_t/public-key')) return response({ unseal_boot_id: '0a1b2c3d' });
     return response({ items, counts: { total: 4, agent_blocker: 4 } });
   };
   const render = (runtimeStatus = 'running') => h.render(React.createElement(Provider, { store },
@@ -421,7 +425,8 @@ test('ACP pane reuses attention permission cards: Allow/Deny, failure recovery, 
     fail = false;
     await h.click('attention-blocker-deny-deny');
     assert.equal(h.doc.querySelector('[data-debug-id="agent-acp-permission-deny"]'), null);
-    assert.deepEqual(calls, [
+    assert.deepEqual(calls.map(({ body }) => Boolean(body.sealed_op)), [true, false, false], 'an allow is sealed; a deny goes out at once');
+    assert.deepEqual(calls.map(({ path, body: { sealed_op, ...body } }) => ({ path, body })), [
       { path: '/api/v1/agent-instances/i/blockers/allow/resolve', body: { decision: 'allow' } },
       { path: '/api/v1/agent-instances/i/blockers/deny/resolve', body: { decision: 'deny' } },
       { path: '/api/v1/agent-instances/i/blockers/deny/resolve', body: { decision: 'deny' } },
@@ -431,6 +436,7 @@ test('ACP pane reuses attention permission cards: Allow/Deny, failure recovery, 
     assert.equal(h.doc.querySelector('[data-debug-id^="agent-acp-permission-"]'), null);
   } finally {
     await act(async () => { store.dispatch(heimdallApi.util.resetApiState()); await tick(); });
+    await lockVaultFully(store);
     await h.cleanup(); globalThis.fetch = previous;
   }
 });
