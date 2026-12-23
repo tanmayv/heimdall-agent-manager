@@ -57,7 +57,7 @@ case "$*" in
     ${fake.deleteFails === 'notfound' ? `echo "✘ [ERROR] A request to the Cloudflare API failed. This Worker does not exist on your account. [code: 10007]" >&2; exit 1 ;;`
       : fake.deleteFails === 'other' ? `echo "✘ [ERROR] Authentication error [code: 10000]" >&2; exit 1 ;;` : `echo "Successfully deleted heimdall-remote-bridge" ;;`}
   "wrangler containers list --json") ${fake.listFails ? 'echo "✘ [ERROR] not logged in" >&2; exit 1' : `cat "${dir}/apps.json"`} ;;
-  "wrangler containers images list --json") ${fake.listFails ? 'echo "✘ [ERROR] not logged in" >&2; exit 1' : `cat "${dir}/images.json"`} ;;
+  "wrangler containers images list --json") ${fake.listFails ? 'echo "✘ [ERROR] not logged in" >&2; exit 1' : `echo "├ Listing"; echo "│"; cat "${dir}/images.json"`} ;;
 esac
 exit 0
 `);

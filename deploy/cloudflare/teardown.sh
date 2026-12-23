@@ -50,7 +50,7 @@ OUT=$(npx wrangler delete --name "$NAME" --force 2>&1) && echo "$OUT" || {
 if APPS=$(npx wrangler containers list --json); then
   IDS=$(printf '%s' "$APPS" | NAME="$NAME" node -e '
     let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
-      const apps = JSON.parse(s);
+      const apps = JSON.parse(s.slice(Math.max(0, s.search(/^\[/m)))); // wrangler may print a progress line first
       if (!Array.isArray(apps)) throw new Error("unexpected containers list output");
       for (const a of apps) if (a.name === process.env.NAME) console.log(a.id);
     });') || { fail apps "could not read the containers list"; IDS=""; }
@@ -65,7 +65,7 @@ fi
 if IMGS=$(npx wrangler containers images list --json); then
   REFS=$(printf '%s' "$IMGS" | NAME="$NAME" node -e '
     let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
-      const repos = JSON.parse(s);
+      const repos = JSON.parse(s.slice(Math.max(0, s.search(/^\[/m)))); // wrangler may print a progress line first
       if (!Array.isArray(repos)) throw new Error("unexpected images list output");
       for (const r of repos) if (r.name === process.env.NAME) for (const t of r.tags ?? []) console.log(`${r.name}:${t}`);
     });') || { fail images "could not read the images list"; REFS=""; }
