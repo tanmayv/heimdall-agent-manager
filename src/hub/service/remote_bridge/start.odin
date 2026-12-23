@@ -289,6 +289,10 @@ kick :: proc(svc: ^Service, owner: domain.User_ID, worker: ^Worker_Client, versi
 // the hub never hears back from is moved back by reconcile_all after the timeout.
 @(private = "file")
 spawn_start_thread :: proc(job: ^Start_Job) {
+	// The Thread record must outlive the caller too: a kick runs on an HTTP handler's
+	// per-request arena, unmapped when the response is written, and core:thread writes to
+	// its record after the proc returns (E8: the hub crashed on Start).
+	context.allocator = runtime.heap_allocator()
 	thread.run_with_data(rawptr(job), proc(data: rawptr) {
 		start_thread_body((^Start_Job)(data))
 	})
