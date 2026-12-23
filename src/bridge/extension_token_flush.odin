@@ -72,7 +72,13 @@ bridge_token_flush_before_verb :: proc(instance_id: string) -> Bridge_Token_Flus
 	for {
 		if bridge_token_flush_acked(instance_id, target) do return .Acked
 		if !sync.atomic_load(&bridge_hub_runtime_up) do return .Hub_Down
-		if bridge_runtime_now_ms() >= deadline do return .Timed_Out
+		if bridge_runtime_now_ms() >= deadline {
+			// A frame the hub never acked (a lost ack, or a send that failed
+			// without dropping the connection) would otherwise make every later
+			// flush of this instance wait the full bound until a reconnect.
+			bridge_token_flush_sync_instance(instance_id)
+			return .Timed_Out
+		}
 		time.sleep(BRIDGE_TOKEN_FLUSH_POLL_MS * time.Millisecond)
 	}
 }
@@ -95,6 +101,14 @@ bridge_token_flush_sync_counters :: proc() {
 	sync.mutex_lock(&bridge_ext_mutex)
 	defer sync.mutex_unlock(&bridge_ext_mutex)
 	for &s in bridge_ext_states do s.status_frames_acked = s.status_frames_sent
+}
+
+// bridge_token_flush_sync_instance marks instance_id's sent frames as acked
+// (after a timed-out flush), so a drift costs one wait, not one per verb.
+bridge_token_flush_sync_instance :: proc(instance_id: string) {
+	sync.mutex_lock(&bridge_ext_mutex)
+	defer sync.mutex_unlock(&bridge_ext_mutex)
+	if s := bridge_token_flush_state_locked(instance_id); s != nil do s.status_frames_acked = s.status_frames_sent
 }
 
 @(private = "file")

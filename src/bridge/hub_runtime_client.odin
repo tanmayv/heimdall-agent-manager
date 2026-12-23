@@ -1288,7 +1288,10 @@ bridge_hub_cmd_agent_instance_status_ack :: proc(conn: ^ws.Connection, text: str
 		// relies on periodic re-reports rather than acks for status, and counts
 		// acks only so a claim-changing verb can wait for its usage flush
 		// (extension_token_flush.odin).
-		instance_id := extract_json_string(text, "agent_instance_id", "", context.temp_allocator)
+		// Runs inline on the reader loop, which never resets its temp arena:
+		// heap-allocate and free here.
+		instance_id := extract_json_string(text, "agent_instance_id", "")
+		defer delete(instance_id)
 		bridge_token_flush_note_ack(instance_id)
 }
 

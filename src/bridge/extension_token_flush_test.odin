@@ -109,6 +109,14 @@ flush_dirty :: proc(id: string) -> bool {
 }
 
 @(private = "file")
+flush_counts :: proc(id: string) -> (sent, acked: u64) {
+	sync.mutex_lock(&bridge_ext_mutex)
+	defer sync.mutex_unlock(&bridge_ext_mutex)
+	for s in bridge_ext_states do if s.agent_instance_id == id do return s.status_frames_sent, s.status_frames_acked
+	return
+}
+
+@(private = "file")
 flush_run :: proc(id, method, params: string, ack: bool) -> (log: []string, response: string, elapsed_ms: i64) {
 	hub := new(Flush_Fake_Hub)
 	hub.instance_id, hub.ack = id, ack
@@ -172,6 +180,9 @@ test_token_flush_never_blocks_or_fails_the_verb_when_the_hub_does_not_ack :: pro
 	testing.expect(t, strings.contains(response, `"ok":true`), response)
 	testing.expectf(t, len(log) == 2 && log[0] == "snapshot" && log[1] == "verb", "the verb is still sent, once, after the snapshot: %v", log)
 	testing.expectf(t, elapsed >= 60 && elapsed < 2_000, "the wait is bounded by bridge_token_flush_wait_ms: %d ms", elapsed)
+	// The unacked frame is written off, so later flushes do not each wait the bound.
+	sent, acked := flush_counts(id)
+	testing.expectf(t, sent > 0 && acked == sent, "a timed-out flush resyncs the counters: sent=%d acked=%d", sent, acked)
 }
 
 @(test)
@@ -203,26 +214,32 @@ test_token_flush_skips_and_counts_acks :: proc(t: ^testing.T) {
 	testing.expect_value(t, bridge_token_flush_before_verb("inst_test_token_flush_unknown"), Bridge_Token_Flush_Outcome.Skipped)
 
 	// Acks never run ahead of the frames sent; a reconnect syncs them.
-	counts :: proc(id: string) -> (sent, acked: u64) {
-		sync.mutex_lock(&bridge_ext_mutex)
-		defer sync.mutex_unlock(&bridge_ext_mutex)
-		for s in bridge_ext_states do if s.agent_instance_id == id do return s.status_frames_sent, s.status_frames_acked
-		return
-	}
-	sent, acked := counts(id)
+	sent, acked := flush_counts(id)
 	bridge_token_flush_note_ack(id)
-	_, after := counts(id)
+	_, after := flush_counts(id)
 	testing.expect_value(t, after, min(acked + 1, sent))
 	for _ in 0 ..< 3 do bridge_token_flush_note_ack(id)
-	_, after = counts(id)
+	_, after = flush_counts(id)
 	testing.expect_value(t, after, sent)
 	b := strings.builder_make(context.temp_allocator)
 	bridge_ext_token_usage_field(&b, id, 1, bridge_runtime_now_ms())
 	bridge_ext_token_usage_field(&b, id, 1) // not being sent: not counted
-	sent2, acked2 := counts(id)
+	sent2, acked2 := flush_counts(id)
 	testing.expect_value(t, sent2, sent + 1)
 	testing.expect_value(t, acked2, sent)
 	bridge_token_flush_sync_counters()
-	_, acked2 = counts(id)
+	_, acked2 = flush_counts(id)
 	testing.expect_value(t, acked2, sent2)
+
+	// The ack handler runs on the hub reader loop, whose temp arena is never
+	// reset: it must not allocate there.
+	b2 := strings.builder_make(context.temp_allocator)
+	bridge_ext_token_usage_field(&b2, id, 1, bridge_runtime_now_ms())
+	ack := fmt.tprintf(`{{"type":"agent_instance_status_ack","protocol_version":1,"payload":{{"agent_instance_id":"%s","applied":true}}}}`, id)
+	{
+		context.temp_allocator = runtime.panic_allocator()
+		bridge_hub_cmd_agent_instance_status_ack(nil, ack)
+	}
+	sent3, acked3 := flush_counts(id)
+	testing.expect_value(t, acked3, sent3)
 }
