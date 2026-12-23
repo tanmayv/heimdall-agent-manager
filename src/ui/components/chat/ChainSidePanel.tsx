@@ -8,7 +8,8 @@ import { maskVaultArmored } from '../../utils/vaultContent';
 import { formatAgo, keyFor, ticketKeys, ticketTabTitle, type TicketAsk } from '../tasks/ticketModel';
 import { useTaskActions } from '../tasks/useTaskActions';
 import { useTicketClock } from '../tasks/useTicketClock';
-import { ChainTokenUsageSection } from '../taskchain/ChainTokenUsage';
+import { ChainTokenUsageFigure, ChainTokenUsageSection, chainTokenUsageOpenable, useChainTokenUsage } from '../taskchain/ChainTokenUsage';
+import { usePaneVisible } from '../workbench/paneVisibility';
 import { ChainDeliverySection } from '../delivery/DeliveryPanels';
 import {
   NEEDS_YOU_ACTIONS,
@@ -124,8 +125,14 @@ function ChainPanelBody({
   const { tasks, needsYou, agents, progress } = data;
   const keys = useMemo(() => ticketKeys(tasks), [tasks]);
   const [showIdle, setShowIdle] = useState(false);
-  // Mounted only while expanded: an open section registers a token-usage viewer (and its refetches).
+  // The Token usage row shows the chain total while closed, so the chain's usage
+  // is read here (the one ?include=tasks query per chain). Its viewer (and the
+  // paced refetches on token events) is registered only while the pane is on
+  // screen; a hidden pane catches up with one stale refetch when shown again.
+  const tokenUsage = useChainTokenUsage(chainId, usePaneVisible());
+  const tokensOpenable = chainTokenUsageOpenable(tokenUsage);
   const [showTokens, setShowTokens] = useState(false);
+  const tokensOpen = showTokens && tokensOpenable;
   const openTickets = tasks.filter((t) => {
     const s = String(t.state || '').toLowerCase();
     return s !== 'done' && s !== 'cancelled';
@@ -284,20 +291,44 @@ function ChainPanelBody({
             return <><span className="font-mono text-faint">{keyFor(keys, taskId)}</span>{' '}<VaultText value={task?.title || ''} fallback="Untitled ticket" as="span" /></>;
           }}
         />
-        <button
-          type="button"
-          aria-expanded={showTokens}
-          data-debug-id="chain-side-panel-token-usage-toggle"
-          onClick={() => setShowTokens((v) => !v)}
-          className={`flex items-center gap-2.5 rounded-[var(--radius-md)] px-2 text-left text-body-sm text-primary hover:bg-neutral-soft focus-visible:outline-none focus-visible:shadow-focus ${isMobile ? 'min-h-11' : 'h-8'}`}
-        >
-          <Icon name="zap" size={15} className="text-muted" />
-          Token usage
-          <Icon name={showTokens ? 'chevron-up' : 'chevron-down'} size={12} className="ml-auto text-faint" />
-        </button>
-        {showTokens ? (
-          <div data-debug-id="chain-side-panel-token-usage" className="max-h-[40vh] overflow-y-auto px-1 pb-1">
-            <ChainTokenUsageSection chainId={chainId} embedded />
+        {/* The row always shows the chain total; it opens only when there is a total (not loading, failed or 0). */}
+        {tokensOpenable ? (
+          <button
+            type="button"
+            aria-expanded={tokensOpen}
+            data-debug-id="chain-side-panel-token-usage-toggle"
+            onClick={() => setShowTokens((v) => !v)}
+            className={`flex items-center gap-2.5 rounded-[var(--radius-md)] px-2 text-left text-body-sm text-primary hover:bg-neutral-soft focus-visible:outline-none focus-visible:shadow-focus ${isMobile ? 'min-h-11' : 'min-h-8'}`}
+          >
+            <Icon name="zap" size={15} className="text-muted" />
+            Token usage
+            <span className="ml-auto flex min-w-0 items-center gap-2">
+              <ChainTokenUsageFigure data={tokenUsage} />
+              <Icon name={tokensOpen ? 'chevron-up' : 'chevron-down'} size={12} className="text-muted" />
+            </span>
+          </button>
+        ) : (
+          <div data-debug-id="chain-side-panel-token-usage-row" className={`flex items-center gap-2.5 px-2 text-body-sm text-primary ${isMobile ? 'min-h-11' : 'min-h-8'}`}>
+            <Icon name="zap" size={15} className="text-muted" />
+            Token usage
+            <span className="ml-auto flex min-w-0 items-center gap-2"><ChainTokenUsageFigure data={tokenUsage} /></span>
+          </div>
+        )}
+        {tokensOpen ? (
+          <div data-debug-id="chain-side-panel-token-usage" className="max-h-[40vh] overflow-y-auto pb-1 pt-1">
+            <ChainTokenUsageSection
+              data={tokenUsage}
+              onOpenTicket={(taskId) => {
+                const task = tasks.find((t) => t.task_id === taskId);
+                if (task) openTicket(task);
+              }}
+              taskLabel={(taskId, title) => {
+                // A ticket of another chain has no key here: its title only.
+                const task = tasks.find((t) => t.task_id === taskId);
+                const key = task ? keyFor(keys, taskId) : '';
+                return <>{key ? <><span className="font-mono text-faint">{key}</span>{' '}</> : null}<VaultText value={task?.title || title} fallback="Untitled ticket" as="span" /></>;
+              }}
+            />
           </div>
         ) : null}
       </nav>

@@ -155,13 +155,14 @@ non-cumulative `buckets`. Built in [`telemetry_window.odin`](../src/bridge/telem
 
 | Metric | Meaning | Producer |
 | --- | --- | --- |
-| `resource.rss_bytes` | bridge process memory | [`heartbeat_stats.odin`](../src/bridge/heartbeat_stats.odin): one process snapshot every 45 s (`ps -A`; a Toolhelp snapshot on Windows) |
+| `resource.rss_bytes` | bridge process memory | [`heartbeat_stats.odin`](../src/bridge/heartbeat_stats.odin): one process snapshot every 45 s (`ps -A` on Linux; in-process sysctl/libproc on macOS; a Toolhelp snapshot on Windows) |
 | `resource.pty_host_rss_bytes` | PTY host process memory | same |
 | `resource.cpu_seconds` | bridge CPU time | same |
 | `resource.host_mem_total_bytes`, `resource.host_mem_avail_bytes` | host memory total and available (Linux only, from `/proc/meminfo`) | same |
 | `resource.load1` | host 1-minute load average (Linux only, from `/proc/loadavg`) | same |
 | `resource.disk_free_bytes` | free space on the bridge's scratch volume | same |
 | `resource.instance_rss_bytes`, `resource.instance_cpu_seconds` (per provider) | memory and CPU of agent processes, summed per provider | same |
+| `resource.zombie_children` | unreaped (zombie) children of the bridge process, counted without reaping (macOS libproc, Linux `/proc`; absent on Windows). Above 16 the bridge also logs a `zombie_children_high` event, at most once per 30 minutes. Hubs older than this metric skip the row; the Hub exports the window peak as `heimdall_bridge_telemetry_zombie_children` | [`zombie_children.odin`](../src/bridge/zombie_children.odin), same 45 s snapshot |
 | `recall.latency_ms`, `recall.search_latency_ms` | histograms of recall and search latency | [`recall_telemetry.odin`](../src/bridge/recall_telemetry.odin) |
 | `recall.query_count`, `recall.semantic_count` | queries, and those that used vector search | same |
 | `recall.hint_fired_count`, `recall.hint_cited_count`, `recall.hint_duplicate_count`, `recall.hint_none_count`, `recall.hint_unsent_fenced_count`, `recall.hint_unsent_late_count`, `recall.hint_unsent_failed_count` | memory-hint outcomes | same |
@@ -243,7 +244,16 @@ switches above, is not used for analytics, and goes only to your own Hub:
   resource figures and no per-instance status.
 - **Post-connect heartbeat**: the one heartbeat sent right after each `bridge_ready`
   (`bridge_hub_send_connect_heartbeat`) also carries the status of each agent instance.
-- **`agent_instance_status`**: sent when an agent instance's status changes.
+- **`agent_instance_status`**: sent when an agent instance's status changes, and when its
+  token usage changes (at most once per 10 s per instance, sooner when the context moved by
+  5 points of its context window, and right before a claim-changing `ham-ctl` verb when a
+  change is pending). Its `token_usage` and
+  `token_usage_final` members carry the run's cumulative token counts and cost. The Hub keeps
+  them per agent instance and adds each increase to the task the instance holds a claim on,
+  for the usage shown per agent, per chain and per ticket. This is how the product works, not
+  telemetry: the switch above does not affect it, and it never leaves your Hub. How usage is
+  counted and assigned to tasks: [`bridge-telemetry.md`, *Token usage per agent, chain and
+  task*](bridge-telemetry.md#token-usage-per-agent-chain-and-task).
 - **Uptime**: the Hub records when each bridge connects and disconnects
   (`bridge_uptime_transition`) for the uptime widget; this needs no consent because the Hub
   observes it itself.

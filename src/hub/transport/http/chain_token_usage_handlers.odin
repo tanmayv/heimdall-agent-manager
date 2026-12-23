@@ -30,8 +30,12 @@ package http
 //     cost_source: none | estimate | reported | mixed; priced_all=false when
 //     some consumed tokens had neither a rate nor a provider-reported cost
 //     (cost_usd is then a lower bound).
+//   ?include=tasks (REQ-TTU-3) appends by_task (contracts.Chain_Task_Token_Usage_Wire,
+//     written in task_token_usage_handlers.odin); without it the bytes above
+//     are unchanged.
 
 import "core:fmt"
+import "core:log"
 import "core:strings"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
@@ -62,7 +66,20 @@ task_chain_token_usage_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	}
 	usage := domain.chain_token_usage_aggregate(instances, names)
 	b := strings.builder_make()
-	write_chain_token_usage_json(&b, string(chain.chain_id), usage)
+	if !task_token_usage_include_tasks(req.query) {
+		write_chain_token_usage_json(&b, string(chain.chain_id), usage)
+		return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req))
+	}
+	// ?include=tasks (REQ-TTU-3): the additive by_task member, from the same
+	// instance list as the chain total, so tasks + no_task = total.
+	by_task, tasks, by_err := chain_task_token_usage_load(h, chain, instances)
+	if by_err.code != .None do return respond_error(by_err, req.request_id)
+	if by_task.has_reconciliation && by_task.reconciliation.unexplained != 0 {
+		log.warnf("chain token usage: unexplained no_task figure chain=%s unexplained=%d", chain.chain_id, by_task.reconciliation.unexplained)
+	}
+	by_task_json := strings.builder_make()
+	write_chain_task_token_usage_json(&by_task_json, string(chain.chain_id), by_task, tasks)
+	write_chain_token_usage_json(&b, string(chain.chain_id), usage, strings.to_string(by_task_json))
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req))
 }
 
@@ -84,7 +101,9 @@ write_json_str_field :: proc(b: ^strings.Builder, key, value: string, first := f
 	strings.write_byte(b, '"')
 }
 
-write_chain_token_usage_json :: proc(b: ^strings.Builder, chain_id: string, usage: domain.Chain_Token_Usage) {
+// by_task_json, when set, is written as the trailing by_task member
+// (?include=tasks); empty leaves the response exactly as before.
+write_chain_token_usage_json :: proc(b: ^strings.Builder, chain_id: string, usage: domain.Chain_Token_Usage, by_task_json := "") {
 	strings.write_byte(b, '{')
 	write_json_str_field(b, "chain_id", chain_id, true)
 	strings.write_string(b, fmt.tprintf(",\"has_data\":%v,\"instances\":%d,\"instances_with_data\":%d,\"warn_pct\":%d,\"rollover_pct\":%d,\"total\":",
@@ -116,7 +135,12 @@ write_chain_token_usage_json :: proc(b: ^strings.Builder, chain_id: string, usag
 		}
 		strings.write_string(b, "]}")
 	}
-	strings.write_string(b, "]}")
+	strings.write_byte(b, ']')
+	if by_task_json != "" {
+		strings.write_string(b, ",\"by_task\":")
+		strings.write_string(b, by_task_json)
+	}
+	strings.write_byte(b, '}')
 }
 
 write_chain_token_instance_json :: proc(b: ^strings.Builder, row: domain.Chain_Token_Instance) {

@@ -19,6 +19,18 @@ import platform "odin_test:hub/platform"
 Token_Usage_Apply_Result :: struct {
 	snapshot_saved: bool,
 	totals_added:   bool, // a final, or a promoted stale snapshot, was counted
+	attributed:     bool, // a task bucket gained usage (REQ-TTU-2)
+}
+
+// Token_Usage_Attribution is what task-level attribution (REQ-TTU-2, plan
+// 4.1.2-4.1.3) needs beyond the frame, read by the caller before the write:
+// the claim the instance holds now (task_leases by holder, any phase; never
+// agent_instances.current_task_id) and whether it is its chain's coordinator.
+// This package does not read task claims itself (it must not import taskv2).
+Token_Usage_Attribution :: struct {
+	claim:           Maybe(domain.Task_Token_Claim),
+	coordinator:     bool,
+	activity_status: string,
 }
 
 // apply_bridge_token_usage handles the token members of one
@@ -29,8 +41,30 @@ Token_Usage_Apply_Result :: struct {
 // Order matters: the final is counted first, so a frame that carries both a
 // final for run N and the snapshot of run N+1 counts run N from its accurate
 // final, and the promotion below then finds run N already counted.
-apply_bridge_token_usage :: proc(service: ^Agent_Service, bridge_id, instance_id, usage_raw, final_raw: string) -> (res: Token_Usage_Apply_Result, err: domain.Domain_Error) {
+//
+// With a repository that has apply_token_frame (SQLite), the whole frame,
+// including the task bucket attribution, is one transaction. Repository
+// doubles without it keep the earlier three-call path and attribute nothing.
+apply_bridge_token_usage :: proc(service: ^Agent_Service, bridge_id, instance_id, usage_raw, final_raw: string, attribution := Token_Usage_Attribution{}) -> (res: Token_Usage_Apply_Result, err: domain.Domain_Error) {
 	if service == nil || service.agents == nil || bridge_id == "" || instance_id == "" do return
+	if service.agents.apply_token_frame != nil {
+		frame := iface.Agent_Token_Frame{instance_id = instance_id, bridge_id = bridge_id, claim = attribution.claim,
+			coordinator = attribution.coordinator, activity_status = attribution.activity_status}
+		if final_raw != "" {
+			if f, ok := domain.agent_token_usage_from_json(final_raw); ok && f.run_count > 0 do frame.has_final, frame.final = true, f
+		}
+		if usage_raw != "" {
+			if u, ok := domain.agent_token_usage_from_json(usage_raw); ok {
+				frame.has_snapshot, frame.snapshot = true, u
+				frame.snapshot_json = domain.agent_token_usage_json(u, context.temp_allocator)
+			}
+		}
+		if !frame.has_final && !frame.has_snapshot do return
+		frame.now = platform.clock_now(service.clock)
+		out, ferr := iface.agent_apply_token_frame(service.agents, frame)
+		if ferr.code != .None do return {}, ferr
+		return Token_Usage_Apply_Result{snapshot_saved = out.snapshot_saved, totals_added = out.totals_added, attributed = out.attributed}, {}
+	}
 	if final_raw != "" {
 		if f, ok := domain.agent_token_usage_from_json(final_raw); ok && f.run_count > 0 {
 			res.totals_added, err = iface.agent_add_token_totals(service.agents, instance_id, bridge_id, f.run_count, domain.agent_token_run_totals_from(f))

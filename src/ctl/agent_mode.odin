@@ -571,6 +571,9 @@ ctl_v2_task :: proc(endpoint, token: string, tokens, args: []string) {
 		ctl_v2_task_action(endpoint, token, tid, args, "recheck", ctl_empty_object_body())
 	case "fetch":
 		ctl_v2_task_fetch(endpoint, token, tokens, args)
+	case "token-usage", "usage":
+		// Read-only (REQ-TTU-4): the task's token usage, work and review kept separate.
+		ctl_task_token_usage(Ctl_Transport{kind = .Agent, agent_endpoint = endpoint, agent_token = token}, tokens[1:], args)
 	case "readiness":
 		// Read-only: per-edge prerequisite state, merge state and why it is unsatisfied.
 		tid := pos(tokens, 1)
@@ -2332,9 +2335,13 @@ print_help_task_chain :: proc() {
 	fmt.println("                                      chain is scheduled. Unpublish is unsupported.")
 	fmt.println("  directory <add|update|remove|list>  Manage same-owner chain directories; referenced bridges must share the owner.")
 	fmt.println("  fleet <list|set|pause|resume>       Manage same-owner fleet capacities, placement, and dispatch pause.")
-	fmt.println("  token-usage [<chain-id>]            Per-agent (and per-instance) + chain total token usage, JSON:")
+	fmt.println("  token-usage [<chain-id>] [--by-task]")
+	fmt.println("                                      Per-agent (and per-instance) + chain total token usage, JSON:")
 	fmt.println("                                      total_tokens = consumption; consumed{input,cache_read,cache_write,")
 	fmt.println("                                      output,reasoning}, cost_usd, cost_source, partial (legacy runs), tool_calls.")
+	fmt.println("                                      --by-task adds by_task: tasks[] (work and review apart), their")
+	fmt.println("                                      work/review sums, no_task (Chain (no task), derived) and")
+	fmt.println("                                      reconciliation only when the rows do not sum to the chain total.")
 	fmt.println("")
 	fmt.println("MIXED-WORK GRAPH (every chain is mixed_work: tickets and workflow runs share one graph)")
 	fmt.println("  Refs are typed: task:<task-id> (an ordinary ticket) or workflow_run:<run-id> (a whole run;")
@@ -2431,6 +2438,9 @@ print_help_task :: proc() {
 	fmt.println("                                          user-approval flag), readiness, dispatch and a done task's merge-back.")
 	fmt.println("                                          Never approves, never touches a live lease; a repeat is a no-op.")
 	fmt.println("                                          Prints {task, changed, actions[], reasons[], message}.")
+	fmt.println("  token-usage <task-id>                   Task token usage, JSON: total, work and review (separate objects,")
+	fmt.println("                                          zero when empty), reviewers[] (per reviewing agent, rounds) and")
+	fmt.println("                                          attempts[] (work holders; review per reviewer). Same read scope as show.")
 	fmt.println("  comments <task-id> [--last N]           Fetch comment bodies; --last N = newest N (max 100).")
 	fmt.println("  fetch <task-id> <ref>                   Fetch one event (#<event_id>), output (output:<task_id>),")
 	fmt.println("                                          facet (facet:<task_id>:<attempt_no>:<kind>), a recall citation id")

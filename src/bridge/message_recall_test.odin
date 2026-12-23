@@ -513,3 +513,29 @@ message_recall_tells_already_sent_from_no_hint :: proc(t: ^testing.T) {
 	testing.expect(t, !recall_message_any_shown(&state, "chat_b", hits), "seen sets are per conversation")
 	testing.expect(t, !recall_message_any_shown(&state, "chat_a", nil))
 }
+
+@(test)
+agent_recall_reaches_other_projects_topics_only_when_asked :: proc(t: ^testing.T) {
+	state: Task_Chain_Search_State
+	defer task_chain_search_set_vault_locked(&state, true)
+	OTHER :: "ktop_18ee0000000000b1"
+	FOREIGN :: "ktop_18ee0000000000c1"
+	if !testing.expect(t, prompt_test_add(&state, {
+		{kind="topic-section",id=OTHER,part=1,owner_user_id="owner",project_id="proj_b",template_id="role_b",
+		 title="Zircon multiplexer handshake",description="Send the token first."},
+		{kind="topic-section",id=FOREIGN,part=1,owner_user_id="intruder",project_id="proj_b",
+		 title="Zircon multiplexer handshake",description="Someone else's answer."},
+	})) { return }
+	audience := Recall_Audience{project_id="proj_a",template_id="role_a",conversation_id="chat_a"}
+	for c in ([]struct {params: string, found: bool}{
+		{`{"query":"Zircon multiplexer handshake"}`, false},
+		{`{"query":"Zircon multiplexer handshake","scopes":"topic"}`, true},
+		{`{"query":"Zircon multiplexer handshake","project_ids":"proj_b"}`, true},
+		{`{"query":"Zircon multiplexer handshake","scopes":"topic","project_ids":"proj_a"}`, false},
+	}) {
+		reply, _, code, message := bridge_recall_run(c.params, "owner", &state, audience=audience)
+		testing.expect(t, code == "", message)
+		testing.expectf(t, strings.contains(reply, OTHER) == c.found, "%s: %s", c.params, reply)
+		testing.expect(t, !strings.contains(reply, FOREIGN))
+	}
+}

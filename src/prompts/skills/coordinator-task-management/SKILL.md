@@ -1,6 +1,6 @@
 ---
 name: coordinator-task-management
-description: How a task-chain COORDINATOR runs a chain with ham-ctl — choose tickets or workflow runs, propose and publish tasks with complete briefs (every task names its assignee agent and its reviewer agents), set the fleet, curate the chain summary, react to `[taskv2]` notices (`blocked_on coordinator`, `blocked_on human`, `budget_exhausted`, `oscillation`, `ready_unclaimed`, `review_requested_from_user`, `merge_conflict`, `gate_rejected`, `work_batch_finished`, `workflow_complete`, …), record user verdicts (`review post --on-behalf-of user`), amend or replace tasks, and close the chain. Covers the coordinator as an ordinary assignee and reviewer of its own chain. Load whenever you coordinate a chain.
+description: How a task-chain COORDINATOR runs a chain with ham-ctl — choose tickets or workflow runs, propose and publish tasks with complete briefs (every task names its assignee agent and its reviewer agents), set the fleet, curate the chain summary, react to `[taskv2]` notices (`blocked_on coordinator`, `blocked_on human`, `budget_exhausted`, `oscillation`, `ready_unclaimed`, `review_requested_from_user`, `merge_conflict`, `gate_rejected`, `work_batch_finished`, `workflow_complete`, …), record user verdicts (`review post --on-behalf-of user`), amend or replace tasks, check other work in the project, save lessons for the next chain, and close the chain. Covers the coordinator as an ordinary assignee and reviewer of its own chain. Load whenever you coordinate a chain.
 ---
 
 # Coordinator task management (Tickets)
@@ -203,6 +203,48 @@ For a significant change to objective, deliverable or approach that invalidates 
 3. Checkpoint active work before redirecting it. For a task you hold yourself, `lease switch <replacement-id> --summary "..."` preserves progress. Explicitly rewire future dependencies. Terminal tasks need an explicit reopen for further work, and workflow-managed stage identities stay under workflow lifecycle controls. A reference link preserves provenance; a dependency should exist only when the new task actually requires successful completion of the old one.
 
 Do not overwrite the original into an unrelated assignment or treat the scope change as approval of unfinished work.
+
+## 10. Know the project around your chain
+
+Do this on a fresh start (launch, restart, or a cleared or compacted context), before planning a new request, and before completing the chain. Read the live records each time. Do not copy other chains' status into your notes or a memory: it goes stale.
+
+1. `./bin/ham-ctl context` gives your `project_id`. With no project, skip to step 4.
+2. `./bin/ham-ctl task-chain list --project <project-id>` returns the most recently created chains, including completed and archived ones. Look at the `active` ones and anything updated in the last few days. Only the first page is returned, so an older chain can be missing: step 4 can still find it.
+3. For the few chains that could touch the same files, branch, feature, release or decision, read `./bin/ham-ctl task-chain summary get <chain-id>` and `./bin/ham-ctl task list --chain <chain-id>`. Skip the rest.
+4. `./bin/ham-ctl recall "<the request in one sentence>" --near-project-id <project-id> --limit 5` finds related tasks, decisions and dead ends in any project (drop the `--near` flag when you have no project). A warning such as `index_warming` means the result is incomplete, not that nothing exists.
+5. If the project is a git checkout, read the last 15 or so commits on its delivery branch.
+
+Then act on what you found:
+
+| You found | Do this |
+|---|---|
+| The same work, active or done | Tell the user, name that chain, and ask whether to continue there. Do not start it twice |
+| Another active chain on the same files or branch | Put its title, id and the constraint in the affected briefs. If it changes the plan, tell the user; if both sides must agree, send its coordinator one message |
+| Your work needs its result | `./bin/ham-ctl events watch --chain <chain-id>`, and `events unwatch` when done |
+| An earlier decision or dead end | Cite its id in `brief.inputs` or the brief text. To go against a decision, say so in the plan |
+| Nothing related | Continue. Do not report the check |
+
+Owner access lets you change other chains. Do not edit, hold, cancel or publish their work unless the user asked for it.
+
+## 11. Learn from the chain
+
+Save a lesson only if it would change how the next chain is run. Good signals: the user corrected you or repeated a preference, reviews rejected work twice for the same reason, a brief needed amending because context was missing, or you asked the user something the records already answered.
+
+- **When.** Propose a user correction or lasting preference in the turn you hear it. Look back for the rest just before `task-chain complete`. Propose at most three lessons per chain; none is a normal result.
+- **Check first.** `./bin/ham-ctl recall "<lesson>" --scope memory --limit 5`. If an active memory is wrong or outdated, propose the replacement with `--supersedes <memory-id>`.
+- **What to write.** The rule, why it exists (the user's words or a task id, in `--evidence`), and when it applies.
+- **Never save** chain status, or anything the code, git history or chain records already show.
+
+| Lesson | Where |
+|---|---|
+| How to plan, staff, brief or report | `memory propose --type habit --template <template-id>` (`tmpl_coordinator`, or `tmpl_soloist` if that is your role) |
+| A rule or fact every agent in the project needs | `memory propose` with no audience flag |
+| A practice of one role, such as all reviewers | `memory propose --template <template-id>` |
+| A project decision and its reasons, or an answer that keeps evolving | `topic append <topic-id>`, citing the task or message. It publishes at once, without a card |
+
+Use `--agent` only for a lesson about one named agent, because no other agent will see it. Use `--global` when the lesson holds in every project (`memory-management-workflow`).
+
+Memories need the user's approval, and a proposal's approval card expires after 24 hours. Mention what you proposed in one line of your next message to the user.
 
 ## Events, claims, transfer and cancel
 

@@ -100,6 +100,10 @@ Bridge_Log_Code :: enum u8 {
 	// so the Hub retries without spending a restart budget or failure attempt.
 	spawn_collision,
 	bridge_reconciling,
+	// process hygiene (appended, REQ-ZL-2): the bridge has more unreaped (zombie)
+	// children than BRIDGE_ZOMBIE_CHILDREN_WARN_THRESHOLD, so something it starts
+	// is never waited for. zombies = how many. Rate-limited on the bridge.
+	zombie_children_high,
 }
 
 BRIDGE_LOG_CODE_NAMES :: [Bridge_Log_Code]string{
@@ -143,6 +147,7 @@ BRIDGE_LOG_CODE_NAMES :: [Bridge_Log_Code]string{
 	.agent_scaffold_drift       = "agent_scaffold_drift",
 	.spawn_collision            = "spawn_collision",
 	.bridge_reconciling         = "bridge_reconciling",
+	.zombie_children_high       = "zombie_children_high",
 }
 
 // Field keys. Int-valued keys carry a JSON integer; symbol-valued keys carry a
@@ -159,6 +164,7 @@ Bridge_Log_Key :: enum u8 {
 	port,         // int
 	duration_ms,  // int
 	agents,       // int (appended)
+	zombies,      // int (appended)
 }
 
 BRIDGE_LOG_KEY_NAMES :: [Bridge_Log_Key]string{
@@ -173,6 +179,7 @@ BRIDGE_LOG_KEY_NAMES :: [Bridge_Log_Key]string{
 	.port         = "port",
 	.duration_ms  = "duration_ms",
 	.agents       = "agents",
+	.zombies      = "zombies",
 }
 
 bridge_log_key_is_symbolic :: proc(key: Bridge_Log_Key) -> bool {
@@ -440,6 +447,7 @@ BRIDGE_LOG_CODE_DEFAULT_CLASS :: [Bridge_Log_Code]Bridge_Error_Class{
 	.agent_scaffold_drift       = .recoverable, // run the same release on Hub and bridge
 	.spawn_collision            = .retriable,   // the stale entry goes once its process exits
 	.bridge_reconciling         = .retriable,   // ends by itself once re-adoption finishes
+	.zombie_children_high       = .recoverable, // a reaping bug: upgrade; a bridge restart clears them
 }
 
 // bridge_infra_refusal reports whether a cause names the bridge's own hosting

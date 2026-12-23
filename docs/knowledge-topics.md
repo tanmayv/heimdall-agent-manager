@@ -6,10 +6,12 @@ contain sections, each with individual claims and their sources. A source
 reference carries a kind (`chat_message`, `task`, `decision`, or `commit`) and
 an ID. A topic can be pinned and marked verified independently.
 
-Global topics are visible across projects, unless limited to a role template.
-Project topics are visible to the owning account's agents in that project,
-again optionally restricted to a matching template. The `about-the-user` key
-belongs in global scope. User accounts are isolated even when they choose the
+An agent can read, add to and propose changes to any topic of its owner, in any
+project and for any role. A topic's project and role template decide where it
+shows up by default: startup context, automatic hints and a plain `topic list`
+cover global topics and those for the agent's current project and role.
+`topic list --project <id>` lists all topics of that project plus global ones.
+The `about-the-user` key belongs in global scope. User accounts are isolated even when they choose the
 same keys and roles.
 
 ## CLI and agent RPC
@@ -25,7 +27,8 @@ ham-ctl topic edit ktop_123 --sections-file rollout.json --mark-verified
 ham-ctl topic pin ktop_123
 ```
 
-An agent with no current project must choose global scope. In operator mode,
+An agent with no current project must choose global scope or pass
+`--project`. In operator mode,
 pass `--project proj_…` for a project topic. Owner CLI requests use an
 existing OIDC session cookie file (`--session-cookie-file`) and the
 HTTPS `--hub-url`. Use the local vault keyring for that same account. `--content-file` creates one
@@ -57,7 +60,7 @@ The same operations are available through `agent.topic.list`, `agent.topic.show`
 `agent.topic.create`, `agent.topic.append`, `agent.topic.edit` and `agent.topic.pin`.
 The list returns decrypted headers with a pagination cursor. Pass that value
 as `after_id` for the next page. Show takes `topic_id` and returns the decrypted
-header and sections. Both are scoped by verified instance identity. The
+header and sections. Both are limited to the owner of the verified instance. The
 Bootstrap/K2 consumer can reuse the scoped sealed read and open helpers without
 changing how topics are persisted.
 

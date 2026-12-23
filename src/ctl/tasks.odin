@@ -191,9 +191,10 @@ print_task_chains_help :: proc(action: string) {
 	fmt.println("  coordinated [--agent-id <instance_id>]  list chains an agent coordinates (default: your own instance)")
 	fmt.println("  archive-readiness [<chain-id>] [--after <cursor>]  check one chain or list the owner hygiene report")
 	fmt.println("  fleet <list|set>                        manage chain fleet capacities")
-	fmt.println("  token-usage [<chain-id>]                per-agent + chain total token usage (JSON): total_tokens = consumption,")
+	fmt.println("  token-usage [<chain-id>] [--by-task]    per-agent + chain total token usage (JSON): total_tokens = consumption,")
 	fmt.println("                                          consumed{input,cache_read,cache_write,output,reasoning}, cost_usd,")
-	fmt.println("                                          cost_source, partial (some runs only have legacy context+output), tool_calls")
+	fmt.println("                                          cost_source, partial (some runs only have legacy context+output), tool_calls;")
+	fmt.println("                                          --by-task adds by_task{tasks[] with separate work/review, no_task}")
     fmt.println("  graph [<chain-id>]                     read dependencies (with ids), scope and current work_revision")
     fmt.println("  depend [<chain-id>] --item task:ID|workflow_run:ID --on task:ID|workflow_run:ID")
     fmt.println("  remove-dependency [<chain-id>] --dependency ID --reason TEXT")
@@ -204,17 +205,64 @@ print_task_chains_help :: proc(action: string) {
     fmt.println("All chains are mixed_work. Completing a batch does not complete the chain.")
 }
 
-// ctl_task_chain_token_usage: `task-chain token-usage [<chain-id>]` (T10) prints
-// the hub's per-agent + chain-total token usage (GET .../token-usage) as JSON.
+CTL_TASK_CHAIN_TOKEN_USAGE_USAGE :: "usage: ham-ctl task-chain token-usage <chain-id> [--by-task]"
+CTL_TASK_TOKEN_USAGE_USAGE :: "usage: ham-ctl task token-usage <task-id>"
+
+// ctl_task_chain_token_usage: `task-chain token-usage [<chain-id>] [--by-task]`
+// (T10, REQ-TTU-4) prints the hub's per-agent + chain-total token usage
+// (GET .../token-usage) as JSON; --by-task adds the By task member.
 // The chain defaults to --chain, then (agent mode) the caller's own chain.
 ctl_task_chain_token_usage :: proc(transport: Ctl_Transport, tokens: []string, args: []string) {
 	chain_id := pos(tokens, 0)
 	if chain_id == "" do chain_id = resolve_chain_id(transport, args)
 	if chain_id == "" {
-		fmt.println("usage: ham-ctl task-chain token-usage <chain-id>")
+		fmt.println(CTL_TASK_CHAIN_TOKEN_USAGE_USAGE)
 		os.exit(1)
 	}
-	ctl_tasks_request(transport, {method = .GET, path = ctl_api("task-chains", chain_id, "token-usage")})
+	req := ctl_task_chain_token_usage_request(chain_id, args)
+	// by_task rows carry task titles, which may be vault-sealed: open them
+	// locally like `tasks list` (no armor = the hub bytes unchanged).
+	if has_flag(args, "--by-task") {
+		ctl_tasks_request_and_decrypt(transport, req, args)
+		return
+	}
+	ctl_tasks_request(transport, req)
+}
+
+// ctl_task_chain_token_usage_request builds GET /api/v1/task-chains/<id>/token-usage;
+// --by-task adds ?include=tasks, the additive by_task member (REQ-TTU-3). Pure.
+ctl_task_chain_token_usage_request :: proc(chain_id: string, args: []string) -> Ctl_Request {
+	req := Ctl_Request{method = .GET, path = ctl_api("task-chains", chain_id, "token-usage")}
+	if has_flag(args, "--by-task") {
+		q := ctl_query_make()
+		ctl_query_add(&q, "include", "tasks")
+		req.query = q[:]
+	}
+	return req
+}
+
+// ctl_task_token_usage_id: the positional <task-id> after the verb, else
+// --task-id / --task. There is no current-task fallback: the id is explicit. Pure.
+ctl_task_token_usage_id :: proc(tokens: []string, args: []string) -> string {
+	if tid := strings.trim_space(pos(tokens, 0)); tid != "" do return tid
+	return strings.trim_space(option_value(args, "--task-id", option_value(args, "--task", "")))
+}
+
+// ctl_task_token_usage_request builds GET /api/v1/tasks/<task-id>/token-usage. Pure.
+ctl_task_token_usage_request :: proc(task_id: string) -> Ctl_Request {
+	return Ctl_Request{method = .GET, path = ctl_api("tasks", task_id, "token-usage")}
+}
+
+// ctl_task_token_usage: `task token-usage <task-id>` (REQ-TTU-4) prints the
+// hub's per-task usage JSON (total, separate work and review objects,
+// reviewers, attempts) over either transport.
+ctl_task_token_usage :: proc(transport: Ctl_Transport, tokens: []string, args: []string) {
+	task_id := ctl_task_token_usage_id(tokens, args)
+	if task_id == "" {
+		fmt.println(CTL_TASK_TOKEN_USAGE_USAGE)
+		os.exit(1)
+	}
+	ctl_tasks_request(transport, ctl_task_token_usage_request(task_id))
 }
 
 ctl_task_chains_fleet_command :: proc(transport: Ctl_Transport, tokens: []string, args: []string) {
@@ -275,7 +323,8 @@ is_destructive_chain_verb :: proc(action: string) -> bool {
 
 print_tasks_help :: proc(action: string) {
 	_ = action
-	fmt.println("usage: ham-ctl tasks <list|show|create|update|depend|cancel|comment|comments|fetch|unblock|hold|release|recheck>")
+	fmt.println("usage: ham-ctl tasks <list|show|create|update|depend|cancel|comment|comments|fetch|unblock|hold|release|recheck|token-usage>")
+	fmt.println("  token-usage <task-id>  (task token usage JSON: total, separate work and review, reviewers[], attempts[])")
 	fmt.println("  unblock <task-id> --chain <id> [--note <reason>]  (retry a dispatch block after fixing placement)")
 	fmt.println("  hold <task-id> --chain <id> --reason <text>  (no new lease until released; a current holder is asked to checkpoint)")
 	fmt.println("  release <task-id> --chain <id>  (clear a hold)")
@@ -751,6 +800,12 @@ ctl_tasks_command :: proc(cmd: []string, args: []string) {
 		fmt.printf("State: %s | Assignee: %s | Reviewers: %s | Depends on: %s | Blocked: %s\n", t_state, assignee, reviewers, deps_str, blocked_str)
 		if goal := strings.trim_space(envelope.data.data.brief.goal); goal != "" do fmt.printf("Goal: %s\n", goal)
 		fmt.printf("Bridge: %s | Requires user approval: %t\n", bridge_str, envelope.data.data.requires_user_approval)
+		return
+	}
+
+	// token-usage needs no chain: the hub derives it from the task id.
+	if action == "token-usage" || action == "usage" {
+		ctl_task_token_usage(transport, cmd[idx + 1:], args)
 		return
 	}
 

@@ -13,6 +13,7 @@
 // Importing this module registers a module resolve hook, so it MUST be imported before
 // any module that reaches an endpoint file. Prefer `await import()` for those.
 
+import looseAssert, { AssertionError } from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire, registerHooks } from 'node:module';
@@ -27,6 +28,29 @@ function getTransformSync() {
     _transformSync = (_req('esbuild') as { transformSync: (code: string, opts: Record<string, unknown>) => { code: string } }).transformSync;
   }
   return _transformSync;
+}
+
+// When assert.equal fails, node prints both values in full. For a DOM node that is the whole
+// jsdom window and React tree: over 100 GB, enough to crash the machine. Name the node instead.
+const isDomNode = (value: any) => !!value && typeof value === 'object' && typeof value.nodeType === 'number' && typeof value.nodeName === 'string';
+const nameValue = (value: any) => {
+  if (!isDomNode(value)) return value !== null && typeof value === 'object' ? Object.prototype.toString.call(value) : String(value);
+  const id = value.getAttribute?.('data-debug-id') || value.id;
+  return `<${value.nodeName.toLowerCase()}${id ? ` ${id}` : ''}> ${JSON.stringify(String(value.textContent || '').slice(0, 80))}`;
+};
+for (const target of [looseAssert, looseAssert.strict] as any[]) {
+  for (const name of ['equal', 'strictEqual', 'notEqual', 'notStrictEqual']) {
+    const original = target[name];
+    const negated = name.startsWith('not');
+    target[name] = function check(actual: any, expected: any, ...rest: any[]) {
+      if (!isDomNode(actual) && !isDomNode(expected)) return original(actual, expected, ...rest);
+      const message = rest[0];
+      if (Object.is(actual, expected) !== negated) return undefined;
+      if (message instanceof Error) throw message;
+      const [got, want] = [nameValue(actual), nameValue(expected)];
+      throw new AssertionError({ message: `${message ? `${message}: ` : ''}expected ${negated ? 'anything but ' : ''}${want}, got ${got}`, actual: got, expected: want, operator: name, stackStartFn: check });
+    };
+  }
 }
 
 // Endpoint modules use extensionless relative imports (`from '../cookieFetch'`) and `@ui` aliases

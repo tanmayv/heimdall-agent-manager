@@ -11,8 +11,8 @@ import content "odin_test:hub/service/content"
 import taskseal "odin_test:lib/taskseal"
 
 TOPIC_CHANGE_PROVIDER :: "knowledge_topic_change"
-// General agent card access is owner-wide. These cards can contain topic
-// sections scoped more narrowly, so only the user may see their full payload.
+// General agent card access is owner-wide. These cards hold unapproved topic
+// content, so only the user may see their full payload.
 topic_card_owner_auth :: proc(auth: contracts.Auth_Context) -> bool {
 	return contracts.is_user_auth(auth) && auth.mcp_grant_id == ""
 }

@@ -191,6 +191,7 @@ test_usage_telemetry_full_window_fits_caps :: proc(t: ^testing.T) {
 		ok = true, rss = 987_654_321_012, pty_host_rss = 987_654_321_012, cpu_seconds = 123_456.789_012_345,
 		host_mem_total = 987_654_321_012, host_mem_avail = 987_654_321_012, has_host_mem = true,
 		load1 = 12.345_678_901_234, has_load1 = true, disk_free = 987_654_321_012_345, has_disk_free = true,
+		zombie_children = 987_654, has_zombie_children = true,
 	}
 	stats.instances = make([dynamic]Stats_Instance, context.temp_allocator)
 	for name in usage_telemetry_test_slot_names() {

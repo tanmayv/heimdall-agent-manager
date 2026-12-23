@@ -61,6 +61,10 @@ Heartbeat_Stats :: struct {
 	disk_free:      i64,
 	has_disk_free:  bool,
 	embedding_rss:  i64, // embedding worker processes (recall telemetry)
+	// Unreaped children of the bridge process (zombie_children.odin); absent
+	// where the platform has none to count (Windows) or the listing failed.
+	zombie_children:     int,
+	has_zombie_children: bool,
 	instances:      [dynamic]Stats_Instance,
 }
 
@@ -214,8 +218,19 @@ heartbeat_stats_collect :: proc(allocator := context.allocator) -> (st: Heartbea
 		}
 	}
 	heartbeat_stats_collect_host(&st, allocator)
+	heartbeat_stats_collect_zombies(&st, time.tick_now()._nsec, allocator)
 	st.ok = true
 	return
+}
+
+// heartbeat_stats_collect_zombies samples the bridge's own zombie children and
+// warns (rate-limited) when there are too many. It only counts: never reaps.
+heartbeat_stats_collect_zombies :: proc(st: ^Heartbeat_Stats, now_tick_ns: i64, allocator := context.allocator, limiter: ^Zombie_Warn_Limiter = nil) {
+	z, ok := bridge_zombie_children_count(allocator)
+	if !ok do return
+	st.zombie_children = z.count
+	st.has_zombie_children = true
+	bridge_zombie_children_check(z, now_tick_ns, limiter)
 }
 
 // heartbeat_stats_provider_from_program maps a process program (path, maybe
@@ -377,5 +392,3 @@ heartbeat_stats_cpu_seconds_linux :: proc(pid: i32, allocator := context.allocat
 		return 0, false
 	}
 }
-
-_ :: time

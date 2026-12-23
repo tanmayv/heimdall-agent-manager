@@ -11,6 +11,11 @@ import { buildRouteHash } from '../../utils/appLocation';
 import { VaultText } from '../vault/VaultText';
 import { BoardTicketCard, type TicketOpenFocus } from './BoardTicketCard';
 import { useGetChainDeliveryRowsQuery } from '../../api/endpoints/delivery';
+import { useGetTaskChainTokenUsageByTaskQuery } from '../../api/endpoints/taskChains';
+import { retainChainTokenUsageView } from '../../api/chainTokenUsageRefresh';
+import { indexChainTaskTokenRows, normalizeChainTaskTokenUsage, type ChainTaskTokenRow } from '../taskchain/taskTokenUsageModel';
+import { BOARD_USAGE_FULL_MIN_PX, BoardUsageFigure } from './BoardUsageFigure';
+import { useElementWidth } from './useElementWidth';
 import { type DeliveryFilterKey, rowMatchesFilter, rowsByTask } from '../delivery/deliveryModel';
 import { useTicketClock } from './useTicketClock';
 import type { TaskEditField } from './TaskEditModal';
@@ -124,6 +129,27 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
   const filteredTasks = useMemo(() => deliveryFilter.length
     ? tasks.filter((task) => deliveryFilter.some((key) => rowMatchesFilter(deliveryByTask.get(task.task_id), key)))
     : tasks, [tasks, deliveryFilter, deliveryByTask]);
+  // Token figures (REQ-TTU-7): one ?include=tasks read per chain feeds every
+  // row (joined by task id); it shares its cache entry with the chain usage
+  // view. Token events refresh it, paced, while the board is mounted; changes
+  // missed while it was hidden mark it stale, so refetch once on mount.
+  const tokenUsage = useGetTaskChainTokenUsageByTaskQuery({ chainId }, { skip: !chainId });
+  const usageByTask = useMemo(() => indexChainTaskTokenRows(normalizeChainTaskTokenUsage(tokenUsage.data)), [tokenUsage.data]);
+  const tokenFetching = React.useRef(tokenUsage.isFetching);
+  tokenFetching.current = tokenUsage.isFetching;
+  const refetchTokenUsage = tokenUsage.refetch;
+  React.useEffect(() => {
+    if (!chainId) return undefined;
+    const view = retainChainTokenUsageView(chainId);
+    if (view.stale && !tokenFetching.current) refetchTokenUsage();
+    return view.release;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chainId]);
+  // The figures follow the board's width, not the window's (an aux pane can be
+  // narrow on a wide screen); measured before paint, so rows do not jump.
+  const [boardEl, setBoardEl] = useState<HTMLDivElement | null>(null);
+  const boardWidth = useElementWidth(boardEl);
+  const usageCompact = isMobile || boardWidth < BOARD_USAGE_FULL_MIN_PX;
 
   const counts = useMemo(() => boardFilterCounts(filteredTasks), [filteredTasks]);
   const groups = useMemo(() => groupTickets(filteredTasks, filter, order), [filteredTasks, filter, order]);
@@ -145,7 +171,7 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
   ) : null;
 
   return (
-    <div data-debug-id="ticket-board-view" className="flex flex-col gap-5 p-4 text-left sm:p-5">
+    <div ref={setBoardEl} data-debug-id="ticket-board-view" className="flex flex-col gap-5 p-4 text-left sm:p-5">
       <header className="flex flex-col gap-3" data-debug-id="ticket-board-header">
         <div className="flex min-w-0 items-start justify-between gap-3">
           <div className="min-w-0">
@@ -269,7 +295,7 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
                     <ul className="divide-y divide-subtle">
                       {visible.map((t) => (
                         <li key={t.task_id}>
-                          <FinishedRow task={t} keyLabel={keys.get(t.task_id) || ''} now={now} isMobile={isMobile} onOpen={() => onOpenTicket(t.task_id)} deliveryRow={deliveryByTask.get(t.task_id)} deliverySlot={visible.some((v) => deliveryByTask.has(v.task_id))} />
+                          <FinishedRow task={t} keyLabel={keys.get(t.task_id) || ''} now={now} isMobile={isMobile} onOpen={() => onOpenTicket(t.task_id)} deliveryRow={deliveryByTask.get(t.task_id)} deliverySlot={visible.some((v) => deliveryByTask.has(v.task_id))} usageRow={usageByTask.get(t.task_id)} usageCompact={usageCompact} />
                         </li>
                       ))}
                     </ul>
@@ -299,6 +325,8 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
                       onOpen={onOpenTicket}
                       onEdit={onEditTicket}
                       deliveryRow={deliveryByTask.get(t.task_id)}
+                      usageRow={usageByTask.get(t.task_id)}
+                      usageCompact={usageCompact}
                     />
                   ))
                 )}
@@ -314,7 +342,7 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
 /** A finished ticket as one line: check, title, attempts, finished time (REQ-B6).
  * The trailing columns have fixed widths, and when any row of the list has a
  * delivery chip every row keeps that slot, so attempts and times line up. */
-export function FinishedRow({ task, keyLabel, now, isMobile, onOpen, deliveryRow, deliverySlot = false }: { task: TaskWire; keyLabel: string; now: number; isMobile: boolean; onOpen: () => void; deliveryRow?: DeliveryRow; deliverySlot?: boolean }) {
+export function FinishedRow({ task, keyLabel, now, isMobile, onOpen, deliveryRow, deliverySlot = false, usageRow, usageCompact = isMobile }: { task: TaskWire; keyLabel: string; now: number; isMobile: boolean; onOpen: () => void; deliveryRow?: DeliveryRow; deliverySlot?: boolean; usageRow?: ChainTaskTokenRow; usageCompact?: boolean }) {
   const cancelled = String(task.state || '').toLowerCase().startsWith('cancel');
   const attempts = attemptInfo(task).no;
   return (
@@ -328,6 +356,7 @@ export function FinishedRow({ task, keyLabel, now, isMobile, onOpen, deliveryRow
       >
         <Icon name={cancelled ? 'close' : 'check'} size={14} className={`shrink-0 ${cancelled ? 'text-faint' : 'text-success'}`} />
         <VaultText value={task.title} fallback="Untitled ticket" className="min-w-0 flex-1 truncate text-body-sm text-muted" />
+        <BoardUsageFigure taskId={task.task_id} row={usageRow} variant="finished" compact={usageCompact} />
         {!isMobile && <span className="w-20 shrink-0 text-right text-caption tabular-nums text-faint">{attempts} attempt{attempts === 1 ? '' : 's'}</span>}
         <span className="w-16 shrink-0 text-right text-caption tabular-nums text-faint">{formatAgo(task.completed_at || task.updated_at || task.created_at, now)}</span>
       </button>

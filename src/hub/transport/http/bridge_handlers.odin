@@ -3074,12 +3074,45 @@ bridge_apply_token_usage_members :: proc(h: ^Bridge_Handlers, bridge_id, instanc
 	usage_raw, _ := jsonx.extract_raw_object(text, "token_usage", true, context.temp_allocator)
 	final_raw, _ := jsonx.extract_raw_object(text, "token_usage_final", true, context.temp_allocator)
 	if usage_raw == "" && final_raw == "" do return
-	res, err := agent_service.apply_bridge_token_usage(h.agents, bridge_id, instance_id, usage_raw, final_raw)
+	attribution := bridge_token_usage_attribution(h, instance_id, json_string(text, "activity_status", context.temp_allocator))
+	res, err := agent_service.apply_bridge_token_usage(h.agents, bridge_id, instance_id, usage_raw, final_raw, attribution)
 	if err.code != .None {
 		fmt.eprintln("token usage:", err.message)
 		return
 	}
 	return res.snapshot_saved || res.totals_added
+}
+
+// bridge_token_usage_attribution reads what task-level attribution needs
+// (REQ-TTU-2, plan 4.1.2-4.1.3) before the recording transaction: the claim the
+// instance holds (task_leases by holder, any phase; agent_instances.
+// current_task_id is a UI pointer and is never used), and whether it is its
+// chain's coordinator. The coordinator flag only matters for a frame without a
+// claim that reports idle (it cuts a coordinator's tail), so the instance and
+// chain are read only then. All reads are temp-allocated.
+bridge_token_usage_attribution :: proc(h: ^Bridge_Handlers, instance_id, activity_status: string) -> agent_service.Token_Usage_Attribution {
+	out := agent_service.Token_Usage_Attribution{activity_status = activity_status}
+	if h.taskchains == nil || h.taskchains.repo == nil || instance_id == "" do return out
+	context.allocator = context.temp_allocator
+	if lease, held, _ := iface.taskchain_get_lease_by_holder(h.taskchains.repo, instance_id); held && lease.task_id != "" {
+		out.claim = domain.Task_Token_Claim{task_id = string(lease.task_id), attempt_no = lease.attempt_no, kind = lease.kind}
+		return out
+	}
+	if activity_status != domain.TASK_TOKEN_ACTIVITY_IDLE || h.agents == nil do return out
+	inst, found, _ := iface.agent_get_instance(h.agents.agents, instance_id)
+	if !found || inst.chain_id == "" do return out
+	chain, chain_found, _ := iface.taskchain_get_chain(h.taskchains.repo, domain.Task_Chain_ID(inst.chain_id))
+	if !chain_found do return out
+	// Same test as taskv2.is_coordinator: the chain's coordinator instance,
+	// else a member row with role coordinator.
+	if chain.coordinator_agent_instance_id != "" {
+		out.coordinator = chain.coordinator_agent_instance_id == instance_id
+		return out
+	}
+	members, merr := iface.taskchain_list_members_by_chain(h.taskchains.repo, chain.chain_id, chain.owner_user_id)
+	if merr.code != .None do return out
+	for m in members do if m.agent_instance_id == instance_id && m.role == "coordinator" do out.coordinator = true
+	return out
 }
 
 // bridge_publish_status_frame_change announces one agent_instance_status frame

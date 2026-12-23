@@ -3,6 +3,10 @@
   "odin": {
     "tag": "dev-2026-09",
     "nix_src_hash": "sha256-wJm7J1DU9XxUGrh4AKqHtDJEzxSSVKqOVKWEhckl94Q=",
+    "_patches_comment": "Applied (patch -p1, in order) to the Odin source by flake.nix mkOdin and to the extracted release by scripts/ci/install-odin.sh. Odin compiles core: from source, so this patches every binary built with the pin.",
+    "patches": [
+      "nix/patches/odin-core-os-process-posix-reap.patch"
+    ],
     "assets": {
       "linux-amd64": {
         "file": "odin-linux-amd64-dev-2026-09.tar.gz",

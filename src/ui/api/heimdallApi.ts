@@ -76,6 +76,8 @@ export const HEIMDALL_TAG_TYPES = [
   'IssueComments',
   'TaskChainFleets',
   'ChainTokenUsage',
+  // One ticket's token usage (REQ-TTU-5); id is the task id.
+  'TaskTokenUsage',
   // Apps & Scripts: id is the app, or LIST for the list and app pages.
   'App',
   // Provider Groups (REQ-PG-6): id is the group, or LIST. ProviderGroupPreview is a

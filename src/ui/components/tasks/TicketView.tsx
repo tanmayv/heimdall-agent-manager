@@ -1,6 +1,7 @@
 import { TaskDeliveryPanel } from '../delivery/DeliveryPanels';
 import { TicketWorkflowActions } from './TicketWorkflowActions';
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useElementWidth } from './useElementWidth';
 import { useDispatch, useSelector } from 'react-redux';
 import { Alert, Badge, Button, EmptyState, Icon, IconButton, Menu, StatusPill, Text } from '@ui';
 import type { TaskWire } from '../../api/taskWire';
@@ -28,6 +29,7 @@ import { TicketAgentsCard } from './TicketAgentsCard';
 import { TicketRequirementsCard } from './TicketRequirementsCard';
 import { TicketLinkedCard } from './TicketLinkedCard';
 import { TicketAttemptsCard } from './TicketAttemptsCard';
+import { TICKET_USAGE_FULL_MIN_PX, TicketUsageCard, useTicketTokenUsage } from './TicketUsageCard';
 import { TicketChangesCard } from './TicketChangesCard';
 import { TicketRecallCard } from './TicketRecallCard';
 import { TicketDetailsCard } from './TicketDetailsCard';
@@ -83,19 +85,6 @@ function useOpenHistory(text: string): string {
   return open;
 }
 
-/** Width of an element, for the two-column breakpoint (the aux pane is narrower than the window). */
-function useElementWidth(el: HTMLElement | null): number {
-  const [width, setWidth] = useState(0);
-  useLayoutEffect(() => {
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    setWidth(el.getBoundingClientRect().width);
-    const ro = new ResizeObserver((entries) => setWidth(entries[0]?.contentRect.width || 0));
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [el]);
-  return width;
-}
-
 /**
  * One ticket in its own aux tab, Jira style (REQ-T1..T8): toolbar, title and
  * state, the decision block when it needs you, then Requirements, Linked
@@ -108,6 +97,8 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
   const [rootEl, setRootEl] = useState<HTMLDivElement | null>(null);
   const width = useElementWidth(rootEl);
   const wide = !isMobile && width >= TICKET_TWO_COLUMN_MIN_PX;
+  // The Attempts rows' usage figure follows the main column's width (18rem side column + gap + padding when wide).
+  const usageCompact = isMobile || (wide ? width - 288 - 24 - 40 : width - 32) < TICKET_USAGE_FULL_MIN_PX;
   const now = useTicketClock();
   const reducedMotion = usePrefersReducedMotion();
   const vaultUnlocked = useSelector(selectIsVaultUnlocked);
@@ -190,6 +181,8 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
 
   // A deep-linked tab opens before the ticket loads; give it the real title.
   const tabTitle = task && ctx.keys.has(taskId) ? ticketTabTitle(key, task.title) : '';
+  // One usage read per ticket view, shared by the Attempts rows and the card (REQ-TTU-6).
+  const tokenUsage = useTicketTokenUsage(task ? taskId : '', task ? chainId : '');
   useEffect(() => {
     if (tabTitle) onTitle?.(tabTitle);
   }, [tabTitle]);
@@ -502,7 +495,9 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
         }}
       />
       <TicketLinkedCard task={task} tasks={ctx.tasks} keys={ctx.keys} onOpenTicket={(id) => onOpenTicket(id, ticketTabTitle(keyFor(ctx.keys, id), ctx.tasks.find((t) => t.task_id === id)?.title || ''))} />
-      <TicketAttemptsCard task={task} names={ctx.names} lease={lease} />
+      <TicketAttemptsCard task={task} names={ctx.names} lease={lease} usage={tokenUsage.usage} usageCompact={usageCompact} />
+      {/* "Working" on the current attempt's row: the same rule as the Attempts card's Working pill. */}
+      <TicketUsageCard data={tokenUsage} workingAttempt={state === 'in_progress' && lease?.phase !== 'waiting' ? attempt.no : 0} />
       <TicketChangesCard chainId={chainId} task={task} />
       <TicketRecallCard key={`recall-${taskId}`} task={task} />
       <div ref={activityRef}>

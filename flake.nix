@@ -23,7 +23,7 @@
           import nixpkgs { inherit system; };
 
       # Keep appVersion in sync with src/contracts/protocol.odin APP_VERSION.
-      appVersion = "0.5.165";
+      appVersion = "0.5.166";
       npmDepsHash = "sha256-LYQwi/MLe1ZBS+Q+xDR5YGHB3WJEFgv9vAGx3rXlv1o=";
 
       # Every Odin binary that links src/lib/httpc links the ONE libcurl pinned
@@ -359,9 +359,12 @@
           version = odinPin.tag;
           # system-raylib.patch no longer applies to the newer vendor/raylib, and
           # Heimdall links no raylib; the vendored copies are removed in postPatch.
+          # Then Heimdall's own core: fixes, ci/pins.json odin.patches (also
+          # applied by scripts/ci/install-odin.sh to the Nix-free CI toolchain).
           patches = builtins.filter
             (p: !(nixpkgs.lib.hasSuffix "system-raylib.patch" (toString p)))
-            (old.patches or [ ]);
+            (old.patches or [ ])
+          ++ map (p: ./. + "/${p}") (odinPin.patches or [ ]);
           # The recipe prebuilds vendor:cgltf/stb/miniaudio C sources with their
           # Makefiles; dev-2026-09 dropped the cgltf one. Heimdall imports no
           # vendor: package, so build each only where a Makefile still exists.
