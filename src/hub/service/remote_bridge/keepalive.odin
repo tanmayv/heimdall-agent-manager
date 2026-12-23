@@ -19,7 +19,7 @@ import platform "odin_test:hub/platform"
 import iface "odin_test:hub/repository/iface"
 
 // KEEPALIVE_INTERVAL_MS: well inside any sensible HUB_SILENCE_LIMIT_MS (default 6 h;
-// deploy.sh refuses below HUB_SILENCE_LIMIT_MIN_MS, 15 min). Reads share the per-owner
+// the README asks for well above 5 min). Reads share the per-owner
 // status limit (status.odin), which this pace never approaches.
 KEEPALIVE_INTERVAL_MS :: 5 * 60 * 1000
 

@@ -131,7 +131,7 @@ test('deploy.sh validates its inputs before running anything', () => {
     const r = s.run('deploy.sh', args);
     assert.notEqual(r.status, 0, `${flag} ${value}`);
   }
-  for (const ms of ['30m', '0', '9999', '899999', '1800000 --name x']) {
+  for (const ms of ['30m', '0', '9999', '1800000 --name x']) {
     assert.notEqual(s.run('deploy.sh', fullArgs(s, ['--confirm', 'acc123', '--hub-silence-limit-ms', ms])).status, 0, `--hub-silence-limit-ms ${ms}`);
   }
   for (const name of ['Heimdall', 'a#b', 'x y', '-lead', 'a/b']) {
