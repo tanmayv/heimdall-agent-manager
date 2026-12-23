@@ -5,5 +5,5 @@ $ ./deploy-image.sh ../image-beat
 
 Deployed ham-c0-spike triggers (2.15 sec)
   https://ham-c0-spike.<user>.workers.dev
-Current Version ID: 53bf5af1-149a-4271-a363-2edbcd9addb6
+Current Version ID: <version-id>
 IMAGE=registry.cloudflare.com/<account-id>/ham-c0-spike-remotebridge:99fe91fc

@@ -95,8 +95,8 @@ $ podman run --rm <hardened> -v $HOME/.cache/macos-spike/mnt/ro:/agent/run:ro,z 
 $ podman run --rm <hardened> -v $HOME/.cache/macos-spike/mnt/out:/out:rw <image> sh -c 'echo rw > /out/w-rw.txt && echo wrote'  → wrote
 $ podman run --rm <hardened> -v $HOME/.cache/macos-spike/mnt/out:/out:Z  <image> sh -c 'echo Z > /out/w-Z.txt && echo wrote'    → wrote
 $ ls -l $HOME/.cache/macos-spike/mnt/out
--rw-r--r--@ 1 tanmayvijayvargiya  staff  2 Dec 19 11:01 w-Z.txt
--rw-r--r--@ 1 tanmayvijayvargiya  staff  3 Dec 19 11:01 w-rw.txt
+-rw-r--r--@ 1 <user>  staff  2 Dec 19 11:01 w-Z.txt
+-rw-r--r--@ 1 <user>  staff  3 Dec 19 11:01 w-rw.txt
 ```
 - A relabel can't change a `context=` mount, so `:Z` has no effect. Access works because `virt_use_nfs` is on in CoreOS.
 - **Security note for MR3:**

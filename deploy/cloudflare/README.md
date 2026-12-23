@@ -42,7 +42,7 @@ Keep the key files **outside the repository** (for example `umask 077; mkdir -p 
 | `HUB_URL` | The hub the bridges dial (https). |
 | `WORKER_ORIGIN` | This Worker's public origin. It is also the enrol ticket's audience, so a ticket for another deployment is refused. |
 | `UI_ORIGINS` | Comma-separated UI origins allowed to call `/v1/enrol` (CORS). Only https, plus http for localhost. |
-| `HUB_TICKET_PUBLIC_KEY` | The hub's enrol-ticket public key: the raw uncompressed P-256 point (65 bytes), base64url. See `test/fixtures/enrol_ticket.json` for the format. |
+| `HUB_TICKET_PUBLIC_KEY` | The hub's enrol-ticket public key: the raw uncompressed P-256 point (65 bytes), base64url. See `tests/fixtures/enrol_ticket.json (repo root)` for the format. |
 | `HUB_SILENCE_LIMIT_MS` | Backstop: a container whose hub has been silent this long is stopped (default 6 h). Set it with `--hub-silence-limit-ms`, for example `1800000` (30 min) on a test deployment. Keep it well above 5 min: the hub reads the status of every starting or connected bridge every 5 min, so only a hub that is really gone trips it. |
 | `DRAIN_DEADLINE_MS` | After a stop, the container's state token stays valid this long for its drain save, then the container is hard-stopped (default 30 s). |
 

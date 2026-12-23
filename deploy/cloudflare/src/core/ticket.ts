@@ -10,7 +10,7 @@
 //             nonce 16..64 chars [A-Za-z0-9_-], single use (the owner's DO records it)
 // Public key: the HUB_TICKET_PUBLIC_KEY var, b64url of the raw uncompressed P-256
 //             point (65 bytes, 0x04 || X || Y).
-// test/fixtures/enrol_ticket.json is the shared fixture for C6's hub-side minting.
+// tests/fixtures/enrol_ticket.json (repo root) is the shared fixture for C6's hub-side minting.
 
 export const TICKET_DOMAIN = 'heimdall-enrol-ticket-v1';
 export const TICKET_MAX_AHEAD_S = 10 * 60;

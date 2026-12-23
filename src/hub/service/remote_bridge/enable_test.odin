@@ -16,7 +16,7 @@ import sqlite "odin_test:hub/repository/sqlite"
 import httpc "odin_test:lib/httpc"
 
 @(private = "file")
-TICKET_FIXTURE :: #load("../../../../deploy/cloudflare/test/fixtures/enrol_ticket.json", string)
+TICKET_FIXTURE :: #load("../../../../tests/fixtures/enrol_ticket.json", string)
 
 @(private = "file")
 Ticket_Fixture :: struct {

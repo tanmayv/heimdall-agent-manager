@@ -1,3 +1,4 @@
+#+build !windows
 package main
 
 // C3.2 (plan docs/plans/c3-remote-bridge-runtime-increments.md rev 3 §3.3, §3.4, row

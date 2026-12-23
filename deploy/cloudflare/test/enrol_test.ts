@@ -12,7 +12,7 @@ import type { EnrolConfig } from '../src/core/enrol.ts';
 import type { ContainerControl, WorkerConfig } from '../src/core/types.ts';
 import { memStorage, TEST_STATE_KEY, type MemStorage } from './helpers.ts';
 
-const fixture = JSON.parse(readFileSync(new URL('./fixtures/enrol_ticket.json', import.meta.url), 'utf8'));
+const fixture = JSON.parse(readFileSync(new URL('../../../tests/fixtures/enrol_ticket.json', import.meta.url), 'utf8'));
 const HUB_KEY = 'k'.repeat(48);
 const AUD = fixture.payload.aud as string;
 const UI = 'https://app.example.test';

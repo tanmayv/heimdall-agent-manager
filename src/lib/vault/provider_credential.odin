@@ -10,7 +10,7 @@ package vault
 // token, and checks only the AAD the writer declares (provider_credential_aad). The bridge
 // (and C6's browser flow, through sealVaultEnvelope with the same AAD) seal; only the
 // bridge opens, with its keyring, in memory. The shared vector is
-// docs/fixtures/provider_credential_envelope.json (a TEST key only).
+// tests/fixtures/provider_credential_envelope.json (a TEST key only).
 
 import "core:crypto"
 import "core:strings"

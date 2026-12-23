@@ -27,7 +27,7 @@ import natstest "odin_test:lib/natstest"
 import vault "odin_test:lib/vault"
 
 @(private = "file")
-RBS_FIXTURE :: #load("../../docs/fixtures/provider_credential_envelope.json", string)
+RBS_FIXTURE :: #load("../../tests/fixtures/provider_credential_envelope.json", string)
 
 @(private = "file")
 Rbs_Worker :: struct {

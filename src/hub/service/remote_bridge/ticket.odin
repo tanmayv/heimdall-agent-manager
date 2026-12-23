@@ -2,7 +2,7 @@
 // hub signs a one-time ticket that the owner's browser hands to the Worker with the
 // pairing code S (POST <Worker>/v1/enrol). The Worker verifies it
 // (deploy/cloudflare/src/core/ticket.ts; shared fixture
-// deploy/cloudflare/test/fixtures/enrol_ticket.json):
+// tests/fixtures/enrol_ticket.json):
 //
 //   wire form   <b64url(payload JSON)>.<b64url(signature)>
 //   signature   ECDSA P-256 / SHA-256, raw r||s (64 bytes), over the UTF-8 bytes of

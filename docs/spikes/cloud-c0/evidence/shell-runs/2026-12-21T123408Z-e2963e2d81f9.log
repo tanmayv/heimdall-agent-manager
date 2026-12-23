@@ -16,4 +16,4 @@ $ npx wrangler deploy 2>&1 | tail -15
 
 Deployed ham-c0-spike triggers (1.89 sec)
   https://ham-c0-spike.<user>.workers.dev
-Current Version ID: 0b96215a-dbb5-45e8-94be-3ad898bb6828
+Current Version ID: <version-id>

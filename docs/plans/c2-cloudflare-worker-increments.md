@@ -111,7 +111,7 @@ Each increment lists its files, test file and named cases, what it leaves out, a
 - **Stop and ask** if the DO transaction API cannot write 16 × 512 KiB atomically; any change to the chunk size is recorded here.
 
 ### C2.3 Browser enrolment (`task_18f385240c86ca6d`)
-- **Files:** `src/core/{ticket,enrol,cors}.ts`, `test/fixtures/enrol_ticket.json` (shared with C6), `test/enrol_test.ts`.
+- **Files:** `src/core/{ticket,enrol,cors}.ts`, `tests/fixtures/enrol_ticket.json` at the repo root (shared with C6), `test/enrol_test.ts`.
 - **Scope:** §2.4 complete.
 - **Tests (`test/enrol_test.ts`):**
   - `valid ticket gives exactly {accepted:true}`

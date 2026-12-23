@@ -2,5 +2,5 @@
 # start 2026-12-21T13:03:24Z status exited exit 0 ms 62818
 $ ./deploy-image.sh ../image-bridge 2>&1 | tail -2
 
-Current Version ID: b823a5de-f030-46d9-b715-246331e2f7f7
+Current Version ID: <version-id>
 IMAGE=registry.cloudflare.com/<account-id>/ham-c0-spike-remotebridge:6f032a17

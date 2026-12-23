@@ -19,7 +19,7 @@ import sqlite "odin_test:hub/repository/sqlite"
 import api_http "odin_test:hub/transport/http"
 import vault "odin_test:lib/vault"
 
-PC_FIXTURE :: #load("../../docs/fixtures/provider_credential_envelope.json", string)
+PC_FIXTURE :: #load("../../tests/fixtures/provider_credential_envelope.json", string)
 PC_PATH :: "/api/v1/bridge/self/provider-credential"
 
 @(private = "file")

@@ -129,7 +129,7 @@ Carried in from other plans:
 
 **Sealed credential (REQ-CLD-9):**
 - **Store:** migration 398, `provider_credentials (owner_user_id, provider, kind, envelope, version, updated_at, updated_by, PRIMARY KEY (owner_user_id, provider))`. It holds ciphertext only, and every write is audited.
-- **Envelope:** a vault envelope with AAD `heimdall-provider-credential-v1|<owner>|<provider>|<kind>`, where kind is `oauth_token` or `api_key`. It is a fixture shared with C6: `docs/fixtures/provider_credential_envelope.json`, built from a test key only.
+- **Envelope:** a vault envelope with AAD `heimdall-provider-credential-v1|<owner>|<provider>|<kind>`, where kind is `oauth_token` or `api_key`. It is a fixture shared with C6: `tests/fixtures/provider_credential_envelope.json`, built from a test key only.
 - **Routes:**
   - `GET /api/v1/bridge/self/provider-credential` returns the envelope with its `version` (ETag).
   - `PUT /api/v1/bridge/self/provider-credential` accepts writes only from the owner's **remote** bridge that the active record names (`is_remote_bridge` and `unlock_allowed`). It is owner-bound and audited.

@@ -521,7 +521,7 @@ export async function openFsWriteContent(token: string, bridgeId: string, root: 
 //   "heimdall-provider-credential-v1|<owner_user_id>|<provider>|<kind>"
 // and the hub stores only the token (PUT /remote-bridge/provider-credential). Only the
 // cloud bridge opens it, with its keyring. Mirrors lib/vault provider_credential_aad /
-// provider_credential_seal; vectors in docs/fixtures/provider_credential_envelope.json.
+// provider_credential_seal; vectors in tests/fixtures/provider_credential_envelope.json.
 
 export type ProviderCredentialKind = 'api_key' | 'oauth_token';
 

@@ -34,7 +34,7 @@ const { SETTINGS_CATEGORIES } = await import('../src/ui/components/settings/Sett
 const WORKER = 'https://worker.example.test';
 const HUB_ORIGIN = 'https://hub.example.test:443';
 const hex = (s: string) => Uint8Array.from(Buffer.from(s, 'hex'));
-const FIXTURE = JSON.parse(fs.readFileSync(path.join(root, 'docs/fixtures/provider_credential_envelope.json'), 'utf8'));
+const FIXTURE = JSON.parse(fs.readFileSync(path.join(root, 'tests/fixtures/provider_credential_envelope.json'), 'utf8'));
 const VECTORS = JSON.parse(fs.readFileSync(path.join(here, 'fixtures/vault_v2_vectors.json'), 'utf8'));
 
 type Req = { url: string; method: string; headers: Record<string, string>; body: string };

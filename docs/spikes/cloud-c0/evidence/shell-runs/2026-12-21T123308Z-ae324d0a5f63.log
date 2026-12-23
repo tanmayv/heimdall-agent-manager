@@ -23,7 +23,7 @@ $ podman machine start >/dev/null 2>&1; time WRANGLER_DOCKER_BIN=$HOME/c0-bin/do
 │           ]
 │         },
 │         "durable_objects": {
-│           "namespace_id": "f6a7d8e1dc2c462cb1810860c28ec0fa"
+│           "namespace_id": "<do-namespace-id>"
 │         },
 │         "rollout_active_grace_period": 0
 │       }

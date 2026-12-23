@@ -1,3 +1,4 @@
+#+build !windows
 package main
 
 // C3.1 review round 1: boot, restore, save and drain driven against a real loopback

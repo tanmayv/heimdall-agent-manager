@@ -1,10 +1,11 @@
+#+build !windows
 package main
 
 // C3.3 (plan docs/plans/c3-remote-bridge-runtime-increments.md §3.5): the Claude home
 // bootstrap every boot, and the sealed Claude credential opened in memory and set in
 // a launched agent's env only (refetched with If-None-Match on every launch), never
 // on disk, in the state blob or in a log. The envelopes come from the shared fixture
-// docs/fixtures/provider_credential_envelope.json (a TEST key only).
+// tests/fixtures/provider_credential_envelope.json (a TEST key only).
 
 import "core:encoding/json"
 import "core:fmt"
@@ -16,7 +17,7 @@ import "core:testing"
 import "core:time"
 import vault "odin_test:lib/vault"
 
-RPC_FIXTURE :: #load("../../docs/fixtures/provider_credential_envelope.json", string)
+RPC_FIXTURE :: #load("../../tests/fixtures/provider_credential_envelope.json", string)
 
 @(private = "file")
 Rpc_Case :: struct {

@@ -3,7 +3,7 @@ package vault
 import "core:encoding/json"
 import "core:testing"
 
-PROVIDER_CREDENTIAL_FIXTURE :: #load("../../../docs/fixtures/provider_credential_envelope.json", string)
+PROVIDER_CREDENTIAL_FIXTURE :: #load("../../../tests/fixtures/provider_credential_envelope.json", string)
 
 @(private = "file")
 pc_str :: proc(o: json.Object, k: string) -> string { return string(o[k].(json.String)) }

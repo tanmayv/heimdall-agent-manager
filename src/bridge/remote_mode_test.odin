@@ -1,3 +1,4 @@
+#+build !windows
 package main
 
 // C3.1: remote mode bootstrap values, PID 1 spawn, publish hook and drain (plan rev 3
