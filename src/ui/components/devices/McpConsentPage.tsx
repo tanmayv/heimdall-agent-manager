@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { Alert, Button, Checkbox, Panel, Text } from '@ui';
+import { Alert, Button, ButtonLink, Checkbox, Panel, Text } from '@ui';
 import { completeMcpConsent, fetchMcpConsent } from '../../api/endpoints/mcp';
 import { currentDeviceIdentity, fetchVerifiedChain } from '../../services/deviceVault';
 import { getKeyringSession, withKeyringBytes } from '../../utils/vaultKeyringSession';
 import { getRouteSearch } from '../../utils/appLocation';
 import { buildMcpConsent, type McpConsentRequest } from '../../utils/mcpConsent';
 import { MCP_CAPABILITIES, selectedMcpScopes } from '../../utils/mcpCapabilities';
+import { isPlanLimitError } from '../../utils/planLimit';
+import { MCP_PLAN_COPY, MCP_UPGRADE_HREF } from '../settings/McpConnections';
 
 export default function McpConsentPage() {
   const ticket = new URLSearchParams(getRouteSearch()).get('request') || '';
@@ -14,11 +16,13 @@ export default function McpConsentPage() {
   const [selected, setSelected] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  // Hobbyist gate: the hub refuses the consent page and its approval for a free account.
+  const [planBlocked, setPlanBlocked] = useState(false);
   useEffect(() => {
     let active = true;
-    setRequest(null); setSelected([]); setHosted(false); setError('');
+    setRequest(null); setSelected([]); setHosted(false); setError(''); setPlanBlocked(false);
     if (!ticket) { setError('This connector request is missing. Start the connection again.'); return; }
-    fetchMcpConsent(ticket).then((r) => { if (active) setRequest(r); }).catch(() => { if (active) setError('This request expired, or this browser is not an approved Ninjy device. Open Ninjy on an approved device and start the connection again.'); });
+    fetchMcpConsent(ticket).then((r) => { if (active) setRequest(r); }).catch((e) => { if (!active) return; if (isPlanLimitError(e)) { setPlanBlocked(true); return; } setError('This request expired, or this browser is not an approved Ninjy device. Open Ninjy on an approved device and start the connection again.'); });
     return () => { active = false; };
   }, [ticket]);
   async function approve() {
@@ -35,7 +39,8 @@ export default function McpConsentPage() {
       // code. Never save it to history/state or print it to an error message.
       if (!result.redirect.startsWith(`${request.redirect}${request.redirect.includes('?') ? '&' : '?'}code=`)) throw new Error('Connector callback did not match');
       window.location.replace(result.redirect);
-    } catch {
+    } catch (e) {
+      if (isPlanLimitError(e)) { setPlanBlocked(true); setRequest(null); return; }
       setError('Connection was not completed. Check that this device is approved and unlocked, then start a fresh connector request.');
     } finally {
       if (body) { body.private_capability = ''; body.consent = ''; }
@@ -45,7 +50,11 @@ export default function McpConsentPage() {
   return <main className="mx-auto max-w-xl p-4" data-debug-id="mcp-consent-page">
     <Text as="h1" role="display">Connect to Ninjy</Text>
     <Text as="p" role="body" className="my-4">Allow this connector to list, read and create your chains and wait for changes. It cannot act as a worker or reviewer.</Text>
-    {request && <Panel className="space-y-4">
+    {planBlocked && <div className="space-y-3" data-debug-id="mcp-consent-plan">
+      <Alert tone="info" title={MCP_PLAN_COPY.title}>Upgrade to connect Claude, ChatGPT or another AI client to your chains and tasks, then start the connection again from your AI client.</Alert>
+      <ButtonLink variant="primary" href={MCP_UPGRADE_HREF} data-debug-id="mcp-consent-upgrade">Upgrade to Hobbyist</ButtonLink>
+    </div>}
+    {request && !planBlocked && <Panel className="space-y-4">
       <Text as="p" role="body-sm">Account: {request.owner}</Text>
       <Text as="p" role="body-sm">Connector callback: {request.redirect}</Text>
       <Text as="p" role="body-sm">Resource: {request.resource}</Text>

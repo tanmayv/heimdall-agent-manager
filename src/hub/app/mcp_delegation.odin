@@ -10,6 +10,7 @@ import sqlite "odin_test:hub/repository/sqlite"
 import iface "odin_test:hub/repository/iface"
 import domain "odin_test:hub/domain"
 import mcp "odin_test:hub/service/mcp"
+import billing_service "odin_test:hub/service/billing"
 import auth_service "odin_test:hub/service/auth"
 import vd "odin_test:hub/service/vault_directory"
 import vault "odin_test:lib/vault"
@@ -47,6 +48,8 @@ configure_mcp_delegation :: proc(graph: ^App_Graph) -> (bool, string) {
 	graph.mcp_vault_view=vd.Service{repo=&graph.mcp_vault_repo,clock=&graph.clock}
 	origin:=strings.trim_right(graph.config.ui_origin,"/")
 	graph.mcp_delegation={repo=&graph.mcp_repository,keys=keys,issuer=origin,resource=strings.concatenate({origin,"/api/v1/mcp"},runtime.heap_allocator()),clock=&graph.clock,authority_ctx=graph,authority=mcp_account_authority}
+	// Read outside the MCP write transaction (handlers call it before any MCP write).
+	graph.mcp_delegation.entitlements=billing_service.entitlement_lookup(&graph.billing)
 	mcp.init(&graph.mcp_spike) // bounded transient pre-login request handles only
 	graph.mcp_delegation_handlers={auth=&graph.auth,directory=&graph.vault_directory,grant_directory=&graph.mcp_vault_view,service=&graph.mcp_delegation,login_requests=&graph.mcp_spike,origin=origin}
 	graph.mcp_control_handlers={delegation=&graph.mcp_delegation_handlers,control={chains=&graph.taskchains,agents=&graph.agents,providers=&graph.providers,bridges=&graph.repos.bridges},bus=&graph.event_bus,bridge_ctx=graph,bridge_transform=mcp_bridge_transform,bridge_wait=mcp_bridge_wait,create_ctx=graph,create=mcp_create_chain,message=mcp_send_chain_message}

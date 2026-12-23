@@ -9,6 +9,8 @@ export interface UserEntitlements {
   whatsapp_enabled: boolean;
   /** The cloud (remote) bridge: the Hobbyist plan, not free. Absent on older hubs. */
   cloud_bridge_enabled?: boolean;
+  /** MCP connections (Claude, ChatGPT, other clients): the Hobbyist plan, not free. Absent on older hubs. */
+  mcp_enabled?: boolean;
 }
 
 export const PERMISSIVE_ENTITLEMENTS: UserEntitlements = Object.freeze({
@@ -19,6 +21,7 @@ export const PERMISSIVE_ENTITLEMENTS: UserEntitlements = Object.freeze({
   shells_enabled: true,
   whatsapp_enabled: true,
   cloud_bridge_enabled: true,
+  mcp_enabled: true,
 });
 
 export function atPlanLimit(allowed: number, current: number): boolean {

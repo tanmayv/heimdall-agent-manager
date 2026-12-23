@@ -119,6 +119,11 @@ mcp_delegation_consent_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if !ok do return resp
 	now, clock_ok := auth.now_unix_ms(h.auth)
 	if !clock_ok do return mcp_oauth_error("temporarily_unavailable",503)
+	// Hobbyist gate: a new grant is made here, so the consent page (GET) and its
+	// approval (POST) refuse a free owner with the plan-limit shape; the UI's
+	// upgrade prompt names the plan. The authorize redirect stays open so the
+	// browser lands on the consent page rather than a raw error.
+	if perr := mcp.plan_gate(h.service,string(principal.user_id)); perr.code != .None do return respond_error(perr,req.request_id)
 	if req.method == "GET" {
 		ticket := query_value(req.query,"request")
 		row, found, err := mcp.delegation_read(h.service,"pending",auth.sha256_hex(ticket))

@@ -1044,6 +1044,7 @@ MIGRATION_398_PROVIDER_CREDENTIALS :: #load("migrations/398_provider_credentials
 MIGRATION_399_AGENT_PENDING_START :: #load("migrations/399_agent_pending_start.sql", string)
 MIGRATION_402_REMOTE_BRIDGE_ENROL_MARKER :: #load("migrations/402_remote_bridge_enrol_marker.sql", string)
 MIGRATION_CLOUD_BRIDGE_001_HOBBYIST :: #load("migrations/cloud_bridge_001_hobbyist.sql", string)
+MIGRATION_MCP_PLAN_001_HOBBYIST :: #load("migrations/mcp_plan_001_hobbyist.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1506,6 +1507,7 @@ migration_order :: [?]string {
 	"399_agent_pending_start.sql",
 	"402_remote_bridge_enrol_marker.sql",
 	"cloud_bridge_001_hobbyist.sql",
+	"mcp_plan_001_hobbyist.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -2017,6 +2019,12 @@ run_migrations :: proc(
 			mark_migration_applied(conn, name)
 			continue
 		}
+		// And for MCP connections' Hobbyist gate.
+		if name == "mcp_plan_001_hobbyist.sql" &&
+		   table_column_exists(conn, "account_entitlements", "override_mcp_enabled") {
+			mark_migration_applied(conn, name)
+			continue
+		}
 		// A single ALTER; a database that already has the column needs nothing.
 		if name == "coordinator_idle_001_user_activity.sql" && table_column_exists(conn, "agent_instances", "user_activity_at") {
 			mark_migration_applied(conn, name)
@@ -2204,6 +2212,7 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "399_agent_pending_start.sql" do return strings.clone(MIGRATION_399_AGENT_PENDING_START)
 	if name == "402_remote_bridge_enrol_marker.sql" do return strings.clone(MIGRATION_402_REMOTE_BRIDGE_ENROL_MARKER)
 	if name == "cloud_bridge_001_hobbyist.sql" do return strings.clone(MIGRATION_CLOUD_BRIDGE_001_HOBBYIST)
+	if name == "mcp_plan_001_hobbyist.sql" do return strings.clone(MIGRATION_MCP_PLAN_001_HOBBYIST)
 	if name == "389_execution_mode.sql" do return strings.clone(MIGRATION_389_EXECUTION_MODE)
 	if name == "387_extension_version_sync_0_5_160.sql" do return strings.clone(MIGRATION_387_EXTENSION_VERSION_SYNC)
 	if name == "386_extension_version_sync_0_5_159.sql" do return strings.clone(MIGRATION_386_EXTENSION_VERSION_SYNC)

@@ -277,6 +277,12 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		return mcp_rpc_error(id,-32602,args.refusal if nok && args.refusal!="" else "unknown_tool")
 	}
 	if !mcp.scope_allows_tool(view.scope,string(name)) do return mcp_tool_result(id,"scope_missing",true)
+	// Hobbyist gate: a free owner's calls are refused as a tool error naming the
+	// plan (not a 401, which would send the client into a sign-in loop).
+	if perr:=mcp.plan_gate(h.delegation.service,string(view.owner));perr.code!=.None {
+		if perr.code==.Plan_Limit_Reached do return mcp_tool_result(id,mcp.PLAN_REQUIRED_TOOL_TEXT,true)
+		return mcp_tool_result(id,"request_failed",true)
+	}
 	args.include_configuration=mcp.scope_allows_tool(view.scope,"chains.configure")
 	encoded_id,_:=json.marshal(id,allocator=context.temp_allocator)
 	handle,admitted:=mcp.request_begin(&h.requests,key,string(encoded_id))

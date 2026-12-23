@@ -282,7 +282,7 @@ export function SettingsModal({
       case 'telemetry':
         return <TelemetryPanel />;
       case 'integrations':
-        return <><GitHubConnection /><McpConnections /></>;
+        return <><GitHubConnection /><McpConnections user={currentUser} /></>;
       case 'voice':
         return <VoiceSettings dismissEditorRef={dismissVoiceEditor} />;
       case 'bridges':

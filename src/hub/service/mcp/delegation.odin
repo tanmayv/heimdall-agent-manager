@@ -18,6 +18,8 @@ Delegation_Service :: struct {
 	clock: ^platform.Clock,
 	authority_ctx: rawptr,
 	authority: proc(ctx: rawptr, grant: domain.MCP_Record) -> (bool, domain.Domain_Error),
+	// The owner's plan (plan.odin): MCP is a Hobbyist feature. Zero = everyone allowed.
+	entitlements: domain.Entitlement_Lookup,
 }
 
 Delegation_Result :: struct {
