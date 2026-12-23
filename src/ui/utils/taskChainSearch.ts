@@ -353,30 +353,44 @@ export const RECALL_WAKE_THROTTLE_MS = 60_000;
 /** How long a palette recall waits for a waking cloud bridge before giving up. */
 export const RECALL_WAKE_WAIT_MS = 60_000;
 const RECALL_WAKE_POLL_MS = 2_000;
-let lastRecallWakeAt = -Infinity;
-let lastRecallWakeStatus = '';
+/**
+ * A hold on the owner's cloud bridge (shared rules §2) as the palette's error code, so
+ * recall shows the hold's fixed copy instead of "no bridge online".
+ */
+export const RECALL_HOLD_CODES: Record<string, string> = {
+  user_stop: 'cloud_bridge_stopped',
+  limit_reached: 'cloud_bridge_limit_reached',
+  paused: 'cloud_bridge_paused',
+};
+// The last wake, per owner: an account switch never inherits another owner's answer.
+let lastRecallWake: { owner: string; at: number; status: string; hold: string } = { owner: '', at: -Infinity, status: '', hold: '' };
 
 /** For tests: forget the last wake. */
-export function resetRecallWakeForTests(): void { lastRecallWakeAt = -Infinity; lastRecallWakeStatus = ''; }
+export function resetRecallWakeForTests(): void { lastRecallWake = { owner: '', at: -Infinity, status: '', hold: '' }; }
 
 /**
  * No search Bridge is online: if the owner has a cloud bridge that can be woken, wake it
  * (P-cloud4 RC3, REQ-CLD-19/20) and wait, once, for it to come online and unlocked with
  * search ready. The wake goes through the hub's admission and default retry, so a held
- * or failed cloud bridge is never started from here: those, and an owner with no cloud
- * bridge, answer bridge_offline as before. A recent wake is not repeated.
+ * or failed cloud bridge is never started from here. A hold answers its own code (see
+ * RECALL_HOLD_CODES); a failed, off or absent cloud bridge answers bridge_offline as
+ * before. A recent wake for the same owner is not repeated; its answer is reused.
+ * The wake request carries no query or other recall data.
  */
-async function wakeCloudBridgeForRecall(signal?: AbortSignal, onWaking?: () => void): Promise<SearchBridge[]> {
-  const offline = () => new ApiError('No unlocked search Bridge is online', 409, 'bridge_offline');
-  if (Date.now() - lastRecallWakeAt >= RECALL_WAKE_THROTTLE_MS) {
-    lastRecallWakeAt = Date.now();
+async function wakeCloudBridgeForRecall(ownerId: string, signal?: AbortSignal, onWaking?: () => void): Promise<SearchBridge[]> {
+  if (lastRecallWake.owner !== ownerId || Date.now() - lastRecallWake.at >= RECALL_WAKE_THROTTLE_MS) {
+    lastRecallWake = { owner: ownerId, at: Date.now(), status: '', hold: '' };
     try {
-      lastRecallWakeStatus = (await wakeRemoteBridge()).status;
-    } catch {
-      lastRecallWakeStatus = ''; // a hold (409), no cloud bridges on this hub, or offline
+      lastRecallWake.status = (await wakeRemoteBridge()).status;
+    } catch (error: any) {
+      // A hold is a 409 whose cause is the admission reason; anything else (no cloud
+      // bridges on this hub, the hub unreachable) reads as no bridge.
+      const cause = String(error?.errorCause || '');
+      if (error?.status === 409 && RECALL_HOLD_CODES[cause]) lastRecallWake.hold = cause;
     }
   }
-  if (lastRecallWakeStatus !== 'starting' && lastRecallWakeStatus !== 'ready') throw offline();
+  if (lastRecallWake.hold) throw new ApiError('Your cloud bridge is on hold', 409, RECALL_HOLD_CODES[lastRecallWake.hold], undefined, lastRecallWake.hold);
+  if (lastRecallWake.status !== 'starting' && lastRecallWake.status !== 'ready') throw new ApiError('No unlocked search Bridge is online', 409, 'bridge_offline');
   onWaking?.();
   const deadline = Date.now() + RECALL_WAKE_WAIT_MS;
   while (Date.now() < deadline) {
@@ -410,7 +424,7 @@ export async function recallEncrypted(
   const key = await activeSearchKey();
   let candidates = searchCandidates(await readBridgeRows());
   if (!candidates.length) candidates = searchCandidates(await readBridgeRows({ fresh: true }));
-  if (!candidates.length) candidates = await wakeCloudBridgeForRecall(options.signal, options.onWaking);
+  if (!candidates.length) candidates = await wakeCloudBridgeForRecall(ownerId, options.signal, options.onWaking);
 
   const requestId = crypto.randomUUID();
   const expiresAtMs = Date.now() + DEADLINE_MS;
