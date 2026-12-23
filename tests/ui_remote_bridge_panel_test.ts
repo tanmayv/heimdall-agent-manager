@@ -28,7 +28,7 @@ const { enableRemoteBridge, disableRemoteBridge, normalizeRemoteBridgeStatus } =
 const { sealProviderCredential, openProviderCredential, providerCredentialAad } = await import('../src/ui/utils/vaultCrypto.ts');
 const { importKeyring } = await import('../src/ui/utils/vaultKeyring.ts');
 const { saveClaudeCredential, checkClaudeSecret } = await import('../src/ui/utils/remoteBridgeCredential.ts');
-const { RemoteBridgePanelView, CLOUD_EXPOSURE_COPY, DISABLE_DELETES } = await import('../src/ui/components/settings/RemoteBridgePanel.tsx');
+const { EMPTY_CREDENTIAL_DRAFT, RemoteBridgePanelView, CLOUD_EXPOSURE_COPY, DISABLE_DELETES } = await import('../src/ui/components/settings/RemoteBridgePanel.tsx');
 const { SETTINGS_CATEGORIES } = await import('../src/ui/components/settings/SettingsModal.tsx');
 
 const WORKER = 'https://worker.example.test';
@@ -277,7 +277,7 @@ async function render(props: Record<string, unknown>) {
   const noop = (name: string) => () => { calls.push(name); };
   const base = {
     workerOrigin: WORKER, status: null, loadError: '', ceremony: null, failure: null, confirmDisable: false, busy: '', notice: '',
-    draft: { kind: 'api_key', value: '', error: '', replacing: false },
+    draft: { ...EMPTY_CREDENTIAL_DRAFT },
     onEnable: noop('enable'), onCancel: noop('cancel'), onAskDisable: noop('askDisable'), onDisable: noop('disable'),
     onDismissFailure: noop('dismiss'), onDraft: noop('draft'), onSaveCredential: noop('save'), onRemoveCredential: noop('remove'),
   };
@@ -293,6 +293,14 @@ async function render(props: Record<string, unknown>) {
     },
   };
 }
+
+test('the Claude form starts on the subscription token', async () => {
+  const v = await render({ status: status({ state: 'sleeping', bridge_id: 'brg_cloud' }) });
+  try {
+    assert.equal(v.q('settings-remote-bridge-claude-input')?.getAttribute('placeholder'), 'sk-ant-oat…');
+    assert.match(v.q('settings-remote-bridge-claude-form')?.textContent || '', /^[^]*token[^]*API key/i);
+  } finally { await v.restore(); }
+});
 
 const status = (over: Record<string, unknown>) => normalizeRemoteBridgeStatus({ state: 'disabled', worker_configured: true, recovery_ok: true, credential: null, ...over });
 

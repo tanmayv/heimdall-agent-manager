@@ -89,6 +89,10 @@ export interface CredentialDraft {
   replacing: boolean;
 }
 
+// The subscription token comes first (user decision, E8): with an API key Claude Code
+// stops at a "Detected a custom API key" prompt.
+export const EMPTY_CREDENTIAL_DRAFT: CredentialDraft = { kind: 'oauth_token', value: '', error: '', replacing: false };
+
 export interface RemoteBridgePanelViewProps {
   workerOrigin: string;
   status: RemoteBridgeStatus | null;
@@ -141,7 +145,7 @@ function CredentialSection(props: RemoteBridgePanelViewProps & { status: RemoteB
   return <Panel className="space-y-3" data-debug-id="settings-remote-bridge-claude">
     <Text as="h3" role="title">Claude sign-in</Text>
     <Text as="p" role="body-sm" tone="muted">
-      Cloud bridges run Claude only. Paste an Anthropic API key, or the token that <Text as="span" role="code">claude setup-token</Text> prints on your computer. It is sealed in this browser with your vault key before it leaves; your hub stores only the sealed copy, and only your cloud bridge can open it.
+      Cloud bridges run Claude only. Paste the token that <Text as="span" role="code">claude setup-token</Text> prints on your computer, or an Anthropic API key. It is sealed in this browser with your vault key before it leaves; your hub stores only the sealed copy, and only your cloud bridge can open it.
     </Text>
     {saved ? <div className="flex flex-wrap items-center gap-3" data-debug-id="settings-remote-bridge-claude-saved">
       <StatusPill tone="success">Saved</StatusPill>
@@ -154,7 +158,7 @@ function CredentialSection(props: RemoteBridgePanelViewProps & { status: RemoteB
     </div> : null}
     {showForm ? <form className="space-y-3" data-debug-id="settings-remote-bridge-claude-form" onSubmit={(e) => { e.preventDefault(); props.onSaveCredential(); }}>
       <div className="flex flex-wrap gap-4" role="radiogroup" aria-label="Kind of sign-in">
-        {(['api_key', 'oauth_token'] as const).map((k) => <Radio key={k} name="remote-bridge-claude-kind" checked={draft.kind === k} onChange={() => props.onDraft({ kind: k, error: '' })} label={CREDENTIAL_KIND_LABEL[k]} data-debug-id={`settings-remote-bridge-claude-kind-${k}`} />)}
+        {(['oauth_token', 'api_key'] as const).map((k) => <Radio key={k} name="remote-bridge-claude-kind" checked={draft.kind === k} onChange={() => props.onDraft({ kind: k, error: '' })} label={CREDENTIAL_KIND_LABEL[k]} data-debug-id={`settings-remote-bridge-claude-kind-${k}`} />)}
       </div>
       <Input
         type="password" width="full" value={draft.value} autoComplete="off" spellCheck={false}
@@ -261,7 +265,7 @@ export default function RemoteBridgePanel({ ownerUserId, workerOrigin = REMOTE_W
   const [failure, setFailure] = useState<FailureView | null>(null);
   const [confirmDisable, setConfirmDisable] = useState(false);
   const [busy, setBusy] = useState<'' | 'disable' | 'credential'>('');
-  const [draft, setDraft] = useState<CredentialDraft>({ kind: 'api_key', value: '', error: '', replacing: false });
+  const [draft, setDraft] = useState<CredentialDraft>(EMPTY_CREDENTIAL_DRAFT);
   const [notice, setNotice] = useState('');
   const abortRef = useRef<AbortController | null>(null);
 
@@ -324,7 +328,7 @@ export default function RemoteBridgePanel({ ownerUserId, workerOrigin = REMOTE_W
     try {
       setStatus(await disableRemoteBridge());
       setConfirmDisable(false);
-      setDraft({ kind: 'api_key', value: '', error: '', replacing: false });
+      setDraft(EMPTY_CREDENTIAL_DRAFT);
       setNotice('Your cloud bridge is off. Its container, access and Claude sign-in are deleted.');
     } catch {
       setFailure({ tone: 'danger', title: 'Could not turn off your cloud bridge', body: 'Try again.' });
