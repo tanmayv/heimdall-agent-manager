@@ -16,6 +16,12 @@
 # which is why the Windows jobs' zip is installed unpatched. The install is
 # stamped with the tarball's and each patch's SHA-256 (.pinned-sha256), so a
 # changed patch set re-installs from a fresh tarball rather than patching twice.
+#
+# Local dev: scripts/local-dev.sh runs this for ~/.cache/heimdall-ci/odin, so
+# an unpatched local toolchain is replaced by a patched one on its next native
+# build; to refresh it by hand, run scripts/ci/install-odin.sh with no argument
+# (outside a GitHub runner). To test a patch without touching that shared
+# toolchain, pass a scratch dir, e.g. $HOME/.cache/heimdall-tests/odin.
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
