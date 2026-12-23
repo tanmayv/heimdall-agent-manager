@@ -11,6 +11,7 @@ import { OWNER_KEY, RemoteBridgeCore, resolveOwner, type OpResult } from './core
 import { parseStateKey } from './core/crypto.ts';
 import { handleRequest, type ControlOp, type StateOp } from './core/router.ts';
 import { parseOrigins } from './core/enrol.ts';
+import { toResponse } from './core/respond.ts';
 import { importTicketKey, type Ticket } from './core/ticket.ts';
 import type { StateResult } from './core/state.ts';
 import {
@@ -179,7 +180,6 @@ export default {
         call: (ticket, code, salt) => stub(env, ticket.owner).enrol(ticket, code, salt),
       },
     );
-    if (r.bytes) return new Response(r.bytes, { status: r.status, headers: { ...r.headers, 'content-type': 'application/octet-stream' } });
-    return Response.json(r.body, { status: r.status, headers: r.headers });
+    return toResponse(r);
   },
 };

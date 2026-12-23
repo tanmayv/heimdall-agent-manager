@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import { RemoteBridgeCore } from '../src/core/bridge.ts';
 import { handleRequest } from '../src/core/router.ts';
 import { b64urlEncode, importTicketKey, TICKET_DOMAIN, verifyTicket, type Ticket } from '../src/core/ticket.ts';
+import { toResponse } from '../src/core/respond.ts';
 import type { EnrolConfig } from '../src/core/enrol.ts';
 import type { ContainerControl, WorkerConfig } from '../src/core/types.ts';
 import { memStorage, TEST_STATE_KEY, type MemStorage } from './helpers.ts';
@@ -360,6 +361,11 @@ test('CORS: a pinned origin is allowed, others get no CORS headers and are refus
   assert.equal(pre.status, 204);
   assert.equal(pre.headers!['Access-Control-Allow-Origin'], UI);
   assert.equal(pre.headers!['Access-Control-Allow-Methods'], 'POST');
+  // E8: as a real Response too. Response.json with a 204 throws, and the browser saw a 500.
+  const preflight = toResponse(pre);
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('Access-Control-Allow-Origin'), UI);
+  assert.equal(await preflight.text(), '');
   for (const origin of ['https://evil.example', null, 'https://app.example.test.evil.example']) {
     const o = await w.enrol(null, origin, null, 'OPTIONS');
     assert.equal(o.status, 403, String(origin));
