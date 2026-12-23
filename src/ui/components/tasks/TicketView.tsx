@@ -28,6 +28,7 @@ import { TicketAgentsCard } from './TicketAgentsCard';
 import { TicketRequirementsCard } from './TicketRequirementsCard';
 import { TicketLinkedCard } from './TicketLinkedCard';
 import { TicketAttemptsCard } from './TicketAttemptsCard';
+import { TICKET_USAGE_FULL_MIN_PX, TicketUsageCard, useTicketTokenUsage } from './TicketUsageCard';
 import { TicketChangesCard } from './TicketChangesCard';
 import { TicketRecallCard } from './TicketRecallCard';
 import { TicketDetailsCard } from './TicketDetailsCard';
@@ -108,6 +109,8 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
   const [rootEl, setRootEl] = useState<HTMLDivElement | null>(null);
   const width = useElementWidth(rootEl);
   const wide = !isMobile && width >= TICKET_TWO_COLUMN_MIN_PX;
+  // The usage card follows the main column's width (18rem side column + gap + padding when wide).
+  const usageCompact = isMobile || (wide ? width - 288 - 24 - 40 : width - 32) < TICKET_USAGE_FULL_MIN_PX;
   const now = useTicketClock();
   const reducedMotion = usePrefersReducedMotion();
   const vaultUnlocked = useSelector(selectIsVaultUnlocked);
@@ -190,6 +193,8 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
 
   // A deep-linked tab opens before the ticket loads; give it the real title.
   const tabTitle = task && ctx.keys.has(taskId) ? ticketTabTitle(key, task.title) : '';
+  // One usage read per ticket view, shared by the Attempts rows and the card (REQ-TTU-6).
+  const tokenUsage = useTicketTokenUsage(task ? taskId : '', task ? chainId : '');
   useEffect(() => {
     if (tabTitle) onTitle?.(tabTitle);
   }, [tabTitle]);
@@ -502,7 +507,8 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
         }}
       />
       <TicketLinkedCard task={task} tasks={ctx.tasks} keys={ctx.keys} onOpenTicket={(id) => onOpenTicket(id, ticketTabTitle(keyFor(ctx.keys, id), ctx.tasks.find((t) => t.task_id === id)?.title || ''))} />
-      <TicketAttemptsCard task={task} names={ctx.names} lease={lease} />
+      <TicketAttemptsCard task={task} names={ctx.names} lease={lease} usage={tokenUsage.usage} />
+      <TicketUsageCard data={tokenUsage} compact={usageCompact} started={Boolean(task.started_at) || attempt.no > 1 || (state !== 'backlog' && state !== 'ready')} />
       <TicketChangesCard chainId={chainId} task={task} />
       <TicketRecallCard key={`recall-${taskId}`} task={task} />
       <div ref={activityRef}>

@@ -681,6 +681,7 @@ const NEW_FILES = [
   'src/ui/components/tasks/TicketRequirementsCard.tsx',
   'src/ui/components/tasks/TicketLinkedCard.tsx',
   'src/ui/components/tasks/TicketAttemptsCard.tsx',
+  'src/ui/components/tasks/TicketUsageCard.tsx',
   'src/ui/components/tasks/TicketChangesCard.tsx',
   'src/ui/components/tasks/TicketDetailsCard.tsx',
   'src/ui/components/tasks/HoldReasonDialog.tsx',

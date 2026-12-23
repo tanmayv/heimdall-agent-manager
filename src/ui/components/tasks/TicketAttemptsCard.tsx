@@ -4,10 +4,13 @@ import type { TaskWire } from '../../api/taskWire';
 import { normalizeTaskState } from './taskV2Types';
 import type { TaskNames } from './taskNames';
 import { attemptInfo, isFinishedTask, isRework, workClaim } from './ticketModel';
+import type { TaskTokenUsage } from '../taskchain/taskTokenUsageModel';
+import { AttemptUsageFigure } from './TicketUsageCard';
 
 /* Attempts (gap G3: only the latest submission's revision is known) --- */
 
-export function TicketAttemptsCard({ task, names, lease }: { task: TaskWire; names: TaskNames; lease: ReturnType<typeof workClaim> }) {
+/** usage: the ticket's token usage (REQ-TTU-6); each row with usage shows its tokens/cost figure. */
+export function TicketAttemptsCard({ task, names, lease, usage }: { task: TaskWire; names: TaskNames; lease: ReturnType<typeof workClaim>; usage?: TaskTokenUsage | null }) {
   const attempt = attemptInfo(task);
   const state = normalizeTaskState(task.state);
   const submitted = Number(task.requirements?.submitted_revision) || 0;
@@ -44,6 +47,7 @@ export function TicketAttemptsCard({ task, names, lease }: { task: TaskWire; nam
             <li key={n} className="flex min-h-11 items-center gap-3 px-3 py-2 text-body-sm" data-debug-id={`ticket-view-attempt-${n}`}>
               <span className="w-20 shrink-0 text-muted">Attempt {n}</span>
               <span className="min-w-0 flex-1 truncate text-primary">{text}</span>
+              <AttemptUsageFigure usage={usage} attemptNo={n} />
               <StatusPill tone={pill.tone}>{pill.label}</StatusPill>
             </li>
           );
