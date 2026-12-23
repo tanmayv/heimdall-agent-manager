@@ -50,11 +50,12 @@ REASON_NO_BRIDGE_ENABLE_REMOTE :: "no_bridge_enable_remote"
 REASON_REMOTE_LIMIT_REACHED :: "remote_limit_reached"
 REASON_REMOTE_PAUSED :: "remote_paused"
 REASON_REMOTE_USER_STOP :: "remote_user_stop"
+REASON_REMOTE_PLAN_REQUIRED :: "remote_plan_required"
 
 placement_reason_remote_user :: proc(reason: string) -> bool {
 	switch reason {
 	case REASON_REMOTE_DISABLED, REASON_REMOTE_REENROLL, REASON_NO_BRIDGE_ENABLE_REMOTE,
-	     REASON_REMOTE_LIMIT_REACHED, REASON_REMOTE_PAUSED, REASON_REMOTE_USER_STOP:
+	     REASON_REMOTE_LIMIT_REACHED, REASON_REMOTE_PAUSED, REASON_REMOTE_USER_STOP, REASON_REMOTE_PLAN_REQUIRED:
 		return true
 	}
 	return false

@@ -10,12 +10,20 @@
 // only this file.
 package remote_bridge
 
+import "core:encoding/json"
 import domain "odin_test:hub/domain"
 
 // Admission reasons (a refusal surfaces as the placement reason "remote_<reason>").
 ADMISSION_LIMIT_REACHED :: "limit_reached"
 ADMISSION_PAUSED :: "paused"
 ADMISSION_USER_STOP :: "user_stop"
+// The owner's plan does not include the cloud bridge (the cloud_bridge_enabled
+// entitlement: Hobbyist, not free). Derived live from the entitlement, never stored:
+// a downgrade keeps the record and its state but admits nothing; re-subscribing
+// admits again with nothing to clear. No automatic path can lift it.
+ADMISSION_PLAN_REQUIRED :: "plan_required"
+// The entitlement's name in plan-limit details (domain.plan_limit_error).
+ENTITLEMENT_CLOUD_BRIDGE :: "cloud_bridge_enabled"
 
 Admission :: struct {
 	ok:     bool,
@@ -42,8 +50,47 @@ with_admission_check :: proc(svc: ^Service, check: Admission_Check, ctx: rawptr)
 // admission answers whether NEW work may be placed on the owner's remote bridge.
 // C4.1: always ok (unless a test check is installed). Never has a side effect.
 admission :: proc(svc: ^Service, owner: domain.User_ID) -> (Admission, domain.Domain_Error) {
+	allowed, perr := plan_allows(svc, owner)
+	if perr.code != .None do return {}, perr
+	if !allowed do return {ok = false, reason = ADMISSION_PLAN_REQUIRED}, {}
 	if svc != nil && svc.admission_check != nil do return svc.admission_check(svc.admission_ctx, owner), {}
 	return {ok = true}, {}
+}
+
+// plan_allows answers whether the owner's effective plan includes the cloud bridge.
+// Without an entitlement source (self-hosted hubs without plan limits, isolated
+// tests) every owner is allowed. A failed read fails closed with its error.
+plan_allows :: proc(svc: ^Service, owner: domain.User_ID) -> (bool, domain.Domain_Error) {
+	if svc == nil do return true, {}
+	ents, err := domain.lookup_entitlements(svc.entitlements, string(owner))
+	if err.code != .None do return false, err
+	return ents.cloud_bridge_enabled, {}
+}
+
+// plan_refusal is the refusal for an owner whose plan lacks the cloud bridge: the
+// account-wide plan-limit shape (402, details.limit and the plan label, so the
+// UI's upgrade prompt applies), with details.reason and cause = plan_required like
+// every other Enable refusal.
+plan_refusal :: proc(svc: ^Service, owner: domain.User_ID) -> domain.Domain_Error {
+	source: domain.Entitlement_Lookup
+	if svc != nil do source = svc.entitlements
+	e := domain.entitlement_limit_error(source, string(owner), ENTITLEMENT_CLOUD_BRIDGE, 0, 0)
+	e.message = "the cloud bridge is part of the Hobbyist plan; upgrade to use it"
+	e.details_json = plan_refusal_details(e.details_json)
+	e.cause = ADMISSION_PLAN_REQUIRED
+	return e
+}
+
+// The plan-limit details with reason added (temp arena, like other domain errors).
+@(private = "file")
+plan_refusal_details :: proc(plan_details: string) -> string {
+	Details :: struct {limit: string, allowed: int, current: int, plan_label: string, upgrade_path: string, reason: string}
+	d: Details
+	_ = json.unmarshal_string(plan_details, &d, allocator = context.temp_allocator)
+	d.limit, d.reason = ENTITLEMENT_CLOUD_BRIDGE, ADMISSION_PLAN_REQUIRED
+	if d.upgrade_path == "" do d.upgrade_path = "/settings/account"
+	encoded, _ := json.marshal(d, allocator = context.temp_allocator)
+	return string(encoded)
 }
 
 // clear_hold clears the owner's hold of kind, answering whether one was cleared.

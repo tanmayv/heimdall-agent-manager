@@ -362,3 +362,27 @@ test_enable_attach_rate_limit_and_worker_outage :: proc(t: ^testing.T) {
 	_, later := en_enable(e)
 	testing.expect_value(t, later.code, domain.Error_Code.None)
 }
+
+// Hobbyist gate: a free account's Enable is refused with the plan cause before the
+// recovery check, destroys nothing and mints nothing; a Hobbyist account is unchanged.
+@(test)
+test_enable_plan_gate_free_refused_hobbyist_unchanged :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := en_env(t)
+	defer en_env_destroy(e)
+	plan := Plan_Fake{label = "Free"}
+	with_plan_fake(&e.f.svc, &plan)
+	e.recovery = false // the plan is decided first
+	_, err := en_enable(e)
+	testing.expect_value(t, err.code, domain.Error_Code.Plan_Limit_Reached)
+	testing.expect_value(t, en_reason(err), ADMISSION_PLAN_REQUIRED)
+	testing.expect_value(t, len(e.fake.paths), 0)
+	rec, found, _ := iface.remote_bridge_get(&e.f.repo, OWNER)
+	testing.expect(t, !found || rec.enrol_nonce == "", "no enrolment marker")
+	plan.cloud_bridge = true
+	e.recovery = true
+	res, ok := en_enable(e)
+	testing.expect_value(t, ok.code, domain.Error_Code.None)
+	testing.expect(t, res.ticket != "", "a Hobbyist account gets its ticket")
+	testing.expect_value(t, len(e.fake.paths), 1)
+}

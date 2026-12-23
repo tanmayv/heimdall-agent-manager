@@ -173,6 +173,7 @@ fix_card_placement_for :: proc(svc: ^Service, failures: []Placement_Failure) -> 
 		if f.reason == REASON_REMOTE_LIMIT_REACHED do return {"Its cloud bridge has reached its usage limit.", "", fix_options({})}
 		if f.reason == REASON_REMOTE_PAUSED do return {"Cloud bridges are paused on this hub.", "", fix_options({})}
 		if f.reason == REASON_REMOTE_USER_STOP do return {"You stopped its cloud bridge.", "", fix_options({})}
+		if f.reason == REASON_REMOTE_PLAN_REQUIRED do return {"Its cloud bridge is part of the Hobbyist plan. Upgrade in Settings › Account to use it.", "", fix_options({})}
 	}
 	return fix_card_placement(placement_offline(svc, failures))
 }

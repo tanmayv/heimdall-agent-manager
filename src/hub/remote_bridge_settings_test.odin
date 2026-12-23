@@ -20,6 +20,7 @@ import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
 import rb "odin_test:hub/service/remote_bridge"
+import billing_service "odin_test:hub/service/billing"
 import api_http "odin_test:hub/transport/http"
 import httpc "odin_test:lib/httpc"
 import natstest "odin_test:lib/natstest"
@@ -84,7 +85,7 @@ rbs_age_recovery :: proc(t: ^testing.T, graph: ^app.App_Graph, root_seed: u16, d
 @(private = "file")
 rbs_status :: proc(t: ^testing.T, graph: ^app.App_Graph, headers: []contracts.HTTP_Header) -> (out: struct {
 		state, bridge_id, failure_kind: string,
-		worker_configured, recovery_ok, destroy_pending: bool,
+		worker_configured, recovery_ok, destroy_pending, plan_allowed: bool,
 		credential: Maybe(struct {kind, updated_at: string}),
 		enrolment: Maybe(struct {pending: bool, expires_at: string}),
 	}) {
@@ -608,4 +609,67 @@ test_remote_bridge_malformed_ticket_key_refuses_the_start :: proc(t: ^testing.T)
 	if built do app.shutdown_graph(&graph)
 	testing.expect(t, !built, "a malformed ticket key refuses the start")
 	testing.expect(t, strings.contains(msg, "HEIMDALL_REMOTE_TICKET_KEY_FILE") && !strings.contains(msg, "c2VjcmV0"), msg)
+}
+
+// Hobbyist gate through the production routes, with plan limits on: a free account's
+// status says plan_allowed=false, and Enable, start and wake answer 402 with the plan
+// cause (the plan-limit details) and start nothing. Its record is kept. Upgrading
+// admits the same record at once; downgrading again refuses again.
+@(test)
+test_remote_bridge_plan_gate_free_refused_hobbyist_admitted_http :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	graph: app.App_Graph
+	db_path, built := attach_test_graph(t, &graph, "rbs-plan")
+	defer _ = os.remove(db_path)
+	if !built do return
+	defer app.shutdown_graph(&graph)
+	w: Rbs_Worker
+	rbs_configure(&graph, &w)
+	defer rb.start_state_destroy(&graph.remote_bridges)
+	alice := hub_test_user_headers(&graph, "alice")
+	user_id := vt_user_id(&graph, alice[:])
+	box, box_ok := attach_enroll(&graph, alice[:], "cloud-box", remote = true)
+	if !testing.expect(t, box_ok && attach_commit(&graph, box.bridge_id), "remote enrolment commits") do return
+	before := rbs_record(&graph, user_id)
+	testing.expect(t, rbs_status(t, &graph, alice[:]).plan_allowed, "no plan limits: allowed")
+
+	graph.billing.config.enforce_plan_limits = true
+	billing_service.invalidate_entitlements(&graph.billing)
+	testing.expect(t, !rbs_status(t, &graph, alice[:]).plan_allowed, "free: not allowed")
+	plan_refused :: proc(t: ^testing.T, resp: api_http.Response, what: string) {
+		env: struct {error: struct {code, cause: string, details: struct {limit, reason, upgrade_path: string}}}
+		_ = json.unmarshal_string(resp.body, &env, allocator = context.temp_allocator)
+		testing.expectf(t, resp.status == 402, "%s: %d %s", what, resp.status, resp.body)
+		testing.expectf(t, env.error.cause == "plan_required" && env.error.details.reason == "plan_required", "%s: %s", what, resp.body)
+		testing.expectf(t, env.error.details.limit == "cloud_bridge_enabled" && env.error.details.upgrade_path != "", "%s: %s", what, resp.body)
+	}
+	plan_refused(t, rbs_call(&graph, "POST", "/api/v1/remote-bridge/start", alice[:], "req_rbs_plan_start"), "start")
+	plan_refused(t, rbs_call(&graph, "POST", "/api/v1/remote-bridge/wake", alice[:], "req_rbs_plan_wake"), "wake")
+	bob := hub_test_user_headers(&graph, "bob")
+	plan_refused(t, rbs_call(&graph, "POST", "/api/v1/remote-bridge/enable", bob[:], "req_rbs_plan_enable"), "enable")
+	st, _ := rb.ensure_started(&graph.remote_bridges, domain.User_ID(user_id), &graph.remote_worker)
+	testing.expect(t, st.kind == .Refused && st.failure == rb.ADMISSION_PLAN_REQUIRED, st.failure)
+	testing.expect_value(t, w.kicks, 0)
+	kept := rbs_record(&graph, user_id)
+	testing.expect_value(t, kept.state, before.state)
+	testing.expect_value(t, kept.state_version, before.state_version)
+	testing.expect_value(t, kept.bridge_id, before.bridge_id)
+
+	// Upgrade: the same record starts, with nothing to clear.
+	q := fmt.tprintf("UPDATE account_billing SET plan_id = 'hobbyist', status = 'active', subscription_id = 'sub_alice' WHERE user_id = '%s';", user_id)
+	testing.expect(t, sqlite.exec(&graph.db, q), q)
+	billing_service.invalidate_entitlements(&graph.billing, user_id)
+	testing.expect(t, rbs_status(t, &graph, alice[:]).plan_allowed, "hobbyist: allowed")
+	woken := rbs_call(&graph, "POST", "/api/v1/remote-bridge/wake", alice[:], "req_rbs_plan_wake_ok")
+	testing.expectf(t, woken.status == 200 && strings.contains(woken.body, `"status":"starting"`), "wake: %d %s", woken.status, woken.body)
+	testing.expect_value(t, w.kicks, 1)
+
+	// Downgrade again (the subscription lapses): refused again, nothing more started.
+	q = fmt.tprintf("UPDATE account_billing SET status = 'canceled' WHERE user_id = '%s';", user_id)
+	testing.expect(t, sqlite.exec(&graph.db, q), q)
+	billing_service.invalidate_entitlements(&graph.billing, user_id)
+	testing.expect(t, !rbs_status(t, &graph, alice[:]).plan_allowed, "lapsed: not allowed")
+	pv, _ := rb.start_preview(&graph.remote_bridges, domain.User_ID(user_id), &graph.remote_worker)
+	testing.expect(t, pv.kind == .Refused && pv.failure == rb.ADMISSION_PLAN_REQUIRED, pv.failure)
+	testing.expect_value(t, w.kicks, 1)
 }

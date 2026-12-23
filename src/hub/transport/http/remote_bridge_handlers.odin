@@ -75,6 +75,9 @@ Rb_Status_Wire :: struct {
 	recovery_ok:       bool,
 	destroy_pending:   bool,
 	enrolment:         Maybe(Rb_Enrolment_Wire), // null when no ceremony marker is recorded
+	// The owner's plan includes the cloud bridge (Hobbyist). false: Enable and every
+	// start are refused with plan_required; the record and its state are kept.
+	plan_allowed:      bool,
 }
 
 @(private = "file")
@@ -161,6 +164,9 @@ remote_bridge_status_body :: proc(h: ^Remote_Bridge_Handlers, owner: domain.User
 	recovery, rerr := remote_bridge_recovery_ok(h, owner)
 	if rerr.code != .None do return respond_error(rerr, req.request_id)
 	out.recovery_ok = recovery
+	plan_allowed, perr := rb.plan_allows(h.remote_bridges, owner)
+	if perr.code != .None do return respond_error(perr, req.request_id)
+	out.plan_allowed = plan_allowed
 	if rec.enrol_nonce != "" {
 		now, now_ok := platform.rfc3339_to_unix_ms(platform.clock_now(h.remote_bridges.clock))
 		exp, exp_ok := platform.rfc3339_to_unix_ms(rec.enrol_expires_at)
@@ -188,6 +194,13 @@ remote_bridge_enable_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	}, req)
 }
 
+// remote_bridge_refusal: a refused start or wake. The plan refusal keeps the
+// account-wide plan-limit shape (402, upgrade prompt); a hold answers 409 with its cause.
+remote_bridge_refusal :: proc(h: ^Remote_Bridge_Handlers, owner: domain.User_ID, failure: string) -> domain.Domain_Error {
+	if failure == rb.ADMISSION_PLAN_REQUIRED do return rb.plan_refusal(h.remote_bridges, owner)
+	return rb.enable_refusal(.Conflict, failure, "the cloud bridge cannot be started right now")
+}
+
 remote_bridge_start_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Remote_Bridge_Handlers)(ctx)
 	owner, ok, resp := remote_bridge_owner(h, req)
@@ -196,10 +209,7 @@ remote_bridge_start_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	// rules §3). C6.5 adds clear_hold(.User_Stop) in front of it.
 	st, err := rb.ensure_started(h.remote_bridges, owner, h.worker, .Now)
 	if err.code != .None do return respond_error(err, req.request_id)
-	if st.kind == .Refused {
-		e := rb.enable_refusal(.Conflict, st.failure, "the cloud bridge cannot be started right now")
-		return respond_error(e, req.request_id)
-	}
+	if st.kind == .Refused do return respond_error(remote_bridge_refusal(h, owner, st.failure), req.request_id)
 	return remote_bridge_json(Rb_Start_Wire{status = rb.start_status_name(st.kind), failure = st.failure}, req)
 }
 
@@ -215,10 +225,7 @@ remote_bridge_wake_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if !ok do return resp
 	st, err := rb.ensure_started(h.remote_bridges, owner, h.worker, .After_Backoff)
 	if err.code != .None do return respond_error(err, req.request_id)
-	if st.kind == .Refused {
-		e := rb.enable_refusal(.Conflict, st.failure, "the cloud bridge cannot be started right now")
-		return respond_error(e, req.request_id)
-	}
+	if st.kind == .Refused do return respond_error(remote_bridge_refusal(h, owner, st.failure), req.request_id)
 	return remote_bridge_json(Rb_Start_Wire{status = rb.start_status_name(st.kind), failure = st.failure}, req)
 }
 
