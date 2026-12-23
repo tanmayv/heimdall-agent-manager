@@ -1051,6 +1051,8 @@ MIGRATION_392_EXTENSION_VERSION_SYNC :: #load("migrations/392_extension_version_
 // reset excess, readings seeded from the stored snapshots.
 MIGRATION_TASK_TOKEN_USAGE_001 :: #load("migrations/task_token_usage_001.sql", string)
 
+MIGRATION_393_EXTENSION_VERSION_SYNC :: #load("migrations/393_extension_version_sync_0_5_166.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1508,6 +1510,7 @@ migration_order :: [?]string {
 	"391_extension_version_sync_0_5_164.sql",
 	"392_extension_version_sync_0_5_165.sql",
 	"task_token_usage_001.sql",
+	"393_extension_version_sync_0_5_166.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -2199,6 +2202,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "393_extension_version_sync_0_5_166.sql" do return strings.clone(MIGRATION_393_EXTENSION_VERSION_SYNC)
 	if name == "task_token_usage_001.sql" do return strings.clone(MIGRATION_TASK_TOKEN_USAGE_001)
 	if name == "392_extension_version_sync_0_5_165.sql" do return strings.clone(MIGRATION_392_EXTENSION_VERSION_SYNC)
 	if name == "391_extension_version_sync_0_5_164.sql" do return strings.clone(MIGRATION_391_EXTENSION_VERSION_SYNC)
