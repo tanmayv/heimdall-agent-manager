@@ -61,6 +61,10 @@ Forge_Repo_Token :: struct {
 	token:           string, // temp-allocated; hand to the caller only
 	expires_at:      string, // GitHub's RFC 3339 expiry, as given
 	installation_id: i64,
+	// The owner's GitHub account, as just checked against the repo permission (E8-F2:
+	// a cloud bridge commits as <login> <id+login@users.noreply.github.com>).
+	github_login:    string,
+	github_user_id:  i64,
 }
 
 // forge_github_repo_parts: owner and name of a github.com remote, in their original
@@ -164,7 +168,7 @@ forge_github_repo_token :: proc(h: ^Forge_Handlers, owner, bridge_id, repo_id: s
 		forge_log(h, fmt.tprintf("ham-hub forge_repo_token_refused reason=%s", FORGE_REPO_TOKEN_REASON[.Audit_Failed]))
 		return {}, .Audit_Failed
 	}
-	return Forge_Repo_Token{token = token, expires_at = expires_at, installation_id = installation_id}, .None
+	return Forge_Repo_Token{token = token, expires_at = expires_at, installation_id = installation_id, github_login = login, github_user_id = perm_user_id}, .None
 }
 
 // --- GitHub calls (httpc), behind Forge_GitHub_Api for tests ---

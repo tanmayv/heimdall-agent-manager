@@ -30,6 +30,7 @@ package main
 
 import "base:runtime"
 import "core:encoding/json"
+import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:sync"
@@ -72,6 +73,8 @@ Remote_Git_Token :: struct {
 Remote_Git_Token_Answer :: struct {
 	status:                           int,
 	token, expires_at, code, message: string,
+	github_login:                     string, // the owner's GitHub account (E8-F2)
+	github_user_id:                   i64,
 }
 
 @(private = "file")
@@ -82,6 +85,10 @@ remote_git_work: map[string]Remote_Git_Work
 remote_git_tokens: map[string]Remote_Git_Token
 @(private = "file")
 remote_git_mint_mu: sync.Mutex // one hub request at a time
+// The commit identity from the hub's last token answer (E8-F2), heap-owned, guarded by
+// remote_git_mu: "<login>" and "<id>+<login>@users.noreply.github.com".
+@(private = "file")
+remote_git_identity_name, remote_git_identity_email: string
 
 // Seams (tests replace them under bridge_test_config_mutex).
 remote_git_token_request: proc(repo_id: string) -> Remote_Git_Token_Answer = remote_git_token_from_hub
@@ -202,6 +209,7 @@ remote_git_token :: proc(repo_id: string) -> (token: string, why: string) {
 	if t, ok := cached_token(repo_id); ok do return t, "" // another call just minted it
 	a := remote_git_token_request(repo_id)
 	if a.status != 200 || a.token == "" do return "", remote_git_token_error(a)
+	remote_git_note_identity(a.github_login, a.github_user_id)
 	token = strings.clone(a.token, context.temp_allocator)
 	expires, consumed := time.rfc3339_to_time_utc(a.expires_at)
 	if consumed == 0 || consumed != len(a.expires_at) do return token, "" // used once, not kept
@@ -217,6 +225,45 @@ remote_git_token :: proc(repo_id: string) -> (token: string, why: string) {
 		remote_git_tokens[strings.clone(repo_id, runtime.heap_allocator())] = held
 	}
 	return token, ""
+}
+
+// remote_git_note_identity keeps the owner's GitHub account from a token answer as the
+// commit identity. A login outside GitHub's alphabet, or no account id, is ignored.
+@(private = "file")
+remote_git_note_identity :: proc(login: string, user_id: i64) {
+	if user_id <= 0 || len(login) == 0 || len(login) > 39 do return
+	for c in transmute([]u8)login {
+		switch c {
+		case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9', '-', '_': // '_': Enterprise Managed Users (<handle>_<shortcode>)
+		case: return
+		}
+	}
+	email := fmt.tprintf("%d+%s@users.noreply.github.com", user_id, login)
+	sync.mutex_lock(&remote_git_mu)
+	defer sync.mutex_unlock(&remote_git_mu)
+	if remote_git_identity_email == email do return
+	delete(remote_git_identity_name, runtime.heap_allocator())
+	delete(remote_git_identity_email, runtime.heap_allocator())
+	remote_git_identity_name = strings.clone(login, runtime.heap_allocator())
+	remote_git_identity_email = strings.clone(email, runtime.heap_allocator())
+}
+
+// remote_git_identity: the commit identity a cloud bridge sets where none is configured
+// (temp-allocated); ok=false before the hub has answered a token request.
+remote_git_identity :: proc() -> (name, email: string, ok: bool) {
+	sync.mutex_lock(&remote_git_mu)
+	defer sync.mutex_unlock(&remote_git_mu)
+	if remote_git_identity_email == "" do return "", "", false
+	return strings.clone(remote_git_identity_name, context.temp_allocator), strings.clone(remote_git_identity_email, context.temp_allocator), true
+}
+
+// remote_git_identity_reset clears the identity (tests).
+remote_git_identity_reset :: proc() {
+	sync.mutex_lock(&remote_git_mu)
+	defer sync.mutex_unlock(&remote_git_mu)
+	delete(remote_git_identity_name, runtime.heap_allocator())
+	delete(remote_git_identity_email, runtime.heap_allocator())
+	remote_git_identity_name, remote_git_identity_email = "", ""
 }
 
 @(private = "file")
@@ -318,10 +365,11 @@ remote_git_token_from_hub :: proc(repo_id: string) -> Remote_Git_Token_Answer {
 remote_git_token_parse :: proc(status: int, body: []byte) -> Remote_Git_Token_Answer {
 	a := Remote_Git_Token_Answer{status = status}
 	if status == 200 {
-		Reply :: struct {data: struct {token, expires_at: string}}
+		Reply :: struct {data: struct {token, expires_at, github_login: string, github_user_id: i64}}
 		reply: Reply
 		if json.unmarshal(body, &reply, allocator = context.temp_allocator) == nil {
 			a.token, a.expires_at = reply.data.token, reply.data.expires_at
+			a.github_login, a.github_user_id = reply.data.github_login, reply.data.github_user_id
 		}
 		return a
 	}

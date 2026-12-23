@@ -167,8 +167,10 @@ UID_HELPER_GIT_HARDENING := [?]string{
 UID_HELPER_FORBIDDEN_OPTIONS := [?]string{"--upload-pack", "--receive-pack", "--exec", "--config-env", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
 @(rodata)
 UID_HELPER_FETCH_OPTIONS := [?]string{"--quiet", "-q", "--prune", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--refmap=", "--update-head-ok", "--force", "-f"}
+// The config keys the bridge may write in box's clone: the origin, and the commit
+// identity (E8-F2). Neither makes git run anything.
 @(rodata)
-UID_HELPER_CONFIG_WRITABLE := [?]string{"remote.origin.url", "remote.origin.fetch"}
+UID_HELPER_CONFIG_WRITABLE := [?]string{"remote.origin.url", "remote.origin.fetch", "user.name", "user.email"}
 
 @(private = "file")
 in_list :: proc(list: []string, v: string) -> bool {
@@ -244,7 +246,7 @@ uid_helper_git_args_ok :: proc(h: ^Uid_Helper, args: []string) -> string {
 		}
 		if source == "" || !uid_helper_bundle_source(h, source) do return "fetch_source_refused"
 	case "config":
-		// Reads: config --get <key> | config <key>. Writes: only remote.origin.url/fetch.
+		// Reads: config --get <key> | config <key>. Writes: only UID_HELPER_CONFIG_WRITABLE.
 		switch {
 		case len(rest) == 2 && rest[0] == "--get":
 		case len(rest) == 1 && !strings.has_prefix(rest[0], "-"):

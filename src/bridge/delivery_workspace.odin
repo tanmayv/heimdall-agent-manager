@@ -454,6 +454,7 @@ delivery_ensure_worktree :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Sp
 	}
 	out, code := wd_git_call_errors(g, clone, args, DELIVERY_NETWORK_TIMEOUT)
 	if code != 0 do return "", false, strings.concatenate({"could not create the worktree: ", strings.trim_space(out)}, context.temp_allocator)
+	delivery_set_remote_identity(g, clone)
 	delivery_mark_task(g, workdir, task)
 	if new_branch do delivery_mark_base(g, workdir, base)
 	delivery_mark_dest(g, workdir, dest)
@@ -527,6 +528,22 @@ delivery_checked_out_at :: proc(g: WD_Git, clone, branch: string) -> string {
 		}
 	}
 	return ""
+}
+
+// delivery_set_remote_identity (E8-F2): on a cloud bridge, agents commit in worktrees
+// of this clone and the box has no identity, so git refused every commit. Set the
+// owner's GitHub login and noreply address in the clone's config, only when no
+// user.email is configured (repo or global). Local bridges are unchanged.
+delivery_set_remote_identity :: proc(g: WD_Git, clone: string) {
+	if !bridge_remote_mode_active() do return
+	name, email, ok := remote_git_identity()
+	if !ok do return
+	if out, code := wd_git_call(g, clone, {"config", "user.email"}); code == 0 && strings.trim_space(out) != "" do return
+	for kv in ([][2]string{{"user.name", name}, {"user.email", email}}) {
+		if out, code := wd_git_call(g, clone, {"config", kv[0], kv[1]}); code != 0 {
+			fmt.eprintfln("delivery: could not set %s on %s (exit %d): %s", kv[0], clone, code, strings.trim_space(out))
+		}
+	}
 }
 
 delivery_identity_args :: proc(g: WD_Git, clone: string) -> []string {
