@@ -5,6 +5,7 @@
 //
 //   GET    /api/v1/remote-bridge                      -> RemoteBridgeStatus
 //   POST   /api/v1/remote-bridge/enable               -> RemoteBridgeEnableAnswer
+//   POST   /api/v1/remote-bridge/wake                 -> RemoteBridgeWakeAnswer
 //   POST   /api/v1/remote-bridge/disable              -> RemoteBridgeStatus
 //   PUT    /api/v1/remote-bridge/provider-credential  {provider, kind, aad, envelope}
 //   DELETE /api/v1/remote-bridge/provider-credential  -> {deleted}
@@ -74,6 +75,23 @@ export async function fetchRemoteBridgeStatus(): Promise<RemoteBridgeStatus> {
 export async function enableRemoteBridge(): Promise<RemoteBridgeEnableAnswer> {
   const d = await cookieMutation('/remote-bridge/enable', 'POST', {});
   return { ticket: str(d?.ticket), nonce: str(d?.nonce), bridgeSlot: str(d?.bridge_slot), attachBridgeId: str(d?.attach_bridge_id), expiresAt: str(d?.expires_at) };
+}
+
+/** What a wake answered: the start status name and, for start_failed, its failure kind. */
+export interface RemoteBridgeWakeAnswer {
+  /** off | reenroll | not_configured | draining | ready | starting | start_failed */
+  status: string;
+  failure: string;
+}
+
+/**
+ * An automatic wake for work that needs the cloud bridge (palette recall, P-cloud4 RC3).
+ * Not the owner's Start button: the hub retries a failed start only after its backoff
+ * and never clears a hold, so a held bridge is an ApiError (409, cause = the hold).
+ */
+export async function wakeRemoteBridge(): Promise<RemoteBridgeWakeAnswer> {
+  const d = await cookieMutation('/remote-bridge/wake', 'POST', {});
+  return { status: str(d?.status), failure: str(d?.failure) };
 }
 
 /** Turns the cloud bridge off (also ends an Enable ceremony in progress: marker cleared, container destroyed). */

@@ -1,6 +1,7 @@
 import { isBridgeConnected } from './bridgeConnected.ts';
 import { apiUrl, ApiError } from '../api/cookieFetch';
 import { readBridgeRows } from '../api/endpoints/bridgeSupport';
+import { wakeRemoteBridge } from '../api/endpoints/remoteBridge';
 import {
   getActiveTaskChainSearchKey,
   getActiveVaultKey,
@@ -347,6 +348,64 @@ export type PaletteRecallResponse = {
 
 export const PALETTE_RECALL_MAX_LIMIT = 20;
 
+/** At most one wake request per this long, however much the user types (type-ahead). */
+export const RECALL_WAKE_THROTTLE_MS = 60_000;
+/** How long a palette recall waits for a waking cloud bridge before giving up. */
+export const RECALL_WAKE_WAIT_MS = 60_000;
+const RECALL_WAKE_POLL_MS = 2_000;
+/**
+ * A hold on the owner's cloud bridge (shared rules §2) as the palette's error code, so
+ * recall shows the hold's fixed copy instead of "no bridge online".
+ */
+export const RECALL_HOLD_CODES: Record<string, string> = {
+  user_stop: 'cloud_bridge_stopped',
+  limit_reached: 'cloud_bridge_limit_reached',
+  paused: 'cloud_bridge_paused',
+};
+// The last wake, per owner: an account switch never inherits another owner's answer.
+let lastRecallWake: { owner: string; at: number; status: string; hold: string } = { owner: '', at: -Infinity, status: '', hold: '' };
+
+/** For tests: forget the last wake. */
+export function resetRecallWakeForTests(): void { lastRecallWake = { owner: '', at: -Infinity, status: '', hold: '' }; }
+
+/**
+ * No search Bridge is online: if the owner has a cloud bridge that can be woken, wake it
+ * (P-cloud4 RC3, REQ-CLD-19/20) and wait, once, for it to come online and unlocked with
+ * search ready. The wake goes through the hub's admission and default retry, so a held
+ * or failed cloud bridge is never started from here. A hold answers its own code (see
+ * RECALL_HOLD_CODES); a failed, off or absent cloud bridge answers bridge_offline as
+ * before. A recent wake for the same owner is not repeated; its answer is reused.
+ * The wake request carries no query or other recall data.
+ */
+async function wakeCloudBridgeForRecall(ownerId: string, signal?: AbortSignal, onWaking?: () => void): Promise<SearchBridge[]> {
+  if (lastRecallWake.owner !== ownerId || Date.now() - lastRecallWake.at >= RECALL_WAKE_THROTTLE_MS) {
+    lastRecallWake = { owner: ownerId, at: Date.now(), status: '', hold: '' };
+    try {
+      lastRecallWake.status = (await wakeRemoteBridge()).status;
+    } catch (error: any) {
+      // A hold is a 409 whose cause is the admission reason; anything else (no cloud
+      // bridges on this hub, the hub unreachable) reads as no bridge.
+      const cause = String(error?.errorCause || '');
+      if (error?.status === 409 && RECALL_HOLD_CODES[cause]) lastRecallWake.hold = cause;
+    }
+  }
+  if (lastRecallWake.hold) throw new ApiError('Your cloud bridge is on hold', 409, RECALL_HOLD_CODES[lastRecallWake.hold], undefined, lastRecallWake.hold);
+  if (lastRecallWake.status !== 'starting' && lastRecallWake.status !== 'ready') throw new ApiError('No unlocked search Bridge is online', 409, 'bridge_offline');
+  onWaking?.();
+  const deadline = Date.now() + RECALL_WAKE_WAIT_MS;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw new ApiError('Recall cancelled', 499, 'cancelled');
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, RECALL_WAKE_POLL_MS);
+      signal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+    });
+    if (signal?.aborted) throw new ApiError('Recall cancelled', 499, 'cancelled');
+    const candidates = searchCandidates(await readBridgeRows({ fresh: true }));
+    if (candidates.length) return candidates;
+  }
+  throw new ApiError('The cloud bridge did not come online in time', 409, 'bridge_waking_timeout');
+}
+
 /**
  * Owner recall for the command palette (op `recall` on the sealed search relay).
  * Like task-chain search, the query and excerpts are sealed end to end, so the
@@ -356,7 +415,7 @@ export const PALETTE_RECALL_MAX_LIMIT = 20;
 export async function recallEncrypted(
   query: string,
   ownerId: string,
-  options: { scopes?: string; chainIds?: string; limit?: number; signal?: AbortSignal } = {},
+  options: { scopes?: string; chainIds?: string; limit?: number; signal?: AbortSignal; onWaking?: () => void } = {},
 ): Promise<PaletteRecallResponse> {
   const trimmed = query.trim();
   if (trimmed.length < 2) throw new ApiError('Enter at least two characters', 400, 'query_too_short');
@@ -365,7 +424,7 @@ export async function recallEncrypted(
   const key = await activeSearchKey();
   let candidates = searchCandidates(await readBridgeRows());
   if (!candidates.length) candidates = searchCandidates(await readBridgeRows({ fresh: true }));
-  if (!candidates.length) throw new ApiError('No unlocked search Bridge is online', 409, 'bridge_offline');
+  if (!candidates.length) candidates = await wakeCloudBridgeForRecall(ownerId, options.signal, options.onWaking);
 
   const requestId = crypto.randomUUID();
   const expiresAtMs = Date.now() + DEADLINE_MS;
