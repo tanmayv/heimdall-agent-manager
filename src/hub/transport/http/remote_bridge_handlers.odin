@@ -194,10 +194,12 @@ remote_bridge_enable_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	}, req)
 }
 
-// remote_bridge_refusal: a refused start or wake. The plan refusal keeps the
-// account-wide plan-limit shape (402, upgrade prompt); a hold answers 409 with its cause.
+// remote_bridge_refusal: a refused start or wake answers 409 with the admission
+// reason as its cause, a plan refusal included. Only Enable answers the plan-limit
+// 402: start and wake also come from automatic paths (palette recall), which show the
+// cause's fixed copy and must not raise the app-wide upgrade prompt each time.
 remote_bridge_refusal :: proc(h: ^Remote_Bridge_Handlers, owner: domain.User_ID, failure: string) -> domain.Domain_Error {
-	if failure == rb.ADMISSION_PLAN_REQUIRED do return rb.plan_refusal(h.remote_bridges, owner)
+	if failure == rb.ADMISSION_PLAN_REQUIRED do return rb.enable_refusal(.Conflict, failure, "the cloud bridge is part of the Hobbyist plan; upgrade to use it")
 	return rb.enable_refusal(.Conflict, failure, "the cloud bridge cannot be started right now")
 }
 

@@ -361,6 +361,7 @@ export const RECALL_HOLD_CODES: Record<string, string> = {
   user_stop: 'cloud_bridge_stopped',
   limit_reached: 'cloud_bridge_limit_reached',
   paused: 'cloud_bridge_paused',
+  plan_required: 'cloud_bridge_plan_required',
 };
 // The last wake, per owner: an account switch never inherits another owner's answer.
 let lastRecallWake: { owner: string; at: number; status: string; hold: string } = { owner: '', at: -Infinity, status: '', hold: '' };

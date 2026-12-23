@@ -67,6 +67,7 @@ export const HUB_REFUSAL_COPY: Record<string, { title: string; body: string }> =
   rate_limited: { title: 'Too many attempts', body: 'Try again in an hour.' },
   paused: { title: 'Cloud bridges are paused on this hub', body: 'Try again later.' },
   limit_reached: { title: "You have used this month's hours", body: 'Your cloud bridge can start again next month.' },
+  plan_required: { title: 'The cloud bridge is part of the Hobbyist plan', body: 'Upgrade in Settings › Account to turn it on.' },
   worker_unavailable: { title: 'Could not reach your cloud bridge service', body: 'Try again.' },
   enrolment_in_progress: { title: 'Another tab is setting up your cloud bridge', body: 'Finish there, or wait for it to expire.' },
 };

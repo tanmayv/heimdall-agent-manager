@@ -612,8 +612,8 @@ test_remote_bridge_malformed_ticket_key_refuses_the_start :: proc(t: ^testing.T)
 }
 
 // Hobbyist gate through the production routes, with plan limits on: a free account's
-// status says plan_allowed=false, and Enable, start and wake answer 402 with the plan
-// cause (the plan-limit details) and start nothing. Its record is kept. Upgrading
+// status says plan_allowed=false; Enable answers 402 with the plan-limit details, start
+// and wake 409 with the plan cause, and nothing starts. Its record is kept. Upgrading
 // admits the same record at once; downgrading again refuses again.
 @(test)
 test_remote_bridge_plan_gate_free_refused_hobbyist_admitted_http :: proc(t: ^testing.T) {
@@ -643,8 +643,11 @@ test_remote_bridge_plan_gate_free_refused_hobbyist_admitted_http :: proc(t: ^tes
 		testing.expectf(t, env.error.cause == "plan_required" && env.error.details.reason == "plan_required", "%s: %s", what, resp.body)
 		testing.expectf(t, env.error.details.limit == "cloud_bridge_enabled" && env.error.details.upgrade_path != "", "%s: %s", what, resp.body)
 	}
-	plan_refused(t, rbs_call(&graph, "POST", "/api/v1/remote-bridge/start", alice[:], "req_rbs_plan_start"), "start")
-	plan_refused(t, rbs_call(&graph, "POST", "/api/v1/remote-bridge/wake", alice[:], "req_rbs_plan_wake"), "wake")
+	// Start and wake (automatic paths too) answer 409 with the plan cause, like a hold.
+	for path in ([]string{"/api/v1/remote-bridge/start", "/api/v1/remote-bridge/wake"}) {
+		resp := rbs_call(&graph, "POST", path, alice[:], "req_rbs_plan_start")
+		testing.expectf(t, resp.status == 409 && rbs_cause(resp) == "plan_required", "%s: %d %s", path, resp.status, resp.body)
+	}
 	bob := hub_test_user_headers(&graph, "bob")
 	plan_refused(t, rbs_call(&graph, "POST", "/api/v1/remote-bridge/enable", bob[:], "req_rbs_plan_enable"), "enable")
 	st, _ := rb.ensure_started(&graph.remote_bridges, domain.User_ID(user_id), &graph.remote_worker)
