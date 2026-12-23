@@ -284,6 +284,7 @@ export function recallWarningText(warnings: readonly string[]): string {
 export function recallErrorMessage(code: string): string {
   switch (code) {
     case 'bridge_offline': return 'No unlocked bridge is online, so recall can\'t run.';
+    case 'bridge_waking_timeout': return 'Your cloud bridge is still waking up. Try again in a moment.';
     case 'vault_locked': return 'Your vault is locked. Recall reads the index on your bridge, which opens only while the vault is unlocked.';
     case 'search_key_unavailable': return 'The search key is not ready on this device yet. Try again shortly.';
     case 'search_not_ready': return 'Recall on your bridge is still preparing.';

@@ -387,6 +387,61 @@ test_remote_bridge_start_runs_ensure_started_now_http :: proc(t: ^testing.T) {
 	testing.expect_value(t, w.kicks, 1)
 }
 
+// wake (P-cloud4 RC3) runs ensure_started(.After_Backoff): it does NOT kick inside a
+// failed start's backoff, a hold (admission refusal) is a 409 with its cause and is not
+// cleared, and a sleeping record with no recent failure is started once.
+@(test)
+test_remote_bridge_wake_uses_after_backoff_and_never_clears_a_hold_http :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	graph: app.App_Graph
+	db_path, built := attach_test_graph(t, &graph, "rbs-wake")
+	defer _ = os.remove(db_path)
+	if !built do return
+	defer app.shutdown_graph(&graph)
+	w: Rbs_Worker
+	rbs_configure(&graph, &w)
+	defer rb.start_state_destroy(&graph.remote_bridges)
+	alice := hub_test_user_headers(&graph, "alice")
+	user_id := vt_user_id(&graph, alice[:])
+	box, box_ok := attach_enroll(&graph, alice[:], "cloud-box", remote = true)
+	if !testing.expect(t, box_ok && attach_commit(&graph, box.bridge_id), "remote enrolment commits") do return
+	// A start failed just now: wake waits out the backoff (start would not).
+	q := fmt.tprintf("UPDATE remote_bridges SET last_error = 'unavailable', updated_at = strftime('%%Y-%%m-%%dT%%H:%%M:%%SZ', 'now') WHERE owner_user_id = '%s';", user_id)
+	testing.expect(t, sqlite.exec(&graph.db, q), q)
+	backoff := rbs_call(&graph, "POST", "/api/v1/remote-bridge/wake", alice[:], "req_rbs_wake_backoff")
+	testing.expectf(t, backoff.status == 200 && strings.contains(backoff.body, `"status":"start_failed"`), "backoff: %d %s", backoff.status, backoff.body)
+	testing.expect_value(t, w.kicks, 0)
+	clear_q := fmt.tprintf("UPDATE remote_bridges SET last_error = '' WHERE owner_user_id = '%s';", user_id)
+	testing.expect(t, sqlite.exec(&graph.db, clear_q), clear_q)
+
+	// A user_stop hold: 409 with the cause, nothing started, the record untouched.
+	reason := "user_stop"
+	rb.with_admission_check(&graph.remote_bridges, proc(ctx: rawptr, owner: domain.User_ID) -> rb.Admission {
+		r := (^string)(ctx)^
+		return {ok = r == "", reason = r}
+	}, &reason)
+	held := rbs_call(&graph, "POST", "/api/v1/remote-bridge/wake", alice[:], "req_rbs_wake_held")
+	testing.expect_value(t, held.status, 409)
+	testing.expect_value(t, rbs_cause(held), "user_stop")
+	testing.expect_value(t, w.kicks, 0)
+	testing.expect_value(t, rbs_record(&graph, user_id).state, domain.Remote_Bridge_State.Sleeping)
+	reason = ""
+	rb.with_admission_check(&graph.remote_bridges, nil, nil)
+
+	woken := rbs_call(&graph, "POST", "/api/v1/remote-bridge/wake", alice[:], "req_rbs_wake")
+	testing.expectf(t, woken.status == 200 && strings.contains(woken.body, `"status":"starting"`), "wake: %d %s", woken.status, woken.body)
+	testing.expect_value(t, w.kicks, 1)
+	// Type-ahead asking again while it starts: no second kick.
+	again := rbs_call(&graph, "POST", "/api/v1/remote-bridge/wake", alice[:], "req_rbs_wake_again")
+	testing.expect(t, again.status == 200 && strings.contains(again.body, `"status":"starting"`), again.body)
+	testing.expect_value(t, w.kicks, 1)
+
+	// A bridge token is refused.
+	bearer := [?]contracts.HTTP_Header{{name = "Authorization", value = strings.concatenate({"Bearer ", box.access_token}, context.temp_allocator)}}
+	tok := rbs_call(&graph, "POST", "/api/v1/remote-bridge/wake", bearer[:], "req_rbs_wake_bearer")
+	testing.expectf(t, tok.status == 401 || tok.status == 403, "bridge token: %d", tok.status)
+}
+
 // credential PUT stores ciphertext only; wrong AAD or non-claude refused; DELETE removes
 // it (audited). All routes refuse another owner, and a non-user credential.
 @(test)

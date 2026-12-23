@@ -12,6 +12,9 @@ package http
 //                                     service/remote_bridge/enable.odin
 //   POST   /remote-bridge/start       ensure_started(.Now); a Refused answer is a 409
 //                                     whose cause is the admission reason
+//   POST   /remote-bridge/wake        ensure_started(.After_Backoff) for an automatic
+//                                     wake (P-cloud4 RC3: palette recall). Never clears
+//                                     a hold; a Refused answer is a 409 like start
 //   POST   /remote-bridge/disable     destroy, disabled, revoke tokens, retire the
 //                                     identity (hub half deleted), delete the sealed
 //                                     credential -> status
@@ -192,6 +195,25 @@ remote_bridge_start_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	// The owner's Start button: retry at once whatever a recent failure was (shared
 	// rules §3). C6.5 adds clear_hold(.User_Stop) in front of it.
 	st, err := rb.ensure_started(h.remote_bridges, owner, h.worker, .Now)
+	if err.code != .None do return respond_error(err, req.request_id)
+	if st.kind == .Refused {
+		e := rb.enable_refusal(.Conflict, st.failure, "the cloud bridge cannot be started right now")
+		return respond_error(e, req.request_id)
+	}
+	return remote_bridge_json(Rb_Start_Wire{status = rb.start_status_name(st.kind), failure = st.failure}, req)
+}
+
+// remote_bridge_wake_handler: an automatic wake asked by the owner's browser for work
+// that needs the cloud bridge (P-cloud4 RC3, REQ-CLD-19/20: palette recall on a sleeping
+// cloud bridge). Unlike start it is not an owner Start action: it uses the default
+// retry (.After_Backoff, so a recent failure is not retried at once) and it never
+// clears a hold (shared rules §3: user_stop is cleared only by an owner UI action), so
+// a held bridge answers 409 with its cause and does not start.
+remote_bridge_wake_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Remote_Bridge_Handlers)(ctx)
+	owner, ok, resp := remote_bridge_owner(h, req)
+	if !ok do return resp
+	st, err := rb.ensure_started(h.remote_bridges, owner, h.worker, .After_Backoff)
 	if err.code != .None do return respond_error(err, req.request_id)
 	if st.kind == .Refused {
 		e := rb.enable_refusal(.Conflict, st.failure, "the cloud bridge cannot be started right now")
