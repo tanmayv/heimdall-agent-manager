@@ -131,6 +131,9 @@ test('deploy.sh validates its inputs before running anything', () => {
     const r = s.run('deploy.sh', args);
     assert.notEqual(r.status, 0, `${flag} ${value}`);
   }
+  for (const ms of ['30m', '0', '9999', '1800000 --name x']) {
+    assert.notEqual(s.run('deploy.sh', fullArgs(s, ['--confirm', 'acc123', '--hub-silence-limit-ms', ms])).status, 0, `--hub-silence-limit-ms ${ms}`);
+  }
   for (const name of ['Heimdall', 'a#b', 'x y', '-lead', 'a/b']) {
     assert.notEqual(s.run('deploy.sh', fullArgs(s, ['--confirm', 'acc123', '--name', name])).status, 0, `--name ${name}`);
     assert.notEqual(s.run('teardown.sh', ['--account', 'acc123', '--confirm', 'acc123', '--name', name]).status, 0, `teardown --name ${name}`);
@@ -172,6 +175,15 @@ test('deploy.sh --name renames the Worker and its container application', () => 
   const cfg = s.cfgs();
   assert.equal((cfg.match(/"name": "rb-staging"/g) ?? []).length, 2 * 3, 'Worker and container named, in each of the 3 configs');
   assert.ok(!cfg.includes('"name": "heimdall-remote-bridge"'));
+});
+
+test('deploy.sh --hub-silence-limit-ms overrides the default only when given', () => {
+  const s = sandbox();
+  assert.equal(s.run('deploy.sh', fullArgs(s, ['--confirm', 'acc123'])).status, 0);
+  assert.ok(!s.calls().includes('HUB_SILENCE_LIMIT_MS'), 'the wrangler.jsonc default applies');
+  const r = s.run('deploy.sh', fullArgs(s, ['--confirm', 'acc123', '--hub-silence-limit-ms', '1800000']));
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(s.calls(), /npx wrangler deploy .*--var HUB_SILENCE_LIMIT_MS:1800000/);
 });
 
 test('deploy.sh --image-dir pins the pushed registry tag', () => {

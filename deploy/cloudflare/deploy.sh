@@ -6,7 +6,7 @@
 #   ./deploy.sh --account <id> (--image <registry tag> | --image-dir <dir with Dockerfile>) \
 #     --hub-url <https://hub> --worker-origin <https://worker> --ui-origins <https://app[,..]> \
 #     --ticket-public-key <b64url P-256 point> --hub-key-file <path> --state-key-file <path> \
-#     [--name heimdall-remote-bridge] [--confirm <account id>] [--dry-run]
+#     [--name heimdall-remote-bridge] [--hub-silence-limit-ms <ms>] [--confirm <account id>] [--dry-run]
 #
 # --dry-run validates everything, writes the pinned config and runs
 # `wrangler deploy --dry-run` against it: no confirmation, no upload, no secrets.
@@ -14,7 +14,7 @@ set -eu
 cd "$(dirname "$0")"
 die() { echo "deploy.sh: $*" >&2; exit 2; }
 ACCOUNT=""; IMAGE=""; IMAGE_DIR=""; HUB_URL=""; WORKER_ORIGIN=""; UI_ORIGINS=""; TICKET_KEY=""
-HUB_KEY_FILE=""; STATE_KEY_FILE=""; NAME="heimdall-remote-bridge"; CONFIRM=""; DRY_RUN=0
+HUB_KEY_FILE=""; STATE_KEY_FILE=""; NAME="heimdall-remote-bridge"; CONFIRM=""; SILENCE_MS=""; DRY_RUN=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1; shift; continue ;;
@@ -31,6 +31,7 @@ while [ $# -gt 0 ]; do
     --hub-key-file) HUB_KEY_FILE="$2" ;;
     --state-key-file) STATE_KEY_FILE="$2" ;;
     --name) NAME="$2" ;;
+    --hub-silence-limit-ms) SILENCE_MS="$2" ;;
     --confirm) CONFIRM="$2" ;;
     *) die "unknown argument: $1" ;;
   esac
@@ -54,6 +55,8 @@ matches 'https://[A-Za-z0-9.-]+(:[0-9]+)?' "$WORKER_ORIGIN" || die "--worker-ori
 matches "($ORIGIN_RE)(,($ORIGIN_RE))*" "$UI_ORIGINS" \
   || die "--ui-origins must be comma-separated https origins (http only for localhost)"
 matches '[A-Za-z0-9_-]{80,100}' "$TICKET_KEY" || die "--ticket-public-key must be the base64url P-256 point"
+[ -z "$SILENCE_MS" ] || matches '[1-9][0-9]{4,8}' "$SILENCE_MS" \
+  || die "--hub-silence-limit-ms must be whole milliseconds, 10000 or more"
 [ -f "$HUB_KEY_FILE" ] || die "--hub-key-file must name a file"
 [ -f "$STATE_KEY_FILE" ] || die "--state-key-file must name a file"
 # wrangler trims surrounding whitespace from a secret read on stdin: count without it.
@@ -82,6 +85,8 @@ pin() {
   sed -E "s#\"image\": \"[^\"]+\"#\"image\": \"$1\"#; s#\"name\": \"heimdall-remote-bridge\"#\"name\": \"$NAME\"#" wrangler.jsonc > "$CFG"
 }
 wrangler_deploy() {
+  # Without the flag the wrangler.jsonc default (6 h) applies.
+  [ -z "$SILENCE_MS" ] || set -- --var "HUB_SILENCE_LIMIT_MS:$SILENCE_MS" "$@"
   npx wrangler deploy --config "$CFG" \
     --var "HUB_URL:$HUB_URL" --var "WORKER_ORIGIN:$WORKER_ORIGIN" \
     --var "UI_ORIGINS:$UI_ORIGINS" --var "HUB_TICKET_PUBLIC_KEY:$TICKET_KEY" "$@"
