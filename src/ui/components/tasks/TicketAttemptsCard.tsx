@@ -9,8 +9,13 @@ import { AttemptUsageFigure } from './TicketUsageCard';
 
 /* Attempts (gap G3: only the latest submission's revision is known) --- */
 
-/** usage: the ticket's token usage (REQ-TTU-6); each row with usage shows its tokens/cost figure. */
-export function TicketAttemptsCard({ task, names, lease, usage }: { task: TaskWire; names: TaskNames; lease: ReturnType<typeof workClaim>; usage?: TaskTokenUsage | null }) {
+/**
+ * usage: the ticket's token usage (REQ-TTU-6); each row with usage shows its
+ * tokens/cost figure (tokens only when usageCompact, a narrow ticket column).
+ */
+export function TicketAttemptsCard({ task, names, lease, usage, usageCompact = false }: {
+  task: TaskWire; names: TaskNames; lease: ReturnType<typeof workClaim>; usage?: TaskTokenUsage | null; usageCompact?: boolean;
+}) {
   const attempt = attemptInfo(task);
   const state = normalizeTaskState(task.state);
   const submitted = Number(task.requirements?.submitted_revision) || 0;
@@ -47,7 +52,7 @@ export function TicketAttemptsCard({ task, names, lease, usage }: { task: TaskWi
             <li key={n} className="flex min-h-11 items-center gap-3 px-3 py-2 text-body-sm" data-debug-id={`ticket-view-attempt-${n}`}>
               <span className="w-20 shrink-0 text-muted">Attempt {n}</span>
               <span className="min-w-0 flex-1 truncate text-primary">{text}</span>
-              <AttemptUsageFigure usage={usage} attemptNo={n} />
+              <AttemptUsageFigure usage={usage} attemptNo={n} compact={usageCompact} />
               <StatusPill tone={pill.tone}>{pill.label}</StatusPill>
             </li>
           );

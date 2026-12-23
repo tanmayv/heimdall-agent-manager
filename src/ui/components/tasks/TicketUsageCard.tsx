@@ -13,7 +13,7 @@
 //
 // Tests: TicketUsageCard.test.ts beside this file.
 import React from 'react';
-import { Badge, Icon, Text } from '@ui';
+import { Badge, Button, Icon, Text } from '@ui';
 import { useGetTaskChainTokenUsageQuery, useGetTaskTokenUsageQuery } from '../../api/endpoints/taskChains';
 import { retainTaskTokenUsageView } from '../../api/taskTokenUsageRefresh';
 import { retainChainTokenUsageView } from '../../api/chainTokenUsageRefresh';
@@ -87,7 +87,16 @@ export function attemptFigure(attempt: TaskTokenAttempt | undefined): { text: st
  * api/taskTokenUsageRefresh.ts, api/chainTokenUsageRefresh.ts). Call it once
  * per ticket view; the card and the Attempts rows share its result.
  */
-export function useTicketTokenUsage(taskId: string, chainId: string) {
+export interface TicketTokenUsageData {
+  usage: TaskTokenUsage | null;
+  chainTotalTokens: number | null;
+  loading: boolean;
+  error: boolean;
+  /** Re-reads the ticket's usage (the error state's Retry). */
+  retry?: () => void;
+}
+
+export function useTicketTokenUsage(taskId: string, chainId: string): TicketTokenUsageData {
   const task = useGetTaskTokenUsageQuery({ taskId }, { skip: !taskId });
   const chain = useGetTaskChainTokenUsageQuery({ chainId }, { skip: !chainId });
   const usage = React.useMemo(() => normalizeTaskTokenUsage(task.data), [task.data]);
@@ -118,6 +127,7 @@ export function useTicketTokenUsage(taskId: string, chainId: string) {
     // Uninitialized counts as loading, so the first paint never flashes the "0" empty state.
     loading: !!taskId && !task.data && !task.error && (task.isLoading || task.isUninitialized || task.isFetching),
     error: !!task.error && !task.data,
+    retry: () => { if (taskId) refetchTask(); },
   };
 }
 
@@ -231,43 +241,75 @@ function Channels({ total }: { total: TaskTokenFigures }) {
    fits; the card follows the ticket column's width, not the viewport, because
    a ticket tab can be a narrow pane on a wide screen. */
 const ATTEMPT_COLS = 'grid grid-cols-[minmax(0,1fr)_5rem_5rem_4.5rem_4.5rem] items-center gap-x-3';
-const ATTEMPT_COLS_COMPACT = 'grid grid-cols-[minmax(0,1fr)_4rem_4rem_4rem] items-center gap-x-3';
+/* Compact: the name gets the full width on its own line and the figures sit
+   under it, each with its visible column name (a 4-column grid leaves ~40px
+   for the name at 360px). */
+const COMPACT_ROW = 'flex min-w-0 flex-col gap-0.5';
+const COMPACT_FIGURES = 'grid grid-cols-3 gap-x-2 text-caption';
 const CompactContext = React.createContext(false);
 /** Below this main-column width (px) the ticket view renders the card compact. */
 export const TICKET_USAGE_FULL_MIN_PX = 560;
-const useAttemptCols = () => (React.useContext(CompactContext) ? ATTEMPT_COLS_COMPACT : ATTEMPT_COLS);
 
-function Cell({ figures, className = '', debugId }: { figures: TaskTokenFigures | null; className?: string; debugId?: string }) {
+/**
+ * One figure of the By attempt table. Its column name is part of the cell:
+ * visible in compact rows, screen-reader only in the full table (whose header
+ * row is decorative), so a row never reads as bare numbers (WCAG 1.3.1).
+ * A missing figure shows a dash and is read as "none".
+ */
+function Cell({ label, figures, className = '', debugId }: { label: string; figures: TaskTokenFigures | null; className?: string; debugId?: string }) {
+  const compact = React.useContext(CompactContext);
   return (
-    <span data-debug-id={debugId} className={`text-right tabular-nums ${className}`}>
-      {figures && figures.totalTokens > 0 ? formatTokens(figures.totalTokens) : <span className="text-faint">—</span>}
+    <span data-debug-id={debugId} className={`min-w-0 tabular-nums ${compact ? 'truncate' : 'text-right'} ${className}`}>
+      <span className={compact ? 'text-faint' : 'sr-only'}>{`${label} `}</span>
+      {figures && figures.totalTokens > 0
+        ? formatTokens(figures.totalTokens)
+        : <><span aria-hidden="true" className="text-faint">—</span><span className="sr-only">none</span></>}
     </span>
   );
 }
 
+/** The Cost cell of the full table (compact rows leave cost to the cards above). */
 function CostCell({ figures, debugId }: { figures: TaskTokenFigures; debugId: string }) {
   if (React.useContext(CompactContext)) return null;
   return (
     <span className="text-right">
+      <span className="sr-only">Cost </span>
       {costLabel(figures.costUsd, figures.costSource, figures.pricedAll)
         ? <CostText usd={figures.costUsd} source={figures.costSource} pricedAll={figures.pricedAll} debugId={debugId} className="tabular-nums text-faint" />
-        : <span className="text-faint">—</span>}
+        : <><span aria-hidden="true" className="text-faint">—</span><span className="sr-only">none</span></>}
     </span>
   );
 }
 
+/** Work, Review, Total (and Cost in the full table): grid cells, or a labelled line under the name when compact. */
+function FigureCells({ work, review, total, debugBase, tone = false, indent = false }: {
+  work: TaskTokenFigures | null; review: TaskTokenFigures | null; total: TaskTokenFigures; debugBase?: string; tone?: boolean; indent?: boolean;
+}) {
+  const compact = React.useContext(CompactContext);
+  const cells = (
+    <>
+      <Cell label="Work" figures={work} className={tone ? 'text-info' : 'text-primary'} debugId={debugBase && `${debugBase}-work`} />
+      <Cell label="Review" figures={review} className={tone ? 'text-review' : 'text-primary'} debugId={debugBase && `${debugBase}-review`} />
+      <Cell label="Total" figures={total} className="text-primary" debugId={debugBase && `${debugBase}-total`} />
+    </>
+  );
+  if (compact) return <span className={`${COMPACT_FIGURES} ${indent ? 'pl-6' : ''}`}>{cells}</span>;
+  return cells;
+}
+
 function AttemptRow({ attempt, open }: { attempt: TaskTokenAttempt; open: boolean }) {
+  const compact = React.useContext(CompactContext);
   const n = attempt.attemptNo;
   const workers = new Set(attempt.work.holders.map((h) => h.instanceId)).size;
   const reviewers = attempt.review.reviewers.length;
   const base = `ticket-usage-attempt-${n}`;
-  const cols = useAttemptCols();
+  const row = compact ? COMPACT_ROW : ATTEMPT_COLS;
   return (
     <li className="border-t border-subtle first:border-t-0">
       <details data-debug-id={base} open={open} className="group">
         <summary
           data-debug-id={`${base}-toggle`}
-          className={`${cols} min-h-11 cursor-pointer list-none px-3 py-2 text-body-sm rounded-md hover:bg-surface-raised focus-visible:outline-none focus-visible:shadow-focus [&::-webkit-details-marker]:hidden`}
+          className={`${row} min-h-11 cursor-pointer list-none px-3 py-2 text-body-sm rounded-md hover:bg-surface-raised focus-visible:outline-none focus-visible:shadow-focus [&::-webkit-details-marker]:hidden`}
         >
           <span className="flex min-w-0 items-center gap-2">
             <span aria-hidden="true" className="inline-flex shrink-0 text-faint transition-transform group-open:rotate-90 motion-reduce:transition-none"><Icon name="chevron-right" size="sm" /></span>
@@ -276,33 +318,27 @@ function AttemptRow({ attempt, open }: { attempt: TaskTokenAttempt; open: boolea
               <span className="block truncate text-caption text-faint">{`${plural(workers, 'worker')} · ${plural(reviewers, 'reviewer')}`}</span>
             </span>
           </span>
-          <Cell figures={attempt.work.figures} className="text-info" debugId={`${base}-work`} />
-          <Cell figures={attempt.review.figures} className="text-review" debugId={`${base}-review`} />
-          <Cell figures={attempt.total} className="text-primary" debugId={`${base}-total`} />
+          <FigureCells work={attempt.work.figures} review={attempt.review.figures} total={attempt.total} debugBase={base} tone indent />
           <CostCell figures={attempt.total} debugId={`${base}-cost`} />
         </summary>
-        <ul className="mb-2 ml-7 border-l border-subtle pl-3">
+        <ul className={`mb-2 border-l border-subtle ${compact ? 'ml-4 pl-2' : 'ml-7 pl-3'}`}>
           {attempt.work.holders.map((h) => (
-            <li key={`w-${h.instanceId}`} data-debug-id={`${base}-holder-${h.instanceId}`} className={`${cols} py-1 pr-3 text-body-sm text-muted`}>
+            <li key={`w-${h.instanceId}`} data-debug-id={`${base}-holder-${h.instanceId}`} className={`${row} py-1 pr-3 text-body-sm text-muted`}>
               <span className="min-w-0 truncate" title={`${h.name} (${h.instanceId})`}>
                 {h.name}
                 <span className="text-faint">{h.live ? ' · worker · live' : ' · worker'}</span>
               </span>
-              <Cell figures={h.figures} className="text-primary" />
-              <Cell figures={null} />
-              <Cell figures={h.figures} className="text-primary" />
+              <FigureCells work={h.figures} review={null} total={h.figures} />
               <CostCell figures={h.figures} debugId={`${base}-holder-${h.instanceId}-cost`} />
             </li>
           ))}
           {attempt.review.reviewers.map((r) => (
-            <li key={`r-${r.agentId}`} data-debug-id={`${base}-reviewer-${r.agentId}`} className={`${cols} py-1 pr-3 text-body-sm text-muted`}>
+            <li key={`r-${r.agentId}`} data-debug-id={`${base}-reviewer-${r.agentId}`} className={`${row} py-1 pr-3 text-body-sm text-muted`}>
               <span className="min-w-0 truncate" title={`${r.name} (${r.holders.map((h) => `${h.name}, ${h.instanceId}`).join('; ') || r.agentId})`}>
                 {r.name}
                 <span className="text-faint">{r.holders.length ? ` · ${holderNames(r.holders)}${r.holders.some((h) => h.live) ? ' · live' : ''}` : ' · reviewer'}</span>
               </span>
-              <Cell figures={null} />
-              <Cell figures={r.figures} className="text-primary" />
-              <Cell figures={r.figures} className="text-primary" />
+              <FigureCells work={null} review={r.figures} total={r.figures} />
               <CostCell figures={r.figures} debugId={`${base}-reviewer-${r.agentId}-cost`} />
             </li>
           ))}
@@ -359,7 +395,7 @@ export function TicketUsageCardView({ usage, chainTotalTokens = null, started = 
         />
         <Stat
           debugId="ticket-usage-cost"
-          label="Est. cost"
+          label="Cost"
           value={cost ? <CostText usd={t.costUsd} source={t.costSource} pricedAll={t.pricedAll} debugId="ticket-usage-cost-text" className="tabular-nums" /> : '—'}
           caption={costCaption(t)}
         />
@@ -400,6 +436,7 @@ export function TicketUsageCardView({ usage, chainTotalTokens = null, started = 
                 key={a.attemptNo}
                 debugId={`ticket-usage-work-attempt-${a.attemptNo}`}
                 label={`Attempt ${a.attemptNo}${a.work.holders.length ? ` · ${holderNames(a.work.holders)}` : ''}`}
+                title={`Attempt ${a.attemptNo}${a.work.holders.length ? ` · ${holderNames(a.work.holders)}` : ''}`}
                 figures={a.work.figures}
               />
             ))}
@@ -422,13 +459,16 @@ export function TicketUsageCardView({ usage, chainTotalTokens = null, started = 
 
       <div data-debug-id="ticket-usage-attempts" className="flex flex-col gap-1">
         <Text as="span" role="overline" tone="faint">By attempt</Text>
-        <div aria-hidden="true" className={`${compact ? ATTEMPT_COLS_COMPACT : ATTEMPT_COLS} px-3 text-caption text-faint`}>
-          <span className="pl-5">Attempt</span>
-          <span className="text-right">Work</span>
-          <span className="text-right">Review</span>
-          <span className="text-right">Total</span>
-          {!compact && <span className="text-right">Cost</span>}
-        </div>
+        {/* Decorative: each cell carries its own column name (visible when compact, sr-only otherwise). */}
+        {!compact && (
+          <div aria-hidden="true" className={`${ATTEMPT_COLS} px-3 text-caption text-faint`}>
+            <span className="pl-5">Attempt</span>
+            <span className="text-right">Work</span>
+            <span className="text-right">Review</span>
+            <span className="text-right">Total</span>
+            <span className="text-right">Cost</span>
+          </div>
+        )}
         <ul className="overflow-hidden rounded-lg border border-subtle bg-surface">
           {[...usage.attempts].reverse().map((a) => (
             <AttemptRow key={a.attemptNo} attempt={a} open={a.attemptNo === lastAttempt} />
@@ -443,14 +483,24 @@ export function TicketUsageCardView({ usage, chainTotalTokens = null, started = 
 }
 
 /** The ticket's Token usage section (under Attempts). */
-export function TicketUsageCard({ data, started, compact = false }: { data: ReturnType<typeof useTicketTokenUsage>; started: boolean; compact?: boolean }) {
+export function TicketUsageCard({ data, started, compact = false }: { data: TicketTokenUsageData; started: boolean; compact?: boolean }) {
   return (
     <section data-debug-id="ticket-usage" className="flex flex-col gap-2">
       <Text as="h3" role="title" className="text-primary">Token usage</Text>
       {data.loading ? (
-        <Text as="p" role="body-sm" tone="muted" data-debug-id="ticket-usage-loading">Loading token usage…</Text>
+        // A card-sized placeholder, so the sections below move less when the figures arrive.
+        <div data-debug-id="ticket-usage-loading" aria-busy="true" className="flex min-h-72 flex-col gap-3 rounded-lg border border-subtle bg-surface p-4">
+          <Text as="p" role="body-sm" tone="muted">Loading token usage…</Text>
+          <div aria-hidden="true" className="h-16 rounded-md bg-surface-raised motion-safe:animate-pulse" />
+          <div aria-hidden="true" className="h-28 rounded-md bg-surface-raised motion-safe:animate-pulse" />
+        </div>
       ) : data.error ? (
-        <Text as="p" role="body-sm" tone="danger" data-debug-id="ticket-usage-error">Could not load token usage.</Text>
+        <div data-debug-id="ticket-usage-error" className="flex flex-wrap items-center gap-2">
+          <Text as="p" role="body-sm" tone="danger">Could not load token usage.</Text>
+          {data.retry && (
+            <Button size="sm" variant="secondary" onClick={data.retry} data-debug-id="ticket-usage-retry-btn">Retry</Button>
+          )}
+        </div>
       ) : (
         <TicketUsageCardView usage={data.usage} chainTotalTokens={data.chainTotalTokens} started={started} compact={compact} />
       )}
@@ -458,13 +508,19 @@ export function TicketUsageCard({ data, started, compact = false }: { data: Retu
   );
 }
 
-/** Right-aligned tokens/cost figure on an Attempts row; nothing for an attempt without usage. */
-export function AttemptUsageFigure({ usage, attemptNo }: { usage: TaskTokenUsage | null | undefined; attemptNo: number }) {
-  const fig = attemptFigure(usage?.attempts.find((a) => a.attemptNo === attemptNo));
-  if (!fig) return null;
+/**
+ * Right-aligned tokens/cost figure on an Attempts row; nothing for an attempt
+ * without usage. compact (narrow ticket column) shows the tokens only, so the
+ * row's description keeps its width; cost and the work/review split are in
+ * the usage card below.
+ */
+export function AttemptUsageFigure({ usage, attemptNo, compact = false }: { usage: TaskTokenUsage | null | undefined; attemptNo: number; compact?: boolean }) {
+  const attempt = usage?.attempts.find((a) => a.attemptNo === attemptNo);
+  const fig = attemptFigure(attempt);
+  if (!fig || !attempt) return null;
   return (
     <span data-debug-id={`ticket-view-attempt-usage-${attemptNo}`} title={fig.title} className="shrink-0 whitespace-nowrap text-caption tabular-nums text-muted">
-      {fig.text}
+      {compact ? formatTokens(attempt.total.totalTokens) : fig.text}
     </span>
   );
 }

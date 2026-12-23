@@ -507,7 +507,7 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
         }}
       />
       <TicketLinkedCard task={task} tasks={ctx.tasks} keys={ctx.keys} onOpenTicket={(id) => onOpenTicket(id, ticketTabTitle(keyFor(ctx.keys, id), ctx.tasks.find((t) => t.task_id === id)?.title || ''))} />
-      <TicketAttemptsCard task={task} names={ctx.names} lease={lease} usage={tokenUsage.usage} />
+      <TicketAttemptsCard task={task} names={ctx.names} lease={lease} usage={tokenUsage.usage} usageCompact={usageCompact} />
       <TicketUsageCard data={tokenUsage} compact={usageCompact} started={Boolean(task.started_at) || attempt.no > 1 || (state !== 'backlog' && state !== 'ready')} />
       <TicketChangesCard chainId={chainId} task={task} />
       <TicketRecallCard key={`recall-${taskId}`} task={task} />

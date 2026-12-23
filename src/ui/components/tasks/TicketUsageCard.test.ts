@@ -157,17 +157,23 @@ test('By attempt: Work and Review columns, newest first and open, rows expand to
   assert.ok(html.indexOf('ticket-usage-attempt-2"') < html.indexOf('ticket-usage-attempt-1"'), 'newest attempt first');
   assert.match(html, /<details data-debug-id="ticket-usage-attempt-2"[^>]*open=""/);
   assert.doesNotMatch(html, /<details data-debug-id="ticket-usage-attempt-1"[^>]*open=""/);
-  assert.equal(textOf(html, 'ticket-usage-attempt-1-work'), '56M');
-  assert.equal(textOf(html, 'ticket-usage-attempt-1-review'), '7.9M');
-  assert.equal(textOf(html, 'ticket-usage-attempt-1-total'), '64M');
+  // Every cell carries its column name (screen-reader only in the full table).
+  assert.equal(textOf(html, 'ticket-usage-attempt-1-work'), 'Work 56M');
+  assert.equal(textOf(html, 'ticket-usage-attempt-1-review'), 'Review 7.9M');
+  assert.equal(textOf(html, 'ticket-usage-attempt-1-total'), 'Total 64M');
   assert.equal(textOf(html, 'ticket-usage-attempt-1-cost'), '~$26.05');
-  assert.match(textOf(html, 'ticket-usage-attempt-1-toggle'), /Attempt 11 worker · 2 reviewers/);
+  assert.match(textOf(html, 'ticket-usage-attempt-1-toggle'), /Attempt 11 worker · 2 reviewersWork 56MReview 7\.9MTotal 64MCost ~\$26\.05/);
   assert.match(textOf(html, 'ticket-usage-attempt-2-toggle'), /1 worker · 1 reviewer/);
-  // Per-attempt holders: the worker (work column only) and each reviewer (review column only).
-  assert.match(textOf(html, 'ticket-usage-attempt-1-holder-inst_w'), /^worker #121 · worker56M—56M~\$21\.10$/);
+  // Per-attempt holders: the worker (work column only) and each reviewer (review column only); a dash reads "none".
+  assert.match(textOf(html, 'ticket-usage-attempt-1-holder-inst_w'), /^worker #121 · workerWork 56MReview —noneTotal 56MCost ~\$21\.10$/);
   assert.match(textOf(html, 'ticket-usage-attempt-2-holder-inst_w'), /worker · live/);
-  assert.match(textOf(html, 'ticket-usage-attempt-1-reviewer-agt_safety'), /^Safety Reviewer · Safety Reviewer #24—5\.2M5\.2M~\$3\.41$/);
-  assert.match(textOf(html, 'ticket-usage-attempt-1-reviewer-agt_runner'), /^Test Runner · Test Runner #7—2\.7M2\.7M~\$1\.54$/);
+  assert.match(textOf(html, 'ticket-usage-attempt-1-reviewer-agt_safety'), /^Safety Reviewer · Safety Reviewer #24Work —noneReview 5\.2MTotal 5\.2MCost ~\$3\.41$/);
+  assert.match(textOf(html, 'ticket-usage-attempt-1-reviewer-agt_runner'), /^Test Runner · Test Runner #7Work —noneReview 2\.7MTotal 2\.7MCost ~\$1\.54$/);
+  // The labels and "none" are sr-only and the dash is aria-hidden in the full table; its header row is decorative.
+  assert.match(html, /<span class="sr-only">Work <\/span>22M/);
+  assert.match(html, /<span aria-hidden="true" class="text-faint">—<\/span><span class="sr-only">none<\/span>/);
+  assert.match(html, /<span class="sr-only">Cost <\/span>/);
+  assert.match(html, /<div aria-hidden="true" class="grid grid-cols-\[minmax\(0,1fr\)_5rem_5rem_4\.5rem_4\.5rem\][^"]*"><span class="pl-5">Attempt<\/span>/);
   // The expander is the native summary (keyboard and screen-reader operable) with a visible focus ring.
   assert.match(html, /<summary data-debug-id="ticket-usage-attempt-2-toggle" class="[^"]*focus-visible:shadow-focus/);
 });
@@ -180,10 +186,20 @@ test('compact (narrow ticket column): stats in 2 columns and the By attempt tabl
   assert.match(compact, /data-debug-id="ticket-usage-body" data-compact="true"/);
   assert.match(compact, /data-debug-id="ticket-usage-stats" class="grid gap-3 grid-cols-2"/);
   assert.match(full, /data-debug-id="ticket-usage-attempt-1-cost"/);
-  assert.doesNotMatch(compact, /ticket-usage-attempt-\d-cost|>Cost</);
-  // Work, review and total stay; the 4-column template matches header, rows and sub-rows.
-  assert.equal(textOf(compact, 'ticket-usage-attempt-1-total'), '64M');
-  assert.equal((compact.match(/grid-cols-\[minmax\(0,1fr\)_4rem_4rem_4rem\]/g) || []).length, 1 + 2 + 5);
+  assert.doesNotMatch(compact, /ticket-usage-attempt-\d-cost|ticket-usage-attempt-\d-(holder|reviewer)-[a-z_]+-cost|"sr-only">Cost /);
+  // No fixed figure columns: the name has its own full-width line (at 360px a
+  // 4-column grid left ~40px for it), the figures sit under it with visible names.
+  assert.doesNotMatch(compact, /grid-cols-\[minmax\(0,1fr\)/);
+  assert.match(compact, /<summary data-debug-id="ticket-usage-attempt-1-toggle" class="flex min-w-0 flex-col gap-0\.5 /);
+  assert.match(compact, /<span class="grid grid-cols-3 gap-x-2 text-caption pl-6"><span data-debug-id="ticket-usage-attempt-1-work" class="min-w-0 tabular-nums truncate text-info"><span class="text-faint">Work <\/span>56M/);
+  assert.equal(textOf(compact, 'ticket-usage-attempt-1-total'), 'Total 64M');
+  // Sub-rows: name line, then Work / Review / Total; a smaller indent than the full table.
+  assert.match(compact, /<li data-debug-id="ticket-usage-attempt-1-holder-inst_w" class="flex min-w-0 flex-col gap-0\.5 py-1 pr-3[^"]*"><span class="min-w-0 truncate"[^>]*>worker #121/);
+  assert.match(textOf(compact, 'ticket-usage-attempt-1-reviewer-agt_safety'), /^Safety Reviewer · Safety Reviewer #24Work —noneReview 5\.2MTotal 5\.2M$/);
+  assert.match(compact, /<ul class="mb-2 border-l border-subtle ml-4 pl-2">/);
+  assert.match(full, /<ul class="mb-2 border-l border-subtle ml-7 pl-3">/);
+  // The decorative header row is only in the full table.
+  assert.doesNotMatch(compact, /class="pl-5">Attempt</);
 });
 
 test('footnote explains claim attribution, the tail and Chain (no task); there is no waiting figure', async () => {
@@ -226,7 +242,7 @@ test('review-only usage: the work card reads 0 with its empty line, review is st
   assert.equal(textOf(html, 'ticket-usage-work-total'), '0');
   assert.match(textOf(html, 'ticket-usage-work'), /0% of ticket.*No work usage yet\./);
   assert.match(textOf(html, 'ticket-usage-review'), /100% of ticket/);
-  assert.equal(textOf(html, 'ticket-usage-attempt-1-work'), '—');
+  assert.equal(textOf(html, 'ticket-usage-attempt-1-work'), 'Work —none');
 });
 
 test('Attempts row figure: total and cost with work + review in the tooltip; nothing for an attempt without usage', async () => {
@@ -235,6 +251,10 @@ test('Attempts row figure: total and cost with work + review in the tooltip; not
   const one = await render(React.createElement(card.AttemptUsageFigure, { usage, attemptNo: 1 }));
   assert.match(one, /data-debug-id="ticket-view-attempt-usage-1" title="Attempt 1: work 56M \+ review 7\.9M tokens consumed"/);
   assert.equal(textOf(one, 'ticket-view-attempt-usage-1'), '64M · ~$26.05');
+  // Compact (narrow ticket column): tokens only, so the row's description keeps its width; the tooltip still has the split.
+  const compact = await render(React.createElement(card.AttemptUsageFigure, { usage, attemptNo: 1, compact: true }));
+  assert.equal(textOf(compact, 'ticket-view-attempt-usage-1'), '64M');
+  assert.match(compact, /title="Attempt 1: work 56M \+ review 7\.9M tokens consumed"/);
   assert.equal(await render(React.createElement(card.AttemptUsageFigure, { usage, attemptNo: 3 })), '');
   assert.equal(await render(React.createElement(card.AttemptUsageFigure, { usage: model.normalizeTaskTokenUsage(PRE_UPGRADE), attemptNo: 1 })), '');
   assert.equal(await render(React.createElement(card.AttemptUsageFigure, { usage: null, attemptNo: 1 })), '');
@@ -253,6 +273,8 @@ test('TicketAttemptsCard shows each attempt row\u2019s figure from the shared us
   // The figure sits between the row text and the state pill.
   const row = textOf(html, 'ticket-view-attempt-2');
   assert.match(row, /accepted.*~\$.*Done$/);
+  const narrow = await render(React.createElement(TicketAttemptsCard, { task, names, lease: null, usage, usageCompact: true }));
+  assert.equal(textOf(narrow, 'ticket-view-attempt-usage-1'), '64M');
   // Without usage the rows are unchanged.
   assert.doesNotMatch(await render(React.createElement(TicketAttemptsCard, { task, names, lease: null })), /ticket-view-attempt-usage/);
 });
@@ -262,9 +284,39 @@ test('section wrapper: loading and error states', async () => {
   const base = { usage: null, chainTotalTokens: null, loading: false, error: false };
   const loading = await render(React.createElement(card.TicketUsageCard, { data: { ...base, loading: true }, started: true }));
   assert.match(loading, /data-debug-id="ticket-usage"/);
-  assert.match(loading, /data-debug-id="ticket-usage-loading"/);
-  const error = await render(React.createElement(card.TicketUsageCard, { data: { ...base, error: true }, started: true }));
-  assert.match(error, /data-debug-id="ticket-usage-error"[^>]*>Could not load token usage\./);
+  // A card-sized placeholder (min height), not one line, to limit layout shift.
+  assert.match(loading, /data-debug-id="ticket-usage-loading" aria-busy="true" class="flex min-h-72 /);
+  assert.match(textOf(loading, 'ticket-usage-loading'), /^Loading token usage…$/);
+  const error = await render(React.createElement(card.TicketUsageCard, { data: { ...base, error: true, retry: () => {} }, started: true }));
+  assert.match(textOf(error, 'ticket-usage-error'), /^Could not load token usage\.Retry$/);
+  assert.match(error, /<button[^>]*data-debug-id="ticket-usage-retry-btn"/);
+  // Without a retry callback there is no dead button.
+  const noRetry = await render(React.createElement(card.TicketUsageCard, { data: { ...base, error: true }, started: true }));
+  assert.doesNotMatch(noRetry, /ticket-usage-retry-btn/);
+});
+
+test('error Retry calls the hook\u2019s retry', async () => {
+  const React = await import('react');
+  let calls = 0;
+  const el: any = card.TicketUsageCard({ data: { usage: null, chainTotalTokens: null, loading: false, error: true, retry: () => { calls += 1; } }, started: true });
+  // Find the Button element in the returned tree and invoke its onClick.
+  const find = (node: any): any => {
+    if (!node || typeof node !== 'object') return null;
+    if (node.props?.['data-debug-id'] === 'ticket-usage-retry-btn') return node;
+    const kids = React.Children.toArray(node.props?.children);
+    for (const k of kids) { const hit = find(k); if (hit) return hit; }
+    return null;
+  };
+  const btn = find(el);
+  assert.ok(btn, 'retry button');
+  btn.props.onClick();
+  assert.equal(calls, 1);
+});
+
+test('stat label is Cost; its caption says estimate, reported or mixed', async () => {
+  const html = await view({ usage: model.normalizeTaskTokenUsage(WIRE)! });
+  assert.match(textOf(html, 'ticket-usage-cost'), /^Cost~\$36\.79estimate$/);
+  assert.doesNotMatch(html, /Est\. cost/);
 });
 
 test('pure helpers: percentages and role split', () => {
