@@ -158,3 +158,54 @@ test_apply_bridge_token_usage_promotion_guards :: proc(t: ^testing.T) {
 	testing.expect(t, !res.totals_added, "another bridge's pin is not promoted")
 	testing.expect_value(t, len(fake.finals), 0)
 }
+
+// REQ-TTU-2: with apply_token_frame the whole frame, plus the attribution read
+// by the caller, goes to the repository in one call (one transaction).
+@(private = "file")
+Tok_Frame_Fake :: struct {
+	calls: int,
+	frame: iface.Agent_Token_Frame,
+	json:  string,
+}
+
+@(private = "file")
+tok_fake_frame :: proc(ctx: rawptr, frame: iface.Agent_Token_Frame) -> (iface.Agent_Token_Frame_Result, domain.Domain_Error) {
+	f := (^Tok_Frame_Fake)(ctx)
+	f.calls += 1
+	f.frame = frame
+	f.json = strings.clone(frame.snapshot_json, context.temp_allocator)
+	return iface.Agent_Token_Frame_Result{snapshot_saved = frame.has_snapshot, totals_added = frame.has_final, attributed = true}, {}
+}
+
+@(private = "file")
+tok_fail_update :: proc(ctx: rawptr, instance_id, bridge_id, usage_json, updated_at: string) -> (bool, domain.Domain_Error) {
+	return false, domain.domain_error(.Internal_Error, "the three-call path must not run")
+}
+
+@(test)
+test_apply_bridge_token_usage_uses_one_frame_call_with_attribution :: proc(t: ^testing.T) {
+	fake: Tok_Frame_Fake
+	repo := iface.Agent_Repository{ctx = &fake, apply_token_frame = tok_fake_frame, update_token_usage = tok_fail_update}
+	svc := Agent_Service{agents = &repo}
+	live := `{"tool_calls":2,"est_tokens_total":40,"run_count":4,"consumption":{"input":10,"output":5},"compactions":0,"updated_at_ms":9}`
+	final := `{"tool_calls":9,"est_tokens_total":700,"run_count":3,"compactions":0,"updated_at_ms":8}`
+	claim := domain.Task_Token_Claim{task_id = "task_1", attempt_no = 2, kind = "review"}
+	res, err := apply_bridge_token_usage(&svc, "brg", "inst", live, final, Token_Usage_Attribution{claim = claim, activity_status = "idle"})
+	testing.expect_value(t, err.code, domain.Error_Code.None)
+	testing.expect(t, res.snapshot_saved && res.totals_added && res.attributed)
+	testing.expect_value(t, fake.calls, 1)
+	testing.expect(t, fake.frame.has_snapshot && fake.frame.has_final)
+	testing.expect_value(t, fake.frame.final.run_count, 3)
+	testing.expect_value(t, fake.frame.snapshot.consumption.input, i64(10))
+	testing.expect(t, strings.contains(fake.json, `"run_count":4`), "the canonical snapshot JSON is passed")
+	got, has := fake.frame.claim.?
+	testing.expect(t, has && got == claim)
+	testing.expect_value(t, fake.frame.activity_status, "idle")
+	testing.expect(t, !fake.frame.coordinator)
+
+	// A final of unknown generation and an invalid snapshot are dropped; a
+	// frame with nothing left makes no call.
+	res, err = apply_bridge_token_usage(&svc, "brg", "inst", `{"nope":1}`, `{"tool_calls":1,"est_tokens_total":1,"compactions":0,"updated_at_ms":1}`)
+	testing.expect(t, err.code == .None && res == (Token_Usage_Apply_Result{}))
+	testing.expect_value(t, fake.calls, 1)
+}

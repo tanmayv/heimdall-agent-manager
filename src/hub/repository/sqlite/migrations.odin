@@ -1047,6 +1047,10 @@ MIGRATION_391_EXTENSION_VERSION_SYNC :: #load("migrations/391_extension_version_
 
 MIGRATION_392_EXTENSION_VERSION_SYNC :: #load("migrations/392_extension_version_sync_0_5_165.sql", string)
 
+// Task-level token usage (REQ-TTU-2): buckets, per-run readings, instance
+// reset excess, readings seeded from the stored snapshots.
+MIGRATION_TASK_TOKEN_USAGE_001 :: #load("migrations/task_token_usage_001.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1503,6 +1507,7 @@ migration_order :: [?]string {
 	"skills_002_usage.sql",
 	"391_extension_version_sync_0_5_164.sql",
 	"392_extension_version_sync_0_5_165.sql",
+	"task_token_usage_001.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1593,6 +1598,13 @@ run_migrations :: proc(
 		}
 		// 215 commits atomically; repair a crash before its ledger insert.
 		if name == "215_bots_whatsapp.sql" && sqlite_object_exists(conn, "channel_push_events_pending") {
+			mark_migration_applied(conn, name)
+			continue
+		}
+		// task_token_usage_001 commits atomically; its last column proves a commit
+		// that crashed before its ledger insert (re-running it would fail on the
+		// duplicate ALTER TABLE).
+		if name == "task_token_usage_001.sql" && table_column_exists(conn, "agent_instances", "token_reset_excess_tool_calls") {
 			mark_migration_applied(conn, name)
 			continue
 		}
@@ -2187,6 +2199,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "task_token_usage_001.sql" do return strings.clone(MIGRATION_TASK_TOKEN_USAGE_001)
 	if name == "392_extension_version_sync_0_5_165.sql" do return strings.clone(MIGRATION_392_EXTENSION_VERSION_SYNC)
 	if name == "391_extension_version_sync_0_5_164.sql" do return strings.clone(MIGRATION_391_EXTENSION_VERSION_SYNC)
 	if name == "390_extension_version_sync_0_5_163.sql" do return strings.clone(MIGRATION_390_EXTENSION_VERSION_SYNC)

@@ -13,7 +13,7 @@ Agent_Repo_SQLite :: struct {
 
 new_agent_repository :: proc(impl: ^Agent_Repo_SQLite, conn: ^Conn) -> iface.Agent_Repository {
 	impl.conn = conn
-	return iface.Agent_Repository{ctx = rawptr(impl), list_instances_filtered=agent_list_instances_filtered_sqlite, list_action_instances=agent_list_action_instances_sqlite, runtime_busy=agent_runtime_busy_sqlite, list_agent_refs=agent_catalog_agents, list_instance_refs=agent_catalog_instances, reconfiguration_begin = instance_reconfiguration_begin_sqlite, reconfiguration_get = instance_reconfiguration_get_sqlite, reconfiguration_advance = instance_reconfiguration_advance_sqlite, reconfiguration_list = instance_reconfiguration_list_sqlite, reconfiguration_list_waiting = instance_reconfiguration_list_waiting_sqlite, reconfiguration_begin_superseding = instance_reconfiguration_begin_superseding_sqlite, save = agent_save_sqlite, get = agent_get_sqlite, list_by_owner = agent_list_by_owner_sqlite, save_support = agent_save_support_sqlite, get_support = agent_get_support_sqlite, list_support = agent_list_support_sqlite, delete_support = agent_delete_support_sqlite, save_instance = agent_save_instance_sqlite, save_instance_guarded = agent_save_instance_guarded_sqlite, get_instance = agent_get_instance_sqlite, delete_instance = agent_delete_instance_sqlite, list_instances_by_owner = agent_list_instances_by_owner_sqlite, list_instances_by_bridge = agent_list_instances_by_bridge_sqlite, list_instances_by_chain = agent_list_instances_by_chain_sqlite, list_tool_instances_by_chain = agent_list_tool_instances_by_chain_sqlite, get_tool_instance = agent_get_tool_instance_sqlite, list_active_runtime_instances = agent_list_active_runtime_instances_sqlite, next_title_counter = agent_next_title_counter_sqlite, update_token_usage = agent_update_token_usage_sqlite, add_token_totals = agent_add_token_totals_sqlite, touch_user_activity = agent_touch_user_activity_sqlite, get_user_activity = agent_get_user_activity_sqlite, set_stop_reason = agent_set_stop_reason_sqlite, set_provider_group = agent_set_provider_group_sqlite}
+	return iface.Agent_Repository{ctx = rawptr(impl), list_instances_filtered=agent_list_instances_filtered_sqlite, list_action_instances=agent_list_action_instances_sqlite, runtime_busy=agent_runtime_busy_sqlite, list_agent_refs=agent_catalog_agents, list_instance_refs=agent_catalog_instances, reconfiguration_begin = instance_reconfiguration_begin_sqlite, reconfiguration_get = instance_reconfiguration_get_sqlite, reconfiguration_advance = instance_reconfiguration_advance_sqlite, reconfiguration_list = instance_reconfiguration_list_sqlite, reconfiguration_list_waiting = instance_reconfiguration_list_waiting_sqlite, reconfiguration_begin_superseding = instance_reconfiguration_begin_superseding_sqlite, save = agent_save_sqlite, get = agent_get_sqlite, list_by_owner = agent_list_by_owner_sqlite, save_support = agent_save_support_sqlite, get_support = agent_get_support_sqlite, list_support = agent_list_support_sqlite, delete_support = agent_delete_support_sqlite, save_instance = agent_save_instance_sqlite, save_instance_guarded = agent_save_instance_guarded_sqlite, get_instance = agent_get_instance_sqlite, delete_instance = agent_delete_instance_sqlite, list_instances_by_owner = agent_list_instances_by_owner_sqlite, list_instances_by_bridge = agent_list_instances_by_bridge_sqlite, list_instances_by_chain = agent_list_instances_by_chain_sqlite, list_tool_instances_by_chain = agent_list_tool_instances_by_chain_sqlite, get_tool_instance = agent_get_tool_instance_sqlite, list_active_runtime_instances = agent_list_active_runtime_instances_sqlite, next_title_counter = agent_next_title_counter_sqlite, update_token_usage = agent_update_token_usage_sqlite, add_token_totals = agent_add_token_totals_sqlite, apply_token_frame = agent_apply_token_frame_sqlite, touch_user_activity = agent_touch_user_activity_sqlite, get_user_activity = agent_get_user_activity_sqlite, set_stop_reason = agent_set_stop_reason_sqlite, set_provider_group = agent_set_provider_group_sqlite}
 }
 
 agent_delete_instance_sqlite :: proc(ctx: rawptr, instance_id: string) -> (bool, domain.Domain_Error) {
@@ -422,14 +422,20 @@ agent_update_token_usage_sqlite :: proc(ctx: rawptr, instance_id, bridge_id, usa
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
 	impl := (^Agent_Repo_SQLite)(ctx)
+	return agent_update_token_usage_on(impl.conn.db, instance_id, bridge_id, usage_json, updated_at)
+}
+
+// agent_update_token_usage_on is the snapshot UPDATE, shared with
+// agent_apply_token_frame_sqlite (which runs it inside its transaction).
+agent_update_token_usage_on :: proc(db: sqlite3, instance_id, bridge_id, usage_json, updated_at: string) -> (bool, domain.Domain_Error) {
 	stmt: sqlite3_stmt = nil
 	// An unchanged snapshot (status frames repeat it) is not rewritten, so
 	// changes=0 also tells the caller there is nothing to announce.
 	query := "UPDATE agent_instances SET token_usage_json = ?1, token_usage_updated_at = ?2 WHERE agent_instance_id = ?3 AND bridge_id = ?4 AND kind = 'agent' AND COALESCE(token_usage_json, '') != ?1;"
-	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK do return false, domain.domain_error(.Internal_Error, "failed to prepare token usage update")
+	if sqlite3_prepare_v2(db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK do return false, domain.domain_error(.Internal_Error, "failed to prepare token usage update")
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, usage_json); bind_text(stmt, 2, updated_at); bind_text(stmt, 3, instance_id); bind_text(stmt, 4, bridge_id)
-	rc, changes := step_changes(impl.conn.db, stmt)
+	rc, changes := step_changes(db, stmt)
 	if rc != SQLITE_DONE do return false, domain.domain_error(.Internal_Error, "token usage could not be saved")
 	return changes > 0, {}
 }
@@ -443,12 +449,19 @@ agent_add_token_totals_sqlite :: proc(ctx: rawptr, instance_id, bridge_id: strin
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
 	impl := (^Agent_Repo_SQLite)(ctx)
+	return agent_add_token_totals_on(impl.conn.db, instance_id, bridge_id, run_count, totals)
+}
+
+// agent_add_token_totals_on is the guarded totals UPDATE, shared with
+// agent_apply_token_frame_sqlite: its result is the lifetime guard that bucket
+// writes of a final or promotion follow (plan 4.1.1).
+agent_add_token_totals_on :: proc(db: sqlite3, instance_id, bridge_id: string, run_count: int, totals: domain.Agent_Token_Run_Totals) -> (bool, domain.Domain_Error) {
 	if run_count <= 0 do return false, {}
 	stmt: sqlite3_stmt = nil
 	query := "UPDATE agent_instances SET token_total_context_tokens = COALESCE(token_total_context_tokens, 0) + ?1, token_total_est_tool_tokens = COALESCE(token_total_est_tool_tokens, 0) + ?2, token_total_output_tokens = COALESCE(token_total_output_tokens, 0) + ?3, token_runs_counted = COALESCE(token_runs_counted, 0) + 1, token_totals_last_run = ?4, " +
 		"token_total_input_uncached = COALESCE(token_total_input_uncached, 0) + ?7, token_total_cache_read = COALESCE(token_total_cache_read, 0) + ?8, token_total_cache_write = COALESCE(token_total_cache_write, 0) + ?9, token_total_consumed_output = COALESCE(token_total_consumed_output, 0) + ?10, token_total_reasoning = COALESCE(token_total_reasoning, 0) + ?11, token_total_cost_usd_micros = COALESCE(token_total_cost_usd_micros, 0) + ?12, token_cost_reported = COALESCE(token_cost_reported, 0) | ?13, token_consumption_runs = COALESCE(token_consumption_runs, 0) + ?14, token_total_legacy_tokens = COALESCE(token_total_legacy_tokens, 0) + ?15, token_total_tool_calls = COALESCE(token_total_tool_calls, 0) + ?16 " +
 		"WHERE agent_instance_id = ?5 AND bridge_id = ?6 AND kind = 'agent' AND COALESCE(token_totals_last_run, 0) < ?4 AND ?4 <= run_count;"
-	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK do return false, domain.domain_error(.Internal_Error, "failed to prepare token totals update")
+	if sqlite3_prepare_v2(db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK do return false, domain.domain_error(.Internal_Error, "failed to prepare token totals update")
 	defer sqlite3_finalize(stmt)
 	sqlite3_bind_int64(stmt, 1, max(totals.context_tokens, 0)); sqlite3_bind_int64(stmt, 2, max(totals.est_tool_tokens, 0)); sqlite3_bind_int64(stmt, 3, max(totals.output_tokens, 0)); sqlite3_bind_int64(stmt, 4, i64(run_count))
 	bind_text(stmt, 5, instance_id); bind_text(stmt, 6, bridge_id)
@@ -464,7 +477,7 @@ agent_add_token_totals_sqlite :: proc(ctx: rawptr, instance_id, bridge_id: strin
 	sqlite3_bind_int64(stmt, 10, max(c.output, 0)); sqlite3_bind_int64(stmt, 11, max(c.reasoning, 0)); sqlite3_bind_int64(stmt, 12, max(c.cost_usd_micros, 0))
 	sqlite3_bind_int64(stmt, 13, cost_flags); sqlite3_bind_int64(stmt, 14, consumption_runs); sqlite3_bind_int64(stmt, 15, legacy)
 	sqlite3_bind_int64(stmt, 16, max(totals.tool_calls, 0))
-	rc, changes := step_changes(impl.conn.db, stmt)
+	rc, changes := step_changes(db, stmt)
 	if rc != SQLITE_DONE do return false, domain.domain_error(.Internal_Error, "token totals could not be saved")
 	return changes > 0, {}
 }
