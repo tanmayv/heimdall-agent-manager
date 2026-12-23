@@ -280,3 +280,82 @@ test_c7b_a_remote_kind_bridge_the_record_does_not_name_is_ordered_after_local ::
 	_, ok, _ := route(e)
 	testing.expect(t, ok && route_dispatched == "brg_l", route_dispatched)
 }
+
+// P-cloud4 M0 (REQ-CLD-20): mcp_bridge_wait is the device job's wake probe. It never
+// dispatches, never kicks a start and never clears a hold.
+@(private = "file")
+wait_probe :: proc(e: ^Route_Env) -> (bool, bool, string) {
+	return mcp_bridge_wait(e.g, route_job(e))
+}
+
+@(test)
+test_m0_wait_probe_is_waiting_while_the_remote_starts_and_ready_once_eligible :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator // repository rows are cloned per read
+	e := route_env(t); defer route_env_destroy(e)
+	route_bridge(e, "brg_r", KEY_R, false, false)
+	route_remote(e, "brg_r", "starting")
+	ready, waiting, hint := wait_probe(e)
+	testing.expect(t, !ready && waiting && hint == MCP_HINT_STARTING, hint)
+	// Connected but not yet advertising the transform: still worth waiting for.
+	route_bridge(e, "brg_r", KEY_R, true, true, feature = false)
+	route_remote(e, "brg_r", "connected")
+	ready, waiting, hint = wait_probe(e)
+	testing.expect(t, !ready && waiting && hint == MCP_HINT_NOT_READY, hint)
+	route_bridge(e, "brg_r", KEY_R, true, true)
+	ready, waiting, hint = wait_probe(e)
+	testing.expect(t, ready && !waiting && hint == "", hint)
+	testing.expect_value(t, route_dispatches, 0)
+	testing.expect_value(t, e.kicks, 0)
+}
+
+@(test)
+test_m0_wait_probe_has_no_side_effect_on_a_sleeping_record :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator // repository rows are cloned per read
+	e := route_env(t); defer route_env_destroy(e)
+	route_bridge(e, "brg_r", KEY_R, false, false)
+	route_remote(e, "brg_r", "sleeping")
+	_, waiting, _ := wait_probe(e)
+	testing.expect(t, waiting, "a sleeping record that would be started reads as starting")
+	rec, found, _ := iface.remote_bridge_get(e.g.remote_bridges.repo, domain.User_ID(ROUTE_OWNER))
+	testing.expect(t, found && rec.state == .Sleeping, "no transition")
+	testing.expect_value(t, e.kicks, 0)
+}
+
+@(test)
+test_m0_wait_probe_stops_on_off_failure_and_a_hold_and_never_starts :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator // repository rows are cloned per read
+	e := route_env(t); defer route_env_destroy(e)
+	route_bridge(e, "brg_r", KEY_R, false, false)
+	cases := []struct{state, last_error, want: string}{
+		{"disabled", "", MCP_HINT_OFF},
+		{"needs_reenroll", "", MCP_HINT_REENROLL},
+		{"draining", "", MCP_HINT_DRAINING},
+		{"sleeping", "unavailable", MCP_HINT_START_FAILED},
+	}
+	for c in cases {
+		route_remote(e, "brg_r", c.state, c.last_error)
+		ready, waiting, hint := wait_probe(e)
+		testing.expectf(t, !ready && !waiting && hint == c.want, "%s: %s", c.state, hint)
+	}
+	// A user_stop hold (admission refusal): no waiting, the fixed phrase, no start.
+	route_remote(e, "brg_r", "sleeping")
+	rb.with_admission_check(&e.g.remote_bridges, proc(ctx: rawptr, owner: domain.User_ID) -> rb.Admission {
+		return {ok = false, reason = rb.ADMISSION_USER_STOP}
+	}, nil)
+	ready, waiting, hint := wait_probe(e)
+	testing.expect(t, !ready && !waiting && hint == MCP_HINT_REFUSED, hint)
+	_, ok, thint := route(e)
+	testing.expect(t, !ok && thint == MCP_HINT_REFUSED, thint)
+	testing.expect_value(t, e.kicks, 0)
+	rec, _, _ := iface.remote_bridge_get(e.g.remote_bridges.repo, domain.User_ID(ROUTE_OWNER))
+	testing.expect(t, rec.state == .Sleeping, "the hold is not cleared and nothing starts")
+}
+
+@(test)
+test_m0_wait_probe_with_no_remote_record_does_not_wait :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator // repository rows are cloned per read
+	e := route_env(t); defer route_env_destroy(e)
+	route_bridge(e, "brg_l", KEY_L, false, false)
+	ready, waiting, hint := wait_probe(e)
+	testing.expect(t, !ready && !waiting && hint == "", hint)
+}

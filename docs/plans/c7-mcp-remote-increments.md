@@ -65,6 +65,14 @@
 3. **A connected remote bridge that is not eligible** (`.Ready` but no unseal identity, no `mcp_transform_v1`, or not approved in the job's snapshot) gets the hint **not_ready**, with no wait. C3 makes a booted bridge eligible: it unlocks, gets its identity and advertises the feature.
 4. **No remote bridge and no local one:** today's behaviour, with no hint.
 
+> **Amended by P-cloud4 M0 (REQ-CLD-20, 2026-12-23).** The transform still never waits. After it returns a hint, `mcp_device_transform` keeps the browser's window and also asks `mcp_bridge_wait` every 250 ms whether a bridge is eligible.
+> - **Still starting or not ready:** it keeps waiting until 24 s into the request.
+> - **Eligible:** it sends a **fresh** job (new request id, generation, deadline and digest) through the transform.
+> - **Start failed, a hold, or turned off:** it stops waiting.
+> - **Not eligible by 24 s:** it answers with the hint, now "your cloud bridge is starting; retry in a few seconds".
+>
+> The signed deadline bound (5 s) and the 30 s request cap are unchanged.
+
 ### 3.3 Hints: path, precedence, fixed phrases
 - **Path:** `bridge_transform` becomes `proc(ctx, job) -> (result: string, ok: bool, hint: string)`. `mcp_device_transform` keeps the hint. It returns `decryption_unavailable: <phrase>` **only after the device fallback also failed**. A hint never replaces `cancelled`, `result_too_large` or the 401 path (`mcp_control_handlers.odin:400-403`). Without a hint, the bare `decryption_unavailable` is unchanged.
 - **Phrases** (fixed; never `last_error` text, never "pairing"):

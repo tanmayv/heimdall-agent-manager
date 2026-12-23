@@ -41,6 +41,10 @@ MCP_Control_Handlers :: struct {
 	bridge_ctx:rawptr,
 	// result, ok, and a fixed hint phrase (C7b) shown after the device fallback fails.
 	bridge_transform:proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,string),
+	// Optional wake probe (P-cloud4 M0): ready = a bridge is eligible for job now;
+	// waiting = the owner's cloud bridge is starting or connected-but-not-eligible, so
+	// the device job keeps waiting; hint = its current fixed phrase. No side effect.
+	bridge_wait:proc(ctx:rawptr,job:vault.Control_Job)->(ready:bool,waiting:bool,hint:string),
 }
 // 64KiB agent instructions may expand sixfold when JSON-escaped; typed tool
 // field limits remain stricter than this bounded transport envelope.

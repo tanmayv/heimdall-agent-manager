@@ -19,15 +19,50 @@ import jsonx "odin_test:lib/jsonx"
 // docs/plans/c7-mcp-remote-increments.md §3.2). With no eligible bridge and a remote
 // bridge record, it asks C7a's ensure_started (a sleeping bridge is started) and returns
 // at once with a fixed hint phrase (§3.3): it never waits, so the device fallback keeps
-// its full window. Verification of the result is the caller's, unchanged.
+// its full window. The device job then waits for a waking bridge through
+// mcp_bridge_wait (P-cloud4 M0) and sends it a fresh job. Verification of the result
+// is the caller's, unchanged.
 mcp_bridge_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,string) {
 	g:=(^App_Graph)(ctx)
+	result,ok,found,has_remote,listed:=mcp_bridge_scan(g,job,true)
+	if !listed do return "",false,""
+	if found do return result,ok,""
+	if !has_remote do return "",false,""
+	// No eligible bridge: tell the user why, and start a sleeping remote bridge.
+	st,serr:=remote_bridge_ensure_started(g,domain.User_ID(job.owner))
+	if serr.code!=.None do return "",false,""
+	return "",false,mcp_bridge_hint(st.kind)
+}
+
+// mcp_bridge_wait is the device job's wake probe (P-cloud4 M0, REQ-CLD-20). It has no
+// side effect: no dispatch, no start (the transform above already asked for one) and
+// never a hold cleared. ready = some bridge is eligible for job now; waiting = the
+// owner's cloud bridge is starting or connected but not yet eligible (worth waiting
+// for); hint = the fixed phrase for its current status.
+mcp_bridge_wait :: proc(ctx:rawptr,job:vault.Control_Job)->(ready:bool,waiting:bool,hint:string) {
+	g:=(^App_Graph)(ctx)
+	_,_,found,has_remote,listed:=mcp_bridge_scan(g,job,false)
+	if !listed do return false,false,""
+	if found do return true,false,""
+	if !has_remote do return false,false,""
+	st,serr:=remote_bridge_service.start_preview(&g.remote_bridges,domain.User_ID(job.owner),&g.remote_worker,.After_Backoff)
+	if serr.code!=.None do return false,false,""
+	return false,st.kind==.Starting || st.kind==.Ready,mcp_bridge_hint(st.kind)
+}
+
+// mcp_bridge_scan walks the owner's bridges, local first and the remote one last, and
+// stops at the first eligible one: with dispatch it sends job there and answers its
+// result. found = an eligible bridge exists; has_remote = the owner has a remote
+// bridge record; listed = false if the bridge list could not be read.
+@(private="file")
+mcp_bridge_scan :: proc(g:^App_Graph,job:vault.Control_Job,dispatch:bool)->(result:string,ok,found,has_remote,listed:bool) {
 	all,err:=bridge.list_bridges(&g.bridges,mcp.control_auth(job.owner))
-	if err.code!=.None do return "",false,""
+	if err.code!=.None do return "",false,false,false,false
 	defer {for &b in all do domain.bridge_destroy(&b);delete(all)}
 	// The remote bridge is the one the owner's lifecycle record names.
-	rec,has_remote,rerr:=iface.remote_bridge_get(g.remote_bridges.repo,domain.User_ID(job.owner))
-	if rerr.code!=.None do has_remote=false
+	listed=true
+	rec,rfound,rerr:=iface.remote_bridge_get(g.remote_bridges.repo,domain.User_ID(job.owner))
+	has_remote=rfound && rerr.code==.None
 	remote_id:=rec.bridge_id if has_remote else ""
 	for pass in 0..<2 {
 		for b in all {
@@ -44,21 +79,18 @@ mcp_bridge_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,str
 			// to: a reconnect in between (a new generation) is refused before the send.
 			device,generation,eligible:=mcp_bridge_eligible(g,job,b)
 			if !eligible do continue
+			if !dispatch do return "",false,true,has_remote,true
 			// A connected remote bridge is used here without ensure_started, so C4/C5's
 			// admission (shared rules §3: every new remote placement, connected
 			// included) must be checked on this path too once it exists: C5.2 wires it
 			// (holds), until then admission (C4.1) allows everything.
-			dispatch:=mcp_bridge_dispatch_hook if mcp_bridge_dispatch_hook!=nil else mcp_bridge_dispatch
-			result,ok:=dispatch(g,job,b,device,generation)
+			send:=mcp_bridge_dispatch_hook if mcp_bridge_dispatch_hook!=nil else mcp_bridge_dispatch
+			result,ok=send(g,job,b,device,generation)
 			// One candidate only: leave the remaining budget for an unlocked browser.
-			return result,ok,""
+			return result,ok,true,has_remote,true
 		}
 	}
-	if !has_remote do return "",false,""
-	// No eligible bridge: tell the user why, and start a sleeping remote bridge.
-	st,serr:=remote_bridge_ensure_started(g,domain.User_ID(job.owner))
-	if serr.code!=.None do return "",false,""
-	return "",false,mcp_bridge_hint(st.kind)
+	return "",false,false,has_remote,true
 }
 
 // Test seam: replaces the send-and-wait step (tests record which bridge was chosen).
@@ -66,7 +98,7 @@ mcp_bridge_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,str
 mcp_bridge_dispatch_hook: proc(g:^App_Graph,job:vault.Control_Job,b:domain.Bridge,device:string,generation:int)->(string,bool)
 
 // Fixed hint phrases (plan §3.3): never last_error or Worker text, never "pairing".
-MCP_HINT_STARTING :: "your cloud bridge is starting; retry in about 30 seconds"
+MCP_HINT_STARTING :: "your cloud bridge is starting; retry in a few seconds"
 MCP_HINT_NOT_READY :: "your cloud bridge is connected but not ready to decrypt yet; retry shortly"
 MCP_HINT_DRAINING :: "your cloud bridge is stopping; retry in about a minute"
 MCP_HINT_OFF :: "your cloud bridge is turned off; turn it on in Settings"
