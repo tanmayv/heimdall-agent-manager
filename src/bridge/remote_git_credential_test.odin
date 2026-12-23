@@ -895,3 +895,72 @@ remote_git_no_origin_touching_git_call_bypasses_wd_git_remote :: proc(t: ^testin
 		}
 	}
 }
+
+// ---- Commit identity (E8-F2) ------------------------------------------------------------
+
+@(private = "file")
+Id_Git :: struct {
+	email: string,          // what `config user.email` answers ('' = unset, exit 1)
+	set:   [dynamic]string, // the `config <key> <value>` writes, as "key=value"
+}
+
+@(private = "file")
+id_git_run :: proc(user: rawptr, argv: []string, timeout: time.Duration, input: string) -> (string, int) {
+	g := (^Id_Git)(user)
+	// argv: git -C <clone> config <key> [value]
+	if len(argv) == 5 && argv[3] == "config" && argv[4] == "user.email" {
+		return g.email, 0 if g.email != "" else 1
+	}
+	if len(argv) == 6 && argv[3] == "config" {
+		append(&g.set, fmt.tprintf("%s=%s", argv[4], argv[5]))
+		return "", 0
+	}
+	return "", 1
+}
+
+@(test)
+remote_git_commit_identity_is_the_github_account_from_the_token_answer :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	context.allocator = context.temp_allocator
+	saved_active := sync.atomic_load(&bridge_remote_active)
+	defer {
+		sync.atomic_store(&bridge_remote_active, saved_active)
+		remote_git_token_request = remote_git_token_from_hub
+		remote_git_forget()
+		remote_git_identity_reset()
+	}
+	remote_git_identity_reset()
+	remote_git_forget()
+	a := remote_git_token_parse(200, transmute([]byte)string(`{"data":{"token":"ghs_id","expires_at":"2099-01-01T00:00:00Z","github_login":"octo-cat","github_user_id":583231}}`))
+	testing.expect(t, a.github_login == "octo-cat" && a.github_user_id == 583231, "parsed the account")
+	ct_set_answer(a)
+	remote_git_token_request = ct_fake_request
+	_, why := remote_git_token("repo_identity")
+	testing.expect_value(t, why, "")
+	name, email, ok := remote_git_identity()
+	testing.expect(t, ok && name == "octo-cat" && email == "583231+octo-cat@users.noreply.github.com", "noreply identity")
+
+	// A cloud bridge sets it on a clone with no identity, and leaves a configured one alone.
+	sync.atomic_store(&bridge_remote_active, true)
+	ig := Id_Git{set = make([dynamic]string, context.temp_allocator)}
+	g := WD_Git{run = id_git_run, user = &ig}
+	delivery_set_remote_identity(g, "/clone")
+	testing.expect(t, len(ig.set) == 2 && ig.set[0] == "user.name=octo-cat" && ig.set[1] == "user.email=583231+octo-cat@users.noreply.github.com", "identity written to the clone")
+	ig2 := Id_Git{email = "me@example.com", set = make([dynamic]string, context.temp_allocator)}
+	delivery_set_remote_identity(WD_Git{run = id_git_run, user = &ig2}, "/clone")
+	testing.expect_value(t, len(ig2.set), 0)
+
+	// A local bridge never writes an identity.
+	sync.atomic_store(&bridge_remote_active, false)
+	ig3 := Id_Git{set = make([dynamic]string, context.temp_allocator)}
+	delivery_set_remote_identity(WD_Git{run = id_git_run, user = &ig3}, "/clone")
+	testing.expect_value(t, len(ig3.set), 0)
+
+	// A login outside GitHub's alphabet (or no account id) is ignored.
+	remote_git_identity_reset()
+	remote_git_forget()
+	ct_set_answer({status = 200, token = "ghs_bad", expires_at = "2099-01-01T00:00:00Z", github_login = "evil\n[core]", github_user_id = 1})
+	_, _ = remote_git_token("repo_identity_bad")
+	_, _, ok = remote_git_identity()
+	testing.expect(t, !ok, "hostile login ignored")
+}

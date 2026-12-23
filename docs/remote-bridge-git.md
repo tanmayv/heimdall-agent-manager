@@ -46,6 +46,11 @@ returns it to the bridge once. It never stores the token, never logs it, and nev
 puts it in the cache that lists repositories for the New project page. The hub
 records every request, minted or refused, in an audit table that has no token column.
 
+With the token the hub also returns your GitHub login and account id. The bridge uses
+them as the commit identity of its repository clones when none is configured:
+`<login> <id+login@users.noreply.github.com>`. GitHub shows those commits as yours,
+and your real email stays out of the history. Local bridges keep their own identity.
+
 ## Who can use the token (the threat model)
 
 **Agents on a cloud bridge run with the bridge's trust.** Today there is no wall

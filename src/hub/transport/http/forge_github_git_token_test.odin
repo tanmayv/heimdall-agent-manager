@@ -361,18 +361,20 @@ rt_call :: proc(r: ^Route_Fixture, repo_id: string, auth := true) -> Response {
 }
 
 @(test)
-test_c122_remote_bridge_gets_a_token_and_only_token_and_expires_at :: proc(t: ^testing.T) {
+test_c122_remote_bridge_gets_a_token_its_expiry_and_the_github_account :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	r := rt_setup(t); defer rt_close(r)
 	resp := rt_call(r, r.repo_id)
 	testing.expectf(t, resp.status == 200, "status %d: %s", resp.status, resp.body)
 	testing.expect(t, strings.contains(resp.body, GT_MINTED) && strings.contains(resp.body, `"expires_at":"2026-12-22T10:00:00Z"`), resp.body)
-	// The data object carries exactly two keys.
+	// The data object carries exactly four keys: the token, its expiry, and the owner's
+	// GitHub login and account id for the commit identity (E8-F2).
 	i := strings.index(resp.body, `"data":{`)
 	if testing.expect(t, i >= 0, resp.body) {
 		data := resp.body[i + len(`"data":{`):]
 		data = data[:strings.index_byte(data, '}')]
-		testing.expectf(t, strings.count(data, `":`) == 2, "only token and expires_at: %s", data)
+		testing.expectf(t, strings.count(data, `":`) == 4, "only token, expires_at, github_login and github_user_id: %s", data)
+		testing.expectf(t, strings.contains(data, `"github_login":"octo"`) && strings.contains(data, `"github_user_id":7`), "the checked GitHub account: %s", data)
 	}
 	testing.expect(t, resp.sensitive, "the response is marked sensitive")
 	for line in gt_logs do testing.expectf(t, !strings.contains(line, GT_MINTED), "token logged: %s", line)

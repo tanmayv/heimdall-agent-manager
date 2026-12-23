@@ -42,8 +42,11 @@ Bridge_Git_Token_Handlers :: struct {
 
 @(private = "file")
 Git_Token_Wire :: struct {
-	token:      string,
-	expires_at: string,
+	token:          string,
+	expires_at:     string,
+	// The commit identity a cloud bridge uses where none is configured (E8-F2).
+	github_login:   string,
+	github_user_id: i64,
 }
 
 // bridge_git_token_rate_ok counts this request against the bridge's hour and answers
@@ -134,7 +137,7 @@ bridge_git_token_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if repo_id == "" do return respond_error(domain.domain_error(.Validation_Failed, "repo_id is required"), req.request_id)
 	minted, why := forge_github_repo_token(h.forge, string(bridge.owner_user_id), bridge.bridge_id, repo_id, scoped = true)
 	if why != .None do return respond_error(bridge_git_token_error(why), req.request_id)
-	body, merr := json.marshal(Git_Token_Wire{token = minted.token, expires_at = minted.expires_at}, allocator = context.temp_allocator)
+	body, merr := json.marshal(Git_Token_Wire{token = minted.token, expires_at = minted.expires_at, github_login = minted.github_login, github_user_id = minted.github_user_id}, allocator = context.temp_allocator)
 	if merr != nil do return respond_error(domain.domain_error(.Internal_Error, "could not encode the token"), req.request_id)
 	resp := respond_success(string(body), req.request_id, auth_ctx_server_time(req))
 	resp.sensitive = true
