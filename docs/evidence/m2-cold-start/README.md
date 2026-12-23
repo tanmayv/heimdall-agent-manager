@@ -4,24 +4,19 @@ Date: 2026-12-23. Requirement: REQ-CLD-20 (the cold start is the user's wait). T
 
 ## Result
 
-| | Before (C0, Cloudflare `standard-1`, spike image) | Now (local Cloudflare dev run, ½ vCPU, 4 GiB) |
+| | Before (C0, Cloudflare `standard-1`, spike image) | Now (local run at ½ vCPU, 4 GiB; Cloudflare row on `standard-1`) |
 |---|---|---|
 | Bridge boot inside the container | ~15 s idle; 22.7–27.9 s with 1.5 MB of state (`docs/spikes/cloud-c0/README.md:143`) | **0.16–0.17 s** from container start to `bridge hub runtime ready` |
 | From `podman run` to hello (`local-run.sh start`) | — | **0.51–0.59 s** |
 | Hub view: start → `online/connected`, vault `unlocked` (MCP-eligible) | — | **0.42 s** (3 runs: 420, 420, 418 ms) |
+| Cloudflare `standard-1`: Worker `start` → bridge's first request | C0 container start → `onStart` p50 0.83 s, p95 6.1 s | **0.70–0.87 s** (7 wakes, p50 0.80 s) |
 | Image size | — | 1,017 MB → **982 MB** (−35.5 MB; see change) |
 
 - **Inside the box, the target is met by a factor of about 20.** Most of the gap from C0 was already closed by C3:
   - restore before exec;
   - unlock from the standing wrap with no device and no keystore round trip;
   - a provider-home bootstrap with no npm work at boot.
-- **Not covered here:** what remains on Cloudflare is the platform's part:
-  - Durable Object wake;
-  - container placement;
-  - the image pull on a node that has not cached it;
-  - the Worker → hub network path.
-
-  These were not measured here because measuring them needs a deploy to the Cloudflare account (see "Open").
+- **On Cloudflare `standard-1` (measured 2026-12-23, below), the platform's part is 0.70–0.87 s.** That is Worker `start` to the container's first call back, over 7 wakes. Together with the ~0.25 s hub handshake measured locally, a wake is about **1–1.2 s to MCP-eligible**. C0's p95 6.1 s for this phase is not reproduced. C10 still owns the full round trip with a real hub on Cloudflare.
 
 ## Per-phase profile (after, ½ vCPU)
 
@@ -81,14 +76,44 @@ Both are what the box runs. Trimming them (an npm prune, or dropping the ACP ada
 - `C35_IMAGE=… scripts/remote-bridge/image-tests.sh` on both images: **1 test, successful** (`remote_image_*`: users, git, production layout; clone on the first lease took 0.10 s).
 - Unlock security is unchanged: no source change. The standing wrap and split key are as in C3 (`src/bridge/remote_vault.odin`).
 
-## Open: Cloudflare `standard-1`
+## Cloudflare `standard-1`
 
-This was not measured on Cloudflare. A `wrangler` login for the owner's account is present on this Mac, and a dev Worker image (`heimdall-remote-bridge-dev`) was pushed earlier today. But measuring means deploying this branch's image and Worker to that account, and pointing a test hub at it through a tunnel. That is an outward-facing change, so it needs the owner's go-ahead. C10's end-to-end check on `standard-1` covers it otherwise. The platform phases to record there are:
+The owner approved the deploy on 2026-12-23. A separate Worker, `heimdall-rb-m2`, was deployed to the owner's account with `deploy/cloudflare/deploy.sh` and `instance_type: standard-1`, then removed with `teardown.sh`. The account now has no `heimdall-rb-m2` Worker, container application or image.
 
-- the Worker's `start` → `container.start()`;
-- the container's first log line;
-- `bridge hub runtime ready`;
-- the hub's `online/connected`.
+**Image.** This branch's `Dockerfile` (with `COPY --chmod`) was used. The amd64 binaries came from the E8 dev image `heimdall-remote-bridge-dev:4daa8692f` (`bundle/BUNDLE`: `source=4daa8692f…`), because this Mac has no amd64 builder image. Between `4daa8692f` and this head there are 5 commits in `src/bridge`/`src/shared`, none in boot or restore.
+
+**What was not measured.** The hub leg on Cloudflare. Cloudflare's quick-tunnel service answered 530 for three fresh `trycloudflare.com` hostnames, so no test hub could be reached from the container. The Worker was deployed with an unreachable `HUB_URL`, and no enrolment was done. So each wake measures the platform phases up to the bridge's first request:
+
+- DO wake;
+- container placement and start;
+- entrypoint;
+- the bridge's restore request (`GET /v1/c/<owner>/state`, 404 because it was not enrolled).
+
+The hub connect and hello is ~0.25 s at ½ vCPU in the local profile above (hello at 0.16–0.17 s after start, hub view at 0.42 s). Restoring real state adds 0.2–0.4 s at 7 KB (C0).
+
+**Method.** `cloudflare/cycle.sh` calls the Worker's hub API (`Bearer HUB_KEY`) for each wake:
+
+1. wait for `status` `stopped`;
+2. idle for 20 s or 300 s;
+3. `POST start`;
+4. find the container's state GET in a `wrangler tail --format json` capture;
+5. `POST stop`.
+
+`cloudflare/phases.py` reads the same capture and reports the time on the Worker's own clock, from the Worker receiving `start` to receiving the state GET. That avoids clock skew and the client RTT. Account id, subdomain and start ids are redacted in the logs.
+
+| Wake | Idle before | Worker `start` → container state GET (Worker clock) | Client: `start` response |
+|---|---|---|---|
+| 1 | 20 s | 874 ms | 1,263 ms |
+| 2 | 20 s | 827 ms | 1,226 ms |
+| 3 | 20 s | 820 ms | 1,320 ms |
+| 4 | 20 s | 698 ms | 1,106 ms |
+| 5 | 20 s | 735 ms | 1,191 ms |
+| 6 | 300 s | 804 ms | 1,553 ms |
+| 7 | 300 s | 724 ms | 1,661 ms |
+
+- Range **698–874 ms** (p50 804 ms). A 300 s idle made no difference.
+- The client column includes the round trip from this Mac (India) to the Worker, plus the library waiting for the container port.
+- Not covered: a node that has never pulled the image. Every wake here could land on a node that had cached it after the push. A first pull of the 982 MB image is the remaining tail risk. C10 should record at least one wake after a new image push.
 
 ## Reproduce
 
