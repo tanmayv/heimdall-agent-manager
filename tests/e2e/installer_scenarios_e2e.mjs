@@ -533,7 +533,9 @@ try {
   const failed = results.some(([, r]) => r !== 'PASS');
   if (failed) {
     const log = path.join(ROOT, 'hub', 'hub.log');
-    if (process.env.HEIMDALL_E2E_SHOW_HUB_LOG === '1' && fs.existsSync(log)) console.log(fs.readFileSync(log, 'utf8').split('\n').slice(-80).join('\n'));
+    // CI always shows it: the throwaway hub is deleted below, so this is the only trace.
+    const showLog = process.env.HEIMDALL_E2E_SHOW_HUB_LOG === '1' || process.env.GITHUB_ACTIONS === 'true';
+    if (showLog && fs.existsSync(log)) console.log(`== hub log (tail)\n${fs.readFileSync(log, 'utf8').split('\n').slice(-200).join('\n')}`);
     cleanup();
   }
   for (const c of children) { try { c.kill(); } catch { /* gone */ } }
