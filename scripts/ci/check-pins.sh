@@ -4,6 +4,8 @@
 # Windows builds. Fails when any of them drift:
 #   - flake.nix takes its Odin from ci/pins.json (mkOdin's odinPin), and the
 #     Windows jobs' ODIN_TAG equals that pin;
+#   - the flake and scripts/ci/install-odin.sh both apply ci/pins.json
+#     odin.patches (nix/patches/odin-*.patch), and those files exist;
 #   - OpenSSL and nats.c in nix/nats-windows-pin.json, and sqlite in
 #     ci/pins.json, equal what the flake links (nixpkgs at flake.lock's rev:
 #     pkgs.openssl, pkgs.libnats-c, pkgs.sqlite). libcurl and zlib need no
@@ -84,6 +86,27 @@ else
 	echo "check-pins: flake.nix no longer takes its Odin from ci/pins.json (mkOdin odinPin)" >&2
 	failed=1
 fi
+# Both Unix toolchains apply ci/pins.json odin.patches: the flake (mkOdin) and
+# scripts/ci/install-odin.sh. The files must exist.
+if grep -qF '(odinPin.patches or [ ])' "$root/flake.nix"; then
+	echo "check-pins: flake.nix applies ci/pins.json odin.patches"
+else
+	echo "check-pins: flake.nix no longer applies ci/pins.json odin.patches (mkOdin)" >&2
+	failed=1
+fi
+if ! grep -qF '["odin"].get("patches"' "$root/scripts/ci/install-odin.sh"; then
+	echo "check-pins: scripts/ci/install-odin.sh no longer applies ci/pins.json odin.patches" >&2
+	failed=1
+fi
+while IFS= read -r p; do
+	[[ -z "$p" ]] && continue
+	if [[ -f "$root/$p" ]]; then
+		echo "check-pins: Odin patch $p exists"
+	else
+		echo "check-pins: Odin patch $p (ci/pins.json odin.patches) does not exist" >&2
+		failed=1
+	fi
+done < <(pin "$root/ci/pins.json" '"\n".join(d["odin"].get("patches", []))')
 while IFS= read -r tag; do
 	compare "Odin (Windows ODIN_TAG)" "$odin_tag" "$tag" ".github/workflows"
 done < <(workflow_odin_tags "$root/.github/workflows")
