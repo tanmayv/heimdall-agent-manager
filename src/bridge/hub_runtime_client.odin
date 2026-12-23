@@ -545,12 +545,15 @@ bridge_hub_runtime_worker :: proc() {
 			// Shell sessions converge with the Hub through the WS shell_inventory
 			// snapshot (shell_inventory.odin); the old HTTP orphan reconcile
 			// (GET /bridges/{id}/shells, REQ-REAP-SHELL-1) duplicated it and is gone.
+			// Frames of an earlier connection are never acked (REQ-TTU-8).
+			bridge_token_flush_sync_counters()
             sync.atomic_store(&bridge_hub_runtime_up, true)
 			acp_chat_hub_reconnected()
 			bridge_task_chain_search_hub_reconnected()
 			if !bridge_hub_is_enroll_only_runtime() do bridge_local_status_write(true)
 			bridge_hub_runtime_loop(&conn, secure_form_generation)
             sync.atomic_store(&bridge_hub_runtime_up, false)
+			bridge_token_flush_sync_counters()
 			if !bridge_hub_is_enroll_only_runtime() do bridge_local_status_write(false)
 			// NOT beside the PTY stream teardown, and not inside
 			// bridge_hub_connection_teardown with it, deliberately: this one has no
@@ -1281,8 +1284,12 @@ bridge_hub_cmd_bot_delivery_report_ack :: proc(conn: ^ws.Connection, text: strin
 }
 
 bridge_hub_cmd_agent_instance_status_ack :: proc(conn: ^ws.Connection, text: string) {
-		// The hub acks every agent status report; the bridge relies on periodic
-		// re-reports rather than acks, so this is deliberately a no-op.
+		// The hub acks every agent status report, after applying it; the bridge
+		// relies on periodic re-reports rather than acks for status, and counts
+		// acks only so a claim-changing verb can wait for its usage flush
+		// (extension_token_flush.odin).
+		instance_id := extract_json_string(text, "agent_instance_id", "", context.temp_allocator)
+		bridge_token_flush_note_ack(instance_id)
 }
 
 bridge_hub_cmd_protocol_error :: proc(conn: ^ws.Connection, text: string) {

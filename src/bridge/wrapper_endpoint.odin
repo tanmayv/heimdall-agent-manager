@@ -638,6 +638,12 @@ bridge_local_handle_agent_method :: proc(request_id, method, params: string, rec
 
 	// Agent API v2: everything else resolves through the single route table.
 	route := bridge_agent_route(method, params)
+	// REQ-TTU-8: the usage spent under the current claim reaches the hub before
+	// a verb that changes it. Best effort and bounded; the outcome never
+	// affects the verb (extension_token_flush.odin).
+	if (route.kind == .Local || route.kind == .Envelope) && bridge_token_flush_method(method) {
+		_ = bridge_token_flush_before_verb(rec.agent_instance_id)
+	}
 	if route.kind == .Local {
 		return bridge_local_handle_agent_local_op(request_id, route.local_op, params, rec, fetch, timing)
 	}
