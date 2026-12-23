@@ -15,7 +15,7 @@ on:
   push:
     branches: ['feat/sandboxed-agents', 'heimdall/**']
     paths:
-      - 'scripts/remote-bridge/Dockerfile'
+      - 'scripts/remote-bridge/**'
       - '.github/workflows/remote-bridge-image.yml'
   workflow_dispatch:
 permissions:

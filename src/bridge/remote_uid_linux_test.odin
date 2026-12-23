@@ -935,6 +935,30 @@ remote_uid_linux_an_agent_can_still_run_ham_ctl_lease_next_and_submit_as_box :: 
 	for r in lx_bridge_gits() do testing.expectf(t, remote_uid_path_under(r.cwd, remote_uid_mirrors_dir()), "bridge git in %s: %v", r.cwd, r.argv)
 }
 
+@(test)
+remote_uid_linux_a_granted_lease_leaves_the_run_dir_and_task_md_readable_by_box :: proc(t: ^testing.T) {
+	if !lx_enabled(t) do return
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	context.allocator = runtime.heap_allocator()
+	x: LX
+	defer lx_close(&x)
+	if !lx_open(&x, t) do return
+	old_mask := posix.umask(posix.mode_t{.IWGRP, .IROTH, .IWOTH, .IXOTH})
+	defer posix.umask(old_mask)
+	run_dir := fmt.tprintf("%s/instances/inst_lxmd", x.layout.agents_dir)
+	if !testing.expect(t, lx_become(1000, 1000)) do return
+	_ = bridge_make_directory_all(run_dir)
+	wrote := bridge_taskv2_materialize_task_md(run_dir, `{"task":{"task_id":"task_lxmd","title":"t"}}`, pack_version = "v1", keep_bootstrap = false)
+	lx_become_root()
+	testing.expect(t, wrote, "TASK.md is written")
+	out, code := lx_run_as(1001, 1001, {"/bin/sh", "-c", "ls . >/dev/null && cat TASK.md TASK.md.version"}, run_dir)
+	testing.expectf(t, code == 0 && strings.contains(out, "task_lxmd"), "box reads its run dir and TASK.md: %d %s", code, out)
+	_, wcode := lx_run_as(1001, 1001, {"/bin/sh", "-c", "echo x > TASK.md"}, run_dir)
+	testing.expect(t, wcode != 0, "box cannot write TASK.md")
+	_, _, mode, _ := lx_owner(fmt.tprintf("%s/TASK.md", run_dir))
+	testing.expectf(t, mode & 0o007 == 0, "nobody else reads it (%o)", mode)
+}
+
 // ---- C3.5: inside the remote-bridge image ---------------------------------------------------
 
 // Run by scripts/remote-bridge/image-tests.sh as root INSIDE the image built from

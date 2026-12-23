@@ -1091,7 +1091,7 @@ bridge_bootstrap_store_task_marker :: proc(run_dir: string, f: Bridge_Bootstrap_
 	if f.task_pack_marker == "" || !sync.mutex_try_lock(&bridge_taskv2_task_md_mutex) do return
 	defer sync.mutex_unlock(&bridge_taskv2_task_md_mutex)
 	path := strings.concatenate({strings.trim_right(run_dir, "/"), "/", BRIDGE_TASK_MD_VERSION_FILE}, context.temp_allocator)
-	_ = bridge_retry_atomic_write(path, transmute([]byte)f.task_pack_marker)
+	_ = bridge_run_dir_atomic_write(path, transmute([]byte)f.task_pack_marker)
 }
 
 bridge_bootstrap_dir_exists :: proc(path: string) -> bool {

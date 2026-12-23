@@ -1178,8 +1178,8 @@ bridge_taskv2_materialize_task_md :: proc(run_dir, pack_json: string, max_bytes:
 	// Drop the old version first: a crash between the two writes then costs one
 	// rebuild, never a stale TASK.md behind a matching version.
 	if os.exists(version_path) do _ = os.remove(version_path)
-	if !bridge_retry_atomic_write(path, transmute([]byte)md) do return false
-	if strings.trim_space(pack_version) != "" do _ = bridge_retry_atomic_write(version_path, transmute([]byte)strings.trim_space(pack_version))
+	if !bridge_run_dir_atomic_write(path, transmute([]byte)md) do return false
+	if strings.trim_space(pack_version) != "" do _ = bridge_run_dir_atomic_write(version_path, transmute([]byte)strings.trim_space(pack_version))
 	return true
 }
 
@@ -1195,7 +1195,7 @@ bridge_taskv2_keep_bootstrap_task_md :: proc(path, version_path, pack, version: 
 	if err != nil || !strings.has_prefix(string(raw), PROMPT_BOOTSTRAP_MARKER_PREFIX) do return false
 	marker := prompt_recall_pack_marker(pack, stamp)
 	if marker == "" || marker != string(raw) || stamp_for() != stamp do return false
-	if version != "" do _ = bridge_retry_atomic_write(version_path, transmute([]byte)version)
+	if version != "" do _ = bridge_run_dir_atomic_write(version_path, transmute([]byte)version)
 	return true
 }
 
@@ -1235,7 +1235,7 @@ bridge_taskv2_store_pack_version :: proc(run_dir, version: string) {
 		if os.exists(path) do _ = os.remove(path)
 		return
 	}
-	_ = bridge_retry_atomic_write(path, transmute([]byte)strings.trim_space(version))
+	_ = bridge_run_dir_atomic_write(path, transmute([]byte)strings.trim_space(version))
 }
 
 // bridge_taskv2_inject_pack_version adds the stored pack_version to a non-peek
