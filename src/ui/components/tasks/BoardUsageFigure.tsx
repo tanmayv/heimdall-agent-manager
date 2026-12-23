@@ -11,7 +11,8 @@
 //   - card: 9rem, tokens · cost, then work · review (two lines);
 //   - finished row: 7rem, tokens · cost (one line; the split is in the tooltip);
 //   - compact (board narrower than BOARD_USAGE_FULL_MIN_PX, or mobile): 3rem,
-//     tokens only, the rest in the tooltip and for screen readers.
+//     tokens only, the rest in the tooltip and for screen readers; on a card
+//     it sits beside the context line (BoardTicketCard), never beside the title.
 // Tests: BoardUsageFigure.test.ts beside this file.
 import React from 'react';
 import { costLabel, formatTokens } from '../extension/tokenUsageModel';
@@ -71,7 +72,7 @@ export function BoardUsageFigure({ taskId, row, variant = 'card', compact = fals
       data-debug-id={debugId}
       data-has-usage={t ? 'true' : undefined}
       data-compact={compact ? 'true' : undefined}
-      title={t ? t.title : NO_DATA_TITLE}
+      title={t ? (compact ? `${t.title} · full figures on the ticket` : t.title) : NO_DATA_TITLE}
       className={`flex shrink-0 flex-col items-end overflow-hidden text-right text-caption tabular-nums ${width}`}
     >
       <span className="sr-only">Token usage: </span>

@@ -205,25 +205,30 @@ export const BoardTicketCard = React.memo(function BoardTicketCard({
           >
             <VaultText value={task.title} fallback="Untitled ticket" className="truncate" />
           </button>
-          <span
-            data-debug-id={statusDebugId}
-            title={contextText}
-            className={`min-w-0 truncate text-caption sm:w-[34%] sm:max-w-[280px] sm:shrink-0 ${
-              contextTone === 'danger' ? 'text-danger' : contextTone === 'warning' ? 'text-warning' : 'text-muted'
-            }`}
-          >
-            {(task.depends_on || []).length > 0 && !ask && !lease && state !== 'in_review' && !hold ? (
-              <Icon name="git-branch" size={11} className="mr-1 inline-block align-[-1px] text-faint" />
-            ) : null}
-            {contextText}
-            {showAttempt ? (
-              attempt.exhausted ? <span className="text-warning"> · {attempt.label} · budget spent</span> : <span className="text-faint"> · {attempt.label}</span>
-            ) : null}
+          {/* Compact (narrow board): the token figure sits beside the context line, so
+              it takes context width, never the title's. Full: it has its own slot. */}
+          <span className={usageCompact ? 'flex min-w-0 items-center gap-2 sm:w-[34%] sm:min-w-12 sm:max-w-[280px] sm:shrink-0' : 'contents'}>
+            <span
+              data-debug-id={statusDebugId}
+              title={contextText}
+              className={`min-w-0 truncate text-caption ${usageCompact ? 'flex-1' : 'sm:w-[34%] sm:max-w-[280px] sm:shrink-0'} ${
+                contextTone === 'danger' ? 'text-danger' : contextTone === 'warning' ? 'text-warning' : 'text-muted'
+              }`}
+            >
+              {(task.depends_on || []).length > 0 && !ask && !lease && state !== 'in_review' && !hold ? (
+                <Icon name="git-branch" size={11} className="mr-1 inline-block align-[-1px] text-faint" />
+              ) : null}
+              {contextText}
+              {showAttempt ? (
+                attempt.exhausted ? <span className="text-warning"> · {attempt.label} · budget spent</span> : <span className="text-faint"> · {attempt.label}</span>
+              ) : null}
+            </span>
+            {usageCompact ? <BoardUsageFigure taskId={id} row={usageRow} compact /> : null}
           </span>
         </div>
         <span className="flex shrink-0 items-center gap-1.5">
           {deliveryRow ? <CompactDeliveryLine row={deliveryRow} /> : null}
-          <BoardUsageFigure taskId={id} row={usageRow} compact={usageCompact} />
+          {usageCompact ? null : <BoardUsageFigure taskId={id} row={usageRow} />}
           {ask ? (
             <Badge tone="warning" data-debug-id={`task-card-ask-${id}`}>{ASK_LABELS[ask]}</Badge>
           ) : (

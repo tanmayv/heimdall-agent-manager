@@ -153,7 +153,7 @@ export function TaskRowBreakdownView({ taskId, usage, loading = false, error = f
             type="button"
             data-debug-id={`${base}-open`}
             onClick={() => onOpenTicket(taskId)}
-            className="min-h-8 rounded-sm text-caption text-accent hover:underline focus-visible:outline-none focus-visible:shadow-focus"
+            className="inline-flex min-h-11 items-center rounded-sm text-caption text-accent hover:underline focus-visible:outline-none focus-visible:shadow-focus"
           >
             Open ticket ›
           </button>

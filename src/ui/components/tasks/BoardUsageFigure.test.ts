@@ -111,7 +111,8 @@ test('the board joins its one chain read onto every card and finished row by tas
   assert.equal((board.match(/usageRow=\{usageByTask\.get\(t\.task_id\)\}/g) || []).length, 2, 'cards and finished rows');
   assert.match(board, /<BoardUsageFigure taskId=\{task\.task_id\} row=\{usageRow\} variant="finished" compact=\{usageCompact\} \/>/);
   const card = read('./BoardTicketCard.tsx');
-  assert.match(card, /<BoardUsageFigure taskId=\{id\} row=\{usageRow\} compact=\{usageCompact\} \/>/);
+  assert.match(card, /\{usageCompact \? <BoardUsageFigure taskId=\{id\} row=\{usageRow\} compact \/> : null\}/, 'compact: beside the context line');
+  assert.match(card, /\{usageCompact \? null : <BoardUsageFigure taskId=\{id\} row=\{usageRow\} \/>\}/, 'full: its own right-hand slot');
 });
 
 test('board figure debug ids are registered in docs/ui-debug-ids.md', () => {
@@ -120,4 +121,37 @@ test('board figure debug ids are registered in docs/ui-debug-ids.md', () => {
   const board = docs.split('\n').find((l) => l.startsWith('| `TicketBoard`'));
   assert.ok(card!.includes('`task-card-usage-${taskId}`'));
   assert.ok(board!.includes('`ticket-board-finished-usage-${taskId}`'));
+});
+
+test('card render: compact puts the figure beside the context line (not beside the title); full keeps the right-hand slot', async () => {
+  const React = (await import('react')).default;
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { Provider } = await import('react-redux');
+  // A runtime path: a static import of tests/helpers from src/ui fails tsc -b (TS6307).
+  const HARNESS = '../../../../tests/helpers/vaultEndpointHarness.ts';
+  const { makeVaultStore } = await import(HARNESS);
+  const { BoardTicketCard } = await import('./BoardTicketCard.tsx');
+  const { EMPTY_TASK_NAMES } = await import('./taskNames.ts');
+  const store = await makeVaultStore();
+  const task = { task_id: 't3', chain_id: 'chain_1', title: 'API + ham-ctl: task token usage', publish_state: 'published', state: 'in_review', kind: 'task', priority: 'p2', attempt_no: 1, bridge_id: '', brief: { goal: 'g', acceptance: ['a'] }, blocked_on: null, requires_user_approval: false, ready_since: '', created_at: '2026-12-23T08:00:00Z', updated_at: '2026-12-23T09:00:00Z' } as any;
+  const card = (usageCompact: boolean) => renderToStaticMarkup(React.createElement(Provider, { store, children: React.createElement(BoardTicketCard, {
+    task, chainId: 'chain_1', tasks: [task], keys: new Map([['t3', 'T-3']]), names: EMPTY_TASK_NAMES, now: Date.parse('2026-12-23T10:00:00Z'),
+    onOpen: () => {}, onEdit: () => {}, usageRow: index.get('t3'), usageCompact,
+  }) }));
+  const rightGroup = '<span class="flex shrink-0 items-center gap-1.5">';
+  for (const compact of [true, false]) {
+    const html = card(compact);
+    assert.equal((html.match(/data-debug-id="task-card-usage-t3"/g) || []).length, 1, 'one figure');
+    const fig = html.indexOf('data-debug-id="task-card-usage-t3"');
+    const status = html.indexOf('data-debug-id="task-card-status-t3"');
+    const right = html.indexOf(rightGroup);
+    assert.ok(status > 0 && right > 0);
+    if (compact) {
+      assert.ok(status < fig && fig < right, 'compact: after the context text, inside the title/context column');
+      assert.match(html, /<span class="flex min-w-0 items-center gap-2 sm:w-\[34%\] sm:min-w-12 sm:max-w-\[280px\] sm:shrink-0"><span data-debug-id="task-card-status-t3"[^>]*class="min-w-0 truncate text-caption flex-1 /, 'context and figure share the context column');
+    } else {
+      assert.ok(fig > right, 'full: in the right-hand group');
+      assert.match(html, /<span class="contents"><span data-debug-id="task-card-status-t3"[^>]*class="min-w-0 truncate text-caption sm:w-\[34%\] sm:max-w-\[280px\] sm:shrink-0 /, 'full: the context column is laid out as before');
+    }
+  }
 });
