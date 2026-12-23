@@ -44,7 +44,7 @@ kt_agent :: proc(t: ^testing.T, h: ^Projector_Harness, id, role: string, project
 }
 
 @(test)
-test_knowledge_topic_role_project_and_owner_isolation :: proc(t: ^testing.T) {
+test_knowledge_topic_agents_share_the_owners_topics_across_projects_and_roles :: proc(t: ^testing.T) {
 	context.allocator=context.temp_allocator
 	h: Projector_Harness
 	ph_open(t,&h,"kt_scope",in_memory=true)
@@ -59,29 +59,51 @@ test_knowledge_topic_role_project_and_owner_isolation :: proc(t: ^testing.T) {
 	worker:=kt_agent(t,&h,"agt_work",domain.TEMPLATE_WORKER_ID,"proj_a")
 	reviewer:=kt_agent(t,&h,"agt_review",domain.TEMPLATE_REVIEWER_ID,"proj_a")
 	outside:=kt_agent(t,&h,"agt_other",domain.TEMPLATE_WORKER_ID,"proj_b")
+	projectless:=kt_agent(t,&h,"agt_roaming",domain.TEMPLATE_WORKER_ID,"")
 	other_account:=kt_agent(t,&h,"agt_foreign",domain.TEMPLATE_WORKER_ID,"","foreign_owner")
 	w:=contracts.Topic_Write{action="create",key_tag=KT_TEST_TAG,sealed_key=kt_key("deploy"),header=kt_seal(contracts.Topic_Header{key="deploy",title="How is this deployed?"}),project_id="proj_a",template_id=domain.TEMPLATE_WORKER_ID}
 	r, made:=content.create_topic(&h.content_svc,worker,w)
 	if !testing.expect_value(t,made.code,domain.Error_Code.None) do return
 	testing.expect_value(t,r.revision,i64(1))
-	for auth in ([]contracts.Auth_Context{reviewer,outside,other_account}) {
-		_, get_err:=content.get_topic(&h.content_svc,auth,r.topic_id)
-		testing.expect_value(t,get_err.code,domain.Error_Code.Not_Found)
-		page, list_err:=content.list_topics(&h.content_svc,auth,"","")
-		testing.expect_value(t,list_err.code,domain.Error_Code.None)
-		testing.expect_value(t,len(page.topics),0)
-		_, append_err:=content.topic_apply(&h.content_svc,auth,{action="append",topic_id=r.topic_id,expected_revision=1,sections={w.header}})
-		testing.expect_value(t,append_err.code,domain.Error_Code.Not_Found)
+	// The plain list stays the agent's own context, so bootstrap is unchanged.
+	for auth in ([]contracts.Auth_Context{reviewer,outside,projectless,other_account}) {
+		own, own_err:=content.list_topics(&h.content_svc,auth,"","")
+		testing.expect_value(t,own_err.code,domain.Error_Code.None)
+		testing.expect_value(t,len(own.topics),0)
 	}
-	_, spoofed:=content.list_topics(&h.content_svc,outside,"proj_a","")
-	testing.expect_value(t,spoofed.code,domain.Error_Code.Not_Found)
-	_, cross_create:=content.create_topic(&h.content_svc,outside,w)
-	testing.expect_value(t,cross_create.code,domain.Error_Code.Not_Found)
+	// Any of the owner's agents can name the project, open the topic and add to it.
+	revision:=i64(1)
+	for auth in ([]contracts.Auth_Context{reviewer,outside,projectless}) {
+		named, named_err:=content.list_topics(&h.content_svc,auth,"proj_a","")
+		testing.expect_value(t,named_err.code,domain.Error_Code.None)
+		testing.expect_value(t,named.project_id,"proj_a")
+		if testing.expect_value(t,len(named.topics),1) do testing.expect_value(t,named.topics[0].topic_id,r.topic_id)
+		row, get_err:=content.get_topic(&h.content_svc,auth,r.topic_id)
+		testing.expect_value(t,get_err.code,domain.Error_Code.None)
+		testing.expect_value(t,row.topic_id,r.topic_id)
+		added, append_err:=content.topic_apply(&h.content_svc,auth,{action="append",topic_id=r.topic_id,expected_revision=revision,sections={w.header},freshness=w.header})
+		testing.expect_value(t,append_err.code,domain.Error_Code.None)
+		revision=added.revision
+		// Rewriting still needs the owner's approval, whatever the project.
+		_, replace_err:=content.topic_apply(&h.content_svc,auth,{action="replace",topic_id=r.topic_id,expected_revision=revision,header=w.header})
+		testing.expect_value(t,replace_err.code,domain.Error_Code.Forbidden)
+		_, made_again:=content.create_topic(&h.content_svc,auth,w)
+		testing.expect_value(t,made_again.code,domain.Error_Code.Conflict)
+	}
+	// Another account still sees nothing, even when it names the IDs.
+	_, foreign_get:=content.get_topic(&h.content_svc,other_account,r.topic_id)
+	testing.expect_value(t,foreign_get.code,domain.Error_Code.Not_Found)
+	_, foreign_list:=content.list_topics(&h.content_svc,other_account,"proj_a","")
+	testing.expect_value(t,foreign_list.code,domain.Error_Code.Not_Found)
+	_, foreign_append:=content.topic_apply(&h.content_svc,other_account,{action="append",topic_id=r.topic_id,expected_revision=revision,sections={w.header},freshness=w.header})
+	testing.expect_value(t,foreign_append.code,domain.Error_Code.Not_Found)
+	_, foreign_create:=content.create_topic(&h.content_svc,other_account,w)
+	testing.expect_value(t,foreign_create.code,domain.Error_Code.Not_Found)
 	_, concurrent:=content.create_topic(&h.content_svc,worker,w)
 	testing.expect_value(t,concurrent.code,domain.Error_Code.Conflict)
 	q, err:=content.get_topic(&h.content_svc,ph_auth(),r.topic_id)
 	testing.expect_value(t,err.code,domain.Error_Code.None)
-	testing.expect(t,q.header==w.header && len(q.sections)==0,"question-only topic stays sealed")
+	testing.expect(t,q.header==w.header && len(q.sections)==3,"every agent's append is kept")
 	g, global_err:=content.create_topic(&h.content_svc,worker,{action="create",key_tag=KT_TEST_TAG,sealed_key=kt_key("deploy"),header=kt_seal(contracts.Topic_Header{key="about-the-user",title="About the user"})})
 	testing.expect_value(t,global_err.code,domain.Error_Code.None)
 	page, _:=content.list_topics(&h.content_svc,reviewer,"","")
