@@ -17,7 +17,15 @@ Date: 2026-12-23. Follows from RC1 (`docs/evidence/rc1-cloud-recall/README.md` �
 - After that, or once the index is ready, the wait is the regular 30 s.
 - Local bridges always wait 30 s, as before.
 
-`src/bridge/recall_feed.odin`: `bridge_recall_feed_ready()` reads `index.recall_ready` under the state lock. It turns true after the first committed feed pass, including an empty feed.
+`src/bridge/recall_feed.odin`:
+
+- `bridge_recall_feed_ready()` reads `index.recall_pass_complete` under the state lock.
+- The flag is set when a feed page with `has_more=false` commits (an empty feed counts, and so does a replayed last page). It resets with the index, on a vault lock or a keyring change.
+- **Review round 1** found the bug this fixes: the first version read `recall_ready`, which turns true on the first committed *page*. A failure on a later page of the first pass then ended the fast retry and left a partial index for 30 s.
+- The bridge logs `bridge recall: first full feed pass committed (revision N)` once per index. That is the direct readiness signal used below.
+- `recall_ready` itself is unchanged: recall serves what has committed, as before.
+
+The worker's step (`bridge_task_chain_search_refresh_step`: pass, readiness, delay, retries) is extracted, so tests drive it.
 
 No change to the unlock, to `bridge.sock` auth, or to what is kept in RAM (REQ-CLD-21). The retry only re-runs the existing ciphertext fetch.
 
@@ -26,8 +34,17 @@ No change to the unlock, to `bridge.sock` auth, or to what is kept in RAM (REQ-C
 `src/bridge/task_chain_search_refresh_delay_test.odin`:
 
 - `refresh_delay_retries_fast_only_on_a_remote_bridge_until_ready`: local and ready bridges get 30 s, and a remote bridge that is not ready gets 2 s for 15 retries, then 30 s.
-- `refresh_delay_ready_within_two_seconds_of_the_hub_after_a_failed_boot`: replays the worker's schedule with the hub reachable from 1 ms, 0.5 s, 3 s, 10 s and 19 s. A remote bridge is ready within 2 s of each, and so within B. A local bridge is ready at 30 s, unchanged.
-- `recall_feed_ready_after_the_first_committed_page`: the flag is false with no index and false before the first page, then true after an empty committed page.
+- `refresh_step_ready_within_two_seconds_of_the_hub_after_a_failed_boot`: runs the real worker step and the real `bridge_recall_feed_ready` against a scripted two-page feed, with the hub reachable from 0, 0.5 s, 3 s, 10 s and 19 s. A remote bridge is ready within 2 s of each, and so within B. A local bridge is ready at 30 s, unchanged.
+- `refresh_step_keeps_retrying_after_a_partial_first_pass` (review finding): page 1 commits with `has_more`, then the next page fails. `recall_ready` is true but the bridge is not ready, the delay stays 2 s and retries is 1. The next pass completes it, and the delay goes back to 30 s with retries at 0.
+- `recall_feed_ready_only_after_a_full_pass`: false with no index and before any page; true after an empty feed; false after a first page with `has_more`; true after the last page.
+
+Round 2 run (all tests in `recall_feed*`, `task_chain_search*` and `prompt_recall*` test files, macOS):
+
+```
+Finished 33 tests in 1.221939s. All tests were successful.
+```
+
+Round 1 run:
 
 ```
 odin test src/bridge -collection:odin_test=src -define:ODIN_TEST_NAMES=main.refresh_delay_retries_fast_only_on_a_remote_bridge_until_ready,main.refresh_delay_ready_within_two_seconds_of_the_hub_after_a_failed_boot,main.recall_feed_ready_after_the_first_committed_page,main.recall_feed_replaces_and_drops_unopenable_content,main.recall_feed_vault_lock_revokes_pending_pages ...
@@ -82,3 +99,23 @@ Run from `scripts/remote-bridge` after `local-run.sh up` and `enrol`, and after 
 4. Create `.run/local-run-fault.sh`: `local-run.sh` with `--cpus 0.5 --memory 4g` added to `pm run`.
 5. Copy `feed-fault-proxy.py` and `fault-wake.sh` into `.run/`.
 6. Run `bash .run/fault-wake.sh localhost/heimdall-remote-bridge:rc1b 8`.
+
+## Round 2: a wake whose first pass fails after page 1 (review finding)
+
+Same harness. `fault-wake.sh <image> 8 later-pages` starts `feed-fault-proxy.py` in `later-pages` mode. For the first 8 s it fails only recall-feed pages after the first (`after_revision != 0`), so page 1 commits and then the pass fails. The corpus was reseeded to 800 sealed task documents: 5 chains × 160, in 9 recall pages of 100.
+
+- `rc1c` is this branch at round 2 (`bundle/BUNDLE`: `source=da0fee526…`).
+- `rc1b` is the round-1 image.
+- Readiness is the bridge's log line, read with `podman logs -t` (`log-since.py`), so it is measured, not inferred from RSS.
+
+| Image | Mode | Page 2 retried | First page 2 after the fault | Full pass committed (log line) |
+|---|---|---|---|---|
+| `rc1c` (round 2) | later-pages | every ~3 s (with the chain feed) | **9.73 s** | **10.58 s** (revision 808) |
+| `rc1b` (round 1) | later-pages | only at the 30 s period | **31.82 s** | no log line in that build; pages 2–9 at 31.8–32.7 s |
+| `rc1c` (round 2) | all feeds fail | as before | 8.65 s | **9.85 s** (revision 808) |
+
+So the reviewer's case was real: round 1 waits the full 30 s after a partial first pass. Round 2 resumes within ~2 s of the hub answering. The `all` run also answers the round-1 minor finding: readiness at 9.85 s is now measured directly.
+
+Logs: `fault-wake-r2-rc1c-later-pages.log`, `fault-wake-r2-rc1b-later-pages.log`, `fault-wake-r2-rc1c-all.log`.
+
+**Reproduce:** as above, plus `log-since.py` copied into `.run/`. Reseed with `seed-recall.mjs --n 160 --conc 8`, five runs in parallel (one chain each), then `bash .run/fault-wake.sh localhost/heimdall-remote-bridge:rc1c 8 later-pages`.

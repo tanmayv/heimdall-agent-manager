@@ -22,5 +22,5 @@ wait
 echo "== feed requests (s after start)"
 python3 -I -c 'import sys; t0=float(sys.argv[1]); [print(f"{float(l.split()[0])-t0:6.2f}s "+" ".join(l.split()[1:4])) for l in open(sys.argv[2]) if l.strip()]' "$t0" "$here/fault-proxy.log"
 echo "== readiness (container log, s after start)"
-podman logs -t c35-bridge 2>&1 | grep -E "first full feed pass" | python3 -I -c 'import sys,datetime; t0=float(sys.argv[1]); [print(f"{datetime.datetime.fromisoformat(l.split()[0].replace(\"Z\",\"+00:00\")[:26]+\"+00:00\").timestamp()-t0:6.2f}s "+" ".join(l.split()[1:])) for l in sys.stdin]' "$t0"
+podman logs -t c35-bridge 2>&1 | grep -E "first full feed pass" | python3 -I "$here/log-since.py" "$t0"
 kill "$(cat "$here/fault-proxy.pid")" 2>/dev/null
