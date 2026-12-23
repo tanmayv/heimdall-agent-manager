@@ -14,7 +14,7 @@
 // Tests: TicketUsageCard.test.ts beside this file.
 import React from 'react';
 import { Badge, Button, Icon, Text } from '@ui';
-import { useGetTaskChainTokenUsageQuery, useGetTaskTokenUsageQuery } from '../../api/endpoints/taskChains';
+import { useGetTaskChainTokenUsageByTaskQuery, useGetTaskTokenUsageQuery } from '../../api/endpoints/taskChains';
 import { retainTaskTokenUsageView } from '../../api/taskTokenUsageRefresh';
 import { retainChainTokenUsageView } from '../../api/chainTokenUsageRefresh';
 import { costLabel, formatTokens } from '../extension/tokenUsageModel';
@@ -98,7 +98,9 @@ export interface TicketTokenUsageData {
 
 export function useTicketTokenUsage(taskId: string, chainId: string): TicketTokenUsageData {
   const task = useGetTaskTokenUsageQuery({ taskId }, { skip: !taskId });
-  const chain = useGetTaskChainTokenUsageQuery({ chainId }, { skip: !chainId });
+  // The ?include=tasks chain read: the same cache entry as the board and the chain
+  // usage view, so a chain is fetched once (REQ-TTU-7); its total is unchanged.
+  const chain = useGetTaskChainTokenUsageByTaskQuery({ chainId }, { skip: !chainId });
   const usage = React.useMemo(() => normalizeTaskTokenUsage(task.data), [task.data]);
   const chainUsage = React.useMemo(() => normalizeChainTokenUsage(chain.data), [chain.data]);
   // Missed changes while hidden mark the view stale: refetch once on mount

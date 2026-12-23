@@ -13,6 +13,8 @@ import { usePrefersReducedMotion } from './useTicketClock';
 import { HoldReasonDialog } from './HoldReasonDialog';
 import type { TaskEditField } from './TaskEditModal';
 import type { TaskNames } from './taskNames';
+import { BoardUsageFigure } from './BoardUsageFigure';
+import type { ChainTaskTokenRow } from '../taskchain/taskTokenUsageModel';
 import {
   ASK_LABELS,
   attemptInfo,
@@ -46,11 +48,15 @@ export interface BoardTicketCardProps {
   onEdit: (taskId: string, field: TaskEditField) => void;
   /** The ticket's delivery row when it works in a repo (delivery records). */
   deliveryRow?: DeliveryRow;
+  /** The ticket's By task token row from the board's one chain read (REQ-TTU-7); undefined = no usage or not loaded. */
+  usageRow?: ChainTaskTokenRow;
+  /** A narrow board: the token figure shows tokens only. */
+  usageCompact?: boolean;
 }
 
 /**
  * One open ticket on the board (REQ-B4, B5, B7): key, title, state pill, who is
- * on it, ownership phase and the attempt once. State is a pill with a word,
+ * on it, ownership phase, the attempt once and its token figure. State is a pill with a word,
  * never a coloured rail, outline or glow. The whole card opens the ticket tab;
  * its controls do their own thing.
  */
@@ -66,6 +72,8 @@ export const BoardTicketCard = React.memo(function BoardTicketCard({
   onOpen,
   onEdit,
   deliveryRow,
+  usageRow,
+  usageCompact = false,
 }: BoardTicketCardProps) {
   const id = task.task_id;
   const key = keyFor(keys, id);
@@ -215,6 +223,7 @@ export const BoardTicketCard = React.memo(function BoardTicketCard({
         </div>
         <span className="flex shrink-0 items-center gap-1.5">
           {deliveryRow ? <CompactDeliveryLine row={deliveryRow} /> : null}
+          <BoardUsageFigure taskId={id} row={usageRow} compact={usageCompact} />
           {ask ? (
             <Badge tone="warning" data-debug-id={`task-card-ask-${id}`}>{ASK_LABELS[ask]}</Badge>
           ) : (

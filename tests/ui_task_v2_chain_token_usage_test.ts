@@ -102,7 +102,7 @@ test('token usage lives in the chain panel beside the conversation, not the tick
   const read = (rel: string) => fs.readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
   const panel = read('../src/ui/components/chat/ChainSidePanel.tsx');
   assert.match(panel, /data-debug-id="chain-side-panel-token-usage-toggle"/);
-  assert.match(panel, /<ChainTokenUsageSection chainId=\{chainId\} embedded \/>/);
+  assert.match(panel, /<ChainTokenUsageSection\s+chainId=\{chainId\}\s+embedded\b/);
   assert.doesNotMatch(read('../src/ui/components/taskchain/TaskChainOverview.tsx'), /ChainTokenUsage|footerSlot/);
   assert.doesNotMatch(read('../src/ui/components/tasks/TicketBoardView.tsx'), /footerSlot|ChainTokenUsage/);
   const ws = read('../src/ui/api/wsInvalidation.ts');
@@ -197,7 +197,7 @@ test('chain context carries estimate provenance and effective tokens', async () 
 // via the stale-on-mount refetch. Source-level check, like the sibling relocation test.
 test('chain panel mounts token usage only while its section is open (closed = no viewer, no refetch)', () => {
   const panel = fs.readFileSync(fileURLToPath(new URL('../src/ui/components/chat/ChainSidePanel.tsx', import.meta.url)), 'utf8');
-  assert.match(panel, /\{showTokens \? \([\s\S]{0,200}<ChainTokenUsageSection chainId=\{chainId\} embedded \/>/);
+  assert.match(panel, /\{showTokens \? \([\s\S]{0,200}<ChainTokenUsageSection\s+chainId=\{chainId\}\s+embedded\b/);
   const section = fs.readFileSync(fileURLToPath(new URL('../src/ui/components/taskchain/ChainTokenUsage.tsx', import.meta.url)), 'utf8');
   assert.match(section, /retainChainTokenUsageView\(chainId\)[\s\S]{0,200}if \(view\.stale && !fetchingRef\.current\) refetch\(\)[\s\S]{0,60}return view\.release/);
 });

@@ -297,7 +297,20 @@ function ChainPanelBody({
         </button>
         {showTokens ? (
           <div data-debug-id="chain-side-panel-token-usage" className="max-h-[40vh] overflow-y-auto px-1 pb-1">
-            <ChainTokenUsageSection chainId={chainId} embedded />
+            <ChainTokenUsageSection
+              chainId={chainId}
+              embedded
+              onOpenTicket={(taskId) => {
+                const task = tasks.find((t) => t.task_id === taskId);
+                if (task) openTicket(task);
+              }}
+              taskLabel={(taskId, title) => {
+                // A ticket of another chain has no key here: its title only.
+                const task = tasks.find((t) => t.task_id === taskId);
+                const key = task ? keyFor(keys, taskId) : '';
+                return <>{key ? <><span className="font-mono text-faint">{key}</span>{' '}</> : null}<VaultText value={task?.title || title} fallback="Untitled ticket" as="span" /></>;
+              }}
+            />
           </div>
         ) : null}
       </nav>
