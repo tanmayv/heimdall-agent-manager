@@ -66,6 +66,18 @@ Agent_Token_Frame_Result :: struct {
 // 4.1.4). Either everything is written or nothing is.
 Agent_Apply_Token_Frame_Proc :: proc(ctx: rawptr, frame: Agent_Token_Frame) -> (Agent_Token_Frame_Result, domain.Domain_Error)
 
+// Task token usage reads (REQ-TTU-3; plan 5.2-5.3). All are owner-scoped and
+// return rows allocated with context.allocator.
+//   list_task_token_buckets_by_task: every bucket of the task, whichever chain
+//     paid for it (the task endpoint).
+//   list_task_token_buckets_by_chain: every bucket whose chain_id (the
+//     INSTANCE's chain) is the chain (the By task view).
+//   list_token_reset_excess_by_chain: agent_instance_id -> reset excess of the
+//     chain's instances (the instance column plus the open readings), only
+//     for instances that have any.
+Agent_List_Task_Token_Buckets_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, id: string) -> ([]domain.Task_Token_Bucket, domain.Domain_Error)
+Agent_List_Token_Reset_Excess_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, chain_id: string) -> (map[string]domain.Task_Token_Meter, domain.Domain_Error)
+
 // User activity stamp (coordinator idle-stop timers, REQ-CIS-1). touch moves
 // agent_instances.user_activity_at forward to `at` (never backwards: an older
 // or equal stamp leaves the row alone, changed=false). get reads it ("" =
@@ -105,6 +117,10 @@ Agent_Repository :: struct {
 	// Optional: nil (repository doubles) falls back to update_token_usage +
 	// add_token_totals without task attribution.
 	apply_token_frame: Agent_Apply_Token_Frame_Proc,
+	// Optional (nil in repository doubles): the task token usage reads.
+	list_task_token_buckets_by_task: Agent_List_Task_Token_Buckets_Proc,
+	list_task_token_buckets_by_chain: Agent_List_Task_Token_Buckets_Proc,
+	list_token_reset_excess_by_chain: Agent_List_Token_Reset_Excess_Proc,
 	runtime_busy:Agent_Runtime_Busy_Proc,
 	ctx: rawptr,
 	reconfiguration_begin: Instance_Reconfiguration_Begin_Proc,
@@ -253,6 +269,21 @@ agent_add_token_totals :: proc(repo: ^Agent_Repository, instance_id, bridge_id: 
 agent_apply_token_frame :: proc(repo: ^Agent_Repository, frame: Agent_Token_Frame) -> (Agent_Token_Frame_Result, domain.Domain_Error) {
 	if repo == nil || repo.apply_token_frame == nil do return {}, domain.domain_error(.Internal_Error, "agent repository has no token frame procedure")
 	return repo.apply_token_frame(repo.ctx, frame)
+}
+
+agent_list_task_token_buckets_by_task :: proc(repo: ^Agent_Repository, owner_user_id: domain.User_ID, task_id: string) -> ([]domain.Task_Token_Bucket, domain.Domain_Error) {
+	if repo == nil || repo.list_task_token_buckets_by_task == nil do return nil, domain.domain_error(.Internal_Error, "agent repository has no task token usage read")
+	return repo.list_task_token_buckets_by_task(repo.ctx, owner_user_id, task_id)
+}
+
+agent_list_task_token_buckets_by_chain :: proc(repo: ^Agent_Repository, owner_user_id: domain.User_ID, chain_id: string) -> ([]domain.Task_Token_Bucket, domain.Domain_Error) {
+	if repo == nil || repo.list_task_token_buckets_by_chain == nil do return nil, domain.domain_error(.Internal_Error, "agent repository has no task token usage read")
+	return repo.list_task_token_buckets_by_chain(repo.ctx, owner_user_id, chain_id)
+}
+
+agent_list_token_reset_excess_by_chain :: proc(repo: ^Agent_Repository, owner_user_id: domain.User_ID, chain_id: string) -> (map[string]domain.Task_Token_Meter, domain.Domain_Error) {
+	if repo == nil || repo.list_token_reset_excess_by_chain == nil do return nil, domain.domain_error(.Internal_Error, "agent repository has no token reset excess read")
+	return repo.list_token_reset_excess_by_chain(repo.ctx, owner_user_id, chain_id)
 }
 
 
