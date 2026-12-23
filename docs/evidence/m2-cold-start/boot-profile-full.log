@@ -1,0 +1,14 @@
+hello_ms_from_run=566 created=2026-12-23 21:22:32.001651926 +0530 IST started=2026-12-23 21:22:32.052551203 +0530 IST
+      63 ms  bridge remote mode: restored 13 files (generation 16)
+      64 ms  bridge remote mode: agent uid separation on (agents run as box through the uid helper)
+      64 ms  bridge credential loaded from the default location /home/heimdall/.config/heimdall/bridges/brg_18f3ece29ac998b8_4b55f7f1160ded515494d3eca2a52cd2/bridg
+      64 ms  bridge fs sandbox root: /home/heimdall (chunk_size: 16000 bytes)
+      67 ms  bridge providers: catalog=7 present=1
+      68 ms  bridge local endpoint unix:/run/heimdall/agents/bridge.sock fallback tcp:127.0.0.1:49324 socket_mode 0600
+      68 ms  bridge https client: libcurl 8.23.0 OpenSSL/3.6.4 CA: system /etc/ssl/certs/ca-certificates.crt
+      73 ms  bridge remote mode: vault unlocked from the standing wrap
+      76 ms  ham-bridge listening 127.0.0.1 49323 daemon_url http://host.containers.internal:18381
+      76 ms  bridge auto-update: worker not started: this bridge is not a ham-bridge profile install, so it cannot apply updates; reinstall it once with 'curl -fsS
+     129 ms  bridge acp runtime: piped spawn supported (probe Hub_Connect); advertising acp_runtime_v1
+     130 ms  bridge sandbox: runtime podman - auto: Linux uses Podman
+     158 ms  bridge hub runtime ready

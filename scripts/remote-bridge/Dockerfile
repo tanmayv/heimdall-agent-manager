@@ -111,12 +111,13 @@ RUN cd /tmp && node -e ' \
     && chown -R heimdall:box "${ACP_ADAPTER_ROOT}/heimdall-probes" \
     && chmod 2750 "${ACP_ADAPTER_ROOT}/heimdall-probes" && chmod 0640 "${ACP_ADAPTER_ROOT}/heimdall-probes/claude.json"
 
-COPY bundle/bin/ham-bridge bundle/bin/ham-ctl bundle/bin/ham-pty-host /usr/local/bin/
+# The mode is set on COPY: a chmod in a later RUN would store the three binaries
+# (about 35 MB) a second time in its own layer, and every cold start pulls it (M2).
+COPY --chmod=0755 bundle/bin/ham-bridge bundle/bin/ham-ctl bundle/bin/ham-pty-host /usr/local/bin/
 COPY bundle/BUNDLE /opt/heimdall/BUNDLE
 # Only a bundle from build-bundle.sh (or a release tarball): one `source=` line and no
 # test-build marker of any kind.
 RUN grep -qx 'source=[A-Za-z0-9._+-]*' /opt/heimdall/BUNDLE && ! grep -qi 'harness' /opt/heimdall/BUNDLE \
-    && chmod 0755 /usr/local/bin/ham-bridge /usr/local/bin/ham-ctl /usr/local/bin/ham-pty-host \
     && /usr/local/bin/ham-bridge --version
 
 LABEL org.heimdall.claude_code="${CLAUDE_CODE_VERSION}" \
