@@ -155,13 +155,14 @@ non-cumulative `buckets`. Built in [`telemetry_window.odin`](../src/bridge/telem
 
 | Metric | Meaning | Producer |
 | --- | --- | --- |
-| `resource.rss_bytes` | bridge process memory | [`heartbeat_stats.odin`](../src/bridge/heartbeat_stats.odin): one process snapshot every 45 s (`ps -A`; a Toolhelp snapshot on Windows) |
+| `resource.rss_bytes` | bridge process memory | [`heartbeat_stats.odin`](../src/bridge/heartbeat_stats.odin): one process snapshot every 45 s (`ps -A` on Linux; in-process sysctl/libproc on macOS; a Toolhelp snapshot on Windows) |
 | `resource.pty_host_rss_bytes` | PTY host process memory | same |
 | `resource.cpu_seconds` | bridge CPU time | same |
 | `resource.host_mem_total_bytes`, `resource.host_mem_avail_bytes` | host memory total and available (Linux only, from `/proc/meminfo`) | same |
 | `resource.load1` | host 1-minute load average (Linux only, from `/proc/loadavg`) | same |
 | `resource.disk_free_bytes` | free space on the bridge's scratch volume | same |
 | `resource.instance_rss_bytes`, `resource.instance_cpu_seconds` (per provider) | memory and CPU of agent processes, summed per provider | same |
+| `resource.zombie_children` | unreaped (zombie) children of the bridge process, counted without reaping (macOS libproc, Linux `/proc`; absent on Windows). Above 16 the bridge also logs a `zombie_children_high` event, at most once per 30 minutes. Hubs older than this metric skip the row; the Hub exports the window peak as `heimdall_bridge_telemetry_zombie_children` | [`zombie_children.odin`](../src/bridge/zombie_children.odin), same 45 s snapshot |
 | `recall.latency_ms`, `recall.search_latency_ms` | histograms of recall and search latency | [`recall_telemetry.odin`](../src/bridge/recall_telemetry.odin) |
 | `recall.query_count`, `recall.semantic_count` | queries, and those that used vector search | same |
 | `recall.hint_fired_count`, `recall.hint_cited_count`, `recall.hint_duplicate_count`, `recall.hint_none_count`, `recall.hint_unsent_fenced_count`, `recall.hint_unsent_late_count`, `recall.hint_unsent_failed_count` | memory-hint outcomes | same |

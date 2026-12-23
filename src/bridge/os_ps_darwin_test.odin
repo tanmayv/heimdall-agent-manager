@@ -4,6 +4,7 @@ package main
 import "core:fmt"
 import "core:log"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:testing"
 
@@ -14,6 +15,9 @@ import "core:testing"
 // any new) child behind.
 @(test)
 test_bridge_os_ps_no_zombie_darwin :: proc(t: ^testing.T) {
+	// The zombie-children test makes a zombie on purpose; not while this counts.
+	sync.mutex_lock(&bridge_test_children_mutex)
+	defer sync.mutex_unlock(&bridge_test_children_mutex)
 	self := i32(posix.getpid())
 	parent := i32(posix.getppid())
 	children_before, _, before_ok := darwin_ps_count_children(self)

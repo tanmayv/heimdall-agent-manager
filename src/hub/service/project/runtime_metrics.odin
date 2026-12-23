@@ -61,6 +61,7 @@ Fleet_Metrics :: struct {
 	telemetry_host_memory:    ^metrics.Family, // {bridge_id, kind=total|available}
 	telemetry_host_load1:     ^metrics.Family, // {bridge_id}
 	telemetry_disk_free:      ^metrics.Family, // {bridge_id}
+	telemetry_zombie_children: ^metrics.Family, // {bridge_id}
 	recall_queries:           ^metrics.Family, // {bridge_id, kind=recall|search}
 	recall_latency_p50:       ^metrics.Family, // {bridge_id, kind=recall|search}
 	recall_latency_p95:       ^metrics.Family, // {bridge_id, kind=recall|search}

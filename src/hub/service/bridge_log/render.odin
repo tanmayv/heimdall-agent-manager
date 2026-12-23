@@ -56,6 +56,7 @@ render_title :: proc(code: string) -> string {
 	case .telemetry_collector_failed: return "Telemetry collector (telegraf) failed"
 	case .search_index_error:         return "Task-chain search index error"
 	case .internal:                   return "Internal bridge error"
+	case .zombie_children_high:       return "The bridge has many unreaped (zombie) child processes; a process it started is never waited for. Upgrade the bridge; restarting it clears them"
 	}
 	return "Bridge event"
 }
@@ -85,6 +86,7 @@ render_message :: proc(code, fields_json: string, allocator := context.allocator
 		case .port:         strings.write_string(&b, "port ")
 		case .duration_ms:  strings.write_string(&b, "after ")
 		case .agents:       strings.write_string(&b, "agents hosted: ")
+		case .zombies:      strings.write_string(&b, "zombie children: ")
 		}
 		if contracts.bridge_log_key_is_symbolic(key) {
 			strings.write_string(&b, strings.trim(raw, "\""))
