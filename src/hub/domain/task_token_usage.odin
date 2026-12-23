@@ -122,8 +122,10 @@ Task_Token_Meter :: struct {
 // that carries consumption.
 task_token_meter_from_usage :: proc(u: Agent_Token_Usage) -> Task_Token_Meter {
 	c := u.consumption
-	return Task_Token_Meter{input_uncached = c.input, cache_read = c.cache_read, cache_write = c.cache_write,
-		consumed_output = c.output, reasoning = c.reasoning, cost_usd_micros = c.cost_usd_micros, tool_calls = u.tool_calls}
+	// Clamped like agent_add_token_totals_sqlite binds them, so a bucket gains
+	// exactly what the totals gain.
+	return Task_Token_Meter{input_uncached = max(c.input, 0), cache_read = max(c.cache_read, 0), cache_write = max(c.cache_write, 0),
+		consumed_output = max(c.output, 0), reasoning = max(c.reasoning, 0), cost_usd_micros = max(c.cost_usd_micros, 0), tool_calls = max(u.tool_calls, 0)}
 }
 
 // task_token_meter_decreased: some counter of next is below prev (a ledger reset
@@ -335,7 +337,7 @@ task_token_delta :: proc(kind: Task_Token_Input_Kind, u: Agent_Token_Usage, stat
 			// The totals gain the legacy figure and all of the run's tool calls;
 			// so does the bucket. A legacy run's reading meter is zero.
 			totals := agent_token_run_totals_from(u)
-			out.delta = Task_Token_Figures{legacy_tokens = agent_token_run_legacy_tokens(totals), tool_calls = u.tool_calls}
+			out.delta = Task_Token_Figures{legacy_tokens = max(agent_token_run_legacy_tokens(totals), 0), tool_calls = max(u.tool_calls, 0)}
 			if has_prev && prev.meter != (Task_Token_Meter{}) {
 				out.reset, out.reset_added = true, prev.meter
 				excess = task_token_meter_add(excess, prev.meter)
@@ -413,6 +415,10 @@ Task_Token_Bucket_Input :: struct {
 	activity_status: string,
 	// The stored reading of the input's run, if any.
 	reading:         Maybe(Agent_Token_Reading),
+	// legacy: the Final/Promotion carries no consumption. A legacy run is
+	// attributed once, at count, to its last task even after a coordinator's
+	// tail was cut (it had no snapshot deltas).
+	legacy:          bool,
 }
 
 TASK_TOKEN_ACTIVITY_IDLE :: "idle"
@@ -425,8 +431,13 @@ TASK_TOKEN_ACTIVITY_IDLE :: "idle"
 //      still the end of the turn that ran the verb, later deltas go nowhere.
 //      Workers and reviewers keep the tail until the run ends.
 //   3. otherwise no bucket.
-// Final / Promotion: the run's own last bucket; with no reading (the hub never
-// saw a snapshot of the run) the claim held now; else no bucket.
+// Final / Promotion: the run's own last bucket, never the claim held now:
+//   - with a reading: its last bucket while the tail is open; after a
+//     coordinator's idle cut only a legacy run (attributed once, at count)
+//     still goes there, a consumption remainder is a later delta and goes
+//     nowhere; a run that never held a task (last empty) goes nowhere.
+//   - with no reading (the hub never saw a snapshot of the run): the claim
+//     held now, the run's only known claim; else no bucket.
 // A claim without a task id or with an unknown kind is treated as no claim.
 task_token_select_bucket :: proc(in_: Task_Token_Bucket_Input) -> Task_Token_Bucket_Choice {
 	reading, has_reading := in_.reading.?
@@ -443,7 +454,10 @@ task_token_select_bucket :: proc(in_: Task_Token_Bucket_Input) -> Task_Token_Buc
 		}
 		return Task_Token_Bucket_Choice{source = .None, last = last}
 	case .Final, .Promotion:
-		if task_token_bucket_key_set(last) do return Task_Token_Bucket_Choice{source = .Last_Run, key = last, last = last}
+		if has_reading {
+			if task_token_bucket_key_set(last) && (reading.tail_open || in_.legacy) do return Task_Token_Bucket_Choice{source = .Last_Run, key = last, last = last}
+			return Task_Token_Bucket_Choice{source = .None, last = last}
+		}
 		if has_claim do return Task_Token_Bucket_Choice{source = .Last_Run, key = claim_key, last = claim_key}
 		return Task_Token_Bucket_Choice{source = .None}
 	}

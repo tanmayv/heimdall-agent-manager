@@ -295,6 +295,7 @@ test_task_token_select_bucket_coordinator_cut_at_idle :: proc(t: ^testing.T) {
 test_task_token_select_bucket_final_uses_run_last_bucket :: proc(t: ^testing.T) {
 	r := ttu_reading(2, "e1", {})
 	r.last = Task_Token_Bucket_Key{chain_id = "chain_a", task_id = "task_old", attempt_no = 1, role = "work"}
+	r.tail_open = true
 	in_ := Task_Token_Bucket_Input{kind = .Final, instance_chain = "chain_a", claim = Task_Token_Claim{task_id = "task_new", attempt_no = 1, kind = "work"}, reading = r}
 	c := task_token_select_bucket(in_)
 	testing.expect_value(t, c.source, Task_Token_Bucket_Source.Last_Run)
@@ -306,6 +307,47 @@ test_task_token_select_bucket_final_uses_run_last_bucket :: proc(t: ^testing.T) 
 	testing.expect_value(t, task_token_select_bucket(in_).key.task_id, "task_new")
 	in_.claim = nil
 	testing.expect_value(t, task_token_select_bucket(in_).source, Task_Token_Bucket_Source.None)
+}
+
+// A run that was seen (reading present) but never held a task goes to no bucket
+// at its final or promotion, even when the instance holds a claim now: the
+// final belongs to its own run, not to the current claim. Legacy runs too.
+@(test)
+test_task_token_select_bucket_final_of_run_without_task_is_none :: proc(t: ^testing.T) {
+	r := ttu_reading(4, "e1", {input_uncached = 10})
+	claim := Task_Token_Claim{task_id = "task_new", attempt_no = 1, kind = "work"}
+	for kind in ([]Task_Token_Input_Kind{.Final, .Promotion}) {
+		for legacy in ([]bool{false, true}) {
+			c := task_token_select_bucket(Task_Token_Bucket_Input{kind = kind, instance_chain = "chain_a", claim = claim, reading = r, legacy = legacy})
+			testing.expectf(t, c.source == .None, "kind=%v legacy=%v: got %v", kind, legacy, c.source)
+			testing.expect(t, !task_token_bucket_key_set(c.key))
+		}
+	}
+}
+
+// Coordinator after its idle cut (tail closed, last kept): a consumption
+// final's remainder is a later delta and goes nowhere; a legacy run is still
+// attributed once, at count, to its last task (it had no snapshot deltas).
+@(test)
+test_task_token_select_bucket_coordinator_final_after_cut :: proc(t: ^testing.T) {
+	r := ttu_reading(1, "e1", {})
+	held := task_token_select_bucket(ttu_snapshot_input(Task_Token_Claim{task_id = "task_c", attempt_no = 1, kind = "work"}, r, true))
+	r = ttu_with_choice(r, held)
+	cut := task_token_select_bucket(ttu_snapshot_input(nil, r, true, "idle"))
+	r = ttu_with_choice(r, cut)
+	testing.expect(t, !r.tail_open)
+	for kind in ([]Task_Token_Input_Kind{.Final, .Promotion}) {
+		in_ := Task_Token_Bucket_Input{kind = kind, instance_chain = "chain_a", coordinator = true, activity_status = "idle", reading = r}
+		testing.expect_value(t, task_token_select_bucket(in_).source, Task_Token_Bucket_Source.None)
+		in_.legacy = true
+		legacy := task_token_select_bucket(in_)
+		testing.expect_value(t, legacy.source, Task_Token_Bucket_Source.Last_Run)
+		testing.expect_value(t, legacy.key.task_id, "task_c")
+	}
+	// Before the cut (tail open) the remainder stays on the task.
+	open := ttu_with_choice(r, held)
+	c := task_token_select_bucket(Task_Token_Bucket_Input{kind = .Final, instance_chain = "chain_a", coordinator = true, reading = open})
+	testing.expect_value(t, c.key.task_id, "task_c")
 }
 
 @(private = "file")
@@ -452,7 +494,7 @@ test_task_token_delta_and_selection_conserve_run :: proc(t: ^testing.T) {
 	apply :: proc(sums: ^map[string]Task_Token_Figures, reading: ^Maybe(Agent_Token_Reading), kind: Task_Token_Input_Kind, u: Agent_Token_Usage, state: Task_Token_Counted_State, claim: Maybe(Task_Token_Claim), coordinator: bool, activity: string) {
 		// The instance is on run 1; the guard result is what the totals UPDATE would report.
 		d := task_token_delta(kind, u, state, reading^, kind != .Snapshot && task_token_totals_guard_accepts(state, 1, u.run_count))
-		c := task_token_select_bucket(Task_Token_Bucket_Input{kind = kind, instance_chain = "chain_a", claim = claim, coordinator = coordinator, activity_status = activity, reading = reading^})
+		c := task_token_select_bucket(Task_Token_Bucket_Input{kind = kind, instance_chain = "chain_a", claim = claim, coordinator = coordinator, activity_status = activity, reading = reading^, legacy = !u.has_consumption})
 		if d.outcome == .Refused do return
 		key := "none"
 		if c.source != .None do key = c.key.task_id
@@ -485,4 +527,16 @@ test_task_token_delta_and_selection_conserve_run :: proc(t: ^testing.T) {
 	apply(&sums, &reading, .Final, ttu_usage(1, "e", 120, 0, 0, 0), counted, nil, true, "idle")
 	apply(&sums, &reading, .Snapshot, ttu_usage(1, "e", 0, 0, 0, 0), counted, nil, true, "idle")
 	testing.expect_value(t, sums["none"].consumed_input + sums["task_1"].consumed_input + sums["task_2"].consumed_input, 120)
+}
+
+// Negative channels (a malformed final) are clamped exactly as the totals
+// UPDATE binds them, so a bucket gains what the totals gain.
+@(test)
+test_task_token_delta_clamps_like_totals_update :: proc(t: ^testing.T) {
+	bad := ttu_usage(1, "e1", -5, 10, -1, 3, -2, -7)
+	d := task_token_delta(.Final, bad, Task_Token_Counted_State{}, nil, true)
+	testing.expect_value(t, d.delta, Task_Token_Figures{consumed_cache_read = 10, consumed_output = 3, cost_flags = AGENT_TOKEN_COST_ESTIMATE})
+	legacy := Agent_Token_Usage{run_count = 1, tool_calls = -3, has_context = true, context_tokens = -100, has_output_total = true, output_tokens_total = 20}
+	l := task_token_delta(.Final, legacy, Task_Token_Counted_State{}, nil, true)
+	testing.expect_value(t, l.delta, Task_Token_Figures{})
 }
