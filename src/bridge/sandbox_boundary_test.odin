@@ -861,7 +861,9 @@ access_seams :: proc() -> (saved: Access_Saved) {
 		return Sandbox_Access_Remembered{decision = access_state.remembered, scope = scope, decision_id = "sad_t", chain_id = chain, project_id = "proj_t", grant_mac = mac}, true
 	}
 	sandbox_access_rememberer = proc(instance_id, resource, target_key, target_sealed, scope, decision, grant_mac: string) -> bool {
-		append(&access_state.remembers, strings.clone(fmt.tprintf("%s|%s|%s|%s", resource, scope, decision, grant_mac), context.temp_allocator))
+		// The rememberer runs on the asking thread; its temp allocator dies with that
+		// thread, so the entry lives in the list's own (the test's) allocator.
+		append(&access_state.remembers, strings.clone(fmt.tprintf("%s|%s|%s|%s", resource, scope, decision, grant_mac), access_state.remembers.allocator))
 		return true
 	}
 	return
