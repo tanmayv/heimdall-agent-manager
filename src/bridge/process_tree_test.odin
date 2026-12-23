@@ -225,6 +225,10 @@ test_process_tree_endpoint_matchers :: proc(t: ^testing.T) {
 	testing.expect(t, !bridge_telemetry_looks_like_processes("GET /api/v1/telemetry/agents-count"), "agents-count not matched")
 	testing.expect(t, !bridge_telemetry_looks_like_processes("GET /api/v1/projects"), "projects not matched")
 
+	// A successful live collection fills the process-global cache; drop it with
+	// this test's allocator so it is neither reported as a leak nor freed later
+	// by another test.
+	defer process_tree_reset_cache()
 	resp := bridge_telemetry_processes_http_response()
 	defer delete(resp)
 	testing.expect(t, strings.has_prefix(resp, "HTTP/1.1 200 OK\r\n"), "HTTP 200 status line")
