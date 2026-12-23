@@ -40,6 +40,15 @@ export const OWNER_KEY = 'owner';
 export const ACTIVITY_CHECK_MAX_MS = 30 * 60 * 1000;
 
 /**
+ * The Container's sleepAfter before any check has re-timed it: after a start (the
+ * library renews with it in start()) and after a DO restart (it lives in memory). At
+ * most the silence limit, so a hub that goes silent right away is caught at the limit.
+ */
+export function baseSleepAfter(hubSilenceLimitMs: number): string {
+  return `${Math.ceil(Math.max(1000, Math.min(ACTIVITY_CHECK_MAX_MS, hubSilenceLimitMs)) / 1000)}s`;
+}
+
+/**
  * The owner of this DO for lifecycle hooks (exit, error, activity expiry), which run
  * without a hub request: the DO name when the runtime provides it, else the owner
  * recorded by the first control call.

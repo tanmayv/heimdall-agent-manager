@@ -81,6 +81,7 @@ Worker_Client :: struct {
 	sleep_ctx:       rawptr,
 	max_attempts:    int,
 	backoff_ms:      int,
+	timeout_ms:      int, // >0 replaces WORKER_OP_TIMEOUT_MS (keepalive reads); 0 = per op
 }
 
 Worker_Error :: enum u8 {
@@ -232,7 +233,7 @@ worker_call :: proc(c: ^Worker_Client, owner: string, op: Remote_Worker_Op) -> (
 		url           = c.base,
 		path          = path,
 		headers       = headers,
-		timeout_ms    = WORKER_OP_TIMEOUT_MS[op],
+		timeout_ms    = c.timeout_ms if c.timeout_ms > 0 else WORKER_OP_TIMEOUT_MS[op],
 		max_redirects = 0, // never follow a redirect with the key attached
 	}
 	if op != .Status do req.body = httpc.raw_body("application/json", transmute([]byte)string("{}")) // nothing from callers

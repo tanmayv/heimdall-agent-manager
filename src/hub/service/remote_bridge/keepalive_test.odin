@@ -15,6 +15,9 @@ Ka_Worker :: struct {
 	mu:    sync.Mutex,
 	reads: map[string]int, // owner -> status reads
 	other: int,            // calls that were not status reads
+	down:  bool,           // every call fails (503)
+	sends: int,            // every exchange, including failed ones
+	max_timeout: int,      // the largest timeout_ms seen
 }
 
 @(private = "file")
@@ -22,6 +25,9 @@ ka_send :: proc(ctx: rawptr, req: httpc.Request) -> (int, string, bool, httpc.Er
 	w := (^Ka_Worker)(ctx)
 	sync.mutex_lock(&w.mu)
 	defer sync.mutex_unlock(&w.mu)
+	w.sends += 1
+	w.max_timeout = max(w.max_timeout, req.timeout_ms)
+	if w.down do return 503, `{"error":"unavailable"}`, true, .None
 	if req.path[len(req.path) - 1] != "status" {
 		w.other += 1
 		return 200, `{"state":"stopped"}`, true, .None
@@ -176,4 +182,42 @@ test_keepalive_retries_after_the_status_limit_and_skips_a_disabled_worker :: pro
 	ka_at(e, 3600)
 	n, _ = keepalive_all(&e.f.svc, &off)
 	testing.expect_value(t, n, 0)
+}
+
+// A Worker outage costs the reaper little: each keepalive read is one attempt with a
+// short timeout, a sweep stops after 2 unanswered reads, and the owners it skipped are
+// read on the following sweeps (E8-F1 review).
+@(test)
+test_keepalive_bounds_the_cost_of_a_worker_outage_per_sweep :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := ka_env(t)
+	defer ka_env_destroy(e)
+	extra := [4]domain.User_ID{"usr_ka_x0", "usr_ka_x1", "usr_ka_x2", "usr_ka_x3"}
+	for o, i in extra {
+		bridge_id := fmt.tprintf("brg_kax%d", i)
+		q := fmt.tprintf("INSERT INTO bridges (bridge_id, owner_user_id, label, hub_url, status, bridge_token_hash, created_at, updated_at) VALUES ('%s', '%s', 'box', 'https://hub', 'offline', 'h', 't', 't');", bridge_id, string(o))
+		testing.expect(t, sqlite.exec(&e.f.conn, q), "insert bridge")
+		testing.expect_value(t, on_enrolled(&e.f.svc, o, bridge_id).code, domain.Error_Code.None)
+		_, err := transition(&e.f.svc, {owner = o, to = .Connected, reason = "setup", actor_kind = .System})
+		testing.expect_value(t, err.code, domain.Error_Code.None)
+	}
+	e.fake.down = true
+	// Six owners are due (connected + starting + 4 extra). Each sweep makes at most 2
+	// single-attempt exchanges, so all six are tried within three sweeps.
+	for sweep in 0 ..< 3 {
+		ka_at(e, sweep * 20)
+		before := e.fake.sends
+		n, _ := keepalive_all(&e.f.svc, &e.w)
+		testing.expectf(t, e.fake.sends - before == 2 && n == 2, "sweep %d: 2 exchanges (got %d)", sweep, e.fake.sends - before)
+	}
+	ka_at(e, 60)
+	n, _ := keepalive_all(&e.f.svc, &e.w)
+	testing.expect_value(t, n, 0) // every owner was tried; the next reads are 5 min out
+	testing.expect_value(t, e.fake.max_timeout, KEEPALIVE_TIMEOUT_MS)
+	testing.expect_value(t, e.w.max_attempts, WORKER_MAX_ATTEMPTS) // the shared client is untouched
+	// The Worker comes back: the next round reads everyone again.
+	e.fake.down = false
+	ka_at(e, 5 * 60 + 40)
+	n, _ = keepalive_all(&e.f.svc, &e.w)
+	testing.expect_value(t, n, 6)
 }

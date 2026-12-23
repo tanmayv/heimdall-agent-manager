@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { handleControl, routeControl } from '../src/core/router.ts';
 import { constantTimeEqual, isHub, sha256Hex } from '../src/core/auth.ts';
-import { ACTIVITY_CHECK_MAX_MS, CONTROL_KEYS, OWNER_KEY, RemoteBridgeCore, resolveOwner } from '../src/core/bridge.ts';
+import { ACTIVITY_CHECK_MAX_MS, baseSleepAfter, CONTROL_KEYS, OWNER_KEY, RemoteBridgeCore, resolveOwner } from '../src/core/bridge.ts';
 import type { ContainerControl, WorkerConfig } from '../src/core/types.ts';
 import { memStorage, TEST_STATE_KEY } from './helpers.ts';
 
@@ -408,12 +408,21 @@ test('activity expiry renews while the hub is active and stops after HUB_SILENCE
  * hubEveryMs: the hub's status reads (its keepalive) until hubUntil; 0 = none.
  * Returns when the backstop stopped the container, or null if it never did by `end`.
  */
-async function runActivity(core: RemoteBridgeCore, clock: { t: number }, opts: { end: number; hubEveryMs: number; hubUntil: number }): Promise<number | null> {
-  let nextCheck = clock.t + ACTIVITY_CHECK_MAX_MS; // the first renew after start uses sleepAfter (30 min)
+async function runActivity(core: RemoteBridgeCore, clock: { t: number }, opts: { end: number; hubEveryMs: number; hubUntil: number; restartAt?: number }): Promise<number | null> {
+  // The library renews with sleepAfter in start() and again in a restarted DO's constructor.
+  const base = () => clock.t + Number(baseSleepAfter(core.config.hubSilenceLimitMs).slice(0, -1)) * 1000;
+  let nextCheck = base();
+  let restartAt = opts.restartAt ?? Infinity;
   let nextHub = opts.hubEveryMs > 0 ? clock.t + opts.hubEveryMs : Infinity;
   while (clock.t < opts.end) {
     const hubDue = nextHub <= opts.hubUntil ? nextHub : Infinity;
-    clock.t = Math.min(nextCheck, hubDue, opts.end);
+    clock.t = Math.min(nextCheck, hubDue, restartAt, opts.end);
+    if (clock.t === restartAt) {
+      // A DO restart (rollout, eviction) loses the in-memory timer; index.ts re-times it
+      // from the stored hub_seen_at in its constructor.
+      nextCheck = clock.t + (await core.nextActivityCheckMs());
+      restartAt = Infinity;
+    }
     if (clock.t === hubDue) {
       await core.status();
       nextHub += opts.hubEveryMs;
@@ -444,21 +453,32 @@ test('a hub reading status every 5 min keeps a bridge up far past a short silenc
 
 test('a container whose hub goes silent is stopped at the silence limit, not one check interval later', async () => {
   for (const limitMin of [15, 30, 45, 360]) {
-    const s = memStorage();
-    const fc = fakeContainer();
-    const clock = { t: 1_000_000 };
     const limit = limitMin * 60_000;
-    const core = new RemoteBridgeCore('usr_a', s, fc.c, { ...config, hubSilenceLimitMs: limit }, random, () => clock.t);
-    await core.start();
-    // The hub keeps the bridge up for 2 h 3 min, then disappears.
-    const hubUntil = clock.t + 123 * 60_000;
-    const stoppedAt = await runActivity(core, clock, { end: clock.t + 24 * 3600_000, hubEveryMs: 5 * 60_000, hubUntil });
-    const lastRead = hubUntil - (hubUntil - 1_000_000) % (5 * 60_000);
-    assert.ok(stoppedAt !== null, `${limitMin} min: stopped`);
-    assert.ok(stoppedAt! > lastRead + limit, `${limitMin} min: not before the limit`);
-    assert.ok(stoppedAt! <= lastRead + limit + 1000, `${limitMin} min: within 1 s of the limit (stopped ${(stoppedAt! - lastRead - limit)} ms after)`);
-    assert.equal(fc.calls.at(-1)!.op, 'signal', 'stops through the normal drain path');
+    // The hub disappears right after the start, or after keeping the bridge up for
+    // 2 h 3 min, optionally with a DO restart (rollout) after it went silent.
+    for (const [hubAfterMin, restartMin] of [[0, null], [123, null], [123, 125], [0, 7]] as const) {
+      const s = memStorage();
+      const fc = fakeContainer();
+      const clock = { t: 1_000_000 };
+      const core = new RemoteBridgeCore('usr_a', s, fc.c, { ...config, hubSilenceLimitMs: limit }, random, () => clock.t);
+      await core.start();
+      const hubUntil = clock.t + hubAfterMin * 60_000;
+      const restartAt = restartMin === null ? undefined : clock.t + restartMin * 60_000;
+      const stoppedAt = await runActivity(core, clock, { end: clock.t + 24 * 3600_000, hubEveryMs: 5 * 60_000, hubUntil, restartAt });
+      const lastRead = hubUntil - (hubUntil - 1_000_000) % (5 * 60_000);
+      const what = `${limitMin} min limit, hub gone after ${hubAfterMin} min${restartMin === null ? '' : `, DO restart at ${restartMin} min`}`;
+      assert.ok(stoppedAt !== null, `${what}: stopped`);
+      assert.ok(stoppedAt! > lastRead + limit, `${what}: not before the limit`);
+      assert.ok(stoppedAt! <= lastRead + limit + 1000, `${what}: within 1 s of the limit (stopped ${(stoppedAt! - lastRead - limit)} ms after)`);
+      assert.equal(fc.calls.at(-1)!.op, 'signal', 'stops through the normal drain path');
+    }
   }
+});
+
+test('baseSleepAfter is the silence limit, at most 30 min and at least 1 s', () => {
+  assert.equal(baseSleepAfter(15 * 60_000), '900s');
+  assert.equal(baseSleepAfter(6 * 3600_000), `${ACTIVITY_CHECK_MAX_MS / 1000}s`);
+  assert.equal(baseSleepAfter(10), '1s');
 });
 
 test('nextActivityCheckMs is due when the silence limit passes, between 1 s and 30 min away', async () => {

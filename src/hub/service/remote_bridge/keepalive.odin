@@ -23,6 +23,14 @@ import iface "odin_test:hub/repository/iface"
 // status limit (status.odin), which this pace never approaches.
 KEEPALIVE_INTERVAL_MS :: 5 * 60 * 1000
 
+// Keepalive reads run on the reaper thread, so a Worker outage must cost little: one
+// attempt with a short timeout (a missed read is tolerated, the next is an interval
+// later), and a sweep stops after KEEPALIVE_MAX_FAILED_PER_SWEEP unanswered reads.
+// The owners it skipped are still due and are read on the next sweep. Worst case per
+// sweep: KEEPALIVE_MAX_FAILED_PER_SWEEP x KEEPALIVE_TIMEOUT_MS.
+KEEPALIVE_TIMEOUT_MS :: 5_000
+KEEPALIVE_MAX_FAILED_PER_SWEEP :: 2
+
 // keepalive_all reads the Worker status of every starting or connected record whose
 // last keepalive read is KEEPALIVE_INTERVAL_MS old (reaper: every sweep). A read that
 // was made counts even if the Worker did not answer: the next one is due an interval
@@ -34,13 +42,18 @@ keepalive_all :: proc(svc: ^Service, worker: ^Worker_Client) -> (int, domain.Dom
 	rows, err := iface.remote_bridge_list_in_states(svc.repo, []domain.Remote_Bridge_State{.Starting, .Connected})
 	if err.code != .None do return 0, err
 	keepalive_forget_others(svc, rows)
-	reads := 0
+	quick := worker^ // shares the key and URL; never destroyed
+	quick.max_attempts = 1
+	quick.timeout_ms = KEEPALIVE_TIMEOUT_MS
+	reads, failed := 0, 0
 	for r in rows {
+		if failed >= KEEPALIVE_MAX_FAILED_PER_SWEEP do break
 		if !keepalive_due(svc, r.owner_user_id, now) do continue
-		_, _, limited := read_status(svc, r.owner_user_id, worker, .Monitor)
+		_, answered, limited := read_status(svc, r.owner_user_id, &quick, .Monitor)
 		if limited do continue // another read just happened; try again next sweep
 		keepalive_note(svc, r.owner_user_id, now)
 		reads += 1
+		if !answered do failed += 1
 	}
 	return reads, {}
 }
