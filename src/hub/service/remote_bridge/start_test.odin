@@ -623,3 +623,39 @@ test_clear_hold_seam_replaces_the_no_op :: proc(t: ^testing.T) {
 	none, _ := clear_hold(&e.f.svc, OWNER, .User_Stop)
 	testing.expect(t, !none && probe.calls == 2, "nil: the C4.1 no-op")
 }
+
+// Hobbyist gate: a free owner's sleeping bridge is never started by any path (every
+// retry mode, the preview); the record and its state are untouched. Re-subscribing
+// admits again with nothing to clear.
+@(test)
+test_start_plan_gate_refuses_free_and_admits_again_after_upgrade :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := start_env(t)
+	defer start_env_destroy(e)
+	plan := Plan_Fake{label = "Free"}
+	with_plan_fake(&e.f.svc, &plan)
+	before := record(e)
+	n := len(audit(e.f))
+	for retry in Start_Retry {
+		st, err := ensure_started(&e.f.svc, OWNER, &e.w, retry)
+		testing.expect_value(t, err.code, domain.Error_Code.None)
+		testing.expect(t, st.kind == .Refused && st.failure == ADMISSION_PLAN_REQUIRED, st.failure)
+		pv, perr := start_preview(&e.f.svc, OWNER, &e.w, retry)
+		testing.expect(t, perr.code == .None && pv.kind == .Refused && pv.failure == ADMISSION_PLAN_REQUIRED, pv.failure)
+	}
+	// Downgrade keeps the record: same state, version and bridge; nothing audited or kicked.
+	after := record(e)
+	testing.expect_value(t, after.state, before.state)
+	testing.expect_value(t, after.state_version, before.state_version)
+	testing.expect_value(t, after.bridge_id, before.bridge_id)
+	testing.expect_value(t, len(audit(e.f)), n)
+	testing.expect_value(t, len(e.cap.jobs), 0)
+	testing.expect_value(t, e.fake.calls[.Start], 0)
+	// Upgrade: the same sleeping record starts, with no hold to clear.
+	plan.cloud_bridge = true
+	st, err := ensure_started(&e.f.svc, OWNER, &e.w)
+	testing.expect_value(t, err.code, domain.Error_Code.None)
+	testing.expect_value(t, st.kind, Start_Status_Kind.Starting)
+	run_start_job(take_job(e))
+	testing.expect_value(t, e.fake.calls[.Start], 1)
+}

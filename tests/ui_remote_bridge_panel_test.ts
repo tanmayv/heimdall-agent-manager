@@ -28,7 +28,7 @@ const { enableRemoteBridge, disableRemoteBridge, normalizeRemoteBridgeStatus } =
 const { sealProviderCredential, openProviderCredential, providerCredentialAad } = await import('../src/ui/utils/vaultCrypto.ts');
 const { importKeyring } = await import('../src/ui/utils/vaultKeyring.ts');
 const { saveClaudeCredential, checkClaudeSecret } = await import('../src/ui/utils/remoteBridgeCredential.ts');
-const { currentHubOrigin, EMPTY_CREDENTIAL_DRAFT, RemoteBridgePanelView, CLOUD_EXPOSURE_COPY, DISABLE_DELETES } = await import('../src/ui/components/settings/RemoteBridgePanel.tsx');
+const { currentHubOrigin, EMPTY_CREDENTIAL_DRAFT, RemoteBridgePanelView, CLOUD_EXPOSURE_COPY, DISABLE_DELETES, PLAN_COPY, UPGRADE_HREF } = await import('../src/ui/components/settings/RemoteBridgePanel.tsx');
 const { SETTINGS_CATEGORIES } = await import('../src/ui/components/settings/SettingsModal.tsx');
 
 const WORKER = 'https://worker.example.test';
@@ -366,4 +366,48 @@ test('the panel shows each state, the copy and the disable confirmation; a crede
   try {
     assert.ok(v.q('settings-remote-bridge-failure')!.textContent!.includes('may not allow this site'));
   } finally { await v.restore(); }
+});
+
+test('Hobbyist gate: a free account sees an upgrade prompt instead of Turn on; a downgraded one keeps Turn off', async () => {
+  // Older hubs send no plan_allowed: the gate is open.
+  assert.equal(normalizeRemoteBridgeStatus({ state: 'disabled' }).planAllowed, true);
+  assert.equal(normalizeRemoteBridgeStatus({ state: 'disabled', plan_allowed: false }).planAllowed, false);
+
+  let v = await render({ status: status({ plan_allowed: false, recovery_ok: false }) });
+  try {
+    assert.equal(v.q('settings-remote-bridge-enable'), null, 'no Turn on for a free account');
+    const up = v.q('settings-remote-bridge-upgrade') as HTMLAnchorElement;
+    assert.ok(up, 'an upgrade link');
+    assert.equal(up.tagName, 'A');
+    assert.equal(up.getAttribute('href'), UPGRADE_HREF);
+    assert.match(up.textContent || '', /Hobbyist/);
+    const plan = v.q('settings-remote-bridge-plan')!;
+    assert.equal(plan.dataset.state, 'off');
+    assert.ok(plan.textContent!.includes(PLAN_COPY.off.title));
+    assert.equal(v.q('settings-remote-bridge-recovery'), null, 'the plan comes first, not the recovery key');
+    assert.ok(!v.text().includes('Turn it on to run agents'), 'no "turn it on" line');
+  } finally { await v.restore(); }
+
+  // Downgraded with a bridge kept: the state stays visible, Upgrade and Turn off are offered.
+  v = await render({ status: status({ plan_allowed: false, state: 'sleeping', bridge_id: 'brg_cloud' }) });
+  try {
+    assert.equal(v.q('settings-remote-bridge-pill')!.textContent, 'On · sleeping');
+    assert.equal(v.q('settings-remote-bridge-plan')!.dataset.state, 'on');
+    assert.ok(v.q('settings-remote-bridge-plan')!.textContent!.includes(PLAN_COPY.on.body));
+    assert.ok(v.q('settings-remote-bridge-upgrade'));
+    assert.ok(v.q('settings-remote-bridge-disable'), 'it can still be turned off and deleted');
+  } finally { await v.restore(); }
+
+  // Hobbyist: unchanged (Turn on, no plan prompt).
+  v = await render({ status: status({ plan_allowed: true }) });
+  try {
+    assert.equal((v.q('settings-remote-bridge-enable') as HTMLButtonElement).disabled, false);
+    assert.equal(v.q('settings-remote-bridge-upgrade'), null);
+    assert.equal(v.q('settings-remote-bridge-plan'), null);
+  } finally { await v.restore(); }
+
+  // The hub's Enable refusal and the plan-limit message name the plan.
+  assert.match(ceremonyMod.hubRefusalCopy('plan_required').title, /Hobbyist/);
+  const { planLimitMessage } = await import('../src/ui/utils/planLimit.ts');
+  assert.match(planLimitMessage({ limit: 'cloud_bridge_enabled' }), /Hobbyist/);
 });

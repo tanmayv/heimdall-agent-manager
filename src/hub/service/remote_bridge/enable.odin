@@ -6,6 +6,8 @@
 // destroyed, so a refused call has no side effect:
 //   not_configured   the Worker client or the ticket signer is not configured
 //   already_enabled  the record is sleeping, starting, connected or draining
+//   plan_required    the owner's plan lacks the cloud bridge (Hobbyist; 402 with the
+//                    plan-limit details, admission.odin plan_refusal)
 //   recovery_required REQ-CLD-13: no approved recovery device wrapped at the current
 //                    epoch (vault_directory.has_current_recovery_wrap, via deps)
 //   paused, limit_reached  admission (C4.1's hook; user_stop is ignored here: the owner
@@ -70,6 +72,10 @@ enable :: proc(svc: ^Service, owner: domain.User_ID, worker: ^Worker_Client, sig
 	cur, err := get(svc, owner)
 	if err.code != .None do return {}, err
 	if is_active(cur.state) do return {}, enable_refusal(.Conflict, ENABLE_ALREADY_ENABLED, "the cloud bridge is already on")
+	// The plan first: a free account is told to upgrade, not to add a recovery key.
+	allowed, perr := plan_allows(svc, owner)
+	if perr.code != .None do return {}, perr
+	if !allowed do return {}, plan_refusal(svc, owner)
 	recovery := false
 	if deps.recovery_ok != nil {
 		ok, rerr := deps.recovery_ok(deps.ctx, owner)

@@ -526,6 +526,8 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.provider_credentials = provider_credential_service.new_service(&graph.provider_credential_repo, &graph.clock)
 	remote_bridge_service.with_live_check(&graph.remote_bridges, remote_bridge_live, graph)
 	remote_bridge_service.with_on_changed(&graph.remote_bridges, remote_bridge_placement_changed, graph)
+	// Hobbyist gate: admission refuses an owner whose plan lacks the cloud bridge.
+	graph.remote_bridges.entitlements = billing_service.entitlement_lookup(&graph.billing)
 	graph.remote_worker = remote_bridge_service.new_worker_client(config.remote_worker_url, config.remote_worker_key)
 	// The agent repository lets the writer drop events for instances not placed on the reporting bridge.
 	graph.sandbox_events = sandbox_events_service.new_service(&graph.sandbox_event_repo, &graph.repos.agents)

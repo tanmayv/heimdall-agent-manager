@@ -121,6 +121,8 @@ test('a held cloud bridge shows its own hint, also on type-ahead, and is not wai
     ['user_stop', 'cloud_bridge_stopped', /stopped\. Start it in Settings/],
     ['limit_reached', 'cloud_bridge_limit_reached', /this month's cloud bridge hours/],
     ['paused', 'cloud_bridge_paused', /paused on this hub/],
+    // Hobbyist gate: the wake answers 409 plan_required like a hold, and the hint names the plan.
+    ['plan_required', 'cloud_bridge_plan_required', /part of the Hobbyist plan/],
   ];
   for (const [cause, code, copy] of cases) {
     const mock = mockOf(held(cause));

@@ -64,6 +64,9 @@ Service :: struct {
 	admission_ctx:   rawptr,
 	hold_clear:      Hold_Clear, // nil: clear_hold is a no-op (until C5.2)
 	hold_clear_ctx:  rawptr,
+	// The owner's plan entitlements (admission's plan check). Zero value: no lookup,
+	// every owner allowed (domain.lookup_entitlements answers unlimited).
+	entitlements:    domain.Entitlement_Lookup,
 	// Worker status reads (status.odin): owner -> the times (unix ms) of its reads in
 	// the last minute. Heap-owned (requests run on per-request arenas), guarded by
 	// status_mu.

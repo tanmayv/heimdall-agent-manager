@@ -7,6 +7,8 @@ export interface UserEntitlements {
   shells_enabled: boolean;
   /** WhatsApp bot access; invite-only (admin override), never part of a plan by default. */
   whatsapp_enabled: boolean;
+  /** The cloud (remote) bridge: the Hobbyist plan, not free. Absent on older hubs. */
+  cloud_bridge_enabled?: boolean;
 }
 
 export const PERMISSIVE_ENTITLEMENTS: UserEntitlements = Object.freeze({
@@ -16,6 +18,7 @@ export const PERMISSIVE_ENTITLEMENTS: UserEntitlements = Object.freeze({
   max_concurrent_streams: -1,
   shells_enabled: true,
   whatsapp_enabled: true,
+  cloud_bridge_enabled: true,
 });
 
 export function atPlanLimit(allowed: number, current: number): boolean {

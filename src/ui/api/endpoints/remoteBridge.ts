@@ -34,6 +34,8 @@ export interface RemoteBridgeStatus {
   /** Disabled, but the Worker has not confirmed the container is gone. */
   destroyPending: boolean;
   enrolment: { pending: boolean; expiresAt: string } | null;
+  /** The owner's plan includes the cloud bridge (Hobbyist). Older hubs: true. */
+  planAllowed: boolean;
 }
 
 /** The hub's Enable answer. `ticket` is a one-use bearer credential: never logged or shown. */
@@ -64,6 +66,7 @@ export function normalizeRemoteBridgeStatus(raw: any): RemoteBridgeStatus {
     destroyPending: raw?.destroy_pending === true,
     enrolment: raw?.enrolment && typeof raw.enrolment === 'object'
       ? { pending: raw.enrolment.pending === true, expiresAt: str(raw.enrolment.expires_at) } : null,
+    planAllowed: raw?.plan_allowed !== false,
   };
 }
 

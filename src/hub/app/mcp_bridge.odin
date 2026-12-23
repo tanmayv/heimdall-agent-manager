@@ -31,7 +31,7 @@ mcp_bridge_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,str
 	// No eligible bridge: tell the user why, and start a sleeping remote bridge.
 	st,serr:=remote_bridge_ensure_started(g,domain.User_ID(job.owner))
 	if serr.code!=.None do return "",false,""
-	return "",false,mcp_bridge_hint(st.kind)
+	return "",false,mcp_bridge_hint(st.kind, st.failure)
 }
 
 // mcp_bridge_wait is the device job's wake probe (P-cloud4 M0, REQ-CLD-20). It has no
@@ -47,7 +47,7 @@ mcp_bridge_wait :: proc(ctx:rawptr,job:vault.Control_Job)->(ready:bool,waiting:b
 	if !has_remote do return false,false,""
 	st,serr:=remote_bridge_service.start_preview(&g.remote_bridges,domain.User_ID(job.owner),&g.remote_worker,.After_Backoff)
 	if serr.code!=.None do return false,false,""
-	return false,st.kind==.Starting || st.kind==.Ready,mcp_bridge_hint(st.kind)
+	return false,st.kind==.Starting || st.kind==.Ready,mcp_bridge_hint(st.kind, st.failure)
 }
 
 // mcp_bridge_scan walks the owner's bridges, local first and the remote one last, and
@@ -107,8 +107,11 @@ MCP_HINT_NOT_CONFIGURED :: "cloud bridges are not available on this hub"
 MCP_HINT_START_FAILED :: "your cloud bridge could not start; retry in a minute"
 // C4.1's admission refusal (limit, pause, a hold): fixed text, never the reason's detail.
 MCP_HINT_REFUSED :: "your cloud bridge cannot take new work right now"
+// The owner's plan lacks the cloud bridge (admission plan_required).
+MCP_HINT_PLAN_REQUIRED :: "the cloud bridge is part of the Hobbyist plan; upgrade in Settings › Account to use it"
 
-mcp_bridge_hint :: proc(kind:remote_bridge_service.Start_Status_Kind)->string {
+mcp_bridge_hint :: proc(kind:remote_bridge_service.Start_Status_Kind, failure := "")->string {
+	if kind == .Refused && failure == remote_bridge_service.ADMISSION_PLAN_REQUIRED do return MCP_HINT_PLAN_REQUIRED
 	switch kind {
 	case .Off:            return MCP_HINT_OFF
 	case .Reenroll:       return MCP_HINT_REENROLL

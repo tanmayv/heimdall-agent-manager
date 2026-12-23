@@ -11,7 +11,7 @@
 // the resumable revoke prompt, Stop now, limits and usage, subscription sign-in.
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Button, Icon, Input, Panel, Radio, Spinner, StatusPill, Text } from '@ui';
+import { Alert, Button, ButtonLink, Icon, Input, Panel, Radio, Spinner, StatusPill, Text } from '@ui';
 import type { Tone } from '@ui/types';
 import {
   deleteProviderCredential, disableRemoteBridge, enableRemoteBridge, fetchRemoteBridgeStatus,
@@ -58,6 +58,18 @@ const STATE_LINE: Record<RemoteBridgeState, string> = {
   draining: 'It is finishing its work and saving before it sleeps.',
   needs_reenroll: 'It lost its saved state and cannot unlock. Turn it off, then on again.',
 };
+
+/** Where a plan upgrade happens (domain.plan_limit_error's upgrade_path). */
+export const UPGRADE_HREF = '#/settings/account';
+
+/** The Hobbyist gate: a free account, before and after it had a cloud bridge. */
+export const PLAN_COPY = {
+  off: { title: 'The cloud bridge is part of the Hobbyist plan', body: 'Upgrade to run agents in the cloud while this computer is off.' },
+  on: {
+    title: 'Your plan no longer includes the cloud bridge',
+    body: 'It keeps its saved state but will not start. Upgrade to the Hobbyist plan to use it again, or turn it off to delete it.',
+  },
+} as const;
 
 const STEPS: ReadonlyArray<{ step: Exclude<CeremonyStep, 'done'>; label: string }> = [
   { step: 'ticket', label: 'Getting a one-time ticket from your hub' },
@@ -179,8 +191,10 @@ export function RemoteBridgePanelView(props: RemoteBridgePanelViewProps) {
   const { status, ceremony, failure, workerOrigin } = props;
   const enrolling = ceremony !== null && ceremony.step !== 'done';
   const pill = enrolling ? { tone: 'pending' as Tone, label: 'Turning on' } : status ? STATE_PILL[status.state] : null;
-  const canEnable = Boolean(workerOrigin && status?.workerConfigured && status.recoveryOk && status.state === 'disabled' && !status.destroyPending && !enrolling);
+  const planBlocked = Boolean(status && !status.planAllowed);
+  const canEnable = Boolean(workerOrigin && status?.workerConfigured && status.recoveryOk && status.state === 'disabled' && !status.destroyPending && !enrolling && !planBlocked);
   const isOn = Boolean(status && status.state !== 'disabled');
+  const offered = Boolean(workerOrigin && status?.workerConfigured);
   return <section className="space-y-6" data-debug-id="settings-remote-bridge">
     <div className="space-y-2">
       <Text as="h2" role="heading">Cloud bridge</Text>
@@ -209,19 +223,27 @@ export function RemoteBridgePanelView(props: RemoteBridgePanelViewProps) {
         </div>
         <div className="flex gap-2">
           {enrolling ? <Button variant="secondary" onClick={props.onCancel} data-debug-id="settings-remote-bridge-cancel">Cancel</Button> : null}
-          {!enrolling && status.state === 'disabled' && workerOrigin && status.workerConfigured
+          {!enrolling && status.state === 'disabled' && offered && planBlocked
+            ? <ButtonLink variant="primary" href={UPGRADE_HREF} data-debug-id="settings-remote-bridge-upgrade">Upgrade to Hobbyist</ButtonLink> : null}
+          {!enrolling && status.state === 'disabled' && offered && !planBlocked
             ? <Button variant="primary" disabled={!canEnable} onClick={props.onEnable} data-debug-id="settings-remote-bridge-enable">Turn on</Button> : null}
+          {!enrolling && isOn && planBlocked
+            ? <ButtonLink variant="primary" href={UPGRADE_HREF} data-debug-id="settings-remote-bridge-upgrade">Upgrade to Hobbyist</ButtonLink> : null}
           {!enrolling && isOn && !props.confirmDisable
             ? <Button variant="danger" onClick={() => props.onAskDisable(true)} data-debug-id="settings-remote-bridge-disable">Turn off</Button> : null}
         </div>
       </div>
-      {!enrolling ? <Text as="p" role="body-sm" tone="muted">{STATE_LINE[status.state]}</Text> : null}
+      {!enrolling && !(planBlocked && status.state === 'disabled') ? <Text as="p" role="body-sm" tone="muted">{STATE_LINE[status.state]}</Text> : null}
+      {/* Alert forwards only data-debug-id, so the wrapper carries the state. */}
+      {planBlocked && offered && !enrolling ? <div data-debug-id="settings-remote-bridge-plan" data-state={isOn ? 'on' : 'off'}><Alert
+        tone={isOn ? 'warning' : 'info'} title={isOn ? PLAN_COPY.on.title : PLAN_COPY.off.title}
+      >{isOn ? PLAN_COPY.on.body : PLAN_COPY.off.body}</Alert></div> : null}
       {status.bridgeId && !enrolling ? <div className="flex items-center gap-3" data-debug-id="settings-remote-bridge-id">
         <Text as="span" role="label" tone="muted">Bridge</Text><Text as="span" role="code-sm">{status.bridgeId}</Text>
       </div> : null}
       {status.failureKind ? <Alert tone="warning" title="The last start failed">It will try again when a task needs it.</Alert> : null}
       {status.destroyPending ? <Alert tone="warning" title="Turning off: removing the container" data-debug-id="settings-remote-bridge-destroy-pending">Your hub keeps asking the cloud bridge service to remove it. It is already cut off from your hub and vault.</Alert> : null}
-      {status.state === 'disabled' && !status.recoveryOk && workerOrigin && status.workerConfigured && !enrolling
+      {status.state === 'disabled' && !status.recoveryOk && offered && !enrolling && !planBlocked
         ? <Alert tone="warning" title={hubRefusalCopy('recovery_required').title} data-debug-id="settings-remote-bridge-recovery">{hubRefusalCopy('recovery_required').body}</Alert> : null}
       {enrolling && ceremony ? <CeremonySteps ceremony={ceremony} /> : null}
       {props.confirmDisable ? <div className="space-y-3 rounded-[var(--radius-md)] border border-subtle p-3" role="alertdialog" aria-label="Turn off the cloud bridge" data-debug-id="settings-remote-bridge-disable-confirm">

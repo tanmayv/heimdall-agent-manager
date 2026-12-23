@@ -136,6 +136,7 @@ refused :: proc(reason, message, action: string) -> Choice {
 REASON_REMOTE_LIMIT_REACHED :: "remote_limit_reached"
 REASON_REMOTE_PAUSED :: "remote_paused"
 REASON_REMOTE_USER_STOP :: "remote_user_stop"
+REASON_REMOTE_PLAN_REQUIRED :: "remote_plan_required"
 REASON_REMOTE_ADMISSION_REFUSED :: "remote_admission_refused"
 
 admission_reason :: proc(why: string) -> string {
@@ -143,6 +144,7 @@ admission_reason :: proc(why: string) -> string {
 	case "limit_reached": return REASON_REMOTE_LIMIT_REACHED
 	case "paused":        return REASON_REMOTE_PAUSED
 	case "user_stop":     return REASON_REMOTE_USER_STOP
+	case "plan_required": return REASON_REMOTE_PLAN_REQUIRED
 	}
 	return REASON_REMOTE_ADMISSION_REFUSED
 }
@@ -183,6 +185,7 @@ admission_sentence :: proc(why: string) -> string {
 	case "limit_reached": return "Your cloud bridge has reached its usage limit."
 	case "paused":        return "Cloud bridges are paused on this hub."
 	case "user_stop":     return "You stopped your cloud bridge. Launching from here will start it."
+	case "plan_required": return "The cloud bridge is part of the Hobbyist plan. Upgrade to use it."
 	}
 	return "Your cloud bridge cannot take new work right now."
 }

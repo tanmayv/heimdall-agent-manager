@@ -359,3 +359,25 @@ test_m0_wait_probe_with_no_remote_record_does_not_wait :: proc(t: ^testing.T) {
 	ready, waiting, hint := wait_probe(e)
 	testing.expect(t, !ready && !waiting && hint == "", hint)
 }
+
+// Hobbyist gate: a free owner's sleeping cloud bridge is not started by MCP routing,
+// and the hint names the plan (the generic refusal phrase otherwise).
+@(test)
+test_c7b_free_plan_is_refused_with_the_plan_hint_and_no_start :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator // repository rows are cloned per read
+	e := route_env(t); defer route_env_destroy(e)
+	route_bridge(e, "brg_r", KEY_R, false, false)
+	route_remote(e, "brg_r", "sleeping")
+	free_lookup :: proc(ctx: rawptr, user_id: string) -> (domain.User_Entitlements, domain.Domain_Error) {
+		ents := domain.unlimited_entitlements()
+		ents.cloud_bridge_enabled = false
+		return ents, {}
+	}
+	e.g.remote_bridges.entitlements = {lookup = free_lookup}
+	_, ok, hint := route(e)
+	testing.expect(t, !ok)
+	testing.expect_value(t, hint, MCP_HINT_PLAN_REQUIRED)
+	testing.expect_value(t, e.kicks, 0)
+	testing.expect(t, strings.contains(MCP_HINT_PLAN_REQUIRED, "Hobbyist"))
+	testing.expect_value(t, mcp_bridge_hint(.Refused, "limit_reached"), MCP_HINT_REFUSED)
+}

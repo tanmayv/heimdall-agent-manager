@@ -9,6 +9,8 @@ User_Entitlements :: struct {
 	shells_enabled: bool,
 	// Invite-only: no plan includes WhatsApp; operators grant it per account.
 	whatsapp_enabled: bool,
+	// The cloud (remote) bridge: every plan but free (cloud_bridge_001_hobbyist.sql).
+	cloud_bridge_enabled: bool,
 }
 
 Billing_Plan :: struct {
@@ -84,7 +86,7 @@ Entitlement_Lookup :: struct {
 
 unlimited_entitlements :: proc() -> User_Entitlements {
 	return {max_bridges = -1, terminal_streaming_enabled = true,
-		terminal_input_enabled = true, max_concurrent_streams = -1, shells_enabled = true, whatsapp_enabled = true}
+		terminal_input_enabled = true, max_concurrent_streams = -1, shells_enabled = true, whatsapp_enabled = true, cloud_bridge_enabled = true}
 }
 
 lookup_entitlements :: proc(source: Entitlement_Lookup, user_id: string) -> (User_Entitlements, Domain_Error) {
