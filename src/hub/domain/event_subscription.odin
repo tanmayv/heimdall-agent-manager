@@ -38,10 +38,13 @@ event_delivery_destroy :: proc(row: ^Event_Delivery) {
 Event_Notice_Target :: struct {
 	instance_id, bridge_id, runtime_status, activity_status, stopped_by: string,
 	is_bot: bool,
+	// C9 9.1: agent_instances.sleep_wake_on, the JSON array of event types that
+	// wake the instance from `agent sleep` ('' = not asleep).
+	sleep_wake_on: string,
 }
 event_notice_target_destroy :: proc(t: ^Event_Notice_Target) {
 	delete(t.instance_id); delete(t.bridge_id); delete(t.runtime_status)
-	delete(t.activity_status); delete(t.stopped_by); t^ = {}
+	delete(t.activity_status); delete(t.stopped_by); delete(t.sleep_wake_on); t^ = {}
 }
 
 // One row per subscription from a single target/delivery snapshot.

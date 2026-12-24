@@ -1002,6 +1002,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		factory = &graph.uow_factory, ids = &graph.ids,
 		notice_ctx = graph, notice = event_inbox_notice, notice_process = event_inbox_notice_process,
 		notice_user_stop = event_inbox_notice_user_stop,
+		sleep_stop = event_inbox_sleep_stop,
 		options = {url = config.nats_url, creds_file = config.nats_creds_file, ca_file = config.nats_ca_file, timeout_ms = 1000},
 	}
 	graph.mcp_control_handlers.inbox = &graph.event_inbox
@@ -1349,6 +1350,8 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/events/watch", rawptr(&graph.event_inbox_handlers), http.event_watch_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/events/unwatch", rawptr(&graph.event_inbox_handlers), http.event_unwatch_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/events/subscriptions", rawptr(&graph.event_inbox_handlers), http.event_subscriptions_handler)
+	// C9 9.1: `ham-ctl agent sleep` (agent.agents.sleep).
+	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/sleep", rawptr(&graph.event_inbox_handlers), http.agent_sleep_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/channel/read", rawptr(&graph.bot_agent_handlers), http.bot_agent_channel_read_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/channel/send", rawptr(&graph.bot_agent_handlers), http.bot_agent_channel_send_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/channel/history", rawptr(&graph.bot_agent_handlers), http.bot_agent_channel_history_handler)
@@ -1987,6 +1990,19 @@ event_inbox_notice :: proc(
 		{bridge_id = inst.bridge_id, command_id = id, body_json = body},
 	)
 	return .Sent if accepted else .Rejected
+}
+
+// event_inbox_sleep_stop stops an instance that recorded its `agent sleep`
+// (C9 9.1) through the hub's own run-fenced stop path, like the bot idle stop:
+// the reason agent_sleep is recorded before the bridge sees the stop, and it is
+// not a user stop, so the event and time wakes stay armed.
+event_inbox_sleep_stop :: proc(ctx: rawptr, owner, instance: string) -> domain.Domain_Error {
+	graph := (^App_Graph)(ctx)
+	row, stopped, err := agent_service.stop_instance(&graph.agents, {kind = .Internal_User, user_id = owner}, instance, {reason = agent_service.STOP_AGENT_SLEEP, run_fenced = true})
+	defer domain.agent_instance_destroy(&row)
+	if stopped do return {}
+	if err.code == .None do err = domain.domain_error(.Internal_Error, "the instance could not be stopped")
+	return err
 }
 
 // start_instance invokes this while holding reconfiguration_mutex, the same

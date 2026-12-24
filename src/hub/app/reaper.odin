@@ -110,6 +110,7 @@ reaper_loop :: proc(graph: ^App_Graph) {
 		reaper_reconcile_remote_bridges(graph)
 		reaper_monitor_remote_bridges(graph)
 		reaper_sweep_pending_starts(graph)
+		reaper_sweep_sleep_wakes(graph)
 		// Attention cards: full check at startup, then on the sweep cadence below.
 		attention_reconcile_maybe(graph)
 		// REQ-EA-3: once at startup, before the first interval, so an enrollment that
@@ -137,6 +138,7 @@ reaper_loop :: proc(graph: ^App_Graph) {
 			reaper_reconcile_remote_bridges(graph)
 			reaper_monitor_remote_bridges(graph)
 			reaper_sweep_pending_starts(graph)
+		reaper_sweep_sleep_wakes(graph)
 			http.voice_calls_reap(&graph.voice_handlers)
 			attention_reconcile_maybe(graph)
 		})

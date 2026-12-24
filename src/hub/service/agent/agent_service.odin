@@ -101,6 +101,8 @@ Agent_Service :: struct {
 	// plain launch path (unit fixtures, embedders without the wiring).
 	provider_groups: ^providergroup.Service,
 	failover: Provider_Failover_Tracker,
+	// Backoff of failed sleep_until wakes (C9 9.1, agent_sleep.odin).
+	sleep_wakes: Sleep_Wake_Retries,
 }
 
 Runtime_Policy_Hook :: struct {

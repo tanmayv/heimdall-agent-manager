@@ -396,10 +396,12 @@ STOP_REASON_REVIEW_POSTED :: agent.STOP_REVIEW_POSTED
 STOP_REASON_IDLE_TTL :: agent.STOP_IDLE_TTL
 STOP_REASON_HANDOFF :: agent.STOP_LEASE_HANDOFF
 STOP_REASON_INVALIDATED :: agent.STOP_LEASE_INVALIDATED
+// C9 9.1: an `agent sleep` stop; a grant supersedes it like the lease system's own.
+STOP_REASON_AGENT_SLEEP :: agent.STOP_AGENT_SLEEP
 
 lease_stop_reason :: proc(stored: string) -> bool {
 	reason := agent.Stop_Reason(stored)
-	return reason == STOP_REASON_TASK_COMPLETED || reason == STOP_REASON_REVIEW_POSTED || reason == STOP_REASON_IDLE_TTL || reason == STOP_REASON_CAPACITY_YIELD || reason == STOP_REASON_HANDOFF || reason == STOP_REASON_INVALIDATED
+	return reason == STOP_REASON_TASK_COMPLETED || reason == STOP_REASON_REVIEW_POSTED || reason == STOP_REASON_IDLE_TTL || reason == STOP_REASON_CAPACITY_YIELD || reason == STOP_REASON_HANDOFF || reason == STOP_REASON_INVALIDATED || reason == STOP_REASON_AGENT_SLEEP
 }
 
 // stop_instance_in_uow records the stop intent, then queues the stop effect:

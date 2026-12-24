@@ -332,7 +332,7 @@ notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time
 			row.owner_user_id,row.subscriber_instance_id,row.filter_subjects,row.wake_policy,
 			target.instance_id,target.bridge_id,target.runtime_status,target.activity_status,
 			target.is_bot,target.stopped_by,snapshot.outstanding,snapshot.oldest_delivery)
-		fingerprint = fmt.tprintf("%s/%s/%s/%s",fingerprint,row.subscription_id,row.chain_id,row.created_at)
+		fingerprint = fmt.tprintf("%s/%s/%s/%s/%s",fingerprint,row.subscription_id,row.chain_id,row.created_at,target.sleep_wake_on)
 		changed := !known || schedule.fingerprint != fingerprint
 		if changed || signaled {
 			schedule.dirty = true
@@ -482,7 +482,7 @@ notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time
 			if !live do continue
 			count += 1
 			obj, _ := other.value.(json.Object)
-			if !worthy && notice_wake_worthy(other.row, obj, target.is_bot) {
+			if !worthy && notice_wake_decision(other.row, obj, target) {
 				worthy = true
 				wake_row = other.row
 			}
@@ -492,7 +492,12 @@ notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time
 			process = s.notice_process(s.notice_ctx, row.owner_user_id, target)
 		}
 		stopped := process == .Exited
-		if process == .Running || (stopped && worthy) {
+		// C9 9.1: an instance that asked to sleep is stopping. A nudge would be
+		// marked sent to a dying process, so its events stay pending until it has
+		// exited and one of them wakes it.
+		if process == .Running && target.sleep_wake_on != "" {
+			notice_decision(row, "not_eligible", "sleeping")
+		} else if process == .Running || (stopped && worthy) {
 			decision_row := wake_row if stopped else row
 			switch s.notice(s.notice_ctx, row.owner_user_id, row.subscriber_instance_id, target, count, stopped) {
 			case .Sent:

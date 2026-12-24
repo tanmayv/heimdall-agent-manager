@@ -32,6 +32,9 @@ Service :: struct {
 	notice_user_stop: proc(ctx: rawptr, owner, instance: string) -> bool,
 	// Called outside a UoW. Sent means the notice/start path accepted it.
 	notice: proc(ctx: rawptr, owner, instance: string, target: domain.Event_Notice_Target, count: int, wake: bool) -> Notice_Dispatch,
+	// C9 9.1 (sleep.odin): stops an instance that recorded its sleep, with the
+	// agent_sleep stop reason. Called with notice_ctx, outside any UoW.
+	sleep_stop: proc(ctx: rawptr, owner, instance: string) -> domain.Domain_Error,
 	options:     nats.Connect_Options,
 	ids:         ^platform.ID_Generator,
 	ack_wait:    time.Duration,

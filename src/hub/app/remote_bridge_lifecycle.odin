@@ -131,6 +131,15 @@ reaper_sweep_pending_starts :: proc(graph: ^App_Graph) {
 	}
 }
 
+// reaper_sweep_sleep_wakes wakes the instances whose `agent sleep --until` has
+// passed (C9 9.1, agent_service.sweep_sleep_wakes), every reaper sweep and once at
+// startup (the durable column survives a restart; no timer is re-armed).
+reaper_sweep_sleep_wakes :: proc(graph: ^App_Graph) {
+	if n := agent_service.sweep_sleep_wakes(&graph.agents); n > 0 {
+		fmt.eprintfln("hub: sleep wake sweep: %d woken", n)
+	}
+}
+
 // remote_bridge_ensure_started is the start-on-demand entry point for MCP routing
 // (C7b) and task leases (C4): it answers the owner's remote bridge status and, for a
 // sleeping one, kicks one Worker start on a background thread (C7a). It never waits.

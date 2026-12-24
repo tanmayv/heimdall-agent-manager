@@ -1052,6 +1052,8 @@ MIGRATION_CLOUD_BRIDGE_001_HOBBYIST :: #load("migrations/cloud_bridge_001_hobbyi
 MIGRATION_MCP_PLAN_001_HOBBYIST :: #load("migrations/mcp_plan_001_hobbyist.sql", string)
 MIGRATION_REMOTE_BRIDGE_008_RUNS_SETTINGS :: #load("migrations/remote_bridge_008_runs_settings.sql", string)
 MIGRATION_REMOTE_BRIDGE_009_SWITCH :: #load("migrations/remote_bridge_009_switch.sql", string)
+// C9 9.1: agent sleep (agent_instances.sleep_wake_on / sleep_until).
+MIGRATION_AGENT_SLEEP_001_WAKE :: #load("migrations/agent_sleep_001_wake.sql", string)
 
 MIGRATION_389_EXTENSION_VERSION_SYNC :: #load("migrations/389_extension_version_sync_0_5_162.sql", string)
 
@@ -1557,6 +1559,7 @@ migration_order :: [?]string {
 	"external_agents_003_fleet_runner.sql",
 	"remote_bridge_008_runs_settings.sql",
 	"remote_bridge_009_switch.sql",
+	"agent_sleep_001_wake.sql",
 }
 
 // Test hubs on the sandboxed-agents line applied these under their old numbered
@@ -2132,6 +2135,11 @@ run_migrations :: proc(
 			mark_migration_applied(conn, name)
 			continue
 		}
+		// agent_sleep_001 runs inside its own BEGIN/COMMIT; its last trigger proves completion.
+		if name == "agent_sleep_001_wake.sql" && sqlite_object_exists(conn, "event_inbox_target_sleep_update") {
+			mark_migration_applied(conn, name)
+			continue
+		}
 		// Provider Groups 001/002 each commit atomically before their ledger row;
 		// the last object each creates proves completion. 003 is an idempotent
 		// catalog UPDATE and simply reruns.
@@ -2323,6 +2331,7 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "mcp_plan_001_hobbyist.sql" do return strings.clone(MIGRATION_MCP_PLAN_001_HOBBYIST)
 	if name == "remote_bridge_008_runs_settings.sql" do return strings.clone(MIGRATION_REMOTE_BRIDGE_008_RUNS_SETTINGS)
 	if name == "remote_bridge_009_switch.sql" do return strings.clone(MIGRATION_REMOTE_BRIDGE_009_SWITCH)
+	if name == "agent_sleep_001_wake.sql" do return strings.clone(MIGRATION_AGENT_SLEEP_001_WAKE)
 	if name == "sandbox_001_execution_mode.sql" do return strings.clone(MIGRATION_389_EXECUTION_MODE)
 	if name == "387_extension_version_sync_0_5_160.sql" do return strings.clone(MIGRATION_387_EXTENSION_VERSION_SYNC)
 	if name == "386_extension_version_sync_0_5_159.sql" do return strings.clone(MIGRATION_386_EXTENSION_VERSION_SYNC)
