@@ -121,15 +121,16 @@ get_send_now_handler :: proc(ctx: rawptr, req: Request) -> Response {
     if !found do return respond_error(err,req.request_id)
     batch, _, _ := iface.content_latest_send_now_batch(h.content.content,c.conversation_id)
     epoch, transport := "", ""
-    steering, known := false, false
+    steering, known, external := false, false, false
     if h.content.agents != nil {
-        if inst, have, _ := iface.agent_get_instance(h.content.agents,c.agent_instance_id); have { epoch = inst.launch_epoch; transport = inst.runtime_transport }
+        if inst, have, _ := iface.agent_get_instance(h.content.agents,c.agent_instance_id); have { epoch = inst.launch_epoch; transport = inst.runtime_transport; external = domain.agent_instance_is_external(inst) }
     }
     if rt, have, _ := iface.content_get_input_runtime(h.content.content,c.agent_instance_id); have && rt.launch_epoch == epoch { steering = rt.steering_supported; known = true }
     b := strings.builder_make(allocator=context.temp_allocator)
     strings.write_string(&b,`{"conversation_id":"`); write_handler_json_string(&b,c.conversation_id)
     strings.write_string(&b,`","runtime_transport":"`); write_handler_json_string(&b,transport)
-    strings.write_string(&b,`","send_now":"`); strings.write_string(&b,contracts.RUNTIME_SEND_NOW_WIRE[contracts.runtime_transport_capabilities(transport).send_now])
+    // An external agent pulls its inbox: Send now is never offered for it.
+    strings.write_string(&b,`","send_now":"`); if !external do strings.write_string(&b,contracts.RUNTIME_SEND_NOW_WIRE[contracts.runtime_transport_capabilities(transport).send_now])
     through, _ := iface.content_agent_notified_through(h.content.content,c.owner_user_id,c.conversation_id)
     strings.write_string(&b,`","` + contracts.SEND_NOW_NOTIFIED_THROUGH_MESSAGE_ID_FIELD + `":"`); write_handler_json_string(&b,through.message_id)
     strings.write_string(&b,`","` + contracts.SEND_NOW_NOTIFIED_THROUGH_CREATED_AT_FIELD + `":"`); write_handler_json_string(&b,through.created_at)

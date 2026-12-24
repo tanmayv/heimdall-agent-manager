@@ -71,14 +71,17 @@ export function lastExternalSession(events: Array<{ kind?: string; event_id?: nu
  * and command). While its bridge is offline it can wait indefinitely.
  */
 export function pendingTakeoverStop(events: Array<{ kind?: string; payload?: any }>): boolean {
-  const open = new Map<string, number>();
+  // As the hub folds them (ownership_stop.odin): a confirmation clears its
+  // request. Command ids are unique, so the list's order does not matter.
+  const requested = new Set<string>();
+  const confirmed = new Set<string>();
   for (const ev of events) {
     if (ev?.kind !== 'ownership_stop_requested' && ev?.kind !== 'ownership_stop_confirmed') continue;
     const p = ev.payload && typeof ev.payload === 'object' ? ev.payload : {};
     const key = `${p.instance_id ?? ''}|${p.run_count ?? ''}|${p.command_id ?? ''}`;
-    open.set(key, (open.get(key) || 0) + (ev.kind === 'ownership_stop_requested' ? 1 : -1));
+    (ev.kind === 'ownership_stop_requested' ? requested : confirmed).add(key);
   }
-  for (const n of open.values()) if (n > 0) return true;
+  for (const key of requested) if (!confirmed.has(key)) return true;
   return false;
 }
 

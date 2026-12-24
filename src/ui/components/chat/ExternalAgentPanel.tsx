@@ -26,6 +26,13 @@ import {
   type ExternalJoinCode,
 } from '../../api/externalAgent';
 
+/**
+ * Join codes (plan 11.2) are parked: an agent joined with a code cannot send
+ * chat or submit work, because it holds no vault key. External agents come in
+ * over MCP, so the button is not offered; the code path stays for later.
+ */
+const JOIN_CODES_OFFERED: boolean = false;
+
 export interface ExternalAgentPanelProps {
   instanceId: string;
   /** Prefix for data-debug-id values (the pane's context, e.g. "conversation"). */
@@ -162,7 +169,7 @@ export function ExternalAgentPanel({ instanceId, debugPrefix = 'conversation' }:
           {attached && !editing && (
             <Button size="sm" variant="ghost" data-debug-id={id('edit-btn')} disabled={busy} onClick={startEdit}>Edit link</Button>
           )}
-          {attached && (
+          {attached && JOIN_CODES_OFFERED && (
             <Button size="sm" variant="ghost" data-debug-id={id('join-btn')} disabled={busy} onClick={() => void issueJoinCode()}
               title="Make a one-time code an agent with no Bridge uses to join (replaces any earlier code or session token)">
               Join code

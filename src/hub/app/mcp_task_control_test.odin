@@ -331,6 +331,7 @@ mcp_task_test_placement :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	testing.expect_value(t,mcp_task_target(g,owner,chain.chain_id,"agt_missing","brg_placement_b"),"not_found: check assignee_agent_id with agents.list")
 	// An external-only row needs no bridge, provider or model (12.7 R1).
 	testing.expect_value(t,mcp_task_target(g,owner,chain.chain_id,"agt_placement",""),"placement_required")
+	testing.expect_value(t,mcp_task_target(g,owner,chain.chain_id,"","brg_placement_a"),"assignee_required")
 	// chains.configure runner external needs no bridge and keeps the row's
 	// bridge and runtime; runner bridge switches back and needs a bridge again.
 	runner_call :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers,headers:[]contracts.HTTP_Header,service:^mcp.Control_Service,request_id,runner:string,with_bridge:bool,model:string)->string {

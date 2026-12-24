@@ -155,7 +155,11 @@ mcp_work_start :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.A
 		if code := mcp_work_startable(task);code != "" do return {}, code
 		// A takeover already asked the Bridge holder to stop: a retry before it
 		// confirms gets the same answer, not a bare conflict.
-		if tv2.ownership_cleanup_pending(&g.task_engine, task) do return {}, MCP_WORK_TAKEOVER_PENDING_TEXT
+		// A read failure shows as an "unknown" stop: that is request_failed.
+		if stops := tv2.ownership_pending_stops(&g.task_engine, task); len(stops) > 0 {
+			for stop in stops do if stop.instance_id == "unknown" && stop.bridge_id == "" do return {}, "request_failed"
+			return {}, MCP_WORK_TAKEOVER_PENDING_TEXT
+		}
 		chain_id = string(task.chain_id);agent_id = tv2.brief_assignee(task.brief_json)
 		if agent_id == "" do return {}, "conflict: assignee_required"
 	}

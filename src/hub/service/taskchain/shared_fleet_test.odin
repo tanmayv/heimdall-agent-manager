@@ -151,13 +151,14 @@ test_fleet_row_repeated_runtime_skips_profile_check :: proc(t: ^testing.T) {
 	as := agent.new_agent_service(&f.agents, &br, &f.clock, &f.ids)
 	as.taskchains = &f.repo
 	as.providers = &providers
-	legacy := domain.Task_Chain_Fleet{task_chain_id=f.chain.chain_id, agent_id="agt_worker", capacity=1, idle_ttl_seconds=600, provider="claude", provider_profile="retired-profile", model="retired", bridge_id="plain", created_at="now", updated_at="now"}
+	legacy := domain.Task_Chain_Fleet{task_chain_id=f.chain.chain_id, agent_id="agt_worker", capacity=1, idle_ttl_seconds=6001, provider="claude", provider_profile="retired-profile", model="retired", bridge_id="plain", created_at="now", updated_at="now"}
 	_, uerr := iface.taskchain_upsert_fleet(&f.repo, legacy)
 	if !testing.expect_value(t, uerr.code, domain.Error_Code.None) do return
 	f.svc.agent_service = &as
 	external := domain.FLEET_RUNNER_EXTERNAL
 	row, err := upsert_fleet(&f.svc, f.owner, {chain_id=f.chain.chain_id, agent_id="agt_worker", capacity=2, provider="claude", provider_profile="retired-profile", has_provider_profile=true, model="retired", has_runtime=true, runner=&external})
 	testing.expectf(t, err.code == .None && row.runner == domain.FLEET_RUNNER_EXTERNAL && row.provider_profile == "retired-profile" && row.model == "retired", "%s", err.message)
+	testing.expect_value(t, row.idle_ttl_seconds, 6001) // an omitted idle limit keeps the row's
 	_, err = upsert_fleet(&f.svc, f.owner, {chain_id=f.chain.chain_id, agent_id="agt_worker", capacity=2, provider="claude", provider_profile="other-profile", has_provider_profile=true, model="retired", has_runtime=true})
 	testing.expect(t, err.code != .None, "a new profile is still checked on the bridge")
 }

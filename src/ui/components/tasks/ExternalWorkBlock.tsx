@@ -46,7 +46,7 @@ export function ExternalWorkBlock({ chainId, taskId, status }: { chainId?: strin
       )}
       {status.stage === 'waiting' && takeoverPending && (
         <Text as="p" role="body-sm" tone="muted" data-debug-id={debug('takeover-pending')}>
-          Taking over from a Bridge agent: Ninjy asked it to stop and waits for its machine to confirm. If that bridge is offline, start it again, or cancel this ticket. The external session then retries work.start.
+          A Bridge agent that held this task is being stopped, and its machine has not confirmed yet. If that bridge is offline, start it again, or cancel this ticket. An external session can then take it with work.start.
         </Text>
       )}
       {status.stage === 'waiting' && !takeoverPending && (
