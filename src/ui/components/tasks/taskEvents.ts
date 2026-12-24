@@ -45,6 +45,17 @@ export const EXPIRE_REASON_TEXT: Record<string, string> = {
   user_stopped: 'a person stopped the agent',
 };
 
+/** What stopped the holder, when the hub recorded more than the reason. */
+const STOP_CAUSE_TEXT: Record<string, string> = {
+  connection_revoked: 'its MCP connection was removed',
+};
+
+function stopReasonText(p: any): string {
+  const cause = STOP_CAUSE_TEXT[s(p?.cause)];
+  if (cause) return cause;
+  return EXPIRE_REASON_TEXT[s(p?.reason)] || (s(p?.reason) ? s(p.reason).replace(/_/g, ' ') : '');
+}
+
 function s(v: unknown): string {
   return typeof v === 'string' ? v.trim() : '';
 }
@@ -185,9 +196,9 @@ export function describeTaskEvent(ev: TaskEventWire, names: TaskNames): Describe
     case 'handoff':
       return known(`${who} handed the work off${attempt(p)}`);
     case 'claim_released':
-      return known(`${who} released waiting ownership${s(p.reason) ? `: ${s(p.reason)}` : ''}${attempt(p)}`);
+      return known(`${who} released waiting ownership${stopReasonText(p) ? `: ${stopReasonText(p)}` : ''}${attempt(p)}`);
     case 'lease_expired': {
-      const reason = EXPIRE_REASON_TEXT[s(p.reason)] || (s(p.reason) ? s(p.reason).replace(/_/g, ' ') : 'it expired');
+      const reason = stopReasonText(p) || 'it expired';
       const what = s(p.kind) === 'review' ? 'Review' : 'Work';
       return known(`${what} stopped because ${reason}${attempt(p)}`);
     }
@@ -269,6 +280,27 @@ export function reviewEventNote(ev: TaskEventWire): string {
   if (ev?.kind !== 'review_posted') return '';
   const p = ev.payload && typeof ev.payload === 'object' ? ev.payload : {};
   return s(p.summary).trim();
+}
+
+/**
+ * The findings posted with a review, as text, shown under its activity row
+ * (also when the review has no note). Each is a string or an object with a
+ * message, text, title or detail; anything else is left out.
+ */
+export function reviewEventFindings(ev: TaskEventWire): string[] {
+  if (ev?.kind !== 'review_posted') return [];
+  const p = ev.payload && typeof ev.payload === 'object' ? ev.payload : {};
+  const list = Array.isArray(p.findings) ? p.findings : [];
+  const out: string[] = [];
+  for (const f of list.slice(0, 20)) {
+    if (typeof f === 'string') { if (f.trim()) out.push(f.trim()); continue; }
+    if (!f || typeof f !== 'object') continue;
+    const text = s(f.message) || s(f.text) || s(f.title) || s(f.detail) || s(f.summary);
+    if (!text) continue;
+    const where = s(f.path) ? `${s(f.path)}${f.line ? `:${Number(f.line)}` : ''}: ` : '';
+    out.push(`${where}${text}`);
+  }
+  return out;
 }
 
 export interface PostedReview {

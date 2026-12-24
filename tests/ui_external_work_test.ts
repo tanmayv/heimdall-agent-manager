@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { externalWorkStatus, staffingRuntime } from '../src/ui/components/tasks/externalWork.ts';
+import { externalWorkStatus, lastExternalSession, pendingTakeoverStop, staffingRuntime } from '../src/ui/components/tasks/externalWork.ts';
 import { needsYouHeadline, upNextContext } from '../src/ui/components/tasks/ticketModel.ts';
 
 const fleets: any[] = [
@@ -54,4 +54,26 @@ test('board: a ready external ticket says it waits for an external agent', () =>
   assert.equal(upNextContext(t, new Map(), [t], names, new Set(['agt_ext'])), 'External agent · waiting for a session to take it · Builder');
   assert.equal(upNextContext(t, new Map(), [t], names), 'Ready for Builder');
   assert.match(needsYouHeadline([t], new Map(), new Set(['agt_ext'])).subtitle, /waiting for an external agent/);
+});
+
+test('external work: the last external session is the newest bridge-less work grant', () => {
+  const events = [
+    { event_id: 1, kind: 'lease_granted', payload: { kind: 'work', instance_id: 'inst_old', bridge_id: '' } },
+    { event_id: 2, kind: 'lease_granted', payload: { kind: 'review', instance_id: 'inst_reviewer' } },
+    { event_id: 3, kind: 'lease_granted', payload: { kind: 'work', instance_id: 'inst_bridge', bridge_id: 'brg_a' } },
+    { event_id: 4, kind: 'lease_granted', payload: { kind: 'work', instance_id: 'inst_new' } },
+    { event_id: 5, kind: 'handoff', payload: { instance_id: 'inst_other' } },
+  ];
+  assert.equal(lastExternalSession(events), 'inst_new');
+  assert.equal(lastExternalSession(events.slice(1, 3)), '');
+  assert.equal(lastExternalSession([]), '');
+});
+
+test('external work: a takeover waits while the bridge stop is unconfirmed', () => {
+  const req = { kind: 'ownership_stop_requested', payload: { instance_id: 'inst_b', run_count: 1, command_id: 'cmd_1' } };
+  const ok = { kind: 'ownership_stop_confirmed', payload: { instance_id: 'inst_b', run_count: 1, command_id: 'cmd_1' } };
+  assert.equal(pendingTakeoverStop([req]), true);
+  assert.equal(pendingTakeoverStop([req, ok]), false);
+  assert.equal(pendingTakeoverStop([ok, req]), false); // newest-first lists fold the same
+  assert.equal(pendingTakeoverStop([]), false);
 });

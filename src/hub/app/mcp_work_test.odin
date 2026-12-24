@@ -217,8 +217,12 @@ mcp_work_existing_task_test :: proc(w: ^Work_Test) {
 	testing.expect(t, strings.contains(work_refusal(w, "work.start", args), "external_already_attached"))
 	testing.expect_value(t, work_task(w, string(other.task_id)).state, domain.Task_State.Ready)
 
+	// Finishing names the session: another one is refused.
+	wrong := work_finish_args("existing_stop_wrong", string(task.task_id), "stopped");wrong["agent_instance_id"] = json.String("inst_not_that_session")
+	testing.expect(t, strings.contains(work_refusal(w, "work.finish", wrong), "another session of this connection holds this task"))
 	// Stopped: the task is ready for its assignee again, not cancelled.
-	stopped := work_call(w, "work.finish", work_finish_args("existing_stop", string(task.task_id), "stopped"))
+	stop := work_finish_args("existing_stop", string(task.task_id), "stopped");stop["agent_instance_id"] = json.String(work_text(started, "agent_instance_id"))
+	stopped := work_call(w, "work.finish", stop)
 	testing.expect_value(t, work_text(stopped, "task_state"), "ready")
 	testing.expect_value(t, work_text(stopped, "chain_status"), "active")
 	// Done in a git chain: no worktree ran, so nothing is left to merge; the
@@ -513,7 +517,7 @@ mcp_work_takeover_test :: proc(w: ^Work_Test) {
 	testing.expect(t, tv2.ownership_cleanup_pending(&g.task_engine, current), "a fenced stop is pending")
 	rows, _ := g.agents.externals.list_by_chain(g.agents.externals.ctx, w.view.owner, string(task.chain_id))
 	for row in rows do testing.expect(t, row.state != domain.EXTERNAL_STATE_ATTACHED, "the session is not left attached")
-	testing.expect(t, strings.contains(work_refusal(w, "work.start", work_take_args("takeover_2", task)), "conflict"), "a retry before the stop is refused")
+	testing.expect(t, strings.contains(work_refusal(w, "work.start", work_take_args("takeover_2", task)), "takeover_pending"), "a retry before the stop is told it still waits")
 
 	for stop in tv2.ownership_pending_stops(&g.task_engine, current) {
 		result := strings.concatenate({`{"type":"command_result","command_id":"`, stop.command_id, `","ok":true,"payload":{"status":"succeeded","result":{"runtime_status":"stopped","agent_instance_id":"`, stop.instance_id, `","expected_run_count":1}}}`}, context.temp_allocator)

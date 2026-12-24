@@ -4,7 +4,7 @@ import type { TaskWire } from '../../api/taskWire';
 import { useFetchTaskEventsQuery, useFetchTaskFacetQuery } from '../../api/endpoints/tasks';
 import { TaskCommentsThread } from '../taskchain/TaskCommentsThread';
 import { DecryptedMarkdown, VaultText } from '../vault/VaultText';
-import { describeTaskEvent, reviewEventNote, type TaskEventWire } from './taskEvents';
+import { describeTaskEvent, reviewEventFindings, reviewEventNote, type TaskEventWire } from './taskEvents';
 import type { TaskNames } from './taskNames';
 import { TicketAgentAvatar } from './TicketAgentAvatar';
 import { diffAcceptance, formatAgo, type RequirementRevisionEntry } from './ticketModel';
@@ -194,6 +194,7 @@ const EventRow = React.memo(function EventRow({ event: e, chainId, taskId, names
   const text = useMemo(() => describeTaskEvent(e, names).text, [e, names]);
   const attemptNo = Number(e.payload?.attempt_no) || 0;
   const note = reviewEventNote(e);
+  const findings = useMemo(() => reviewEventFindings(e), [e]);
   return (
     <li data-debug-id="task-timeline-event" className="flex gap-3">
       <TicketAgentAvatar name={actor} {...actorAvatar(String(e.actor_kind || ''), String(e.actor_id || ''))} />
@@ -206,6 +207,13 @@ const EventRow = React.memo(function EventRow({ event: e, chainId, taskId, names
           <span data-debug-id={`task-timeline-review-note-${e.event_id ?? ''}`} className="mt-1 block border-l-2 border-strong pl-3 text-body-sm text-primary">
             <DecryptedMarkdown source={note} compact copyAll={false} />
           </span>
+        )}
+        {findings.length > 0 && (
+          <ul data-debug-id={`task-timeline-review-findings-${e.event_id ?? ''}`} className="mt-1 list-disc border-l-2 border-strong pl-7 text-body-sm text-primary">
+            {findings.map((f, i) => (
+              <li key={i}><DecryptedMarkdown source={f} compact copyAll={false} /></li>
+            ))}
+          </ul>
         )}
         <span className="block text-caption text-faint">{e.ts_ms ? formatAgo(e.ts_ms, now) : ''}</span>
       </span>

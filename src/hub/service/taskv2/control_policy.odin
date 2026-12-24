@@ -15,6 +15,9 @@ task_control_precondition :: proc(svc:^Service,task:domain.Task,actor:Actor,acti
 	case "answer":
 		if domain.task_state_is_terminal(task.state) do return domain.domain_error(.Conflict,"a done or cancelled task cannot be answered; reopen it explicitly",`{"code":"task_terminal"}`)
 		if strings.trim_space(task.blocked_on_json)=="" do return domain.domain_error(.Conflict,"task is not blocked",`{"code":"task_not_blocked"}`)
+		// The third request for changes parks the task behind a recovery task;
+		// only finishing or cancelling that task lifts it, so answer is not offered.
+		if is_recovery_block(task.blocked_on_json) do return domain.domain_error(.Conflict,"task waits for its recovery task; finish or cancel that task",`{"code":"recovery_managed"}`)
 		if task_is_held(task) do return domain.domain_error(.Conflict,"task is held; release it with `task release`",`{"code":"task_held"}`)
 	case "reopen":
 		if task.workflow_run_id!="" do return domain.domain_error(.Conflict,"retry the whole workflow run rather than reopening a generated task",`{"code":"workflow_task_managed"}`)

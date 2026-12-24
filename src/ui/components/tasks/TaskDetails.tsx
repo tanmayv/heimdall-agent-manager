@@ -290,7 +290,7 @@ export const TaskDetails: React.FC<TaskDetailsProps> = ({
           <Text as="p" role="body-sm" tone="muted">Check the agent’s bridge, provider, and model settings. Updating its fleet settings retries dispatch.</Text>
         </Block>
       )}
-      {external && <ExternalWorkBlock taskId={taskId} status={external} />}
+      {external && <ExternalWorkBlock chainId={chainId} taskId={taskId} status={external} />}
       {hold && (
         <Block title={hold.checkpoint_requested ? 'Held · checkpoint requested' : 'Held'} debugId="task-hold-block">
           {hold.reason ? <AuthoredText value={hold.reason} debugId="task-hold-reason" /> : null}
