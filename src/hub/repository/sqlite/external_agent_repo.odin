@@ -12,7 +12,7 @@ import iface "odin_test:hub/repository/iface"
 new_external_agent_repository :: proc(conn: ^Conn) -> iface.External_Agent_Repository {
 	return {ctx = conn, create = xa_create, get = xa_get, list_by_chain = xa_list_by_chain,
 		update_link = xa_update_link, list_links = xa_list_links, touch = xa_touch, detach = xa_detach,
-		seat_issue = xa_seat_issue, seat_get = xa_seat_get, seat_activate = xa_seat_activate}
+		seat_issue = xa_seat_issue, seat_get = xa_seat_get, seat_activate = xa_seat_activate, seat_joined = xa_seat_joined}
 }
 
 @(private = "file")
@@ -291,6 +291,18 @@ xa_seat_get :: proc(ctx: rawptr, seat_id: string) -> (domain.Agent_Instance_Seat
 		state = wd_column(stmt, 6), created_by = wd_column(stmt, 7), created_at = wd_column(stmt, 8),
 		joined_at = wd_column(stmt, 9), revoked_at = wd_column(stmt, 10), revoked_reason = wd_column(stmt, 11),
 	}, true, {}
+}
+
+xa_seat_joined :: proc(ctx: rawptr, owner, instance_id: string) -> (bool, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	stmt, err := wd_prepare(conn, "SELECT 1 FROM agent_instance_seats WHERE owner_user_id=? AND agent_instance_id=? AND state='active'", []WD_Arg{owner, instance_id})
+	if err.code != .None do return false, err
+	defer sqlite3_finalize(stmt)
+	rc := sqlite3_step(stmt)
+	if rc != SQLITE_ROW && rc != SQLITE_DONE do return false, wd_error("could not read the seat")
+	return rc == SQLITE_ROW, {}
 }
 
 xa_seat_activate :: proc(ctx: rawptr, seat_id, join_code_hash, token_hash, now: string) -> domain.Domain_Error {

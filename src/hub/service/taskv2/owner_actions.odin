@@ -53,7 +53,9 @@ owner_workflow_action :: proc(svc: ^Service, auth: contracts.Auth_Context, task_
 		json_int(&payload,"requirements_revision",state.revision)
 		json_raw(&payload,"requirements",requirements_snapshot(task.brief_json, requirements_system_brief(task)))
 		if attn_err := attention_record_submission(svc,&u,claim); attn_err.code!=.None do return {},attn_err
-		fresh, released, release_err := release_in_uow(svc,&u,claim,actor,EV_SUBMITTED,json_end(&payload),"submitted",submission_bridge=claim.bridge_id)
+		leaves, leaves_err := external_holder_leaves(svc,claim)
+		if leaves_err.code!=.None do return {},leaves_err
+		fresh, released, release_err := release_in_uow(svc,&u,claim,actor,EV_SUBMITTED,json_end(&payload),"submitted",submission_bridge=claim.bridge_id,release_claim=leaves)
 		if !released do return {},release_err
 		if fresh.state==.In_Review && task_requires_user(fresh) && len(brief_reviewer_agents(fresh.brief_json,context.temp_allocator))==0 {
 			if review_err := catalog_review_request(svc,fresh); review_err.code!=.None do return {},review_err
@@ -67,6 +69,20 @@ owner_workflow_action :: proc(svc: ^Service, auth: contracts.Auth_Context, task_
 	_, commit_err := end_uow(svc,&u,true)
 	ended=true
 	return {ok=commit_err.code==.None},commit_err
+}
+
+// external_holder_leaves: the holder is an external agent that takes no rework by
+// itself. One that joined with a seat pulls it through its waiting claim
+// (`lease next`), so it keeps that claim as a bridge agent does.
+external_holder_leaves :: proc(svc: ^Service, claim: domain.Task_Lease) -> (bool, domain.Domain_Error) {
+	inst, found, err := iface.agent_get_instance(svc.agents,claim.holder_instance_id)
+	if !found do return false,err
+	defer domain.agent_instance_destroy(&inst)
+	if !domain.agent_instance_is_external(inst) do return false,{}
+	if svc.agent_service==nil || svc.agent_service.externals==nil do return false,domain.domain_error(.Internal_Error,"external agents are unavailable")
+	repo := svc.agent_service.externals
+	joined, seat_err := repo.seat_joined(repo.ctx,string(inst.owner_user_id),claim.holder_instance_id)
+	return !joined,seat_err
 }
 
 // Owner_Action_Input is the body of POST /tasks/{id}/owner-action.

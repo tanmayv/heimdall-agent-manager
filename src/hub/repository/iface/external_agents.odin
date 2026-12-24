@@ -29,6 +29,8 @@ External_Agent_Repository :: struct {
 	seat_issue:    proc(ctx: rawptr, seat: domain.Agent_Instance_Seat) -> domain.Domain_Error,
 	seat_get:      proc(ctx: rawptr, seat_id: string) -> (domain.Agent_Instance_Seat, bool, domain.Domain_Error),
 	seat_activate: proc(ctx: rawptr, seat_id, join_code_hash, token_hash, now: string) -> domain.Domain_Error,
+	// Whether an agent joined the instance with a seat that still works.
+	seat_joined:   proc(ctx: rawptr, owner, instance_id: string) -> (bool, domain.Domain_Error),
 }
 
 external_agent_get :: proc(repo: ^External_Agent_Repository, owner, instance_id: string) -> (domain.Agent_Instance_External, bool, domain.Domain_Error) {
