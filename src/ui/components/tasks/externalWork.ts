@@ -25,3 +25,15 @@ export function externalWorkStatus(task: TaskWire, fleets: TaskChainFleet[]): Ex
   const holderInstanceId = String(lease?.holder_instance_id || '');
   return { holderInstanceId, waiting: !holderInstanceId };
 }
+
+/**
+ * The runtime fields a fleet PUT must repeat so that a capacity or runner
+ * change keeps the row's provider, model and profile (the PUT replaces them).
+ */
+export function staffingRuntime(row: TaskChainFleet): { provider?: string; model?: string; provider_profile?: string } {
+  const out: { provider?: string; model?: string; provider_profile?: string } = {};
+  if (row.provider) out.provider = row.provider;
+  if (row.model) out.model = row.model;
+  if (row.provider_profile) out.provider_profile = row.provider_profile;
+  return out;
+}

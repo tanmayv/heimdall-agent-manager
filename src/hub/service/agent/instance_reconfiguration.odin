@@ -879,17 +879,25 @@ validate_instance_message_configuration :: proc(service: ^Agent_Service, owner: 
 	defer domain.agent_instance_destroy(&inst)
 	if inst.owner_user_id != owner do return false, domain.domain_error(.Not_Found, "agent instance not found")
 	if idle, idle_err := reconfiguration_require_idle(service, instance_id); !idle do return false, idle_err
+	// A message is always stored, and waits unread when it cannot be delivered
+	// now: an external agent pulls it (inbox.read, ham-ctl chat read), and a
+	// bridge agent gets it when its bridge reconnects or it next starts. The
+	// send answers delivery pending with the reason (message_delivery_for).
+	if domain.agent_instance_is_external(inst) do return true, {}
 	bridge, bridge_ok, bridge_err := iface.bridge_get_bridge(service.bridges, inst.bridge_id)
-	if !bridge_ok do return false, bridge_err
-	defer domain.bridge_destroy(&bridge)
+	if !bridge_ok && bridge_err.code != .None && bridge_err.code != .Not_Found do return false, bridge_err
+	defer if bridge_ok do domain.bridge_destroy(&bridge)
 	// Messaging an existing runtime is not a launch: disabled, revoked and
 	// pending enrollment flags do not make a connected conversation read-only.
-	if !project_service.bridge_is_connected(service.bridge_runtime_registry, bridge) do return false, domain.domain_error(.Bridge_Offline, "conversation is read-only: reconnect the bridge or choose an online bridge")
+	// An offline bridge's catalog may be stale, so its provider is checked again
+	// at the next start, not here.
+	connected := bridge_ok && project_service.bridge_is_connected(service.bridge_runtime_registry, bridge)
 	if inst.project_id != "" {
 		project, project_ok, project_err := iface.project_get(service.projects, inst.project_id)
 		if !project_ok do return false, project_err
 		if project.owner_user_id != owner || project.state != .Active do return false, domain.domain_error(.Conflict, "conversation is read-only: choose an accessible active project or clear the project")
 	}
+	if !connected do return true, {}
 	_, valid, validation_err := validate_pinned_provider_model(service, contracts.Auth_Context{kind = .Internal_User, user_id = string(owner)}, inst, inst.provider, inst.model)
 	return valid, validation_err
 }

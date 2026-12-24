@@ -168,10 +168,18 @@ mcp_configure_fleet :: proc(g:^App_Graph,chains:^tc.Taskchain_Service,principal:
 // inheriting another provider or falling back to the coordinator's machine.
 mcp_task_target :: proc(g:^App_Graph,owner:domain.User_ID,chain:domain.Task_Chain_ID,agent_id,bridge_id:string)->string {
 	if agent_id=="" && bridge_id=="" do return ""
-	if agent_id=="" || bridge_id=="" || !strings.has_prefix(agent_id,"agt_") do return "placement_required"
+	if agent_id=="" || !strings.has_prefix(agent_id,"agt_") do return "placement_required"
 	a,found,err:=iface.agent_get(&g.repos.agents,agent_id)
 	if !found || err.code!=.None || a.owner_user_id!=owner do return mcp.not_found("assignee_agent_id","agents.list")
 	if a.state!=.Active do return "agent_archived"
+	// An agent that works in this chain only as an external agent is never
+	// launched, so its task needs no bridge, provider or model (12.7 R1).
+	{
+		rows,rerr:=iface.taskchain_list_fleets_by_chain(&g.repos.taskchains,chain,owner)
+		if rerr.code!=.None do return "request_failed"
+		for row in rows do if row.agent_id==agent_id && domain.fleet_is_external(row) do return ""
+	}
+	if bridge_id=="" do return "placement_required"
 	b,owned,berr:=iface.bridge_get_bridge(&g.repos.bridges,bridge_id)
 	if !owned || berr.code!=.None || b.owner_user_id!=owner do return mcp.not_found("bridge_id","bridges.list")
 	if b.status!=.Online || b.plan_disabled_at!="" || b.enrollment_pending_until!="" do return "bridge_offline"

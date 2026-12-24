@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { externalWorkStatus } from '../src/ui/components/tasks/externalWork.ts';
+import { externalWorkStatus, staffingRuntime } from '../src/ui/components/tasks/externalWork.ts';
 
 const fleets: any[] = [
   { agent_id: 'agt_ext', runner: 'external' },
@@ -23,4 +23,11 @@ test('external work: bridge rows, unassigned and finished tasks are not external
   assert.equal(externalWorkStatus(task({ brief: { assignee: 'agt_bridge' } }), fleets), null);
   assert.equal(externalWorkStatus(task({ brief: {} }), fleets), null);
   assert.equal(externalWorkStatus(task({ state: 'done' }), fleets), null);
+});
+
+// Switching a row to external agents (or editing its capacity) must not clear
+// its provider and model: the fleet PUT replaces what it is not sent.
+test('a staffing save repeats the row runtime', () => {
+  assert.deepEqual(staffingRuntime({ agent_id: 'agt_a', capacity: 1, provider: 'codex', model: 'gpt-5', provider_profile: 'work' } as any), { provider: 'codex', model: 'gpt-5', provider_profile: 'work' });
+  assert.deepEqual(staffingRuntime({ agent_id: 'agt_a', capacity: 1 } as any), {});
 });

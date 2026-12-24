@@ -245,11 +245,15 @@ running_agent_message_flags_scenario :: proc(t: ^testing.T) {
 		valid, err := validate_instance_message_configuration(&f.service, "alice", "i")
 		testing.expectf(t, valid && err.code == .None, "%s: %s", flag, err.message)
 	}
-	// The exception must still reject a disconnected conversation.
+	// A disconnected bridge no longer refuses: the message is stored and
+	// waits for the bridge (delivery pending, bridge_offline).
 	project_service.bridge_runtime_registry_destroy(&f.registry)
 	valid, err := validate_instance_message_configuration(&f.service, "alice", "i")
-	testing.expect(t, !valid)
-	testing.expect_value(t, err.code, domain.Error_Code.Bridge_Offline)
+	testing.expectf(t, valid && err.code == .None, "offline: %s", err.message)
+	// So does a bridge that is gone, and an external agent, which has none.
+	testing.expect(t, sqlite.exec(&f.db, "DELETE FROM bridges WHERE bridge_id = 'source'"))
+	valid, err = validate_instance_message_configuration(&f.service, "alice", "i")
+	testing.expectf(t, valid && err.code == .None, "no bridge: %s", err.message)
 }
 
 
