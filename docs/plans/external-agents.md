@@ -642,3 +642,35 @@ F13 then says: register a wake method if the client has one, otherwise poll. Bef
 leave a handoff note and check for more work. Whole chains with no Mac still need F6 and F10.
 The seat token's route allowlist (PR 76, `seat_scope.odin`) stays closed to chain-wide writes until
 F10 adds a check scoped to the seat's own chain.
+
+### 12.7 Pull work: external agents fetch and finish tasks on a schedule (requirements, 2026-12-24)
+
+Tanmay's choice (2026-12-24): pull now, Hub-started wakes later (12.6 stays future). A provider-side
+scheduled run (a Claude scheduled task, a Codex cron, any MCP client on a timer) asks Ninjy what work
+needs an external agent, takes one item, does it and submits it. One way to take and finish a task:
+PR 80's `work.start` / `work.finish` over MCP, and `ham-ctl lease claim` / `lease submit` over a seat
+(PR 76). Both call the same engine verbs, so the records are the same.
+
+**Which work is external.** A chain's fleet row gets `runner = "external"`: this agent works in this
+chain only as an external agent. The matcher never launches a Bridge instance for an external-runner
+row, for first work or for rework. Leases and reviews follow the normal rules otherwise. A task is
+"external work" when its assignee's fleet row is external-runner. (PR 80 marks its record chains with
+a paused fleet row; R1 replaces that with `runner = "external"`, so pause keeps its user meaning.)
+
+Requirements:
+
+| # | Requirement |
+| --- | --- |
+| R1 | Fleet rows carry `runner`: `bridge` (default, today) or `external`. Settable from the chain's fleet UI and over MCP (`chains.configure`). The matcher, idle timers and placement recovery never launch or restart an external-runner row. |
+| R2 | The task page and board show "External agent" on external work. With an external instance working on it, they show its label, kind and a link that opens its session (the sealed `conversation_url`, decrypted on the device like other sealed fields). Without one, they show "Waiting for an external agent". |
+| R3 | MCP `work.pending` (read-only, `mcp:tasks:read`) lists external work across the caller's chains: `ready` and rework-ready tasks, and in-progress or in-review tasks held by an external instance. Each item has task_id, chain_id, title, state, priority, `status` (`unclaimed`, `claimed`, `in_review`, `changes_requested`), and for a held or last-held item the agent_instance_id, `session_id`, label and conversation link. Filters: `session_id`, `unclaimed_only`, `chain_id`, `project_id`. Most checks find nothing, so the empty answer is short (`{"items":[]}`). Workflow tasks and tasks with an output contract are left out (PR 80 refuses them). |
+| R4 | `work.start` with a task_id on unassigned or unclaimed external work claims it atomically (one engine lease claim in one unit of work; the second run gets `conflict: task_in_progress`). If the task has no assignee, the claim assigns it to the caller's external agent in the same unit of work. |
+| R5 | One fetch returns what the agent needs to start: the task brief (goal, acceptance, inputs), `requirements_revision`, repository and branch (the delivery workspace), earlier handoff notes and submit summaries, and the latest review feedback. `work.start` returns it; `work.pending` items carry enough to choose. |
+| R6 | The external instance records `session_id` (provider session id, for example `CLAUDE_CODE_REMOTE_SESSION_ID`), as a lookup key only. Proof that a later call holds the task is a run key issued by `work.start` and stored hashed (12.6 F6a), never the session id or link. |
+| R7 | Finish: `work.finish` records PR or commit links and runs the normal submit and review gate. User approvals stay the user's. A later scheduled run may finish the work if it presents the run key. |
+| R8 | Rework: when changes are requested, the task stays external work and goes back to the last external holder (recorded on the task, since `work.finish` detaches the instance). `work.pending` lists it as `changes_requested` with that session. It is offered to other sessions (`unclaimed`) only when that holder's instance was detached or revoked by the user, or after the user reassigns it. |
+| R9 | Quiet sessions: a claim with no activity past the chain's quiet window shows `quiet` in the UI and in `work.pending`, never done. Takeover of a quiet claim needs the run key or the user (12.6 F6a); intake runs do not steal it. |
+| R10 | An MCP-only client can do the whole loop: `work.pending`, `work.start`, `tasks.comment` for progress, `work.finish`, and `work.pending` again for rework, with no ham-ctl. |
+
+Build order: R1 + R2 (one PR), then R3, then R5 + R6, then R4 + R7 + R8 (edits to `work.start` /
+`work.finish`, after the PR 80 follow-up lands; agreed with that thread), then R9.
