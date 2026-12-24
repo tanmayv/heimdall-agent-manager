@@ -7,6 +7,7 @@ import "core:strconv"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
+import sqlite "odin_test:hub/repository/sqlite"
 import agent "odin_test:hub/service/agent"
 import mcp "odin_test:hub/service/mcp"
 import tv2 "odin_test:hub/service/taskv2"
@@ -53,11 +54,14 @@ mcp_work_pending :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, args: 
 			if x, ok := mcp_work_pending_external(g, principal, &externals, l.holder_instance_id); ok do held_external[l.task_id] = x.instance.agent_instance_id
 		}
 		if len(external_agents) == 0 && len(held_external) == 0 do continue
+		busy, berr := mcp_work_pending_busy(g, view, c)
+		if berr do return {}, "request_failed"
 		tasks, terr := iface.taskchain_list_tasks_by_chain(&g.repos.taskchains, c.chain_id, owner)
 		if terr.code != .None do return {}, "request_failed"
 		for task in tasks {
 			if task.owner_user_id != owner || task.chain_id != c.chain_id do return {}, "request_failed"
 			if task.kind != .Task || task.publish_state != .Published || task.workflow_run_id != "" do continue
+			if task.state == .Done || task.state == .Cancelled do continue
 			if _, _, structured := tv2.brief_output_schema(task.brief_json);structured do continue
 			assignee := tv2.brief_assignee(task.brief_json)
 			holder, held_by_external := held_external[task.task_id]
@@ -68,11 +72,18 @@ mcp_work_pending :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, args: 
 			folded := tv2.fold_task(events, tv2.fold_input_for_task(task, true))
 			status := mcp.work_pending_status(domain.task_state_string(task.state), folded.has_work_lease, folded.last_release == .Changes_Requested, folded.blocked_on_json != "" || folded.held)
 			if status == "" do continue
+			// work.start attaches one external session per agent and chain: while
+			// another is attached, this task waits for it (queued), naming it.
+			if status == mcp.WORK_PENDING_UNCLAIMED {
+				if other, waits := busy[assignee]; waits {status = mcp.WORK_PENDING_QUEUED;holder = other}
+			}
 			if args.unclaimed_only && status != mcp.WORK_PENDING_UNCLAIMED do continue
-			// The session that holds the claim, else the external session that
-			// made the last attempt: rework goes back to it (12.7 R8).
+			// The session that holds the claim, else (rework or a block) the
+			// external session that made the last attempt (12.7 R8). Unclaimed
+			// work names nobody.
 			if !held_by_external && folded.has_work_lease do holder = "" // a bridge agent holds it
-			if holder == "" && !folded.has_work_lease do holder = mcp_work_pending_last_holder(g, principal, &externals, task)
+			if holder == "" && !folded.has_work_lease && (status == mcp.WORK_PENDING_CHANGES_REQUESTED || status == mcp.WORK_PENDING_BLOCKED) do holder = mcp_work_pending_last_holder(g, principal, &externals, task)
+			if holder != "" do _, _ = mcp_work_pending_external(g, principal, &externals, holder)
 			if args.agent_instance_id != "" && holder != args.agent_instance_id do continue
 			label, link: string
 			if x, ok := externals[holder]; ok && holder != "" {label = x.external.label;link = x.external.conversation_url}
@@ -98,6 +109,27 @@ mcp_work_pending :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, args: 
 	if stop < len(rows) do data.next_cursor = fmt.tprintf("%d", stop)
 	if !vault.control_catalog_data_ok("work.pending", data) do return {}, "request_failed"
 	return data, ""
+}
+
+// The agents of a chain whose external session work.start would refuse to
+// attach again (one attached session per agent and chain): any attached
+// session, except an idle one this connection opened, which work.start
+// detaches first (mcp_work_clear_idle). Maps the agent to that session.
+@(private = "file")
+mcp_work_pending_busy :: proc(g: ^App_Graph, view: mcp.Access_View, c: domain.Task_Chain) -> (map[string]string, bool) {
+	busy := make(map[string]string)
+	repo := g.agents.externals;if repo == nil do return busy, true
+	rows, err := repo.list_by_chain(repo.ctx, view.owner, string(c.chain_id));if err.code != .None do return busy, true
+	for row in rows {
+		if row.state != domain.EXTERNAL_STATE_ATTACHED || row.owner_user_id != "" && row.owner_user_id != view.owner do continue
+		_, holds, _ := iface.taskchain_get_lease_by_holder(&g.repos.taskchains, row.agent_instance_id)
+		if !holds && row.mcp_connection_id == view.grant {
+			ours, rerr := sqlite.mcp_work_receipt_attached(&g.db, view.owner, row.agent_instance_id);if rerr.code != .None do return busy, true
+			if ours do continue
+		}
+		busy[row.agent_id] = row.agent_instance_id
+	}
+	return busy, false
 }
 
 // The external row of an instance the owner holds, read once per call.

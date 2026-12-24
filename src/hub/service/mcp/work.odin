@@ -90,6 +90,9 @@ WORK_PENDING_CLAIMED :: "claimed"
 WORK_PENDING_CHANGES_REQUESTED :: "changes_requested"
 WORK_PENDING_IN_REVIEW :: "in_review"
 WORK_PENDING_BLOCKED :: "blocked"
+// queued: unclaimed, but another session of the same agent is attached in the
+// chain, and work.start allows one at a time.
+WORK_PENDING_QUEUED :: "queued"
 
 Work_Pending_Arguments :: struct {
 	// Filters, all optional. agent_instance_id: only work that external agent
@@ -106,18 +109,19 @@ Work_Pending_Arguments :: struct {
 Work_Pending_Proc :: proc(ctx: rawptr, raw: string, view: Access_View, args: Work_Pending_Arguments) -> (Control_Data, string)
 
 // work_pending_status says where one open task stands for an external agent,
-// or "" when there is nothing to do for it yet (backlog, done, cancelled).
-// held: some agent holds the work claim (also while it waits for review).
+// or "" when there is nothing to do for it (done, cancelled, or a backlog task
+// still waiting on its dependencies). held: some agent holds the work claim.
 // changes_requested: the last review asked for changes. blocked: a human
-// block or a hold is open.
+// block or a hold is open; a blocked task is stored as backlog (taskv2
+// derive_state) unless a claim is live.
 work_pending_status :: proc(state: string, held, changes_requested, blocked: bool) -> string {
 	switch state {
 	case "in_review": return WORK_PENDING_IN_REVIEW
 	case "in_progress": return WORK_PENDING_BLOCKED if blocked else WORK_PENDING_CLAIMED
+	case "backlog": return WORK_PENDING_BLOCKED if blocked else ""
 	case "ready":
-		if blocked do return WORK_PENDING_BLOCKED if held else ""
 		if changes_requested do return WORK_PENDING_CHANGES_REQUESTED
-		return WORK_PENDING_CLAIMED if held else WORK_PENDING_UNCLAIMED
+		return WORK_PENDING_UNCLAIMED
 	}
 	return ""
 }

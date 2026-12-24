@@ -382,10 +382,15 @@ mcp_work_pending_test :: proc(w: ^Work_Test) {
 	testing.expect_value(t, work_text(rows[0], "holder_agent_instance_id"), instance_id)
 	testing.expect_value(t, work_text(rows[0], "holder_label"), "Pending session")
 	testing.expect_value(t, work_text(rows[0], "holder_conversation_url"), "https://claude.ai/code/session_pending")
-	testing.expect_value(t, len(pending_records(w, json.Object{"agent_instance_id" = json.String(instance_id)})), 1)
+	testing.expect_value(t, len(pending_records(w, json.Object{"agent_instance_id" = json.String(instance_id)})), 2) // the claimed task and the one queued behind it
 	testing.expect_value(t, len(pending_records(w, json.Object{"agent_instance_id" = json.String("inst_someone_else")})), 0)
 	// Nothing to do answers a short empty list, without decrypting anything.
-	testing.expect_value(t, len(pending_records(w, json.Object{"chain_id" = json.String(string(chain.chain_id)), "unclaimed_only" = json.Boolean(true)})), 1)
+	// One session per agent and chain: the other task waits for it, naming it.
+	testing.expect_value(t, len(pending_records(w, json.Object{"chain_id" = json.String(string(chain.chain_id)), "unclaimed_only" = json.Boolean(true)})), 0)
+	queued := pending_row(pending_records(w, only), second);if !testing.expect_value(t, len(queued), 1) do return
+	testing.expect_value(t, work_text(queued[0], "status"), "queued")
+	testing.expect_value(t, work_text(queued[0], "holder_agent_instance_id"), instance_id)
+	testing.expect_value(t, work_text(queued[0], "holder_label"), "Pending session")
 	empty := mcp_task_test_call(w.h, w.headers, "work.pending", json.Object{"agent_instance_id" = json.String(instance_id), "unclaimed_only" = json.Boolean(true)})
 	testing.expectf(t, strings.contains(empty.body, `records_kind\":\"pending_work\",\"records\":[]`), "empty answer: %s", empty.body)
 
