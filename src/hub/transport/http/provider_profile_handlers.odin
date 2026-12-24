@@ -6,6 +6,7 @@ import "core:strings"
 import "core:time"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
+import placement "odin_test:hub/service/placement"
 import bridge_runtime_service "odin_test:hub/service/bridge_runtime"
 import project_service "odin_test:hub/service/project"
 import provider_service "odin_test:hub/service/provider"
@@ -145,8 +146,9 @@ remote_profile_claude_only :: proc(h: ^Provider_Handlers, bridge_id, profile_id:
 	profiles, err := provider_service.list_profiles(h.providers.repo, bridge_id)
 	if err.code != .None do return err
 	defer domain.bridge_provider_profiles_destroy(profiles)
-	for p in profiles do if p.profile_id == profile_id do return {} if p.provider == "claude" else refusal()
-	return {} if profile_id == "claude" else refusal()
+	for p in profiles do if p.profile_id == profile_id do return {} if p.provider == placement.REMOTE_PROVIDER else refusal()
+	// The Claude default profile id is the provider name.
+	return {} if profile_id == placement.REMOTE_PROVIDER else refusal()
 }
 
 bridge_provider_profiles_frame :: proc(

@@ -1071,6 +1071,8 @@ MIGRATION_393_EXTENSION_VERSION_SYNC :: #load("migrations/393_extension_version_
 
 MIGRATION_394_EXTENSION_VERSION_SYNC :: #load("migrations/394_extension_version_sync_0_5_167.sql", string)
 
+MIGRATION_395_EXTENSION_VERSION_SYNC :: #load("migrations/395_extension_version_sync_0_5_168.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1547,6 +1549,7 @@ migration_order :: [?]string {
 	"cloud_bridge_001_hobbyist.sql",
 	"mcp_plan_001_hobbyist.sql",
 	"394_extension_version_sync_0_5_167.sql",
+	"395_extension_version_sync_0_5_168.sql",
 	"external_agents_002_seats.sql",
 }
 
@@ -2283,6 +2286,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "395_extension_version_sync_0_5_168.sql" do return strings.clone(MIGRATION_395_EXTENSION_VERSION_SYNC)
 	if name == "394_extension_version_sync_0_5_167.sql" do return strings.clone(MIGRATION_394_EXTENSION_VERSION_SYNC)
 	if name == "393_extension_version_sync_0_5_166.sql" do return strings.clone(MIGRATION_393_EXTENSION_VERSION_SYNC)
 	if name == "task_token_usage_001.sql" do return strings.clone(MIGRATION_TASK_TOKEN_USAGE_001)
