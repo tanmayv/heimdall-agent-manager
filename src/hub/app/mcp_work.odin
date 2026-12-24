@@ -113,11 +113,11 @@ mcp_work_start :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.A
 		chain.title_source = "user" // the caller named it; never ask for a rename
 		if _, stamped, serr := iface.taskchain_save_chain(&g.repos.taskchains, chain);!stamped || serr.code != .None do return {}, "request_failed"
 		chain_id = string(chain.chain_id)
-		// Saved before the task, so create_task keeps it: a paused row is never
-		// launched and raises no "start agent" card. Resuming it is the user's way
-		// to hand the record to a Ninjy agent.
+		// Saved before the task, so create_task keeps it: an external-runner row
+		// (12.7 R1) is never launched and raises no "start agent" card. Switching
+		// it to "Run on a bridge" is the user's way to hand the record to a Ninjy agent.
 		now := g.clock.now(g.clock.ctx)
-		if ferr := iface.taskchain_ensure_fleet(&g.repos.taskchains, {task_chain_id = chain.chain_id, agent_id = agent_id, capacity = 1, idle_ttl_seconds = 600, paused = true, created_at = now, updated_at = now});ferr.code != .None do return {}, "request_failed"
+		if ferr := iface.taskchain_ensure_fleet(&g.repos.taskchains, {task_chain_id = chain.chain_id, agent_id = agent_id, capacity = 1, idle_ttl_seconds = 600, runner = domain.FLEET_RUNNER_EXTERNAL, created_at = now, updated_at = now});ferr.code != .None do return {}, "request_failed"
 		goal := mcp_work_text(command.sealed, "goal")
 		brief, berr := json.marshal(struct {goal: string, acceptance: []string, assignee: string}{goal, {goal}, agent_id}, allocator = context.temp_allocator)
 		if berr != nil do return {}, "request_failed"
@@ -238,7 +238,8 @@ mcp_work_holder :: proc(g: ^App_Graph, view: mcp.Access_View, task_id: domain.Ta
 }
 
 // A chain work.start opened (its receipt says so) that the user has not taken
-// over since: still no coordinator, one task, and that task's agent paused.
+// over since: still no coordinator, one task, and that task's agent still
+// external-only (records opened before 12.7 R1 used a paused row instead).
 // Only such a chain is closed together with its record.
 @(private = "file")
 mcp_work_record_chain :: proc(g: ^App_Graph, chain: domain.Task_Chain, task: domain.Task) -> bool {
@@ -248,7 +249,7 @@ mcp_work_record_chain :: proc(g: ^App_Graph, chain: domain.Task_Chain, task: dom
 	if terr.code != .None || len(tasks) != 1 || tasks[0].task_id != task.task_id do return false
 	fleets, ferr := iface.taskchain_list_fleets_by_chain(&g.repos.taskchains, chain.chain_id, chain.owner_user_id)
 	if ferr.code != .None || len(fleets) != 1 do return false
-	return fleets[0].paused && fleets[0].agent_id == tv2.brief_assignee(task.brief_json)
+	return (domain.fleet_is_external(fleets[0]) || fleets[0].paused) && fleets[0].agent_id == tv2.brief_assignee(task.brief_json)
 }
 
 @(private = "file")

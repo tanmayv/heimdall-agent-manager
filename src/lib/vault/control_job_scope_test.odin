@@ -52,3 +52,20 @@ test_control_work_records_need_both_scopes :: proc(t:^testing.T) {
 	_,finish:=control_resource_limits("work.finish")
 	testing.expect(t,len(finish)==1 && finish[0]=="summary")
 }
+
+// work.pending is a task read: opened under mcp:tasks:read only, and only as
+// pending_work records.
+@(test)
+test_control_pending_work_read_scope_and_kind :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	testing.expect(t,control_job_scope_ok("mcp:chains mcp:tasks:read","work.pending","read"))
+	testing.expect(t,!control_job_scope_ok("mcp:chains mcp:claims","work.pending","read"))
+	testing.expect(t,!control_job_scope_ok("mcp:chains mcp:tasks:read","work.pending","seal_resource"))
+	testing.expect(t,control_catalog_tool_kind("work.pending")=="pending_work")
+	kind,known:=control_catalog_kind("pending_work")
+	testing.expect(t,known && kind==.Pending_Work)
+	fields,text:=control_record_fields(.Pending_Work)
+	testing.expect(t,len(fields)==14 && len(text)==4)
+	testing.expect(t,control_catalog_data_ok("work.pending",{records_kind="pending_work"}))
+	testing.expect(t,!control_catalog_data_ok("work.pending",{records_kind="inbox_message"}))
+}

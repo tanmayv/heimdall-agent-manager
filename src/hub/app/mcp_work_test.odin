@@ -32,8 +32,8 @@ Work_Test :: struct {
 }
 
 @(private = "file")
-work_call :: proc(w: ^Work_Test, tool: string, args: json.Object) -> json.Object {
-	return mcp_task_test_output(w.t, mcp_task_test_call(w.h, w.headers, tool, args))
+work_call :: proc(w: ^Work_Test, tool: string, args: json.Object, loc := #caller_location) -> json.Object {
+	return mcp_task_test_output(w.t, mcp_task_test_call(w.h, w.headers, tool, args), loc)
 }
 @(private = "file")
 work_refusal :: proc(w: ^Work_Test, tool: string, args: json.Object) -> string {
@@ -84,6 +84,7 @@ mcp_work_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Handler
 	g.repos.external_agents = sqlite.new_external_agent_repository(&g.db)
 	g.agents.externals = &g.repos.external_agents
 	h.work = mcp_work_write
+	h.work_pending = mcp_work_pending
 	w := Work_Test{t, g, h, headers, view}
 	owner := domain.User_ID(view.owner)
 
@@ -102,7 +103,7 @@ mcp_work_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Handler
 	testing.expect(t, strings.contains(mcp_task_test_call(h, headers, "work.finish", bad_link).body, "links is invalid"))
 	testing.expect(t, strings.contains(mcp_task_test_call(h, headers, "work.finish", work_finish_args("bad", "task_x", "approved")).body, "outcome is invalid"))
 
-	// A new record: live chain, claimed task, one external instance, paused fleet.
+	// A new record: live chain, claimed task, one external instance, an external-runner fleet row.
 	response := mcp_task_test_call(h, headers, "work.start", work_start_args("start_1"))
 	testing.expectf(t, !strings.contains(response.body, "Private"), "no plaintext is echoed: %s", response.body)
 	first := mcp_task_test_output(t, response);if first == nil do return
@@ -114,7 +115,7 @@ mcp_work_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Handler
 	testing.expect_value(t, chain.coordinator_agent_instance_id, "")
 	work_only_external(&w, chain_id, 1)
 	fleets, _ := iface.taskchain_list_fleets_by_chain(&g.repos.taskchains, chain.chain_id, owner)
-	testing.expect(t, len(fleets) == 1 && fleets[0].paused, "its agent is paused in the record chain")
+	testing.expect(t, len(fleets) == 1 && domain.fleet_is_external(fleets[0]) && !fleets[0].paused, "its agent is external-only in the record chain")
 	agent_row, _, _ := iface.agent_get(&g.repos.agents, work_text(first, "agent_id"))
 	testing.expect_value(t, agent_row.slug, WORK_AGENT_SLUG)
 
@@ -171,6 +172,7 @@ mcp_work_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Handler
 
 	mcp_work_existing_task_test(&w)
 	mcp_work_edges_test(&w)
+	mcp_work_pending_test(&w)
 }
 
 // An existing task of the user's: taken only while nobody works on it, given
@@ -320,4 +322,106 @@ mcp_work_edges_test :: proc(w: ^Work_Test) {
 	// A structured result cannot come through work.finish: refused up front.
 	task = work_user_task(w, `{"goal":"vault:v2:goal","acceptance":["vault:v2:item"],"assignee":"agt_placement","output":{"schema":"inline","required_fields":["x"]}}`)
 	testing.expect(t, strings.contains(work_refusal(w, "work.start", work_take_args("edge_6", task)), "output_contract"))
+}
+
+@(private = "file")
+pending_records :: proc(w: ^Work_Test, args: json.Object, loc := #caller_location) -> []json.Object {
+	out := work_call(w, "work.pending", args, loc);if out == nil do return nil
+	testing.expect_value(w.t, work_text(out, "records_kind"), "pending_work", loc)
+	rows, _ := out["records"].(json.Array)
+	records := make([]json.Object, len(rows), context.temp_allocator)
+	for row, i in rows do records[i], _ = row.(json.Object)
+	return records
+}
+
+@(private = "file")
+pending_row :: proc(rows: []json.Object, task: domain.Task) -> []json.Object {
+	for row, i in rows do if work_text(row, "task_id") == string(task.task_id) do return rows[i:i + 1]
+	return nil
+}
+
+// work.pending (docs/plans/external-agents.md 12.7 R3): the work waiting for an
+// external agent, with the session that holds or last held it, opened for the
+// caller; a bridge agent's work is never listed and nothing is claimed.
+@(private = "file")
+mcp_work_pending_test :: proc(w: ^Work_Test) {
+	t := w.t;g := w.g;now := mcp_task_test_now(nil);principal := mcp.control_auth(w.view.owner)
+	_, aok, _ := iface.agent_save(&g.repos.agents, {agent_id = "agt_bridge_only", owner_user_id = domain.User_ID(w.view.owner), name = "Bridge only", slug = "bridge-only", template_id = domain.TEMPLATE_EMPTY_ID, state = .Active, created_at = now, updated_at = now})
+	testing.expect(t, aok)
+	chain, ok, _ := tc.create_chain(&g.taskchains, principal, {title = "Pending chain"});if !testing.expect(t, ok) do return
+	_ = iface.taskchain_ensure_fleet(&g.repos.taskchains, {task_chain_id = chain.chain_id, agent_id = "agt_placement", capacity = 1, runner = domain.FLEET_RUNNER_EXTERNAL, created_at = now, updated_at = now})
+	_ = iface.taskchain_ensure_fleet(&g.repos.taskchains, {task_chain_id = chain.chain_id, agent_id = "agt_bridge_only", capacity = 1, paused = true, created_at = now, updated_at = now})
+	task, tok, terr := tc.create_task(&g.taskchains, principal, {chain_id = chain.chain_id, title = "Pending one", brief_json = `{"goal":"g","acceptance":["a"],"assignee":"agt_placement"}`, requires_user_approval = true, has_requires_user_approval = true})
+	second, sok, _ := tc.create_task(&g.taskchains, principal, {chain_id = chain.chain_id, title = "Pending two", brief_json = `{"goal":"g","acceptance":["a"],"assignee":"agt_placement"}`})
+	_, bok, _ := tc.create_task(&g.taskchains, principal, {chain_id = chain.chain_id, title = "Bridge one", brief_json = `{"goal":"g","acceptance":["a"],"assignee":"agt_bridge_only"}`})
+	if !testing.expectf(t, tok && sok && bok, "tasks: %v", terr) do return
+	only := json.Object{"chain_id" = json.String(string(chain.chain_id))}
+	testing.expect_value(t, len(pending_records(w, only)), 0) // a draft chain has no work yet
+	_, pok, perr := tc.publish_chain(&g.taskchains, principal, chain.chain_id);testing.expectf(t, pok, "publish: %v", perr)
+
+	// Unclaimed: no session holds it; the bridge agent's task is not listed.
+	rows := pending_records(w, only);if !testing.expect_value(t, len(rows), 2) do return
+	other := pending_row(rows, second);if !testing.expect_value(t, len(other), 1) do return
+	testing.expect_value(t, work_text(other[0], "status"), "unclaimed")
+	rows = pending_row(rows, task);if !testing.expect_value(t, len(rows), 1) do return
+	testing.expect_value(t, work_text(rows[0], "status"), "unclaimed")
+	testing.expect_value(t, work_text(rows[0], "title"), "Pending one")
+	testing.expect_value(t, work_text(rows[0], "chain_title"), "Pending chain")
+	testing.expect_value(t, work_text(rows[0], "assignee_agent_id"), "agt_placement")
+	testing.expect_value(t, work_text(rows[0], "holder_agent_instance_id"), "")
+	testing.expect_value(t, len(pending_records(w, json.Object{"chain_id" = json.String(string(chain.chain_id)), "unclaimed_only" = json.Boolean(true)})), 2)
+	testing.expect_value(t, len(pending_records(w, json.Object{"agent_id" = json.String("agt_bridge_only")})), 0)
+	testing.expect_value(t, work_task(w, string(task.task_id)).state, domain.Task_State.Ready) // nothing was claimed
+
+	// Claimed: the session's label and link are opened for the caller.
+	take := work_take_args("pending_take", task);take["label"] = json.String("Pending session");take["conversation_url"] = json.String("https://claude.ai/code/session_pending")
+	started := work_call(w, "work.start", take);if started == nil do return
+	instance_id := work_text(started, "agent_instance_id")
+	rows = pending_row(pending_records(w, only), task);if !testing.expect_value(t, len(rows), 1) do return
+	testing.expect_value(t, work_text(rows[0], "status"), "claimed")
+	testing.expect_value(t, work_text(rows[0], "holder_agent_instance_id"), instance_id)
+	testing.expect_value(t, work_text(rows[0], "holder_label"), "Pending session")
+	testing.expect_value(t, work_text(rows[0], "holder_conversation_url"), "https://claude.ai/code/session_pending")
+	testing.expect_value(t, len(pending_records(w, json.Object{"agent_instance_id" = json.String(instance_id)})), 2) // the claimed task and the one queued behind it
+	testing.expect_value(t, len(pending_records(w, json.Object{"agent_instance_id" = json.String("inst_someone_else")})), 0)
+	// Nothing to do answers a short empty list, without decrypting anything.
+	// One session per agent and chain: the other task waits for it, naming it.
+	testing.expect_value(t, len(pending_records(w, json.Object{"chain_id" = json.String(string(chain.chain_id)), "unclaimed_only" = json.Boolean(true)})), 0)
+	queued := pending_row(pending_records(w, only), second);if !testing.expect_value(t, len(queued), 1) do return
+	testing.expect_value(t, work_text(queued[0], "status"), "queued")
+	testing.expect_value(t, work_text(queued[0], "holder_agent_instance_id"), instance_id)
+	testing.expect_value(t, work_text(queued[0], "holder_label"), "Pending session")
+	empty := mcp_task_test_call(w.h, w.headers, "work.pending", json.Object{"agent_instance_id" = json.String(instance_id), "unclaimed_only" = json.Boolean(true)})
+	testing.expectf(t, strings.contains(empty.body, `records_kind\":\"pending_work\",\"records\":[]`), "empty answer: %s", empty.body)
+
+	// In review, then changes requested: back to the session that did it.
+	done := work_call(w, "work.finish", work_finish_args("pending_done", string(task.task_id), "done"))
+	testing.expect_value(t, work_text(done, "task_state"), "in_review")
+	rows = pending_row(pending_records(w, only), task);if !testing.expect_value(t, len(rows), 1) do return
+	testing.expect_value(t, work_text(rows[0], "status"), "in_review")
+	_, posted, rerr := tv2.user_review(&g.task_engine, {user_id = w.view.owner, kind = .Session}, task.task_id, {verdict = "request_changes", summary = "vault:v2:changes"})
+	testing.expectf(t, posted, "review: %v", rerr)
+	rows = pending_row(pending_records(w, only), task);if !testing.expect_value(t, len(rows), 1) do return
+	testing.expect_value(t, work_text(rows[0], "status"), "changes_requested")
+	testing.expect_value(t, work_text(rows[0], "holder_agent_instance_id"), instance_id)
+	testing.expect_value(t, work_text(rows[0], "holder_label"), "Pending session")
+	testing.expect_value(t, len(pending_records(w, json.Object{"agent_instance_id" = json.String(instance_id), "unclaimed_only" = json.Boolean(true)})), 0)
+
+	// Paging: two pages of one, in a stable order.
+	page := json.Object{"chain_id" = json.String(string(chain.chain_id)), "limit" = json.Integer(1)}
+	first := work_call(w, "work.pending", page);if first == nil do return
+	testing.expect_value(t, work_text(first, "next_cursor"), "1")
+	page["cursor"] = json.String("1")
+	last := work_call(w, "work.pending", page);if last == nil do return
+	testing.expect_value(t, work_text(last, "next_cursor"), "")
+	a, _ := first["records"].(json.Array);b, _ := last["records"].(json.Array)
+	if testing.expect(t, len(a) == 1 && len(b) == 1) {
+		ra, _ := a[0].(json.Object);rb, _ := b[0].(json.Object)
+		testing.expect(t, work_text(ra, "task_id") != work_text(rb, "task_id"), "each page names another task")
+	}
+	page["cursor"] = json.String("9")
+	testing.expect(t, strings.contains(work_refusal(w, "work.pending", page), "cursor is invalid"))
+	testing.expect(t, strings.contains(mcp_task_test_call(w.h, w.headers, "work.pending", json.Object{"limit" = json.Integer(500)}).body, "limit is invalid"))
+	testing.expect(t, strings.contains(mcp_task_test_call(w.h, w.headers, "work.pending", json.Object{"status" = json.String("x")}).body, "is not accepted"))
+	testing.expect(t, strings.contains(work_refusal(w, "work.pending", json.Object{"chain_id" = json.String("chain_nobody")}), "not_found"))
 }

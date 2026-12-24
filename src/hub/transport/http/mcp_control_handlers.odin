@@ -41,6 +41,7 @@ MCP_Control_Handlers :: struct {
 	mutate_skills:mcp.Skills_Write_Proc,
 	mutate_external:mcp.External_Write_Proc,
 	work:mcp.Work_Write_Proc,
+	work_pending:mcp.Work_Pending_Proc,
 	inbox_read:mcp.External_Inbox_Read_Proc,
 	inbox_ack:mcp.External_Inbox_Ack_Proc,
 	inbox_send:mcp.External_Inbox_Send_Proc,
@@ -96,6 +97,7 @@ mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool
 	if mcp.skills_tool(name) || mcp.skills_write(name) do return mcp_skills_arguments(name,value)
 	if mcp.external_tool(name) do return mcp_external_arguments(name,value)
 	if mcp.work_tool(name) do return mcp_work_arguments(name,value)
+	if name=="work.pending" do return mcp_work_pending_arguments(value)
 	if mcp.inbox_tool(name) do return mcp_inbox_arguments(name,value)
 	if mcp.runtime_tool(name) do return mcp_runtime_arguments(name,value)
 	if mcp.catalog_tool(name) do return mcp_catalog_arguments(name,value)
@@ -330,6 +332,7 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 	}
 	if mcp.external_tool(string(name)) do return mcp_external_call(h,id,raw,view,string(name),args.external,handle,started)
 	if mcp.work_tool(string(name)) do return mcp_work_call(h,id,raw,view,string(name),args.work,handle,started)
+	if string(name)=="work.pending" do return mcp_work_pending_call(h,id,raw,view,args.pending,handle,started)
 	if mcp.inbox_tool(string(name)) do return mcp_inbox_call(h,id,raw,view,string(name),args.external,handle,started)
 	if mcp.runtime_tool(string(name)) {
 		if h.runtime==nil do return mcp_tool_result(id,"request_failed",true)
