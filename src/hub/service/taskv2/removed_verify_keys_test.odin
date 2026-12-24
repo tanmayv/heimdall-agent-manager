@@ -141,8 +141,6 @@ test_strip_removed_verify_keys :: proc(t: ^testing.T) {
 	wf, wr := strip_removed_verify_keys_in_workflow_spec(`{"name":"w","defaults":{"priority":"p2","auto_submit":true},"stages":[{"key":"a","brief":{"goal":"g","acceptance":["x"],"verify":"{{inputs.verify_cmd}}"}},{"key":"b","kind":"gate"}]}`)
 	testing.expect_value(t, wf, `{"name":"w","defaults":{"priority":"p2"},"stages":[{"key":"a","brief":{"goal":"g","acceptance":["x"]}},{"key":"b","kind":"gate"}]}`)
 	testing.expect(t, len(wr) == 2, "defaults and stage keys reported")
-	testing.expect_value(t, verify_removed_warnings_json(nil), "")
-	testing.expect_value(t, verify_removed_warnings_json([]string{"verify"}), `[{"code":"verify_removed","fields":["verify"]}]`)
 }
 
 // A ticket with a goal, acceptance and an assignee, no verify and no output

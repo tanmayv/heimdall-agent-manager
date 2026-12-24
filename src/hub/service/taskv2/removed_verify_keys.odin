@@ -1,22 +1,14 @@
 package taskv2
 
 import "core:strings"
-import contracts "odin_test:contracts"
 
-// Configured verification commands were removed (REQ-TV2-1). For one release
-// the hub ACCEPTS AND DROPS the old keys (migration M2): they are stripped from
-// every brief, chain default, proposal and workflow spec before storage, never
-// executed, and the response carries
-//   warnings:[{"code":"verify_removed","fields":[…]}]
-// Afterwards they become an unknown-key error (REQ-TV2-4).
-
-WARNING_VERIFY_REMOVED :: "verify_removed"
+// Configured verification commands were removed (REQ-TV2-1). The hub ACCEPTS
+// AND SILENTLY DROPS the old keys (migration M2): they are stripped from every
+// brief, chain default, proposal and workflow spec before storage and never
+// executed. (The one-release `verify_removed` response warning is gone.)
 
 // REMOVED_VERIFY_BRIEF_KEYS: the brief / chain-default keys that are dropped.
 REMOVED_VERIFY_BRIEF_KEYS := [?]string{"verify", "auto_submit", "require_independent_verify"}
-
-// REMOVED_VERIFY_SUBMIT_KEYS: the lease.submit params that are dropped.
-REMOVED_VERIFY_SUBMIT_KEYS := [?]string{"verify", "skip_verify", "skip_verify_reason", "auto"}
 
 @(private = "file")
 Json_Member :: struct {
@@ -161,24 +153,6 @@ strip_removed_verify_keys_in_workflow_spec :: proc(spec: string, allocator := co
 	}
 	if !changed do return spec, nil
 	return members_to_object(members, allocator), found[:]
-}
-
-// verify_removed_warnings_json renders the response `warnings` array for the
-// dropped fields, or "" when nothing was dropped.
-verify_removed_warnings_json :: proc(fields: []string, allocator := context.temp_allocator) -> string {
-	if len(fields) == 0 do return ""
-	b := strings.builder_make(allocator)
-	strings.write_string(&b, `[{"code":"`)
-	strings.write_string(&b, WARNING_VERIFY_REMOVED)
-	strings.write_string(&b, `","fields":[`)
-	for f, i in fields {
-		if i > 0 do strings.write_byte(&b, ',')
-		strings.write_byte(&b, '"')
-		contracts.write_json_string(&b, f)
-		strings.write_byte(&b, '"')
-	}
-	strings.write_string(&b, `]}]`)
-	return strings.to_string(b)
 }
 
 // merge_removed appends the names in `more` not already in `dst`.

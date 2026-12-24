@@ -8,12 +8,12 @@ import iface "odin_test:hub/repository/iface"
 import taskv2 "odin_test:hub/service/taskv2"
 import jsonx "odin_test:lib/jsonx"
 
-// M2: an old ham-ctl still sends verify / skip_verify / skip_verify_reason /
+// M2: an old ham-ctl may still send verify / skip_verify / skip_verify_reason /
 // auto on submit. The submit succeeds, nothing is gated or executed, and the
-// response names the dropped fields in a verify_removed warning.
+// removed params are silently ignored (the one-release warning is gone).
 @(test)
-test_legacy_submit_verify_params_are_dropped_with_warning :: proc(t: ^testing.T) {
-	f := wire_setup(t, "verify_removed")
+test_legacy_submit_verify_params_are_ignored :: proc(t: ^testing.T) {
+	f := wire_setup(t, "legacy_submit_params")
 	defer wire_teardown(f)
 	engine := taskv2.new_service(&f.tc_repo, &f.ag_repo, &f.br_repo, &f.clock, &f.ids)
 	f.ah.task_engine = &engine
@@ -28,11 +28,8 @@ test_legacy_submit_verify_params_are_dropped_with_warning :: proc(t: ^testing.T)
 	resp := agent_action_lease_submit_handler(&f.ah, wire_agent_request(f, "lease/submit", wire_seal_task_prose(`{"params":{"summary":"done; ran the unit tests","handoff":{"decisions":["private decision"],"dead_ends":["private dead end"]},"verify":"none","skip_verify":true,"skip_verify_reason":"  ","auto":true}}`)))
 	if !testing.expectf(t, resp.status == 200, "legacy submit accepted: %s", resp.body) do return
 	data, _ := jsonx.extract_raw_object(resp.body, "data", true, context.temp_allocator)
-	warnings, has_warnings := jsonx.extract_raw_array(data, "warnings", true, context.temp_allocator)
-	testing.expectf(t, has_warnings && strings.contains(warnings, `"code":"verify_removed"`), "verify_removed warning present: %s", resp.body)
-	for field in ([]string{"verify", "skip_verify", "skip_verify_reason", "auto"}) {
-		testing.expectf(t, strings.contains(warnings, strings.concatenate({`"`, field, `"`}, context.temp_allocator)), "warning names %s", field)
-	}
+	_, has_warnings := jsonx.extract_raw_array(data, "warnings", true, context.temp_allocator)
+	testing.expectf(t, !has_warnings, "no warnings member: %s", resp.body)
 	handoff, ok := taskv2.get_facet(&engine, task, 1, taskv2.FACET_HANDOFF)
 	testing.expect(t, ok && task_handoff_sealed(fmt.tprintf(`{{"handoff":%s}}`, handoff.body_json)) &&
 		!strings.contains(handoff.body_json, "ran the unit tests") && !strings.contains(handoff.body_json, "private") &&
@@ -41,13 +38,10 @@ test_legacy_submit_verify_params_are_dropped_with_warning :: proc(t: ^testing.T)
 	testing.expect(t, !has_verify, "no verify facet")
 }
 
-// A submit without the removed params carries no warnings member at all.
 @(test)
-test_submit_without_legacy_params_has_no_warnings :: proc(t: ^testing.T) {
-	testing.expect_value(t, with_verify_removed_warnings(`{"outcome":"done"}`, submit_verify_removed_fields(`{"summary":"x"}`)), `{"outcome":"done"}`)
+test_with_response_warnings :: proc(t: ^testing.T) {
 	testing.expect_value(t, with_response_warnings(`{}`, `"a"`), `{"warnings":["a"]}`)
 	testing.expect_value(t, with_response_warnings(`{"x":1}`, "", `{"code":"c"}`), `{"x":1,"warnings":[{"code":"c"}]}`)
 	testing.expect_value(t, with_response_warnings(`{"x":1}`, ""), `{"x":1}`)
-	fields := brief_verify_removed_fields(`{"brief":{"goal":"g","verify":"make","auto_submit":true}}`)
-	testing.expect(t, len(fields) == 2 && ((fields[0] == "verify" && fields[1] == "auto_submit") || (fields[0] == "auto_submit" && fields[1] == "verify")), "both brief fields named")
+	testing.expect_value(t, with_response_warnings(`{"x":1}`), `{"x":1}`)
 }

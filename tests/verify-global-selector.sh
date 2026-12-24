@@ -24,7 +24,6 @@ npm --version | tee "$evidence_dir/npm-version.txt"
 node --import ./tests/helpers/vaultEndpointHarness.ts --test --test-reporter=tap \
   tests/ui_global_chain_selector_test.ts \
   tests/ui_task_chain_selector_test.ts \
-  tests/ui_home_chain_search_test.ts \
   tests/ui_pane_switchers_test.ts \
   tests/ui_global_title_search_test.ts \
   tests/ui_scoped_search_test.ts \

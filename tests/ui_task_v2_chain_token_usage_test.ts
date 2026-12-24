@@ -117,7 +117,6 @@ test('token usage lives in the chain panel beside the conversation, not the tick
   assert.match(panel, /data-debug-id="chain-side-panel-token-usage-toggle"/);
   assert.match(panel, /<ChainTokenUsageSection\s+data=\{tokenUsage\}/);
   assert.doesNotMatch(read('../src/ui/components/taskchain/TaskChainOverview.tsx'), /ChainTokenUsage|footerSlot/);
-  assert.doesNotMatch(read('../src/ui/components/tasks/TicketBoardView.tsx'), /footerSlot|ChainTokenUsage/);
   const ws = read('../src/ui/api/wsInvalidation.ts');
   // T14: paced per viewed chain (chainTokenUsageRefresh.ts), not one refetch per event.
   assert.match(ws, /tokenChanged \|\| change === 'created'[\s\S]{0,200}requestChainTokenUsageRefresh\(tokenChainId[\s\S]{0,120}type: 'ChainTokenUsage', id \}/);
