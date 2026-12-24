@@ -25,19 +25,28 @@ control_task_attempt :: proc(s:^Control_Service,task:domain.Task,row:^json.Objec
 			if len(summary)>256*1024 {row["latest_attempt_summary_error"]=json.String("summary_too_large")} else {row["latest_attempt_summary"]=summary}
 		}
 	}
-	// Rework (docs/plans/external-agents.md 12.7 R5): when the last review asked
-	// for changes, what it said, so an external session reads it in the same fetch.
+	// Rework (docs/plans/external-agents.md 12.7 R5): while the rework for the
+	// last review that asked for changes is open, what that review said, so an
+	// external session reads it in the same fetch. A later submit, withdrawal,
+	// reopen or cancel, or a later review, ends it.
 	events,eerr:=iface.taskchain_list_events_by_task(s.chains.repo,task.task_id,task.owner_user_id)
 	if eerr.code!=.None do return "request_failed"
-	#reverse for e in events do if e.kind=="review_posted" {
+	#reverse for e in events {
+		if e.kind=="submitted" || e.kind=="submission_withdrawn" || e.kind=="reopened" || e.kind=="cancelled" do break
+		if e.kind!="review_posted" do continue
 		value,perr:=json.parse_string(e.payload_json,parse_integers=true,allocator=context.temp_allocator)
 		obj,typed:=value.(json.Object)
 		if perr!=nil || !typed do return "request_failed"
 		verdict,_:=obj["verdict"].(json.String)
 		if verdict!="request_changes" do break
+		// "user" for the user (and reviews on their behalf), else the reviewing
+		// agent's agt_ id or the coordinator's inst_ id.
 		reviewer,_:=obj["reviewer"].(json.String)
 		row["changes_requested_by"]=json.String(string(reviewer))
-		if summary,has:=obj["summary"].(json.String);has && len(summary)<=256*1024 do row["changes_requested_summary"]=summary
+		if attempt,has:=obj["attempt_no"].(json.Integer);has do row["changes_requested_attempt_no"]=attempt
+		if summary,has:=obj["summary"].(json.String);has {
+			if len(summary)>256*1024 {row["changes_requested_summary_error"]=json.String("summary_too_large")} else {row["changes_requested_summary"]=summary}
+		}
 		break
 	}
 	return ""

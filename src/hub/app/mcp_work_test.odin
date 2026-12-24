@@ -409,6 +409,17 @@ mcp_work_pending_test :: proc(w: ^Work_Test) {
 		got, _ := items[0].(json.Object)
 		testing.expect_value(t, work_text(got, "changes_requested_summary"), "Add the missing tests")
 		testing.expect_value(t, work_text(got, "changes_requested_by"), "user")
+		attempt, _ := got["changes_requested_attempt_no"].(json.Integer);testing.expect_value(t, i64(attempt), 1)
+	}
+	// Once the rework is submitted, the old request no longer shows.
+	again := work_take_args("pending_rework", task);again["label"] = json.String("Pending session")
+	if work_call(w, "work.start", again) == nil do return
+	resubmitted := work_call(w, "work.finish", work_finish_args("pending_rework_done", string(task.task_id), "done"))
+	testing.expect_value(t, work_text(resubmitted, "task_state"), "in_review")
+	detail = work_call(w, "tasks.get", json.Object{"chain_id" = json.String(string(chain.chain_id)), "task_id" = json.String(string(task.task_id))})
+	if items, _ := detail["tasks"].(json.Array); testing.expect_value(t, len(items), 1) {
+		got, _ := items[0].(json.Object)
+		_, stale := got["changes_requested_summary"];testing.expect(t, !stale, "a resubmitted task shows no old request")
 	}
 	testing.expect_value(t, work_text(rows[0], "holder_agent_instance_id"), instance_id)
 	testing.expect_value(t, work_text(rows[0], "holder_label"), "Pending session")

@@ -687,14 +687,16 @@ opens now use an external-runner fleet row instead of a paused one; `work.finish
 record opened with a paused row.
 
 Findings while building the rest:
-- R4 needs no code: a task cannot exist without an assignee (REQ-SCHED-3, the task service refuses
-  `assignee_required`), so "no external agent yet" is a task no session holds, which `work.pending`
+- R4 needs no code: a published task always has an assignee (REQ-SCHED-3: publish and task
+  creation refuse `assignee_required`; only drafts may lack one), so "no external agent yet" is a task no session holds, which `work.pending`
   lists as `unclaimed` and `work.start task_id` claims.
 - R6/R7: `work.finish` checks the calling connection, which is the OAuth grant (`Access_View.grant`),
   not one conversation. A later scheduled run on the same connector authorization shares that grant,
-  so it can finish the work; no separate run key is needed. A different connector or a re-authorized
+  so it can finish the work; no separate run key is needed. Whether a client's scheduled runs reuse
+  one authorization is up to the client. A different connector or a re-authorized
   one is a new grant and is refused (`external_not_bound`).
-- R5/R8: `tasks.get` now carries `changes_requested_by` and `changes_requested_summary` (sealed)
-  when the last review asked for changes, so rework is one fetch. Rework of an external-runner task
-  is never launched on a bridge; `work.pending` names the session that did it (`changes_requested`),
+- R5/R8: `tasks.get` now carries `changes_requested_by`, `changes_requested_attempt_no` and
+  `changes_requested_summary` (opened like other task text) while the rework for the last review that
+  asked for changes is open; findings stay in the task pack, so rework is one fetch. Rework of an external-runner task
+  is never launched on a bridge (a task taken from an ordinary row is reworked by its bridge agent); `work.pending` names the session that did it (`changes_requested`),
   or the attached session it waits for (`queued`).
