@@ -49,16 +49,7 @@ lease_claim_in_uow :: proc(svc:^Service,u:^Uow,auth:contracts.Auth_Context,input
  inst,ifound,ierr:=iface.agent_get_instance(svc.agents,target)
  if !ifound || inst.owner_user_id!=task.owner_user_id do return {},false,domain.domain_error(.Not_Found,"target instance not found")
  if inst.agent_id=="" do return {},false,domain.domain_error(.Forbidden,"target has no durable agent identity")
- // An external-runner row's work and reviews go only to external instances
- // (docs/plans/external-agents.md 12.7 R1), however they are claimed.
- if fleets,ferr:=iface.taskchain_list_fleets_by_chain(svc.repo,task.chain_id,task.owner_user_id);ferr.code!=.None {
-  return {},false,ferr
- } else {
-  defer delete(fleets)
-  if row,has_row:=fleet_row_for_agent(fleets,inst.agent_id);has_row {
-   if reason:=fleet_runner_refusal(row,inst);reason!="" do return {},false,domain.domain_error(.Conflict,reason,`{"code":"external_runner"}`)
-  }
- }
+ if rerr:=instance_runner_refusal(svc,task,inst);rerr.code!=.None do return {},false,rerr
  if domain.task_state_is_terminal(task.state) do return {},false,domain.domain_error(.Conflict,"task is terminal; reopen it explicitly before claiming")
  if held,exists,_:=iface.taskchain_get_lease_by_holder(svc.repo,target);exists && held.task_id!=task.task_id do return {},false,domain.domain_error(.Conflict,"target already owns another task; use an explicit switch")
  // A waiting participant keeps its existing worker responsibility during review.
@@ -142,6 +133,7 @@ lease_transfer_in_uow :: proc(svc:^Service,u:^Uow,auth:contracts.Auth_Context,in
  target,tfound,_:=iface.agent_get_instance(svc.agents,input.instance_id)
  if !tfound || target.owner_user_id!=task.owner_user_id do return {},false,domain.domain_error(.Not_Found,"target instance not found")
  if ae:=attention_assignment_holder_guard(svc,task,target.agent_instance_id);ae.code!=.None do return {},false,ae
+ if rerr:=instance_runner_refusal(svc,task,target);rerr.code!=.None do return {},false,rerr
  events,events_err:=iface.taskchain_list_events_by_task(svc.repo,task.task_id,task.owner_user_id)
  if events_err.code!=.None do return {},false,events_err
  prior_request:=false
@@ -231,4 +223,21 @@ transfer_reservation_needs_activation :: proc(svc:^Service,task:domain.Task,leas
      jsonx.extract_string(ev.payload_json,"previous_phase","",true,context.temp_allocator)==domain.LEASE_PHASE_ACTIVE {return true}
  }
  return false
+}
+
+// instance_runner_refusal: an external-runner row's work and reviews go only
+// to external instances (docs/plans/external-agents.md 12.7 R1), however they
+// are claimed, transferred or assigned. Every path that hands a task to a
+// named instance outside the matcher calls it.
+instance_runner_refusal :: proc(svc: ^Service, task: domain.Task, inst: domain.Agent_Instance) -> domain.Domain_Error {
+	if domain.agent_instance_is_external(inst) do return {}
+	// The coordinator works under its own bridge row (puller_fleet_row).
+	if chain, found, _ := iface.taskchain_get_chain(svc.repo, task.chain_id); found && is_coordinator(svc, chain, inst.agent_instance_id) do return {}
+	fleets, ferr := iface.taskchain_list_fleets_by_chain(svc.repo, task.chain_id, task.owner_user_id)
+	defer delete(fleets)
+	if ferr.code != .None do return ferr
+	row, has_row := fleet_row_for_agent(fleets, inst.agent_id)
+	if !has_row do return {}
+	if reason := fleet_runner_refusal(row, inst); reason != "" do return domain.domain_error(.Conflict, reason, `{"code":"external_runner"}`)
+	return {}
 }

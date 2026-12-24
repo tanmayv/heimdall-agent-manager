@@ -103,6 +103,8 @@ test_external_runner_row_is_never_launched_on_a_bridge :: proc(t: ^testing.T) {
 	testing.expect(t, !cok && strings.contains(cerr.message, "external agent"), cerr.message)
 	_, uok, uerr := lease_claim(&fx.svc, user_auth(), Lease_Claim_Input{task_id = t1.task_id, instance_id = "inst_w1"})
 	testing.expect(t, !uok && strings.contains(uerr.message, "external agent"), uerr.message)
+	_, tok, terr := lease_transfer(&fx.svc, user_auth(), Lease_Claim_Input{task_id = t1.task_id, instance_id = "inst_w1", reason = "move", request_id = "req_t1"})
+	testing.expect(t, !tok && strings.contains(terr.message, "external agent"), terr.message)
 	_, bridge_held = lease_of(fx, "inst_w1")
 	testing.expect(t, !bridge_held, "no claim reached the bridge instance")
 	// The external instance's own inline grant needs PR 80's bridge-less

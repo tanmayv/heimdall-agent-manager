@@ -203,6 +203,15 @@ attention_fix_machine :: proc(svc: ^Service, task: domain.Task) -> (string, doma
 @(private = "file")
 attention_select_instance :: proc(svc: ^Service, u: ^Uow, auth: contracts.Auth_Context, chain: domain.Task_Chain, input: contracts.Attention_Assign_Input, machine: string) -> (domain.Agent_Instance, domain.Domain_Error) {
 	placement := contracts.Attention_New_Instance{}
+	// An external-runner row is taken by an external session, never by a
+	// Bridge instance picked or created here (12.7 R1).
+	if rows, rerr := iface.taskchain_list_fleets_by_chain(svc.repo, chain.chain_id, chain.owner_user_id); rerr.code != .None {
+		return {}, rerr
+	} else {
+		row, has_row := fleet_row_for_agent(rows, input.agent_id)
+		delete(rows)
+		if has_row && domain.fleet_is_external(row) do return {}, domain.domain_error(.Conflict, "this agent works in the chain only as an external agent; an external session takes the task", `{"code":"external_runner"}`)
+	}
 	if input.new_instance != nil {
 		placement = input.new_instance^
 		if placement.bridge_id == "" do return {}, domain.domain_error(.Validation_Failed, "choose a machine for the new instance")
@@ -227,8 +236,6 @@ attention_select_instance :: proc(svc: ^Service, u: ^Uow, auth: contracts.Auth_C
 		if fleet_err.code != .None do return {}, fleet_err
 		fleet, fitted := fleet_row_for_agent(fleets, input.agent_id)
 		if fitted && fleet.paused do return {}, domain.domain_error(.Conflict, "the agent's chain fleet is paused")
-		// Never launch a Bridge instance for an external-runner row (12.7 R1).
-		if fitted && domain.fleet_is_external(fleet) do return {}, domain.domain_error(.Conflict, "this agent works in the chain only as an external agent; an external session takes the task", `{"code":"external_runner"}`)
 		if !fitted do fleet.agent_id = input.agent_id
 		p, placed := resolve_placement_for_assignment(svc, chain, fleet, machine)
 		if p.bridge_id == "" && other_machine || machine != "" && p.bridge_id != machine do return {}, attention_wrong_machine()
@@ -311,6 +318,7 @@ attention_replace_assignee :: proc(svc: ^Service, task: ^domain.Task, agent_id: 
 
 @(private = "file")
 attention_grant :: proc(svc: ^Service, u: ^Uow, auth: contracts.Auth_Context, task: domain.Task, inst: domain.Agent_Instance) -> domain.Domain_Error {
+	if rerr := instance_runner_refusal(svc, task, inst); rerr.code != .None do return rerr
 	if !ownership_cleanup_pending(svc, task) {
 		_, ok, e := lease_claim_in_uow(svc, u, auth, {task_id=task.task_id, instance_id=inst.agent_instance_id})
 		if !ok do return e
