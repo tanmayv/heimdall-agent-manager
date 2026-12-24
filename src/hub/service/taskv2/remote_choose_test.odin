@@ -390,3 +390,54 @@ test_c41_choose_and_preview_have_no_side_effects :: proc(t: ^testing.T) {
 	testing.expect(t, after.state == .Sleeping && after.state_version == before.state_version && after.updated_at == before.updated_at, "the record is untouched: no start, no hold change")
 	testing.expect(t, !rb.start_in_flight(&r.svc, "u1"), "nothing kicked")
 }
+
+// C5.3 (plan §4 row 5.3, "placement on a connected bridge over the limit is refused"):
+// a chain already placed on the cloud bridge (its fleet row names it) with a live,
+// reusable instance there gets no grant while admission says limit_reached, and is
+// granted on the same bridge once the limit is raised. Choose_bridge is never asked:
+// the matcher's placement check and the grant's re-read refuse it.
+@(private = "file")
+limit_over :: proc(ctx: rawptr, owner: domain.User_ID) -> rb.Admission {
+	if (^bool)(ctx)^ do return {ok = false, reason = rb.ADMISSION_LIMIT_REACHED}
+	return {ok = true}
+}
+
+@(test)
+test_c53_placement_on_a_connected_bridge_over_the_limit_is_refused :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "c53_connected_limit")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	r := choose_attach(fx, log); defer choose_detach(fx, log, r)
+	over := true
+	rb.with_admission_check(&r.svc, limit_over, &over)
+	seed_agent(fx, "agt_w")
+	chain := seed_chain(t, fx, "chain_c53_lim", true)
+	seed_bridge(fx, "br_r")
+	remote_record(fx, "br_r", "connected")
+	seed_fleet(fx, chain, "agt_w", bridge_id = "br_r")
+	seed_instance(fx, chain, "inst_w1", "agt_w", "br_r", "idle")
+	task := publish_task(t, fx, chain, "task_c53_lim")
+	for pass in 0 ..< 2 {
+		fixture_advance(fx, 30)
+		_, rok, _ := task_recheck(&fx.svc, get_task(fx, string(task.task_id)), actor_from_auth(user_auth()))
+		testing.expectf(t, rok, "recheck %d", pass)
+	}
+	confirm_holder(fx, "inst_w1")
+	_, held := lease_of(fx, "inst_w1")
+	testing.expect(t, !held, "no grant on a connected bridge over the limit")
+	testing.expect_value(t, attempts_count(fx, get_task(fx, string(task.task_id))), 0)
+	testing.expect_value(t, reason_of(fx, string(task.task_id)), REASON_REMOTE_LIMIT_REACHED)
+	// The grant's own re-read refuses too (a reused live instance never reaches the
+	// matcher's placement check).
+	testing.expect_value(t, remote_bridge_grant_refusal(&fx.svc, "br_r").code, domain.Error_Code.Conflict)
+
+	// A raise: admission says yes, the next pass grants on the same bridge.
+	over = false
+	testing.expect_value(t, remote_bridge_grant_refusal(&fx.svc, "br_r").code, domain.Error_Code.None)
+	fixture_advance(fx, 30)
+	_, rok, _ := task_recheck(&fx.svc, get_task(fx, string(task.task_id)), actor_from_auth(user_auth()))
+	testing.expect(t, rok, "recheck after the raise")
+	confirm_holder(fx, "inst_w1")
+	lease, now_held := lease_of(fx, "inst_w1")
+	testing.expect(t, now_held && lease.bridge_id == "br_r", "granted on the cloud bridge after the raise")
+}

@@ -296,3 +296,61 @@ settings_alerted :: proc(e: ^Lt_Env, owner: domain.User_ID) -> bool {
 	s, _ := settings_get(&e.f.svc, owner)
 	return s.alerted_month != ""
 }
+
+// lt_owner_defaults enrols owner without storing settings (the usual production case:
+// an owner on the defaults has no remote_bridge_settings row) and walks it to connected.
+@(private = "file")
+lt_owner_defaults :: proc(t: ^testing.T, e: ^Lt_Env, owner: domain.User_ID) {
+	bridge_id := strings.concatenate({"brg_", string(owner)})
+	q := fmt.tprintf("INSERT INTO bridges (bridge_id, owner_user_id, label, hub_url, status, bridge_token_hash, created_at, updated_at) VALUES ('%s', '%s', 'box', 'https://hub', 'offline', 'h', 't', 't');", bridge_id, string(owner))
+	testing.expect(t, sqlite.exec(&e.f.conn, q), "insert bridge")
+	testing.expect_value(t, on_enrolled(&e.f.svc, owner, bridge_id).code, domain.Error_Code.None)
+	lt_move(t, e, owner, .Starting)
+	lt_move(t, e, owner, .Connected)
+}
+
+// lt_sweep_to runs the monitor's limit sweep every ten minutes from `from` to `to`.
+@(private = "file")
+lt_sweep_to :: proc(e: ^Lt_Env, from, to: i64) {
+	for secs := from; secs <= to; secs += 600 {
+		lt_at(e, secs)
+		_, _ = limits_all(&e.f.svc, &e.w)
+	}
+}
+
+@(test)
+test_the_alert_for_an_owner_on_the_defaults_inserts_the_alert_month :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := lt_env(t)
+	defer lt_env_destroy(e)
+	O :: domain.User_ID("usr_l_defaults")
+	lt_owner_defaults(t, e, O)
+	_, found, _ := iface.remote_bridge_settings_get(&e.f.repo, O)
+	testing.expect(t, !found, "no settings row before the alert")
+	lt_sweep_to(e, 600, 8 * 3600 + 600) // 80 % of the default 10 h
+	testing.expect_value(t, len(e.alerts), 1)
+	lt_sweep_to(e, 8 * 3600 + 1200, 9 * 3600)
+	testing.expect_value(t, len(e.alerts), 1)
+	s, _ := settings_get(&e.f.svc, O)
+	testing.expect_value(t, s.alerted_month, "2026-12")
+	s.alerted_month, s.updated_at = "", ""
+	testing.expect_value(t, s, domain.REMOTE_BRIDGE_DEFAULT_SETTINGS)
+}
+
+@(test)
+test_without_an_alert_hook_the_month_alert_is_not_spent :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := lt_env(t)
+	defer lt_env_destroy(e)
+	hook, ctx := e.f.svc.usage_alert, e.f.svc.usage_alert_ctx
+	e.f.svc.usage_alert, e.f.svc.usage_alert_ctx = nil, nil
+	O :: domain.User_ID("usr_l_nohook")
+	lt_owner(t, e, O, 10, .Starting, .Connected)
+	lt_sweep_to(e, 600, 9 * 3600)
+	testing.expect(t, !settings_alerted(e, O), "nothing stored while nobody can be told")
+	// Once a hook is wired, the month's alert still fires, once.
+	with_usage_alert(&e.f.svc, hook, ctx)
+	lt_sweep_to(e, 9 * 3600 + 600, 9 * 3600 + 1200)
+	testing.expect_value(t, len(e.alerts), 1)
+	testing.expect(t, settings_alerted(e, O), "stored with the alert")
+}

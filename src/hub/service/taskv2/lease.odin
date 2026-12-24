@@ -1448,14 +1448,19 @@ clear_task_claims_in_uow :: proc(svc: ^Service, u: ^Uow, task: domain.Task) -> b
 // of C4's waiting states (sleeping, starting). So a grant that read connected before an
 // idle drain's CAS but commits after it is refused and requeued, and the drain's busy
 // re-check sees every grant that committed before the CAS. A local bridge (no record
-// names it) is never refused here.
+// names it) is never refused here. C5.3: a connected bridge's grant also passes
+// admission (monthly limit, pause, hold, plan): every grant, including a reused live
+// instance that never reaches placement_problem, comes through here.
 remote_bridge_grant_refusal :: proc(svc: ^Service, bridge_id: string) -> domain.Domain_Error {
 	if svc.remote_bridges == nil || bridge_id == "" do return {}
 	rec, named, err := iface.remote_bridge_find_by_bridge(svc.remote_bridges, bridge_id)
 	if err.code != .None do return err // fail closed
 	if !named do return {}
 	#partial switch rec.state {
-	case .Connected, .Sleeping, .Starting:
+	case .Connected:
+		if reason, message := remote_admission_problem(svc, rec.owner_user_id); reason != "" do return domain.domain_error(.Conflict, message)
+		return {}
+	case .Sleeping, .Starting:
 		return {}
 	}
 	return domain.domain_error(.Conflict, "the remote bridge is stopping or not enrolled; the task waits")

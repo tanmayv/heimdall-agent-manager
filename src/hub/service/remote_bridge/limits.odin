@@ -97,8 +97,11 @@ limits_all :: proc(svc: ^Service, worker: ^Worker_Client) -> (int, domain.Domain
 }
 
 // limit_alert raises the month's usage alert once: alerted_month moves to the month
-// by compare-and-set, and only the sweep that moved it calls the hook.
+// by compare-and-set, and only the sweep that moved it calls the hook. With no hook
+// wired (the attention card lands in C6.5) nothing is stored, so the month's one
+// alert is not spent before anyone can be told.
 limit_alert :: proc(svc: ^Service, owner: domain.User_ID, st: Limit_State) {
+	if svc.usage_alert == nil do return
 	if st.settings.alert_percent <= 0 || st.percent < st.settings.alert_percent do return
 	if st.settings.alerted_month == st.month do return
 	moved, err := iface.remote_bridge_set_alerted(svc.repo, owner, st.month, st.settings.alerted_month, platform.clock_now(svc.clock))
@@ -106,7 +109,7 @@ limit_alert :: proc(svc: ^Service, owner: domain.User_ID, st: Limit_State) {
 		fmt.eprintfln("hub: remote bridge usage alert for %s not stored: %s", string(owner), err.message)
 		return
 	}
-	if moved && svc.usage_alert != nil do svc.usage_alert(svc.usage_alert_ctx, owner, st.month, st.percent, st.settings.monthly_hour_limit)
+	if moved do svc.usage_alert(svc.usage_alert_ctx, owner, st.month, st.percent, st.settings.monthly_hour_limit)
 }
 
 // limit_rearm clears the stored alert month so the next sweep alerts again if usage
