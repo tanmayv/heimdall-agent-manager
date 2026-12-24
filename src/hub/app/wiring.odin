@@ -533,6 +533,8 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.sandbox_access_repo = sqlite.new_sandbox_access_repository(&graph.sqlite_sandbox_access, &graph.db)
 	graph.remote_bridge_repo = sqlite.new_remote_bridge_repository(&graph.sqlite_remote_bridge, &graph.db)
 	graph.remote_bridges = remote_bridge_service.new_service(&graph.remote_bridge_repo, &graph.clock, &graph.event_bus)
+	http.set_instance_activity_bridges(&graph.remote_bridges) // C5.2: relayed instance calls are activity
+	remote_bridge_service.with_busy_signals(&graph.remote_bridges, remote_bridge_busy_signals, graph)
 	graph.provider_credential_repo = sqlite.new_provider_credential_repository(&graph.sqlite_provider_credential, &graph.db)
 	graph.provider_credentials = provider_credential_service.new_service(&graph.provider_credential_repo, &graph.clock)
 	remote_bridge_service.with_live_check(&graph.remote_bridges, remote_bridge_live, graph)
@@ -764,6 +766,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	// service exists, so wiring it there would store a pointer to a zero value.
 	graph.taskchains.shell_sessions = &graph.shell_session_service
 	graph.shell_session_stream_handlers = http.Shell_Session_Stream_Handlers{
+		remote_bridges = &graph.remote_bridges,
 		tunnel_budget = graph.budgets.tunnel_bytes,
 		entitlements = billing_service.entitlement_lookup(&graph.billing),
 		auth                = &graph.auth,
@@ -838,6 +841,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	bridge_log_service.start(&graph.bridge_logs)
 	sandbox_events_service.start(&graph.sandbox_events)
 	graph.agent_handlers = http.Agent_Handlers{
+		remote_bridges = &graph.remote_bridges,
 		sandbox_events = &graph.sandbox_event_repo,
 		agent_writes = &graph.agent_write_repo,
 		entitlements = billing_service.entitlement_lookup(&graph.billing),

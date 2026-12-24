@@ -290,3 +290,12 @@ remote_bridge_usage_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		active_leases = u.active_leases, concurrency_cap = u.concurrency_cap, alerted = u.alerted,
 	}, req)
 }
+
+// instance_activity_bridges is the remote bridge service require_auth tells about an
+// agent instance's relayed call (C5.2 idle stop). Set once by the app's wiring; nil
+// (tests, hubs without cloud bridges) makes the note a no-op.
+instance_activity_bridges: ^rb.Service
+
+set_instance_activity_bridges :: proc(svc: ^rb.Service) {
+	instance_activity_bridges = svc
+}

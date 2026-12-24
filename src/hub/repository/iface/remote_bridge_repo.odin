@@ -67,6 +67,23 @@ Remote_Bridge_Settings_Put_Proc :: proc(ctx: rawptr, owner: domain.User_ID, sett
 // (waiting claims excluded): the usage route's active_leases, C5.3's cap count.
 Remote_Bridge_Active_Leases_Proc :: proc(ctx: rawptr, owner: domain.User_ID, bridge_id: string) -> (int, domain.Domain_Error)
 
+// C5.2 (migration remote_bridge_008 columns). None of these is a transition: no
+// state_version or updated_at bump.
+// set_last_busy writes the idle clock.
+Remote_Bridge_Set_Last_Busy_Proc :: proc(ctx: rawptr, owner: domain.User_ID, at: string) -> domain.Domain_Error
+// set_hold writes hold_reason (from any value, '' included, to hold) and, when it
+// changed, an audit row (reason 'hold:<hold>'). clear_hold clears it only while it is
+// still hold (compare-and-set) and audits 'unhold:<hold>'. Answer: whether it changed.
+Remote_Bridge_Set_Hold_Proc :: proc(ctx: rawptr, owner: domain.User_ID, hold: string, actor_kind: domain.Remote_Bridge_Actor_Kind, actor_id, now: string) -> (bool, domain.Domain_Error)
+Remote_Bridge_Clear_Hold_Proc :: proc(ctx: rawptr, owner: domain.User_ID, hold: string, actor_kind: domain.Remote_Bridge_Actor_Kind, actor_id, now: string) -> (bool, domain.Domain_Error)
+// note_stop records a hub stop request: stop_requested_at is set when empty (the first
+// request starts the 10 min bound) and an audit row 'stop:<reason>' is written.
+Remote_Bridge_Note_Stop_Proc :: proc(ctx: rawptr, owner: domain.User_ID, reason, now: string) -> domain.Domain_Error
+// set_stop_failed sets stop_failed_at (never last_error). clear_stop clears both stop
+// marks (the container stopped).
+Remote_Bridge_Set_Stop_Failed_Proc :: proc(ctx: rawptr, owner: domain.User_ID, at: string) -> domain.Domain_Error
+Remote_Bridge_Clear_Stop_Proc :: proc(ctx: rawptr, owner: domain.User_ID) -> domain.Domain_Error
+
 Remote_Bridge_Repository :: struct {
 	ctx:              rawptr,
 	get:              Remote_Bridge_Get_Proc,
@@ -89,6 +106,12 @@ Remote_Bridge_Repository :: struct {
 	settings_get:       Remote_Bridge_Settings_Get_Proc,
 	settings_put:       Remote_Bridge_Settings_Put_Proc,
 	active_leases:      Remote_Bridge_Active_Leases_Proc,
+	set_last_busy:      Remote_Bridge_Set_Last_Busy_Proc,
+	set_hold:           Remote_Bridge_Set_Hold_Proc,
+	clear_hold:         Remote_Bridge_Clear_Hold_Proc,
+	note_stop:          Remote_Bridge_Note_Stop_Proc,
+	set_stop_failed:    Remote_Bridge_Set_Stop_Failed_Proc,
+	clear_stop:         Remote_Bridge_Clear_Stop_Proc,
 }
 
 remote_bridge_bridge_kind :: proc(repo: ^Remote_Bridge_Repository, bridge_id: string) -> (string, bool, domain.Domain_Error) {
@@ -194,4 +217,34 @@ remote_bridge_settings_put :: proc(repo: ^Remote_Bridge_Repository, owner: domai
 remote_bridge_active_leases :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID, bridge_id: string) -> (int, domain.Domain_Error) {
 	if repo == nil || repo.active_leases == nil do return 0, remote_bridge_unconfigured()
 	return repo.active_leases(repo.ctx, owner, bridge_id)
+}
+
+remote_bridge_set_last_busy :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID, at: string) -> domain.Domain_Error {
+	if repo == nil || repo.set_last_busy == nil do return remote_bridge_unconfigured()
+	return repo.set_last_busy(repo.ctx, owner, at)
+}
+
+remote_bridge_set_hold :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID, hold: string, actor_kind: domain.Remote_Bridge_Actor_Kind, actor_id, now: string) -> (bool, domain.Domain_Error) {
+	if repo == nil || repo.set_hold == nil do return false, remote_bridge_unconfigured()
+	return repo.set_hold(repo.ctx, owner, hold, actor_kind, actor_id, now)
+}
+
+remote_bridge_clear_hold :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID, hold: string, actor_kind: domain.Remote_Bridge_Actor_Kind, actor_id, now: string) -> (bool, domain.Domain_Error) {
+	if repo == nil || repo.clear_hold == nil do return false, remote_bridge_unconfigured()
+	return repo.clear_hold(repo.ctx, owner, hold, actor_kind, actor_id, now)
+}
+
+remote_bridge_note_stop :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID, reason, now: string) -> domain.Domain_Error {
+	if repo == nil || repo.note_stop == nil do return remote_bridge_unconfigured()
+	return repo.note_stop(repo.ctx, owner, reason, now)
+}
+
+remote_bridge_set_stop_failed :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID, at: string) -> domain.Domain_Error {
+	if repo == nil || repo.set_stop_failed == nil do return remote_bridge_unconfigured()
+	return repo.set_stop_failed(repo.ctx, owner, at)
+}
+
+remote_bridge_clear_stop :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID) -> domain.Domain_Error {
+	if repo == nil || repo.clear_stop == nil do return remote_bridge_unconfigured()
+	return repo.clear_stop(repo.ctx, owner)
 }

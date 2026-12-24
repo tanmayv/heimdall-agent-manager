@@ -12,9 +12,9 @@
 // usage_seconds sums the overlap of the owner's runs with a UTC calendar month through
 // a time-ranged read on the runs table; it never reads the transition list.
 //
-// C5.1 only provides these rules (driven by tests through a fixture). C5.2's monitor
-// and the transition hook call them; until then nothing opens or closes a run in a
-// real hub.
+// Callers (C5.2): transition() calls run_on_transition after every committed move; the
+// monitor (monitor.odin) calls run_on_status with every answered read and the two
+// bounded closes.
 package remote_bridge
 
 import "core:fmt"

@@ -48,12 +48,18 @@ with_admission_check :: proc(svc: ^Service, check: Admission_Check, ctx: rawptr)
 }
 
 // admission answers whether NEW work may be placed on the owner's remote bridge.
-// C4.1: always ok (unless a test check is installed). Never has a side effect.
+// C5.2: refused while the owner's record holds a hold (then a test check, if one is
+// installed). Never has a side effect.
 admission :: proc(svc: ^Service, owner: domain.User_ID) -> (Admission, domain.Domain_Error) {
 	allowed, perr := plan_allows(svc, owner)
 	if perr.code != .None do return {}, perr
 	if !allowed do return {ok = false, reason = ADMISSION_PLAN_REQUIRED}, {}
-	if svc != nil && svc.admission_check != nil do return svc.admission_check(svc.admission_ctx, owner), {}
+	if svc == nil do return {ok = true}, {}
+	// C5.2: a stored hold (user_stop, limit, paused) refuses every new start.
+	held, herr := hold_admission(svc, owner)
+	if herr.code != .None do return {}, herr
+	if held != "" do return {ok = false, reason = held}, {}
+	if svc.admission_check != nil do return svc.admission_check(svc.admission_ctx, owner), {}
 	return {ok = true}, {}
 }
 
@@ -96,16 +102,17 @@ plan_refusal_details :: proc(plan_details: string) -> string {
 // clear_hold clears the owner's hold of kind, answering whether one was cleared.
 // Order for an owner UI action is clear-then-admit: the route calls this first, then
 // choose_bridge / start_begin / ensure_started(.Now), which call admission.
-// C4.1: a no-op (holds are real from C5.2), so it never clears anything and never
-// writes.
+// C5.2: a compare-and-set on the stored hold, audited, then on_changed re-runs
+// placement (drain.odin hold_clear_real).
 clear_hold :: proc(svc: ^Service, owner: domain.User_ID, kind: Hold_Kind) -> (bool, domain.Domain_Error) {
-	if svc != nil && svc.hold_clear != nil do return svc.hold_clear(svc.hold_clear_ctx, owner, kind), {}
-	return false, {}
+	if svc == nil do return false, {}
+	if svc.hold_clear != nil do return svc.hold_clear(svc.hold_clear_ctx, owner, kind), {}
+	return hold_clear_real(svc, owner, kind)
 }
 
 // Hold_Clear replaces clear_hold's no-op body. Tests use it with an Admission_Check to
 // stand in for C5.2's holds (an owner UI launch clears user_stop, then is admitted);
-// production leaves it nil until C5.2 makes clear_hold real.
+// production leaves it nil (clear_hold is real from C5.2).
 Hold_Clear :: proc(ctx: rawptr, owner: domain.User_ID, kind: Hold_Kind) -> bool
 
 with_hold_clear :: proc(svc: ^Service, clear: Hold_Clear, ctx: rawptr) {

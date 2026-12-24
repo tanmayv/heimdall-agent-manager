@@ -1,5 +1,6 @@
 package http
 
+import rb "odin_test:hub/service/remote_bridge"
 import "core:strings"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
@@ -18,6 +19,9 @@ require_auth :: proc(auth: ^auth_service.Auth_Service, req: Request) -> (contrac
 		return contracts.Auth_Context{}, false, respond_error(err, req.request_id)
 	}
 	if refused, refusal := seat_scope_refusal(ctx, req); refused do return contracts.Auth_Context{}, false, refusal
+	// C5.2: an agent instance's call relayed by its bridge (the agent REST relay, chat
+	// sent by the instance) is activity that keeps a remote bridge from idling.
+	if ctx.bridge_id != "" && ctx.agent_instance_id != "" do rb.note_activity(instance_activity_bridges, ctx.bridge_id)
 	gated, gate_ok, gate_resp := oidc_device_gate(auth, ctx, req)
 	return budget_gate(gated, gate_ok, gate_resp, req)
 }

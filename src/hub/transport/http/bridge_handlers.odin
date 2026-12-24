@@ -3032,10 +3032,12 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 			delete(status)
 		}
 	case "tool_stream_reset", "tool_stream_state", "tool_stream_unavailable":
+		rb.note_activity(h.remote_bridges, bridge_id) // C5.2: agent runtime activity
         bridge_ws_tool_live_frame(h, bridge_id, connection_generation, connection, text)
 	// The bridge typed the unread notice for a Notice runtime (PTY): the Hub
 	// moves the conversation's message high-water mark and the UI refetches Send now.
 	case contracts.AGENT_NOTICE_TYPED_FRAME:
+		rb.note_activity(h.remote_bridges, bridge_id) // C5.2: a chat notice delivered to an instance
 		bridge_ws_agent_notice_typed(h, bridge_id, text)
 	// A hint, never evidence: the run is queued for the Hub's own generation-bound
 	// probe, which the task engine timer runs (the probe's reply arrives on this

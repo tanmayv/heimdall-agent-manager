@@ -30,6 +30,10 @@ import vault_directory_service "odin_test:hub/service/vault_directory"
 // heartbeats; also the former instance staleness threshold.
 REAPER_STALE_MS :: 90_000
 
+// REMOTE_MONITOR_TICK_SECONDS: the cloud bridge monitor's prompt pace (C5.2), the
+// shared Worker status limiter's floor.
+REMOTE_MONITOR_TICK_SECONDS :: 10
+
 // DEFAULT_REAPER_INTERVAL_SECONDS is used when the configured interval is <= 0.
 DEFAULT_REAPER_INTERVAL_SECONDS :: 20
 
@@ -104,7 +108,7 @@ reaper_loop :: proc(graph: ^App_Graph) {
 		reaper_heal_stale_bridges(graph)
 		// C1.3: remote-bridge records out of step with liveness (also every sweep).
 		reaper_reconcile_remote_bridges(graph)
-		reaper_keepalive_remote_bridges(graph)
+		reaper_monitor_remote_bridges(graph)
 		reaper_sweep_pending_starts(graph)
 		// Attention cards: full check at startup, then on the sweep cadence below.
 		attention_reconcile_maybe(graph)
@@ -117,11 +121,21 @@ reaper_loop :: proc(graph: ^App_Graph) {
 		fleet_application.reconcile(&graph.fleet)
 	})
 	for {
-		time.sleep(time.Duration(interval) * time.Second)
+		// C5.2: the cloud bridge monitor reads at a 10 s prompt pace after a stop, a
+		// disconnect or a failed start (its runs close within 10 s), so between full
+		// sweeps it runs every REMOTE_MONITOR_TICK_SECONDS. It is pace-gated: a tick
+		// reads only owners that are due, usually none.
+		slept := 0
+		for slept + REMOTE_MONITOR_TICK_SECONDS < interval {
+			time.sleep(time.Duration(REMOTE_MONITOR_TICK_SECONDS) * time.Second)
+			slept += REMOTE_MONITOR_TICK_SECONDS
+			reaper_with_scratch(graph, proc(graph: ^App_Graph) {reaper_monitor_tick_remote_bridges(graph)})
+		}
+		time.sleep(time.Duration(interval - slept) * time.Second)
 		reaper_with_scratch(graph, proc(graph: ^App_Graph) {
 			reaper_sweep_once(graph)
 			reaper_reconcile_remote_bridges(graph)
-			reaper_keepalive_remote_bridges(graph)
+			reaper_monitor_remote_bridges(graph)
 			reaper_sweep_pending_starts(graph)
 			http.voice_calls_reap(&graph.voice_handlers)
 			attention_reconcile_maybe(graph)

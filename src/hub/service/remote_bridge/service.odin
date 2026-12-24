@@ -12,6 +12,7 @@
 // compare-and-set statement whose audit row a trigger writes.
 package remote_bridge
 
+import "core:fmt"
 import "core:sync"
 import domain "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
@@ -72,14 +73,24 @@ Service :: struct {
 	// status_mu.
 	status_mu:    sync.Mutex,
 	status_reads: map[string][dynamic]i64,
-	// Keepalive (keepalive.odin): owner -> when (unix ms) its last keepalive read was
-	// made. Heap-owned, guarded by keepalive_mu.
-	keepalive_mu: sync.Mutex,
-	keepalive_at: map[string]i64,
 	// Enable's rate limit (enable.odin): owner -> the times (unix ms) of its Enable
 	// calls in the last hour. Heap-owned, guarded by enable_mu.
 	enable_mu:    sync.Mutex,
 	enable_calls: map[string][dynamic]i64,
+	// Monitor (monitor.odin): owner -> its read state. Heap-owned, under monitor_mu.
+	monitor_mu:      sync.Mutex,
+	monitor_owners:  map[string]Monitor_Owner,
+	stop_failed:     Stop_Failed_Hook, // nil: logged only
+	stop_failed_ctx: rawptr,
+	// Idle stop (idle.odin): the busy re-check drain makes after its CAS, and the
+	// app's busy signals this package cannot read (streams, pending starts, login).
+	busy_check:      Busy_Check,
+	busy_signals:     Busy_Signals,
+	busy_signals_ctx: rawptr,
+	// note_activity throttle: bridge_id -> the last idle-clock write (unix ms).
+	activity_mu:     sync.Mutex,
+	activity_at:     map[string]i64,
+	open_streams:    map[string]int, // bridge_id -> open shell / agent pane streams
 }
 
 with_on_changed :: proc(svc: ^Service, hook: proc(ctx: rawptr), ctx: rawptr) {
@@ -93,7 +104,7 @@ with_live_check :: proc(svc: ^Service, live: Live_Check, ctx: rawptr) {
 }
 
 new_service :: proc(repo: ^iface.Remote_Bridge_Repository, clock: ^platform.Clock, bus: ^events.User_Event_Bus = nil) -> Service {
-	return Service{repo = repo, clock = clock, bus = bus}
+	return Service{repo = repo, clock = clock, bus = bus, busy_check = is_busy}
 }
 
 // get returns the owner's record, creating it as 'disabled' on first use.
@@ -139,6 +150,10 @@ transition :: proc(svc: ^Service, req: Transition_Request) -> (domain.Remote_Bri
 	})
 	if terr.code != .None do return current, terr
 	if !changed do return row, domain.domain_error(.Conflict, "the remote bridge changed; reload and retry")
+	// C5.1 metering: a move into starting, or a reconnect, opens a run (runs.odin).
+	if _, rerr := run_on_transition(svc, req.owner, current.state, req.to); rerr.code != .None {
+		fmt.eprintfln("hub: remote bridge run not opened (%v -> %v): %s", current.state, req.to, rerr.message)
+	}
 	if svc.bus != nil {
 		events.publish_resource_changed(svc.bus, string(req.owner), RESOURCE, string(req.owner), "state_changed", "{}")
 	}

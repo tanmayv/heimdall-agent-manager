@@ -6,6 +6,7 @@ package app
 import "core:fmt"
 import "core:strings"
 import domain "odin_test:hub/domain"
+import iface "odin_test:hub/repository/iface"
 import agent_service "odin_test:hub/service/agent"
 import bridge_service "odin_test:hub/service/bridge"
 import project_service "odin_test:hub/service/project"
@@ -67,12 +68,26 @@ reaper_reconcile_remote_bridges :: proc(graph: ^App_Graph) {
 	}
 }
 
-// reaper_keepalive_remote_bridges reads the Worker status of every starting or
-// connected cloud bridge every 5 min (E8-F1), so the Worker's hub-silence backstop does
-// not stop a bridge the hub still wants. Every reaper sweep; the service paces it.
-reaper_keepalive_remote_bridges :: proc(graph: ^App_Graph) {
-	if _, err := remote_bridge_service.keepalive_all(&graph.remote_bridges, &graph.remote_worker); err.code != .None {
-		fmt.eprintfln("hub: remote bridge keepalive failed: %s", err.message)
+// reaper_monitor_remote_bridges runs the cloud bridge monitor and idle stop (C5.2)
+// after reconcile_all, every reaper sweep: Worker status reads (also the keepalive for
+// the Worker's hub-silence backstop), metering, stops of containers nobody wants, then
+// idle and max-uptime drains. The service paces the reads.
+reaper_monitor_remote_bridges :: proc(graph: ^App_Graph) {
+	if _, err := remote_bridge_service.monitor_all(&graph.remote_bridges, &graph.remote_worker); err.code != .None {
+		fmt.eprintfln("hub: remote bridge monitor failed: %s", err.message)
+	}
+	if n, err := remote_bridge_service.idle_all(&graph.remote_bridges, &graph.remote_worker); err.code != .None {
+		fmt.eprintfln("hub: remote bridge idle sweep failed: %s", err.message)
+	} else if n > 0 {
+		fmt.eprintfln("hub: remote bridge idle sweep: %d drained", n)
+	}
+}
+
+// reaper_monitor_tick_remote_bridges is the monitor alone, between full sweeps (its
+// prompt reads every 10 s); idle drains stay on the full sweep.
+reaper_monitor_tick_remote_bridges :: proc(graph: ^App_Graph) {
+	if _, err := remote_bridge_service.monitor_all(&graph.remote_bridges, &graph.remote_worker); err.code != .None {
+		fmt.eprintfln("hub: remote bridge monitor failed: %s", err.message)
 	}
 }
 
@@ -118,4 +133,17 @@ reaper_sweep_pending_starts :: proc(graph: ^App_Graph) {
 // owner's UI action.
 remote_bridge_ensure_started :: proc(graph: ^App_Graph, owner: domain.User_ID, retry := remote_bridge_service.Start_Retry.After_Backoff) -> (remote_bridge_service.Start_Status, domain.Domain_Error) {
 	return remote_bridge_service.ensure_started(&graph.remote_bridges, owner, &graph.remote_worker, retry)
+}
+
+// remote_bridge_busy_signals answers the idle stop's busy signals this app owns (C5.2,
+// plan §3.3) for a remote bridge: a C4 pending start waiting for it. Open shell and
+// pane streams are counted by the service itself; leases by its repository. A Claude
+// login in progress (C6.3) and MCP requests (C7b) are not built yet: they add their
+// signal here.
+remote_bridge_busy_signals :: proc(ctx: rawptr, owner: domain.User_ID, bridge_id: string) -> bool {
+	graph := (^App_Graph)(ctx)
+	if graph == nil || graph.agents.agents == nil do return false
+	rows, err := iface.agent_pending_start_list(graph.agents.agents, bridge_id)
+	if err.code != .None do return true // fail busy: never stop on a failed read
+	return len(rows) > 0
 }

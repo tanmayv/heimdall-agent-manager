@@ -85,6 +85,7 @@ grant_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request) -> (domain.Task
 grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stopping: bool) -> (domain.Task_Lease, bool, domain.Domain_Error) {
 	req := req
 	task := req.task
+	if err := remote_bridge_grant_refusal(svc, req.instance.bridge_id if req.instance.bridge_id != "" else req.placement.bridge_id); err.code != .None do return {}, false, err
 	if task.workflow_run_id != "" {
 		wf, ok, err := workflow_context(svc, task.workflow_run_id, task.owner_user_id)
 		if !ok do return {}, false, err
@@ -1440,4 +1441,22 @@ clear_task_claims_in_uow :: proc(svc: ^Service, u: ^Uow, task: domain.Task) -> b
 		arm_idle_ttl(svc, inst.agent_instance_id, fleet_idle_ttl(svc, task.chain_id, task.owner_user_id, inst.agent_id), now)
 	}
 	return true
+}
+
+// remote_bridge_grant_refusal re-reads a remote bridge's record INSIDE the grant's write
+// unit of work (C5 plan §3.3): a grant is refused unless the record is connected or one
+// of C4's waiting states (sleeping, starting). So a grant that read connected before an
+// idle drain's CAS but commits after it is refused and requeued, and the drain's busy
+// re-check sees every grant that committed before the CAS. A local bridge (no record
+// names it) is never refused here.
+remote_bridge_grant_refusal :: proc(svc: ^Service, bridge_id: string) -> domain.Domain_Error {
+	if svc.remote_bridges == nil || bridge_id == "" do return {}
+	rec, named, err := iface.remote_bridge_find_by_bridge(svc.remote_bridges, bridge_id)
+	if err.code != .None do return err // fail closed
+	if !named do return {}
+	#partial switch rec.state {
+	case .Connected, .Sleeping, .Starting:
+		return {}
+	}
+	return domain.domain_error(.Conflict, "the remote bridge is stopping or not enrolled; the task waits")
 }

@@ -1,5 +1,6 @@
 package sqlite
 
+import "core:strings"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 
@@ -33,6 +34,12 @@ new_remote_bridge_repository :: proc(impl: ^Remote_Bridge_Repo_SQLite, conn: ^Co
 		settings_get = remote_bridge_settings_get_sqlite,
 		settings_put = remote_bridge_settings_put_sqlite,
 		active_leases = remote_bridge_active_leases_sqlite,
+		set_last_busy = remote_bridge_set_last_busy_sqlite,
+		set_hold = remote_bridge_set_hold_sqlite,
+		clear_hold = remote_bridge_clear_hold_sqlite,
+		note_stop = remote_bridge_note_stop_sqlite,
+		set_stop_failed = remote_bridge_set_stop_failed_sqlite,
+		clear_stop = remote_bridge_clear_stop_sqlite,
 	}
 }
 
@@ -115,9 +122,10 @@ remote_bridge_transition_sqlite :: proc(ctx: rawptr, c: domain.Remote_Bridge_Cha
 		// One statement: the compare-and-set, the reason/actor the audit trigger copies,
 		// (optionally) the enrolled bridge id, and the clearing of the stored start
 		// (migration 397) on a move to disabled or needs_reenroll, and the enrolment
-		// marker (migration 402) on every move. The guard trigger
+		// marker (migration 402) on every move; a move into starting or connected restarts
+		// the idle clock (C5.2: a bridge that just connected gets the full idle window). The guard trigger
 		// refuses a transition that is not allowed.
-		stmt, p_ok := rb_prepare(impl, "UPDATE remote_bridges SET state = ?1, state_version = state_version + 1, last_error = ?2, last_reason = ?3, last_actor_kind = ?4, last_actor_id = ?5, bridge_id = CASE WHEN ?6 != '' THEN ?7 ELSE bridge_id END, updated_at = ?8, start_id = CASE WHEN ?1 IN ('disabled', 'needs_reenroll') THEN '' ELSE start_id END, boot_verifier = CASE WHEN ?1 IN ('disabled', 'needs_reenroll') THEN '' ELSE boot_verifier END, enrol_nonce = '', enrol_expires_at = '' WHERE owner_user_id = ?9 AND state = ?10 AND state_version = ?11;")
+		stmt, p_ok := rb_prepare(impl, "UPDATE remote_bridges SET state = ?1, state_version = state_version + 1, last_error = ?2, last_reason = ?3, last_actor_kind = ?4, last_actor_id = ?5, bridge_id = CASE WHEN ?6 != '' THEN ?7 ELSE bridge_id END, updated_at = ?8, start_id = CASE WHEN ?1 IN ('disabled', 'needs_reenroll') THEN '' ELSE start_id END, boot_verifier = CASE WHEN ?1 IN ('disabled', 'needs_reenroll') THEN '' ELSE boot_verifier END, enrol_nonce = '', enrol_expires_at = '', last_busy_at = CASE WHEN ?1 IN ('starting', 'connected') THEN ?8 ELSE last_busy_at END WHERE owner_user_id = ?9 AND state = ?10 AND state_version = ?11;")
 		if !p_ok do return {}, false, domain.domain_error(.Internal_Error, "failed to prepare remote bridge transition")
 		defer sqlite3_finalize(stmt)
 		bind_text(stmt, 1, domain.remote_bridge_state_string(c.to_state))
@@ -484,4 +492,104 @@ remote_bridge_active_leases_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, b
 	bind_text(stmt, 2, bridge_id)
 	if sqlite3_step(stmt) != SQLITE_ROW do return 0, domain.domain_error(.Internal_Error, "failed to count active leases")
 	return int(sqlite3_column_int64(stmt, 0)), {}
+}
+
+// ── C5.2: idle clock, holds and stop marks (no transition, no version bump) ──────
+
+// rb_exec_owner runs one UPDATE whose ?1 is the owner and ?2.. are texts; answers
+// the rows changed.
+@(private = "file")
+rb_exec_owner :: proc(impl: ^Remote_Bridge_Repo_SQLite, query: string, owner: domain.User_ID, args: ..string) -> (int, bool) {
+	stmt, p_ok := rb_prepare(impl, query)
+	if !p_ok do return 0, false
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(owner))
+	for a, i in args do bind_text(stmt, i + 2, a)
+	rc, changes := step_changes(impl.conn.db, stmt)
+	return changes, rc == SQLITE_DONE
+}
+
+// rb_audit_note writes an audit row that is not a transition (from = to = the current
+// state), e.g. 'hold:user_stop' or 'stop:orphan'.
+@(private = "file")
+rb_audit_note :: proc(impl: ^Remote_Bridge_Repo_SQLite, owner: domain.User_ID, reason: string, actor_kind: domain.Remote_Bridge_Actor_Kind, actor_id, now: string) -> bool {
+	_, ok := rb_exec_owner(impl, "INSERT INTO remote_bridge_transitions (owner_user_id, bridge_id, from_state, to_state, state_version, reason, actor_kind, actor_id, at) SELECT owner_user_id, bridge_id, state, state, state_version, ?2, ?3, ?4, ?5 FROM remote_bridges WHERE owner_user_id = ?1;",
+		owner, reason, domain.REMOTE_BRIDGE_ACTOR_IDS[actor_kind], actor_id, now)
+	return ok
+}
+
+remote_bridge_set_last_busy_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, at: string) -> domain.Domain_Error {
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	if _, done := rb_exec_owner(impl, "UPDATE remote_bridges SET last_busy_at = ?2 WHERE owner_user_id = ?1;", owner, at); !done {
+		return domain.domain_error(.Internal_Error, "failed to store the idle clock")
+	}
+	return {}
+}
+
+remote_bridge_set_hold_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, hold: string, actor_kind: domain.Remote_Bridge_Actor_Kind, actor_id, now: string) -> (bool, domain.Domain_Error) {
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return false, domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	if hold == "" do return false, domain.domain_error(.Validation_Failed, "a hold is required")
+	changes, done := rb_exec_owner(impl, "UPDATE remote_bridges SET hold_reason = ?2 WHERE owner_user_id = ?1 AND hold_reason != ?2;", owner, hold)
+	if !done do return false, domain.domain_error(.Validation_Failed, "the hold could not be stored")
+	if changes == 1 && !rb_audit_note(impl, owner, strings.concatenate({"hold:", hold}, context.temp_allocator), actor_kind, actor_id, now) {
+		return true, domain.domain_error(.Internal_Error, "failed to audit the hold")
+	}
+	return changes == 1, {}
+}
+
+remote_bridge_clear_hold_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, hold: string, actor_kind: domain.Remote_Bridge_Actor_Kind, actor_id, now: string) -> (bool, domain.Domain_Error) {
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return false, domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	if hold == "" do return false, {}
+	changes, done := rb_exec_owner(impl, "UPDATE remote_bridges SET hold_reason = '' WHERE owner_user_id = ?1 AND hold_reason = ?2;", owner, hold)
+	if !done do return false, domain.domain_error(.Internal_Error, "failed to clear the hold")
+	if changes == 1 && !rb_audit_note(impl, owner, strings.concatenate({"unhold:", hold}, context.temp_allocator), actor_kind, actor_id, now) {
+		return true, domain.domain_error(.Internal_Error, "failed to audit the hold")
+	}
+	return changes == 1, {}
+}
+
+remote_bridge_note_stop_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, reason, now: string) -> domain.Domain_Error {
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	if reason == "" || now == "" do return domain.domain_error(.Validation_Failed, "reason and now are required")
+	if _, done := rb_exec_owner(impl, "UPDATE remote_bridges SET stop_requested_at = CASE WHEN stop_requested_at = '' THEN ?2 ELSE stop_requested_at END WHERE owner_user_id = ?1;", owner, now); !done {
+		return domain.domain_error(.Internal_Error, "failed to store the stop request")
+	}
+	if !rb_audit_note(impl, owner, strings.concatenate({"stop:", reason}, context.temp_allocator), .Hub, "", now) {
+		return domain.domain_error(.Internal_Error, "failed to audit the stop")
+	}
+	return {}
+}
+
+remote_bridge_set_stop_failed_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, at: string) -> domain.Domain_Error {
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	if _, done := rb_exec_owner(impl, "UPDATE remote_bridges SET stop_failed_at = ?2 WHERE owner_user_id = ?1;", owner, at); !done {
+		return domain.domain_error(.Internal_Error, "failed to store the stop failure")
+	}
+	return {}
+}
+
+remote_bridge_clear_stop_sqlite :: proc(ctx: rawptr, owner: domain.User_ID) -> domain.Domain_Error {
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	if _, done := rb_exec_owner(impl, "UPDATE remote_bridges SET stop_requested_at = '', stop_failed_at = '' WHERE owner_user_id = ?1 AND (stop_requested_at != '' OR stop_failed_at != '');", owner); !done {
+		return domain.domain_error(.Internal_Error, "failed to clear the stop marks")
+	}
+	return {}
 }
