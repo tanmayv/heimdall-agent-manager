@@ -84,7 +84,10 @@ mcp_work_pending :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, args: 
 			if !held_by_external do holder = ""
 			if holder == "" && !claimed && (status == mcp.WORK_PENDING_CHANGES_REQUESTED || status == mcp.WORK_PENDING_BLOCKED || status == mcp.WORK_PENDING_IN_REVIEW) do holder = mcp_work_pending_last_holder(g, principal, &externals, task)
 			// Held by a session of this connection: a later run resumes it.
-			if status == mcp.WORK_PENDING_CLAIMED && held_by_external && mcp_work_pending_mine(view, externals[holder]) do status = mcp.WORK_PENDING_YOURS
+			// The same test work.start resumes by: in progress, active claim.
+			if status == mcp.WORK_PENDING_CLAIMED && held_by_external && task.state == .In_Progress {
+				if side, _, mine := mcp_work_holder(g, view, task.task_id); mine && side.agent_instance_id == holder do status = mcp.WORK_PENDING_YOURS
+			}
 			// Rework whose session is gone (detached, or never external) is
 			// anyone's to start (12.7 R8); the review text stays on tasks.get.
 			rework := status == mcp.WORK_PENDING_CHANGES_REQUESTED
@@ -95,7 +98,7 @@ mcp_work_pending :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, args: 
 			if !claimed && (status == mcp.WORK_PENDING_UNCLAIMED || status == mcp.WORK_PENDING_CHANGES_REQUESTED) {
 				if other, waits := busy[assignee]; waits && other != holder {status = mcp.WORK_PENDING_QUEUED;holder = other}
 			}
-			if args.unclaimed_only && !(status == mcp.WORK_PENDING_UNCLAIMED || status == mcp.WORK_PENDING_YOURS || status == mcp.WORK_PENDING_CHANGES_REQUESTED && mcp_work_pending_mine(view, externals[holder])) do continue
+			if args.unclaimed_only && status != mcp.WORK_PENDING_UNCLAIMED && status != mcp.WORK_PENDING_YOURS do continue
 			if holder != "" do _, _ = mcp_work_pending_external(g, principal, &externals, holder)
 			if args.agent_instance_id != "" && holder != args.agent_instance_id do continue
 			label, link: string
@@ -145,11 +148,6 @@ mcp_work_pending_busy :: proc(g: ^App_Graph, view: mcp.Access_View, c: domain.Ta
 	return busy, false
 }
 
-// An attached session the calling connection opened.
-@(private = "file")
-mcp_work_pending_mine :: proc(view: mcp.Access_View, x: agent.External_Instance) -> bool {
-	return mcp_work_pending_attached(x) && view.grant != "" && x.external.mcp_connection_id == view.grant
-}
 @(private = "file")
 mcp_work_pending_attached :: proc(x: agent.External_Instance) -> bool {
 	return x.instance.agent_instance_id != "" && x.external.state == domain.EXTERNAL_STATE_ATTACHED

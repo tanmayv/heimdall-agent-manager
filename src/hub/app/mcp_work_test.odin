@@ -202,8 +202,15 @@ mcp_work_existing_task_test :: proc(w: ^Work_Test) {
 	new_record, _ := started["new_record"].(json.Boolean);testing.expect(t, !bool(new_record))
 	// Taken: a later run of the same connection resumes it in its session;
 	// another task of this agent's chain is refused while that session is attached.
+	// Another conversation on the same connection does not name the session: refused.
 	args["request_id"] = json.String("existing_2")
+	testing.expect(t, strings.contains(work_refusal(w, "work.start", args), "task_in_progress"))
+	args["request_id"] = json.String("existing_2b");args["agent_instance_id"] = json.String("inst_not_that_session")
+	testing.expect(t, strings.contains(work_refusal(w, "work.start", args), "task_in_progress"))
+	args["request_id"] = json.String("existing_2c");args["agent_instance_id"] = json.String(work_text(started, "agent_instance_id"))
 	resumed := work_call(w, "work.start", args);if resumed == nil do return
+	changed, _ := resumed["requirements_changed"].(json.Boolean);testing.expect(t, !bool(changed), "nothing was edited")
+	delete_key(&args, "agent_instance_id")
 	again_flag, _ := resumed["resumed"].(json.Boolean);testing.expect(t, bool(again_flag), "the later run is told it resumes")
 	testing.expect_value(t, work_text(resumed, "agent_instance_id"), work_text(started, "agent_instance_id"))
 	args["request_id"] = json.String("existing_3");args["task_id"] = json.String(string(other.task_id))

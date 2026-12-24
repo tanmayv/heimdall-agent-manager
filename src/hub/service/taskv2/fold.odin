@@ -542,7 +542,7 @@ derive_state :: proc(v: Task_View, input: Fold_Input) -> domain.Task_State {
 }
 
 // payload_bool accepts JSON true/false and 0/1 (the migration writes integers).
-@(private = "file")
+@(private = "package")
 payload_bool :: proc(payload, key: string) -> bool {
 	if b, ok := jsonx.extract_bool_literal(payload, key, true); ok do return b
 	if n, ok := jsonx.extract_int_found(payload, key, true); ok do return n != 0

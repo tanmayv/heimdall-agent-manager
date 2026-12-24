@@ -1,6 +1,7 @@
 package mcp
 
 import "core:encoding/json"
+import "core:strings"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 
@@ -21,9 +22,15 @@ control_task_attempt :: proc(s:^Control_Service,task:domain.Task,row:^json.Objec
 	// latest attempt has none yet, and the session needs what it submitted.
 	previous:=-1;previous_summary:json.String
 	for facet in facets do if facet.kind=="handoff" {
+		latest_facet:=facet.attempt_no==latest.attempt_no
+		// Only the latest attempt's report, or an earlier one newer than the best so far.
+		if !latest_facet && (facet.attempt_no>latest.attempt_no || facet.attempt_no<=previous) do continue
 		value,perr:=json.parse_string(facet.body_json,parse_integers=true,allocator=context.temp_allocator)
 		obj,typed:=value.(json.Object)
-		if perr!=nil || !typed do return "request_failed"
+		if perr!=nil || !typed {
+			if latest_facet do return "request_failed"
+			continue // an old malformed report never fails the read
+		}
 		summary,has:=obj["summary"].(json.String)
 		if !has do continue
 		if facet.attempt_no==latest.attempt_no {
@@ -79,7 +86,12 @@ control_task_attempt :: proc(s:^Control_Service,task:domain.Task,row:^json.Objec
 		}
 		// The review's findings as posted (capped when stored), also when it
 		// has no summary: otherwise a session would have nothing to act on.
-		if findings,listed:=obj["findings"].(json.Array);listed && len(findings)>0 do row["changes_requested_findings"]=findings
+		// Findings are free-form and may hold sealed text the reader cannot
+		// open in place; those are named, not passed on.
+		if findings,listed:=obj["findings"].(json.Array);listed && len(findings)>0 {
+			encoded,merr:=json.marshal(findings,allocator=context.temp_allocator)
+			if merr!=nil || strings.contains(string(encoded),"vault:") {row["changes_requested_findings_error"]=json.String("findings_sealed")} else {row["changes_requested_findings"]=findings}
+		}
 		break
 	}
 	return ""

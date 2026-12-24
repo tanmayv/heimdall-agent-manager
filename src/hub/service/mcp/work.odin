@@ -21,6 +21,10 @@ WORK_FAILED :: "failed"
 
 Work_Arguments :: struct {
 	request_id, task_id, agent_id, kind, outcome: string,
+	// work.start with task_id: the session an earlier work.start returned;
+	// only then does a task that session holds resume (one connection serves
+	// many conversations, so the connection alone does not prove it).
+	agent_instance_id: string,
 	user_review: bool,
 	// work.finish: the edited revision the caller has read; 0 when not sent.
 	requirements_revision: i64,
@@ -44,12 +48,21 @@ Work_Result :: struct {
 	// resumed: work.start found the task held by a session of this
 	// connection and returned it; nothing new was attached or claimed.
 	resumed: bool,
+	// requirements_changed: resumed, and the task was edited since this
+	// session last acknowledged it; work.finish then needs requirements_revision.
+	requirements_changed: bool,
 	requirements_revision: i64,
 }
 
 // work_digest binds every argument, so a reused request_id with different
 // arguments is an idempotency_conflict. Plaintext is hashed, never stored.
 work_digest :: proc(tool: string, a: Work_Arguments) -> string {
+	if a.agent_instance_id != "" {
+		// v2 only when the session is named, so receipts stored before it stay valid.
+		resumed, _ := json.marshal(struct {v: int, tool, task_id, agent_instance_id, kind, label, conversation_url: string}{
+			2, tool, a.task_id, a.agent_instance_id, a.kind, resource_text(a.fields, "label"), resource_text(a.fields, "conversation_url")}, allocator = context.temp_allocator)
+		return auth.sha256_hex(string(resumed))
+	}
 	encoded, _ := json.marshal(struct {
 		v: int,
 		tool, task_id, agent_id, kind, outcome: string,
@@ -103,8 +116,8 @@ WORK_PENDING_QUEUED :: "queued"
 Work_Pending_Arguments :: struct {
 	// Filters, all optional. agent_instance_id: only the work a row names that
 	// session for (it holds it, last worked on it, or is attached ahead of it).
-	// unclaimed_only: only work work.start can take now (unclaimed, and the
-	// calling connection's own: yours, or its own rework).
+	// unclaimed_only: only work work.start can take or resume now
+	// (unclaimed, and yours).
 	chain_id, project_id, agent_id, agent_instance_id: string,
 	unclaimed_only: bool,
 	limit: int,

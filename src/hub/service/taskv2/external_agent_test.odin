@@ -202,3 +202,26 @@ test_external_stopped_reports_each_keep_their_attempt :: proc(t: ^testing.T) {
 	view := fold_task(evs, fold_input_for_task(current, true))
 	testing.expect_value(t, view.counting_attempts, 1)
 }
+
+// The pack's previous-attempt note counts attempts as the fold does: an
+// external session's ends_attempt handoff closes its attempt, a plain
+// handoff continues it.
+@(test)
+test_heartbeat_note_counts_ended_attempts :: proc(t: ^testing.T) {
+	ev :: proc(kind, payload: string) -> domain.Task_Event {return {kind = kind, payload_json = payload}}
+	ended := []domain.Task_Event{
+		ev(EV_LEASE_GRANTED, `{"kind":"work"}`), ev(EV_HEARTBEAT, `{"note":"first"}`),
+		ev(EV_HANDOFF, `{"kind":"work","ends_attempt":true,"counting":false}`),
+		ev(EV_LEASE_GRANTED, `{"kind":"work"}`), ev(EV_HEARTBEAT, `{"note":"second"}`),
+	}
+	testing.expect_value(t, last_heartbeat_note_for_attempt(ended, 1), "first")
+	testing.expect_value(t, last_heartbeat_note_for_attempt(ended, 2), "second")
+	continued := []domain.Task_Event{
+		ev(EV_LEASE_GRANTED, `{"kind":"work"}`), ev(EV_HEARTBEAT, `{"note":"first"}`),
+		ev(EV_HANDOFF, `{"kind":"work"}`),
+		ev(EV_LEASE_GRANTED, `{"kind":"work"}`), ev(EV_HEARTBEAT, `{"note":"still first"}`),
+		ev(EV_HANDOFF, `{"kind":"review"}`),
+	}
+	testing.expect_value(t, last_heartbeat_note_for_attempt(continued, 1), "still first")
+	testing.expect_value(t, last_heartbeat_note_for_attempt(continued, 2), "")
+}

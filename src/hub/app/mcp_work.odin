@@ -80,7 +80,7 @@ mcp_work_write :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, command:
 	if !committed || commit_err.code != .None do return "", "request_failed"
 	// The committed attachment (and a new chain) reach the owner's live clients,
 	// as they do from POST /task-chains.
-	if command.tool == "work.start" {
+	if command.tool == "work.start" && !result.resumed {
 		if inst, found, _ := iface.agent_get_instance(&g.repos.agents, result.agent_instance_id); found {
 			http.publish_instance_created(&g.event_bus, inst)
 			domain.agent_instance_destroy(&inst)
@@ -141,12 +141,15 @@ mcp_work_start :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.A
 		owned: bool;terr: domain.Domain_Error
 		task, owned, terr = tc.get_task_for_read(chains, principal, domain.Task_ID(a.task_id))
 		if !owned || terr.code != .None do return {}, "not_found"
-		// A session of this connection already holds it (an earlier run that
-		// did not finish): resume in that session instead of refusing.
+		// A session of this connection holds it (an earlier run that did not
+		// finish). One connection serves many conversations, so only a caller
+		// naming that session resumes it; the edit check is not acknowledged
+		// for it: work.finish still asks for the new revision.
 		if task.state == .In_Progress {
 			if side, lease, mine := mcp_work_holder(g, view, task.task_id); mine {
-				revision, code := mcp_work_acknowledge(g, view.owner, task, lease);if code != "" do return {}, code
-				return {task_id = string(task.task_id), chain_id = string(task.chain_id), agent_id = side.agent_id, agent_instance_id = side.agent_instance_id, resumed = true, requirements_revision = revision}, ""
+				if a.agent_instance_id != side.agent_instance_id do return {}, "conflict: task_in_progress: a session of this connection works on it; if that session is you, call work.start again with the agent_instance_id it returned, otherwise tell the user before doing the same work"
+				current, known, rerr := tv2.requirements_acknowledged(&g.task_engine, task, lease);if rerr.code != .None do return {}, "request_failed"
+				return {task_id = string(task.task_id), chain_id = string(task.chain_id), agent_id = side.agent_id, agent_instance_id = side.agent_instance_id, resumed = true, requirements_changed = !known, requirements_revision = current}, ""
 			}
 		}
 		if code := mcp_work_startable(task);code != "" do return {}, code
