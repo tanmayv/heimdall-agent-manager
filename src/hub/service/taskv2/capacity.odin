@@ -290,6 +290,13 @@ reuse_scan :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.Tas
 		live := fact.state == .Alive
 		if !held && live do scan.occupied += 1
 		if held || !in_scope do continue
+		// C9 9.2: an instance that recorded `agent sleep` is going to sleep (its
+		// stop has not landed yet) or asleep: new work never takes it, or the sleep
+		// stop would end the fresh lease. A waiting-claim holder is pick_instance's.
+		if instance_sleep_recorded(svc, inst.agent_instance_id) {
+			if scan.unusable == "" do scan.unusable = fmt.tprintf("instance %s on bridge %s is going to sleep", inst.agent_instance_id, inst.bridge_id)
+			continue
+		}
 		if why := bridge_reuse_problem(svc, ctx, fleet, inst.bridge_id, kind); why != "" {
 			if scan.unusable == "" do scan.unusable = fmt.tprintf("instance %s on bridge %s: %s", inst.agent_instance_id, inst.bridge_id, why)
 			continue
@@ -315,6 +322,14 @@ reuse_scan :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.Tas
 		}
 	}
 	return scan
+}
+
+// instance_sleep_recorded: the instance recorded `agent sleep` (C9 9.1) and has
+// not launched since. A read failure keeps the instance a candidate, as before.
+instance_sleep_recorded :: proc(svc: ^Service, instance_id: string) -> bool {
+	sleep, found, err := iface.agent_get_sleep(svc.agents, instance_id)
+	defer iface.agent_sleep_destroy(&sleep)
+	return err.code == .None && found && sleep.wake_on != ""
 }
 
 // reuse_scan_has_candidate: an existing instance can take the grant now.

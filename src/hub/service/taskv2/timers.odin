@@ -58,6 +58,10 @@ Timer_Kind :: enum {
 	// Recovery_Check (recovery.odin): a system problem may need its automatic
 	// restart, recovery task or escalation. One pending timer per task.
 	Recovery_Check,             // key = task_id,     armed = "" (the task is re-read on fire)
+	// Waiting_Remote_Stop (C9 9.2): a holder on a cloud bridge whose lease became
+	// a waiting claim (submit / block) is stopped once the grace window ends,
+	// unless it holds an active lease again by then. Rebuilt from waiting claims.
+	Waiting_Remote_Stop,        // key = instance_id, armed = the waiting claim's lease_id
 }
 
 Timer :: struct {
@@ -100,6 +104,9 @@ DEPENDENCY_STALLED_SECONDS     :: 10 * 60
 HOLD_STALE_SECONDS             :: 30 * 60
 HOLD_STALE_BACKOFF             :: 4
 HOLD_STALE_MAX_REMINDERS       :: 3
+// waiting_remote: how long a cloud-bridge holder keeps its process after its
+// lease became a waiting claim (it may still comment or message).
+WAITING_REMOTE_STOP_SECONDS    :: 120
 
 // timers_arm schedules a fire at due_ms. Thread-safe; O(log n).
 timers_arm :: proc(svc: ^Service, kind: Timer_Kind, key: string, due_ms: i64, armed: string) {
@@ -141,6 +148,20 @@ timers_arm :: proc(svc: ^Service, kind: Timer_Kind, key: string, due_ms: i64, ar
 	append(&ts.heap, t)
 	heap_up(ts.heap[:], len(ts.heap) - 1)
 	timrics_set_armed(len(ts.heap))
+}
+
+// timers_arm_unless_due_by arms like timers_arm unless a timer of the same kind
+// and key is already due at or before due_ms (a short re-poll armed by every
+// matcher pass stays one pending timer).
+timers_arm_unless_due_by :: proc(svc: ^Service, kind: Timer_Kind, key: string, due_ms: i64, armed: string) {
+	if svc == nil || key == "" do return
+	{
+		ts := &svc.timers
+		timers_held := dbt.profiled_mutex_lock(&ts.mutex, .Taskv2_Timers)
+		defer dbt.profiled_mutex_unlock(&ts.mutex, .Taskv2_Timers, timers_held)
+		for timer in ts.heap do if timer.kind == kind && timer.key == key && timer.due_ms <= due_ms do return
+	}
+	timers_arm(svc, kind, key, due_ms, armed)
 }
 
 timers_armed_count :: proc(svc: ^Service) -> int {
@@ -251,6 +272,23 @@ arm_idle_ttl :: proc(svc: ^Service, instance_id: string, idle_ttl_seconds: int, 
 	timers_arm(svc, .Idle_TTL, instance_id, to_ms(idle_since) + i64(ttl) * 1000, idle_since)
 }
 
+// arm_waiting_remote_stop (C9 9.2): `waiting` is a non-coordinator's waiting
+// claim. On a cloud bridge (a remote_bridges record names it) its holder is
+// stopped after WAITING_REMOTE_STOP_SECONDS unless it is granted again first.
+// Local bridges, and fixtures with no remote repository, are untouched.
+arm_waiting_remote_stop :: proc(svc: ^Service, waiting: domain.Task_Lease) {
+	if waiting.phase != domain.LEASE_PHASE_WAITING || !bridge_is_cloud(svc, waiting.bridge_id) do return
+	timers_arm(svc, .Waiting_Remote_Stop, waiting.holder_instance_id, now_ms(svc.clock) + WAITING_REMOTE_STOP_SECONDS * 1000, waiting.lease_id)
+}
+
+// bridge_is_cloud: a remote (cloud) bridge record names the bridge. A lookup
+// failure counts as not cloud: the holder keeps its process, as before.
+bridge_is_cloud :: proc(svc: ^Service, bridge_id: string) -> bool {
+	if svc.remote_bridges == nil || bridge_id == "" do return false
+	_, named, err := iface.remote_bridge_find_by_bridge(svc.remote_bridges, bridge_id)
+	return err.code == .None && named
+}
+
 arm_task_timers :: proc(svc: ^Service, task: domain.Task) {
 	if task.state == .Ready || task.state == .In_Review {
 		state := domain.task_state_string(task.state)
@@ -293,7 +331,11 @@ hold_stale_delay_ms :: proc(svc: ^Service, sent: int) -> i64 {
 rebuild_timers :: proc(svc: ^Service) {
 	leases, lerr := iface.taskchain_list_all_leases(svc.repo)
 	if lerr.code == .None {
-		for l in leases do arm_lease_timers(svc, l)
+		for l in leases {
+			arm_lease_timers(svc, l)
+			// The grace restarts at boot; a coordinator never keeps a waiting claim.
+			if l.phase == domain.LEASE_PHASE_WAITING && !holder_is_coordinator(svc, l.chain_id, l.holder_instance_id) do arm_waiting_remote_stop(svc, l)
+		}
 	}
 	ready, rerr := iface.taskchain_list_tasks_by_state(svc.repo, .Ready)
 	if rerr.code == .None {
@@ -390,6 +432,7 @@ fire_timer :: proc(svc: ^Service, t: Timer, now_ms: i64, jump_detected: bool) {
 		if has_idle_stop do r = .Acted
 	case .Recovery_Check:   r = fire_recovery_check(svc, &u, t)
 	case .Lease_Stalled:    r = fire_lease_stalled(svc, &u, t, now_ms)
+	case .Waiting_Remote_Stop: r = fire_waiting_remote_stop(svc, &u, t)
 	}
 	if r == .Failed {
 		fmt.eprintfln("[taskv2] timer %v for %s failed; rolled back", t.kind, t.key)
@@ -524,6 +567,31 @@ fire_idle_ttl :: proc(svc: ^Service, u: ^Uow, t: Timer) -> Fire_Result {
 	if !cok do return .Noop
 	if _, managed := instance_stop_managed(svc, chain, inst); !managed do return .Noop
 	if stopped, _ := stop_instance_in_uow(svc, u, inst, inst.chain_id, STOP_REASON_IDLE_TTL); !stopped do return .Failed
+	return .Acted
+}
+
+// fire_waiting_remote_stop (C9 9.2): the grace after a submit or block ended.
+// Stop the holder only while it still holds that same waiting claim (no active
+// lease: a grant inside the grace reused the live process), is not the chain
+// coordinator, and its bridge is still a cloud bridge. A stop already recorded
+// (its own `agent sleep`, or an earlier fire) is left to land. The waiting
+// claim stays: the next grant relaunches the holder (Lease_Wake).
+@(private = "file")
+fire_waiting_remote_stop :: proc(svc: ^Service, u: ^Uow, t: Timer) -> Fire_Result {
+	claim, held, _ := iface.taskchain_get_lease_by_holder(svc.repo, t.key)
+	if !held || claim.phase != domain.LEASE_PHASE_WAITING || claim.lease_id != t.armed do return .Noop
+	if holder_is_coordinator(svc, claim.chain_id, t.key) do return .Noop
+	inst, iok, _ := iface.agent_get_instance(svc.agents, t.key)
+	if !iok do return .Noop
+	if inst.stopped_by != "" || lease_stop_reason(inst.stop_reason) do return .Noop
+	if !bridge_is_cloud(svc, inst.bridge_id) do return .Noop
+	// Nothing can be stopped behind a disconnected bridge (a sleeping cloud
+	// bridge runs no process): look again a grace later, while the claim waits.
+	if !bridge_connected(svc, inst.bridge_id) {
+		timers_arm(svc, .Waiting_Remote_Stop, t.key, now_ms(svc.clock) + WAITING_REMOTE_STOP_SECONDS * 1000, t.armed)
+		return .Noop
+	}
+	if stopped, _ := stop_instance_in_uow(svc, u, inst, string(claim.chain_id), STOP_REASON_WAITING_REMOTE); !stopped do return .Failed
 	return .Acted
 }
 

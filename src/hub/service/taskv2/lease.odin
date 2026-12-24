@@ -333,7 +333,9 @@ instance_id_is_external :: proc(svc: ^Service, instance_id: string) -> bool {
 // The holder keeps its process by default: a worker is not stopped or
 // re-bootstrapped per attempt or review round, only when its task becomes done
 // or cancelled (clear_task_claims_in_uow) or its context rolls over on the
-// bridge. stop_holder=true is for the agent's own `lease handoff` (it asked for
+// bridge. On a cloud bridge a holder whose lease becomes a waiting claim keeps
+// it only for a grace window (C9 9.2, fire_waiting_remote_stop); the claim stays
+// and the next grant relaunches it. stop_holder=true is for the agent's own `lease handoff` (it asked for
 // a fresh context window) and for a dispatch failure on a live-but-broken child.
 release_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease, actor: Actor, event_kind: string, payload_json: string, outcome: string, stop_holder := false, vcs := "", submission_bridge := "", release_claim := false) -> (domain.Task, bool, domain.Domain_Error) {
 	task, tok, terr := iface.taskchain_get_task(svc.repo, lease.task_id)
@@ -352,6 +354,9 @@ release_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease, actor: 
 		match_scope_note_claim_freed(lease)
 		refolded, _, ok, err := record_event(svc, u, task, actor, event_kind, payload_json, submission_bridge=submission_bridge, submission_vcs=vcs)
 		if ok do close_attempt(svc, u, lease, outcome)
+		// C9 9.2: a cloud-bridge holder keeps its process only for a grace
+		// window after it submits or blocks (time to comment or message).
+		if ok && !coordinator && (event_kind == EV_SUBMITTED || event_kind == EV_BLOCKED) do arm_waiting_remote_stop(svc, waiting)
 		return refolded, ok, err
 	}
 	if deleted, derr := delete_claim(svc, lease, vcs); !deleted {
@@ -398,10 +403,13 @@ STOP_REASON_HANDOFF :: agent.STOP_LEASE_HANDOFF
 STOP_REASON_INVALIDATED :: agent.STOP_LEASE_INVALIDATED
 // C9 9.1: an `agent sleep` stop; a grant supersedes it like the lease system's own.
 STOP_REASON_AGENT_SLEEP :: agent.STOP_AGENT_SLEEP
+// C9 9.2: a cloud-bridge holder stopped after its waiting-claim grace
+// (fire_waiting_remote_stop); the next grant relaunches it and clears it.
+STOP_REASON_WAITING_REMOTE :: agent.STOP_WAITING_REMOTE
 
 lease_stop_reason :: proc(stored: string) -> bool {
 	reason := agent.Stop_Reason(stored)
-	return reason == STOP_REASON_TASK_COMPLETED || reason == STOP_REASON_REVIEW_POSTED || reason == STOP_REASON_IDLE_TTL || reason == STOP_REASON_CAPACITY_YIELD || reason == STOP_REASON_HANDOFF || reason == STOP_REASON_INVALIDATED || reason == STOP_REASON_AGENT_SLEEP
+	return reason == STOP_REASON_TASK_COMPLETED || reason == STOP_REASON_REVIEW_POSTED || reason == STOP_REASON_IDLE_TTL || reason == STOP_REASON_CAPACITY_YIELD || reason == STOP_REASON_HANDOFF || reason == STOP_REASON_INVALIDATED || reason == STOP_REASON_AGENT_SLEEP || reason == STOP_REASON_WAITING_REMOTE
 }
 
 // stop_instance_in_uow records the stop intent, then queues the stop effect:
