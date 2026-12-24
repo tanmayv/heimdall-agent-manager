@@ -1476,3 +1476,13 @@ test_recovery_sandbox_soloist_worker_is_restarted :: proc(t: ^testing.T) {
 	testing.expect_value(t, count_events(fx, "task_1", EV_RECOVERY_RESTARTED), 1)
 	testing.expect(t, !strings.contains(get_task(fx, "task_1").blocked_on_json, "coordinator_holds_ticket"), get_task(fx, "task_1").blocked_on_json)
 }
+
+// A task parked behind its recovery task (the third request for changes) does
+// not offer answer: only finishing or cancelling the recovery task lifts it.
+@(test)
+test_recovery_block_is_not_answerable :: proc(t: ^testing.T) {
+	task := domain.Task{state = .Backlog, kind = .Task, blocked_on_json = strings.concatenate({`{"kind":"`, RECOVERY_BLOCK_KIND, `"}`}, context.temp_allocator)}
+	err := task_control_precondition(nil, task, Actor{kind = ACTOR_USER, id = "u"}, "answer")
+	testing.expect_value(t, err.code, domain.Error_Code.Conflict)
+	testing.expect(t, strings.contains(err.details_json, "recovery_managed"), "the refusal names the recovery task")
+}

@@ -153,8 +153,9 @@ control_record_matches :: proc(expected,actual:json.Object,kind:Hosted_Record_Ki
 	for key in allowed do if _,exists:=expected[key];exists {
 		// Devices released before chain publish_state drop it; the read still works.
 		// Likewise artifact current_version (added with REQ-ART-P5).
-		// And task changes_requested_* (12.7 R5) and previous_attempt_*.
-		if _,present:=actual[key];!present && !(kind==.Chain && key=="publish_state") && !(kind==.Artifact && key=="current_version") && !(kind==.Task_Detail && (key=="changes_requested_by" || key=="changes_requested_summary" || key=="changes_requested_attempt_no" || key=="changes_requested_summary_error" || key=="changes_requested_findings" || key=="changes_requested_findings_error" || key=="previous_attempt_no" || key=="previous_attempt_summary" || key=="previous_attempt_summary_error")) do return false
+		// And task changes_requested_* (12.7 R5) and previous_attempt_*,
+		// pending work's rework flag and an inbox message's options.
+		if _,present:=actual[key];!present && !(kind==.Chain && key=="publish_state") && !(kind==.Artifact && key=="current_version") && !(kind==.Task_Detail && (key=="changes_requested_by" || key=="changes_requested_summary" || key=="changes_requested_attempt_no" || key=="changes_requested_summary_error" || key=="changes_requested_findings" || key=="changes_requested_findings_error" || key=="previous_attempt_no" || key=="previous_attempt_summary" || key=="previous_attempt_summary_error")) && !(kind==.Pending_Work && key=="rework") && !(kind==.Inbox_Message && key=="options") do return false
 	}
 	return true
 }

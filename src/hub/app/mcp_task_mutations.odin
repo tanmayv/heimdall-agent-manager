@@ -52,10 +52,11 @@ mcp_error_has_code :: proc(details,code:string)->bool {
 // details can hold titles, ids or other private text and are never forwarded.
 MCP_CONFLICT_REASONS := [?]string{
 	"task_leased","task_draft","chain_draft","chain_inactive","already_published","invalid_transition","dependency_cycle",
-	"work_already_started","output_already_consumed","task_terminal","task_not_terminal","task_not_blocked","task_held","workflow_task_managed",
+	"work_already_started","output_already_consumed","task_terminal","task_not_terminal","task_not_blocked","task_held","workflow_task_managed","recovery_managed",
 }
 mcp_conflict :: proc(details:string)->string {
 	for code in MCP_CONFLICT_REASONS do if mcp_error_has_code(details,code) {
+		if code=="recovery_managed" do return "conflict: recovery_managed: the task waits for its recovery task (blocked_ref); finish or cancel that task, which lifts the block"
 		if code!="task_leased" do return strings.concatenate({"conflict: ",code},context.temp_allocator)
 		out:=strings.builder_make(context.temp_allocator)
 		strings.write_string(&out,"conflict: task_leased")

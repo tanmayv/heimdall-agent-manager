@@ -502,7 +502,9 @@ ensure_idle_timer_in_uow :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_Chai
 // the caller must ROLL BACK (review S2: never commit "lease gone, no event").
 Expire_Result :: enum { Expired, Gone, Failed }
 
-expire_lease_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease, reason: string, actor: Actor) -> Expire_Result {
+// cause, when set, says what stopped the holder (for example
+// connection_revoked); it is shown, never folded.
+expire_lease_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease, reason: string, actor: Actor, cause := "") -> Expire_Result {
 	if reason == EXPIRE_TTL || reason == EXPIRE_HARD_CAP || reason == EXPIRE_IDLE do return .Gone
 	if reason == EXPIRE_INSTANCE_LOST do return agent_not_running_in_uow(svc, u, lease, "lease holder is no longer running")
 	task, tok, terr := iface.taskchain_get_task(svc.repo, lease.task_id)
@@ -515,6 +517,7 @@ expire_lease_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease, re
 	json_str(&p, "kind", lease.kind)
 	json_int(&p, "attempt_no", i64(lease.attempt_no))
 	json_str(&p, "reason", reason)
+	if cause != "" do json_str(&p, "cause", cause)
 	json_str(&p, "instance_id", lease.holder_instance_id)
 	// A coordinator's lapse is not a failed attempt: it is never stopped and
 	// simply pulls again (spec SCHED section 15, decision 10). Recorded in the
@@ -792,7 +795,7 @@ on_instance_terminal :: proc(svc: ^Service, instance_id: string, observed: ^doma
 // stop, so the lease ends as user_stopped (non-counting) and the matcher —
 // which never picks a user-stopped instance — hands the task to another
 // instance. The later terminal report finds no lease (no-op).
-on_instance_user_stopped :: proc(svc: ^Service, instance_id: string) {
+on_instance_user_stopped :: proc(svc: ^Service, instance_id: string, cause := "") {
 	if svc == nil || svc.repo == nil || instance_id == "" do return
 	scratch: Scratch
 	context.allocator = scratch_begin(&scratch)
@@ -813,6 +816,7 @@ on_instance_user_stopped :: proc(svc: ^Service, instance_id: string) {
 		deleted, _ := delete_claim(svc, lease)
 		if deleted {
 			p := json_begin(); json_str(&p, "lease_id", lease.lease_id); json_str(&p, "kind", lease.kind); json_str(&p, "reason", EXPIRE_USER_STOPPED)
+			if cause != "" do json_str(&p, "cause", cause)
 			_, saved, _ := append_event(svc.repo, svc.clock, task, Actor{kind = ACTOR_USER}, EV_CLAIM_RELEASED, json_end(&p), actor_content_origin(svc, Actor{kind = ACTOR_USER}))
 			if !saved { _, _ = end_uow(svc, &u, false); return }
 			mark_instance_idle(svc, &u, lease.holder_instance_id, platform.clock_now(svc.clock))
@@ -821,7 +825,7 @@ on_instance_user_stopped :: proc(svc: ^Service, instance_id: string) {
 		_, _ = end_uow(svc, &u, deleted)
 		return
 	}
-	result := expire_lease_in_uow(svc, &u, lease, EXPIRE_USER_STOPPED, Actor{kind = ACTOR_USER})
+	result := expire_lease_in_uow(svc, &u, lease, EXPIRE_USER_STOPPED, Actor{kind = ACTOR_USER}, cause)
 	commit := result == .Expired || (result == .Gone && assigned)
 	if result == .Expired do commit, _ = after_chain_change(svc, &u, lease.chain_id, lease.owner_user_id, .Instance_Terminal)
 	_, _ = end_uow(svc, &u, commit)

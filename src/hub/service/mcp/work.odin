@@ -24,6 +24,8 @@ Work_Arguments :: struct {
 	// work.start with task_id: the session an earlier work.start returned;
 	// only then does a task that session holds resume (one connection serves
 	// many conversations, so the connection alone does not prove it).
+	// work.finish: when sent, it must be the holding session. A routing
+	// check between the connection's conversations, not a credential.
 	agent_instance_id: string,
 	user_review: bool,
 	// work.finish: the edited revision the caller has read; 0 when not sent.
@@ -57,6 +59,11 @@ Work_Result :: struct {
 // work_digest binds every argument, so a reused request_id with different
 // arguments is an idempotency_conflict. Plaintext is hashed, never stored.
 work_digest :: proc(tool: string, a: Work_Arguments) -> string {
+	if a.agent_instance_id != "" && tool == "work.finish" {
+		finish, _ := json.marshal(struct {v: int, tool, task_id, agent_instance_id, outcome: string, requirements_revision: i64, summary: string}{
+			3, tool, a.task_id, a.agent_instance_id, a.outcome, a.requirements_revision, resource_text(a.fields, "summary")}, allocator = context.temp_allocator)
+		return auth.sha256_hex(string(finish))
+	}
 	if a.agent_instance_id != "" {
 		// v2 only when the session is named, so receipts stored before it stay valid.
 		resumed, _ := json.marshal(struct {v: int, tool, task_id, agent_instance_id, kind, label, conversation_url: string}{

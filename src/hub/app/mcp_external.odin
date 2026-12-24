@@ -153,7 +153,7 @@ mcp_connection_revoked :: proc(ctx: rawptr, owner, grant: string) {
 		}
 		detached := 0
 		for row in rows {
-			taskv2.on_instance_user_stopped(&g.task_engine, row.agent_instance_id)
+			taskv2.on_instance_user_stopped(&g.task_engine, row.agent_instance_id, domain.EXTERNAL_DETACH_CONNECTION_REVOKED)
 			// Detach only once nothing is held: a claim whose holder is gone could
 			// be neither finished nor taken over.
 			if _, holds, _ := iface.taskchain_get_lease_by_holder(&g.repos.taskchains, row.agent_instance_id); holds {

@@ -416,7 +416,7 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
           {actions.error}
         </Text>
       )}
-      {external && <ExternalWorkBlock taskId={taskId} status={external} />}
+      {external && <ExternalWorkBlock chainId={chainId} taskId={taskId} status={external} />}
     </div>
   );
 

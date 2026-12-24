@@ -147,12 +147,15 @@ mcp_work_start :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.A
 		// for it: work.finish still asks for the new revision.
 		if task.state == .In_Progress {
 			if side, lease, mine := mcp_work_holder(g, view, task.task_id); mine {
-				if a.agent_instance_id != side.agent_instance_id do return {}, "conflict: task_in_progress: a session of this connection works on it; if that session is you, call work.start again with the agent_instance_id it returned, otherwise tell the user before doing the same work"
+				if a.agent_instance_id != side.agent_instance_id do return {}, "conflict: task_in_progress: an unfinished session of this connection holds it; to continue that work, call work.start again with agent_instance_id set to the holder_agent_instance_id work.pending lists for this task, or the id an earlier work.start returned"
 				current, known, rerr := tv2.requirements_acknowledged(&g.task_engine, task, lease);if rerr.code != .None do return {}, "request_failed"
 				return {task_id = string(task.task_id), chain_id = string(task.chain_id), agent_id = side.agent_id, agent_instance_id = side.agent_instance_id, resumed = true, requirements_changed = !known, requirements_revision = current}, ""
 			}
 		}
 		if code := mcp_work_startable(task);code != "" do return {}, code
+		// A takeover already asked the Bridge holder to stop: a retry before it
+		// confirms gets the same answer, not a bare conflict.
+		if tv2.ownership_cleanup_pending(&g.task_engine, task) do return {}, MCP_WORK_TAKEOVER_PENDING_TEXT
 		chain_id = string(task.chain_id);agent_id = tv2.brief_assignee(task.brief_json)
 		if agent_id == "" do return {}, "conflict: assignee_required"
 	}
@@ -290,6 +293,7 @@ mcp_work_finish :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.
 	if !owned || terr.code != .None do return {}, "not_found"
 	ext, lease, held := mcp_work_holder(g, view, task.task_id)
 	if !held do return {}, mcp_work_not_held(task)
+	if a.agent_instance_id != "" && a.agent_instance_id != ext.agent_instance_id do return {}, "conflict: work_not_held: another session of this connection holds this task; finish only the session you started or continued"
 	chain, found, cerr := iface.taskchain_get_chain(&g.repos.taskchains, task.chain_id)
 	if !found || cerr.code != .None do return {}, "request_failed"
 	record := mcp_work_record_chain(g, chain, task)

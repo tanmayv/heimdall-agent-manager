@@ -7,7 +7,7 @@ CONTROL_FIELDS_DETAIL := [?]string{"task_id","chain_id","title","description","s
 CONTROL_TEXT_BASIC := [?]string{"title","description"}
 // inbox.read (external agents): one conversation message. Only the body is
 // sealed; ids, direction and times stay plain.
-CONTROL_FIELDS_INBOX_MESSAGE := [?]string{"message_id","conversation_id","direction","sender_agent_instance_id","body","message_type","created_at","read_at"}
+CONTROL_FIELDS_INBOX_MESSAGE := [?]string{"message_id","conversation_id","direction","sender_agent_instance_id","body","message_type","options","created_at","read_at"}
 CONTROL_TEXT_INBOX_MESSAGE := [?]string{"body"}
 // work.pending (12.7 R3): one task waiting for an external agent. The task and
 // chain titles and the holding session's label and link are sealed.

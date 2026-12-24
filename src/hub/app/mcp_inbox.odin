@@ -2,6 +2,7 @@
 package app
 
 import "core:encoding/json"
+import "core:strings"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
@@ -58,12 +59,27 @@ mcp_inbox_read :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, args: mc
 			"conversation_id" = json.String(m.conversation_id), "direction" = json.String(m.direction),
 			"sender_agent_instance_id" = json.String(m.sender_agent_instance_id), "body" = json.String(m.body),
 			"message_type" = json.String(m.message_type), "created_at" = json.String(m.created_at), "read_at" = json.String(m.read_at),
+			// A question's quick-reply choices (chat send --options), as stored.
+			"options" = mcp_inbox_options(m.metadata_json),
 		}
 		if m.read_at == "" && m.direction != "agent_to_user" do append(&unread, m.message_id)
 	}
 	if len(rows) == limit do data.next_cursor = rows[len(rows) - 1].created_at
 	if !vault.control_catalog_data_ok("inbox.read", data) do return {}, nil, "request_failed"
 	return data, unread[:], ""
+}
+
+// The labels of a quick-reply question, from the message metadata: plain
+// labels as the sender stored them (never sealed text). Empty for others.
+@(private = "file")
+mcp_inbox_options :: proc(metadata: string) -> json.Array {
+	out := make(json.Array, 0, 0, context.temp_allocator)
+	for label in content.flat_question_labels(metadata) {
+		if label == "" || len(label) > 200 || strings.has_prefix(label, "vault:") do continue
+		append(&out, json.String(label))
+		if len(out) == 20 do break
+	}
+	return out
 }
 
 // mcp_inbox_ack marks what a successful read returned, and records that the

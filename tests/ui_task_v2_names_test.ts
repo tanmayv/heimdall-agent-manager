@@ -16,7 +16,7 @@ import {
   unknownReviewerLabel,
   GENERIC_AGENT_LABEL,
 } from '../src/ui/components/tasks/taskNames.ts';
-import { describeTaskEvent, EXPIRE_REASON_TEXT, outsideAuthorNote, reviewEventNote, reviewsPostedForAttempt, whoById } from '../src/ui/components/tasks/taskEvents.ts';
+import { describeTaskEvent, EXPIRE_REASON_TEXT, outsideAuthorNote, reviewEventFindings, reviewEventNote, reviewsPostedForAttempt, whoById } from '../src/ui/components/tasks/taskEvents.ts';
 import { reviewParticipantIds, reviewVotes, voteFor } from '../src/ui/components/tasks/taskActions.ts';
 import { getTaskBadges, getTaskStatusLines } from '../src/ui/components/tasks/taskV2Types.ts';
 import type { TaskWire } from '../src/ui/api/taskWire.ts';
@@ -456,4 +456,16 @@ test('the activity row of a review shows the note written with it', () => {
   assert.equal(reviewEventNote({ kind: 'review_posted', payload: { verdict: 'approve', reviewer: 'user' } } as any), '');
   assert.equal(reviewEventNote({ kind: 'changes_requested', payload: { reviewer: 'user', summary: 'echo' } } as any), '');
   assert.equal(reviewEventNote({ kind: 'comment', payload: { summary: 'x' } } as any), '');
+});
+
+test('the activity row of a review lists its findings, also without a note', () => {
+  const ev = { kind: 'review_posted', payload: { verdict: 'request_changes', reviewer: 'user', findings: ['Cover the empty list', { path: 'a.ts', line: 3, message: 'Off by one' }, { severity: 'low' }, 7] } } as any;
+  assert.deepEqual(reviewEventFindings(ev), ['Cover the empty list', 'a.ts:3: Off by one']);
+  assert.deepEqual(reviewEventFindings({ kind: 'changes_requested', payload: { findings: ['x'] } } as any), []);
+});
+
+test('a stop by a removed MCP connection says so', () => {
+  const names = { participant: () => '', instance: () => '', bridge: () => '', agent: () => '' } as any;
+  const text = describeTaskEvent({ kind: 'lease_expired', payload: { kind: 'work', reason: 'user_stopped', cause: 'connection_revoked' } }, names).text;
+  assert.match(text, /MCP connection was removed/);
 });

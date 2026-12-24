@@ -48,6 +48,41 @@ export function externalWorkStatus(task: TaskWire, fleets: TaskChainFleet[]): Ex
 }
 
 /**
+ * The external session that last held the work, from the task's events: the
+ * newest work grant without a bridge. While rework or a lifted block waits
+ * for a session, the task page names it (work.pending does too).
+ */
+export function lastExternalSession(events: Array<{ kind?: string; event_id?: number; payload?: any }>): string {
+  let best = -1;
+  let id = '';
+  events.forEach((ev, i) => {
+    if (ev?.kind !== 'lease_granted') return;
+    const p = ev.payload && typeof ev.payload === 'object' ? ev.payload : {};
+    if ((p.kind || 'work') !== 'work' || p.bridge_id || !p.instance_id) return;
+    const order = typeof ev.event_id === 'number' ? ev.event_id : i;
+    if (order > best) { best = order; id = String(p.instance_id); }
+  });
+  return id;
+}
+
+/**
+ * A takeover still waiting for the Bridge holder to confirm it stopped: an
+ * ownership stop request with no matching confirmation (same instance, run
+ * and command). While its bridge is offline it can wait indefinitely.
+ */
+export function pendingTakeoverStop(events: Array<{ kind?: string; payload?: any }>): boolean {
+  const open = new Map<string, number>();
+  for (const ev of events) {
+    if (ev?.kind !== 'ownership_stop_requested' && ev?.kind !== 'ownership_stop_confirmed') continue;
+    const p = ev.payload && typeof ev.payload === 'object' ? ev.payload : {};
+    const key = `${p.instance_id ?? ''}|${p.run_count ?? ''}|${p.command_id ?? ''}`;
+    open.set(key, (open.get(key) || 0) + (ev.kind === 'ownership_stop_requested' ? 1 : -1));
+  }
+  for (const n of open.values()) if (n > 0) return true;
+  return false;
+}
+
+/**
  * The runtime fields a fleet PUT must repeat so that a capacity or runner
  * change keeps the row's provider, model and profile (the PUT replaces them).
  */

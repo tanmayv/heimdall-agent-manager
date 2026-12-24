@@ -42,13 +42,14 @@ test('the consent page names the external agent capability', () => {
 test('an external agent inbox is opened and written only under mcp:claims', async () => {
   const f = await mcpWorkerFixture(Date.now(), scope);
   const sealed = await encryptVaultText('Please rebase on main', f.keyring);
-  const record = { owner_user_id: f.job.owner, message_id: 'msg_a', conversation_id: 'conv_a', direction: 'user_to_agent', sender_agent_instance_id: 'inst_a', body: sealed, message_type: 'text', created_at: '2026-12-19T00:00:00Z', read_at: '' };
+  const record = { owner_user_id: f.job.owner, message_id: 'msg_a', conversation_id: 'conv_a', direction: 'user_to_agent', sender_agent_instance_id: 'inst_a', body: sealed, message_type: 'text', options: ['Red', 'Blue'], created_at: '2026-12-19T00:00:00Z', read_at: '' };
   const read = { ...f.job, operation: 'read' as const, tool: 'inbox.read', payload: JSON.stringify({ records_kind: 'inbox_message', records: [record] }) };
   read.digest = await mcpJobDigest(read);
   await verifyMcpWorkerJob(read, f.identity, f.chain, read.resource, f.now);
   const out = JSON.parse(await transformMcpWorkerJob(read, f.keyring));
   assert.equal(out.records_kind, 'inbox_message');
   assert.equal(out.records[0].body, 'Please rebase on main');
+  assert.deepEqual(out.records[0].options, ['Red', 'Blue']);
   assert.equal(out.records[0].owner_user_id, undefined);
   // Another kind under the inbox tool is refused.
   await assert.rejects(transformMcpWorkerJob({ ...read, payload: JSON.stringify({ records_kind: 'instance', records: [] }) }, f.keyring));

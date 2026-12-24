@@ -19,7 +19,7 @@ mcp_work_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_Argu
 	allowed, required: []string
 	_, existing := obj["task_id"]
 	if tool == "work.finish" {
-		allowed = []string{"request_id", "task_id", "outcome", "summary", "checked", "not_checked", "links", "requirements_revision"}
+		allowed = []string{"request_id", "task_id", "outcome", "summary", "checked", "not_checked", "links", "requirements_revision", "agent_instance_id"}
 		required = []string{"request_id", "task_id", "outcome", "summary"}
 	} else {
 		allowed = []string{"request_id", "kind", "label", "conversation_url", "task_id", "title", "goal", "agent_id", "user_review", "agent_instance_id"}
