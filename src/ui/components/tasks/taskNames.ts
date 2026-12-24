@@ -103,10 +103,11 @@ export function buildTaskNames(src: TaskNameSources): TaskNames {
   for (const m of src.members || []) {
     const inst = str(m?.agentInstanceId) || str(m?.agent_instance_id);
     if (!inst) continue;
-    // Members are opened at fetch time when the vault is unlocked; a name that
-    // is still sealed (locked vault) is masked, never shown as ciphertext.
-    const display = maskVaultArmored(str(m?.displayName) || str(m?.display_name));
-    if (display) instanceNames.set(inst, display);
+    // Members are opened at fetch time when the vault is unlocked. A name that
+    // is still sealed is not kept, so the lookup falls through to the agent's
+    // name (itself masked while locked); ciphertext is never shown.
+    const raw = str(m?.displayName) || str(m?.display_name);
+    if (raw && maskVaultArmored(raw) === raw) instanceNames.set(inst, raw);
     const agentId = str(m?.agentId) || str(m?.agent_id);
     if (agentId && !instanceAgent.has(inst)) instanceAgent.set(inst, agentId);
   }

@@ -474,4 +474,6 @@ test('a member name still sealed (vault locked) is masked, never shown as cipher
   const names = buildTaskNames({ members: [{ agentInstanceId: 'inst_s', agentId: 'agt_s', displayName: 'vault:v2:0123456789abcdef:e1:QUJDREVGR0g=' }] });
   const label = names.instance('inst_s') || '';
   assert.ok(!label.includes('vault:v2:'), label);
+  const withAgent = buildTaskNames({ members: [{ agentInstanceId: 'inst_s', agentId: 'agt_s', displayName: 'vault:v2:0123456789abcdef:e1:QUJDREVGR0g=' }], identities: [{ agent_id: 'agt_s', name: 'Reviewer' }] });
+  assert.equal(withAgent.instance('inst_s'), 'Reviewer');
 });
