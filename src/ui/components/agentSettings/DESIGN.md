@@ -92,7 +92,8 @@ rows). Selected rows use `bg-surface-overlay` (the spec's bg-300 token) and a go
 
 `useApplyAgentSettings.ts` owns the request and its outcome; `ApplyFooter.tsx` renders
 `applyFooterView` (both unit-tested in `tests/ui_agent_settings_apply_test.ts`; the
-browser check is `tests/e2e/agent_settings_apply_browser_check.mjs`).
+one-off browser check `tests/e2e/agent_settings_apply_browser_check.mjs` has since been
+removed, git history at 0b3302289).
 
 - The footer appears while the draft differs from the instance, and while a change is
   queued, restarting, failed or needs recovery. One chip per change
