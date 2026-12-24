@@ -74,8 +74,9 @@ test('the join command names the hub and keeps the code out of argv', () => {
   assert.equal(externalHubBase('https://hub.example/app/', '/preview/api/v1/health'), 'https://hub.example/preview');
   assert.equal(externalHubBase('file:///Applications/Heimdall.app/index.html', '/api/v1/health'), '');
   const code = 'hjc_seat_18f.QUJDREVG-_x';
-  assert.equal(externalJoinCommand('https://hub.example', code), `HEIMDALL_JOIN_CODE='${code}' ham-ctl join --hub https://hub.example`);
-  assert.equal(externalJoinCommand('', code), `HEIMDALL_JOIN_CODE='${code}' ham-ctl join --hub <hub-url>`);
+  assert.equal(externalJoinCommand('https://hub.example', code), `HEIMDALL_JOIN_CODE='${code}' ham-ctl join --hub 'https://hub.example'`);
+  assert.equal(externalJoinCommand('', code), `HEIMDALL_JOIN_CODE='${code}' ham-ctl join --hub '<hub-url>'`);
+  assert.equal(externalJoinCommand("https://h/it's", code), `HEIMDALL_JOIN_CODE='${code}' ham-ctl join --hub 'https://h/it'\\''s'`);
   // Anything that is not a join code never reaches a shell command.
   assert.equal(externalJoinCommand('https://hub.example', "hjc_x.a'; rm -rf ~"), '');
   assert.equal(externalJoinCommand('https://hub.example', 'hst_seat.abc'), '');

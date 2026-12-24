@@ -17,6 +17,7 @@ require_auth :: proc(auth: ^auth_service.Auth_Service, req: Request) -> (contrac
 		auth_metrics_record_failure(auth, req)
 		return contracts.Auth_Context{}, false, respond_error(err, req.request_id)
 	}
+	if refused, refusal := seat_scope_refusal(ctx, req); refused do return contracts.Auth_Context{}, false, refusal
 	gated, gate_ok, gate_resp := oidc_device_gate(auth, ctx, req)
 	return budget_gate(gated, gate_ok, gate_resp, req)
 }
@@ -110,6 +111,7 @@ require_auth_any :: proc(auth: ^auth_service.Auth_Service, req: Request) -> (con
 		auth_metrics_record_failure(auth, req)
 		return contracts.Auth_Context{}, false, respond_error(err, req.request_id)
 	}
+	if refused, refusal := seat_scope_refusal(ctx, req); refused do return contracts.Auth_Context{}, false, refusal
 	gated, gate_ok, gate_resp := oidc_device_gate(auth, ctx, req)
 	return budget_gate(gated, gate_ok, gate_resp, req)
 }
@@ -142,6 +144,7 @@ require_auth_or_bridge_token :: proc(auth: ^auth_service.Auth_Service, req: Requ
 		auth_metrics_record_failure(auth, req)
 		return contracts.Auth_Context{}, false, respond_error(err, req.request_id)
 	}
+	if refused, refusal := seat_scope_refusal(ctx, req); refused do return contracts.Auth_Context{}, false, refusal
 	gated, gate_ok, gate_resp := oidc_device_gate(auth, ctx, req)
 	return budget_gate(gated, gate_ok, gate_resp, req)
 }

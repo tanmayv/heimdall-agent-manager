@@ -6,6 +6,7 @@ import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
+import budget "odin_test:lib/budget"
 import os_random "odin_test:lib/os_random"
 
 // Seats (docs/plans/external-agents.md section 11.2): how an agent with no
@@ -140,6 +141,9 @@ verify_seat_token :: proc(service: ^Agent_Service, token: string) -> (contracts.
 	seat, found, gerr := service.externals.seat_get(service.externals.ctx, seat_id)
 	if gerr.code != .None do return {}, false, gerr
 	if !found || seat.state != domain.SEAT_STATE_ACTIVE || !seat_equal(seat_digest(secret), seat.token_hash) do return {}, false, refused
+	// The rest of the check is charged to the seat's owner, as the Bridge path is.
+	old_db_owner := budget.db_owner_push(seat.owner_user_id)
+	defer budget.db_owner_restore(old_db_owner)
 	inst, inst_ok, _ := get_instance_unscoped(service, seat.agent_instance_id)
 	if !inst_ok do return {}, false, refused
 	defer domain.agent_instance_destroy(&inst)
@@ -151,6 +155,7 @@ verify_seat_token :: proc(service: ^Agent_Service, token: string) -> (contracts.
 	return contracts.Auth_Context{
 		kind = .Instance_Token, user_id = strings.clone(string(inst.owner_user_id), context.temp_allocator),
 		agent_instance_id = strings.clone(inst.agent_instance_id, context.temp_allocator), bridge_id = "",
+		seat_id = strings.clone(seat.seat_id, context.temp_allocator),
 	}, true, {}
 }
 

@@ -1996,6 +1996,7 @@ require_instance_action_auth :: proc(h: ^Agent_Action_Handlers, req: Request) ->
 		headers = req.headers,
 	})
 	if !ok do return contracts.Auth_Context{}, domain.Agent_Instance{}, false, respond_error(err, req.request_id)
+	if refused, refusal := seat_scope_refusal(auth, req); refused do return contracts.Auth_Context{}, domain.Agent_Instance{}, false, refusal
 	// Charged to the instance's owner (http.agent) before any work.
 	if charged, refusal := budget_charge_owner(auth, req); !charged do return contracts.Auth_Context{}, domain.Agent_Instance{}, false, refusal
 	inst, inst_ok, inst_err := agent_service.get_instance(h.agents, contracts.Auth_Context{kind = .Bridge_Token, bridge_id = auth.bridge_id, user_id = auth.user_id}, auth.agent_instance_id)

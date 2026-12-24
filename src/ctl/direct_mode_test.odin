@@ -123,6 +123,12 @@ test_ctl_direct_mode_routes_through_the_shared_table :: proc(t: ^testing.T) {
 	testing.expect_value(t, dm_target(), "/api/v1/projects?limit=5")
 	reply, _ = ctl_direct_send(ctl_agent_jsonl_request("", "agent.rest.request", `{"http_method":"GET","path":"https://evil.example/x"}`), args)
 	testing.expect(t, strings.contains(reply, `"code":"bad_request"`), reply)
+	for bad_target in ([?]string{"//evil.example/x", "/api/../x", "/api//x", "/api/v1/x#f", "/api/%zz"}) {
+		_, _, split_ok := ctl_direct_split_target(bad_target)
+		testing.expectf(t, !split_ok, "target %s is refused", bad_target)
+	}
+	seg, q, split_ok := ctl_direct_split_target("/api/v1/a%2Fb?x=1&y=two%20words")
+	testing.expect(t, split_ok && len(seg) == 3 && seg[2] == "a/b" && len(q) == 2 && q[1].value == "two words")
 
 	// A join code is never accepted as a seat token.
 	bad := seat

@@ -170,11 +170,16 @@ export function externalHubBase(href: string, apiPath: string): string {
 }
 
 /**
- * The command the agent runs. The code travels in an environment variable so it
- * stays out of the agent's shell history; it is single-use and short-lived.
+ * The command the agent runs. The code is single-use and expires in 15 minutes,
+ * so it may land in shell history without lasting harm. The hub URL is quoted
+ * for the shell.
  */
 export function externalJoinCommand(hubBase: string, joinCode: string): string {
   if (!JOIN_CODE_PATTERN.test(joinCode)) return '';
   const hub = hubBase || '<hub-url>';
-  return `HEIMDALL_JOIN_CODE='${joinCode}' ham-ctl join --hub ${hub}`;
+  return `HEIMDALL_JOIN_CODE='${joinCode}' ham-ctl join --hub ${shellQuote(hub)}`;
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
 }

@@ -2,6 +2,7 @@ package main
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:net"
 import "core:os"
 import "core:strings"
 import "base:runtime"
@@ -141,12 +142,15 @@ ctl_seat_write :: proc(path: string, seat: Ctl_Seat) -> string {
 	if dir := ctl_path_dir(path); dir != "" {
 		_ = os.make_directory_all(dir, {.Read_User, .Write_User, .Execute_User})
 	}
+	// A fresh owner-only temp file: a leftover one is removed, never reused,
+	// so its old permissions cannot carry over to the secret.
 	tmp := strings.concatenate({path, ".tmp"}, context.temp_allocator)
-	f, open_err := os.open(tmp, {.Write, .Create, .Trunc}, {.Read_User, .Write_User})
+	_ = os.remove(tmp)
+	f, open_err := os.open(tmp, {.Write, .Create, .Excl}, {.Read_User, .Write_User})
 	if open_err != nil do return "could not write the seat file"
+	_ = os.change_mode(tmp, {.Read_User, .Write_User})
 	_, write_err := os.write(f, data)
 	os.close(f)
-	_ = os.change_mode(tmp, {.Read_User, .Write_User})
 	if write_err != nil {
 		_ = os.remove(tmp)
 		return "could not write the seat file"
@@ -238,12 +242,13 @@ ctl_direct_envelope :: proc(hub: Ctl_Hub, seat: Ctl_Seat, path: []string, method
 @(private = "file")
 ctl_direct_call :: proc(hub: Ctl_Hub, http_method: httpc.Method, path: []string, query: []httpc.Query_Param, body, method: string) -> string {
 	b: httpc.Body
-	if body != "" do b = httpc.relay_json_body(body)
+	if body != "" do b = httpc.raw_body("application/json", transmute([]byte)body)
 	return ctl_direct_fetch(hub, http_method, path, query, b, method)
 }
 
 // agent.rest.request: {http_method, path ("/api/v1/...?..."), body}. The
-// target is validated and placed by httpc, never concatenated here.
+// target is split into decoded path segments and query params, which httpc
+// encodes again; it is never concatenated into a URL here.
 @(private = "file")
 ctl_direct_rest :: proc(hub: Ctl_Hub, params: string) -> string {
 	http_method := jsonx.extract_string(params, "http_method", "", true, context.temp_allocator)
@@ -251,16 +256,42 @@ ctl_direct_rest :: proc(hub: Ctl_Hub, params: string) -> string {
 	m, ok := httpc.method_parse(http_method)
 	if !ok do return ctl_direct_error("bad_request", "unknown http_method")
 	target := jsonx.extract_string(params, "path", "", true, context.temp_allocator)
-	// httpc validates the origin-form target on send and refuses a bad one.
-	if !strings.has_prefix(target, "/") do return ctl_direct_error("bad_request", "path must be an origin-form Hub target")
+	path, query, target_ok := ctl_direct_split_target(target)
+	if !target_ok do return ctl_direct_error("bad_request", "path must be an origin-form Hub target")
 	body := jsonx.extract_string(params, "body", "", true, context.temp_allocator)
 	if body == "" {
 		if raw, has := jsonx.extract_raw_object(params, "body", true, context.temp_allocator); has do body = raw
 	}
-	req := httpc.Request{method = m, url = hub.url, relay_target = target, headers = []httpc.Header{httpc.bearer(hub.token)},
-		timeout_ms = httpc.LONG_TRANSFER_TIMEOUT_MS, connect_timeout_ms = httpc.DEFAULT_TIMEOUT_MS, stall_timeout_ms = httpc.DEFAULT_STALL_TIMEOUT_MS}
-	if body != "" do req.body = httpc.relay_json_body(body)
-	return ctl_direct_send_request(req)
+	return ctl_direct_call(hub, m, path, query, body, "agent.rest.request")
+}
+
+// ctl_direct_split_target turns "/a/b?k=v" into decoded segments and params.
+// It refuses anything that is not an origin-form target: an absolute URL, an
+// authority form, a fragment, empty or dot segments, or a bad escape.
+ctl_direct_split_target :: proc(target: string) -> (path: []string, query: []httpc.Query_Param, ok: bool) {
+	if len(target) < 2 || target[0] != '/' || target[1] == '/' do return nil, nil, false
+	if strings.index_byte(target, '#') >= 0 do return nil, nil, false
+	raw_path, raw_query := target, ""
+	if q := strings.index_byte(target, '?'); q >= 0 do raw_path, raw_query = target[:q], target[q + 1:]
+	segments := make([dynamic]string, context.temp_allocator)
+	for seg in strings.split(raw_path[1:], "/", context.temp_allocator) {
+		decoded, dok := net.percent_decode(seg, context.temp_allocator)
+		if !dok || decoded == "" || decoded == "." || decoded == ".." do return nil, nil, false
+		append(&segments, decoded)
+	}
+	params := make([dynamic]httpc.Query_Param, context.temp_allocator)
+	if raw_query != "" {
+		for pair in strings.split(raw_query, "&", context.temp_allocator) {
+			if pair == "" do continue
+			name, value := pair, ""
+			if eq := strings.index_byte(pair, '='); eq >= 0 do name, value = pair[:eq], pair[eq + 1:]
+			dn, nok := net.percent_decode(name, context.temp_allocator)
+			dv, vok := net.percent_decode(value, context.temp_allocator)
+			if !nok || !vok || dn == "" do return nil, nil, false
+			append(&params, httpc.Query_Param{name = dn, value = dv})
+		}
+	}
+	return segments[:], params[:], true
 }
 
 @(private = "file")

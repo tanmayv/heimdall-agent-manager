@@ -119,6 +119,29 @@ test_external_seat_routes_join_and_authenticate :: proc(t: ^testing.T) {
 	testing.expect(t, ok && auth.agent_instance_id == "inst_ext_seat", aerr.message)
 	auth, ok, aerr = auth_service.resolve_auth_or_bridge_token(&f.auth_svc, auth_service.Auth_Request{headers = bearer})
 	testing.expect(t, ok && auth.agent_instance_id == "inst_ext_seat", aerr.message)
+	testing.expect(t, auth.seat_id != "", "a seat context is marked")
+
+	// The transport keeps a seat to the agent's own work routes: nothing that
+	// creates agents, starts or stops instances, or launches work on a Bridge.
+	seat_req :: proc(method, path: string, headers: []contracts.HTTP_Header) -> Request {
+		return Request{method = method, path = path, request_id = "req_scope", remote_addr = "198.51.100.7:1", headers = headers}
+	}
+	_, ok, _ = require_auth_any(&f.auth_svc, seat_req("POST", "/api/v1/agent-actions/context", bearer))
+	testing.expect(t, ok, "a seat reads its context")
+	_, ok, _ = require_auth_any(&f.auth_svc, seat_req("GET", "/api/v1/agent-instances/inst_ext_seat", bearer))
+	testing.expect(t, ok, "a seat reads an instance")
+	for refused in ([?][2]string{
+		{"POST", "/api/v1/agent-instances"}, {"POST", "/api/v1/agent-instances/inst_x/start"},
+		{"POST", "/api/v1/agent-instances/inst_x/stop"}, {"POST", "/api/v1/agents"}, {"POST", "/api/v1/templates"},
+		{"POST", "/api/v1/task-chains"}, {"POST", "/api/v1/agent-actions/workflow/run"},
+		{"POST", "/api/v1/agent-actions/tasks/create"}, {"POST", "/api/v1/agent-actions/automations/create"},
+		{"GET", "/api/v1/bridges"},
+	}) {
+		_, ok, resp = require_auth_any(&f.auth_svc, seat_req(refused[0], refused[1], bearer))
+		testing.expectf(t, !ok && resp.status == 403, "seat %s %s: %d", refused[0], refused[1], resp.status)
+		_, ok, resp = require_auth_or_bridge_token(&f.auth_svc, seat_req(refused[0], refused[1], bearer))
+		testing.expectf(t, !ok && resp.status == 403, "seat (or bridge) %s %s: %d", refused[0], refused[1], resp.status)
+	}
 
 	// Never a user API, never another instance, never with an assertion.
 	_, ok, aerr = auth_service.resolve_auth(&f.auth_svc, auth_service.Auth_Request{headers = bearer})
@@ -139,4 +162,19 @@ test_external_seat_routes_join_and_authenticate :: proc(t: ^testing.T) {
 	testing.expectf(t, resp.status == 200, "detach: %d %s", resp.status, resp.body)
 	_, ok, _ = auth_service.resolve_auth_any(&f.auth_svc, auth_service.Auth_Request{headers = bearer})
 	testing.expect(t, !ok, "a detached instance's seat is refused")
+}
+
+// The seat allowlist is closed by default: unknown or launching routes refuse.
+@(test)
+test_seat_route_allowlist :: proc(t: ^testing.T) {
+	testing.expect(t, seat_route_allowed("POST", "/api/v1/agent-actions/lease/submit"))
+	testing.expect(t, seat_route_allowed("POST", "/api/v1/agent-actions/chat/read"))
+	testing.expect(t, seat_route_allowed("GET", "/api/v1/task-chains"))
+	testing.expect(t, seat_route_allowed("GET", "/api/v1/agent-instances/inst_a"))
+	testing.expect(t, !seat_route_allowed("GET", "/api/v1/agent-instances/inst_a/reconfigurations"))
+	testing.expect(t, !seat_route_allowed("POST", "/api/v1/agent-instances/inst_a/restart"))
+	testing.expect(t, !seat_route_allowed("POST", "/api/v1/agent-actions/workflow/retry"))
+	testing.expect(t, !seat_route_allowed("POST", "/api/v1/agent-actions/not-a-route"))
+	testing.expect(t, !seat_route_allowed("GET", "/api/v1/agent-actions/context"))
+	testing.expect(t, !seat_route_allowed("DELETE", "/api/v1/agents"))
 }
