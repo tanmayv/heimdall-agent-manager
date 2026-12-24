@@ -469,3 +469,9 @@ test('a stop by a removed MCP connection says so', () => {
   const text = describeTaskEvent({ kind: 'lease_expired', payload: { kind: 'work', reason: 'user_stopped', cause: 'connection_revoked' } }, names).text;
   assert.match(text, /MCP connection was removed/);
 });
+
+test('a member name still sealed (vault locked) is masked, never shown as ciphertext', () => {
+  const names = buildTaskNames({ members: [{ agentInstanceId: 'inst_s', agentId: 'agt_s', displayName: 'vault:v2:0123456789abcdef:e1:QUJDREVGR0g=' }] });
+  const label = names.instance('inst_s') || '';
+  assert.ok(!label.includes('vault:v2:'), label);
+});

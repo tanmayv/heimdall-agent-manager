@@ -54,11 +54,11 @@ export function useChainTickets(chainId: string, { includeAgentStatus = false } 
 
   const tickets = useMemo(() => tasks.filter((t) => !t.workflow_run_id), [tasks]);
   const keys = useMemo(() => ticketKeys(tasks), [tasks]);
-  // Agent and member names may be sealed: open them on this device (masked
-  // while locked), so the board, ticket page and activity never show ciphertext.
+  // Agent names may be sealed: open them on this device (masked while locked),
+  // so the board, ticket page and activity never show ciphertext. Member names
+  // are opened at fetch time and masked by buildTaskNames.
   const plainIdentities = useDecryptedAgents(identities);
-  const plainMembers = useDecryptedAgents(members);
-  const names = useMemo(() => buildTaskNames({ tasks, members: plainMembers, bridges, identities: plainIdentities }), [tasks, plainMembers, bridges, plainIdentities]);
+  const names = useMemo(() => buildTaskNames({ tasks, members, bridges, identities: plainIdentities }), [tasks, members, bridges, plainIdentities]);
   const machines = useMemo(
     () =>
       includeAgentStatus ? buildFleetMachines({

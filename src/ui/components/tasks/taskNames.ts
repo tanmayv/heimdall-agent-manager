@@ -1,4 +1,5 @@
 import type { TaskWire } from '../../api/taskWire';
+import { maskVaultArmored } from '../../utils/vaultContent';
 
 /**
  * Human-readable names for the ids a task screen would otherwise print raw
@@ -102,7 +103,9 @@ export function buildTaskNames(src: TaskNameSources): TaskNames {
   for (const m of src.members || []) {
     const inst = str(m?.agentInstanceId) || str(m?.agent_instance_id);
     if (!inst) continue;
-    const display = str(m?.displayName) || str(m?.display_name);
+    // Members are opened at fetch time when the vault is unlocked; a name that
+    // is still sealed (locked vault) is masked, never shown as ciphertext.
+    const display = maskVaultArmored(str(m?.displayName) || str(m?.display_name));
     if (display) instanceNames.set(inst, display);
     const agentId = str(m?.agentId) || str(m?.agent_id);
     if (agentId && !instanceAgent.has(inst)) instanceAgent.set(inst, agentId);

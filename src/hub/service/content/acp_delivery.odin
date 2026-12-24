@@ -387,7 +387,7 @@ send_now :: proc(s: ^Content_Service, auth: contracts.Auth_Context, cid: string,
     inst, exists, ierr := iface.agent_get_instance(local.agents, c.agent_instance_id)
     if !exists || inst.owner_user_id != c.owner_user_id do return result, false, ierr if ierr.code != .None else domain.domain_error(.Not_Found, "agent instance not found")
     // An external agent pulls its inbox; there is no process to deliver to.
-    if domain.agent_instance_is_external(inst) do return result, false, domain.domain_error(.Conflict, "this agent runs outside Ninjy and reads its messages when it next checks its inbox", `{"code":"external_pull"}`)
+    if domain.agent_instance_is_external(inst) do return result, false, domain.domain_error(.Conflict, "this agent runs outside Heimdall and reads its messages when it next checks its inbox", `{"code":"external_pull"}`)
     send_now_kind := contracts.runtime_transport_capabilities(inst.runtime_transport).send_now
     if send_now_kind == .Unsupported do return result, false, domain.domain_error(.Conflict, "send now is not available for this agent's runtime")
     if req.launch_epoch != inst.launch_epoch do return result, false, domain.domain_error(.Conflict, "stale launch epoch")
