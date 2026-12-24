@@ -31,14 +31,27 @@ control_task_attempt :: proc(s:^Control_Service,task:domain.Task,row:^json.Objec
 	// reopen or cancel, or a later review, ends it.
 	events,eerr:=iface.taskchain_list_events_by_task(s.chains.repo,task.task_id,task.owner_user_id)
 	if eerr.code!=.None do return "request_failed"
+	// The gate's changes_requested event opens the rework; it names the attempt
+	// whose reviews asked for it (any request_changes on it wins, also one
+	// posted while the task was held, so later approves are skipped).
+	requested:=-1
 	#reverse for e in events {
-		if e.kind=="submitted" || e.kind=="submission_withdrawn" || e.kind=="reopened" || e.kind=="cancelled" do break
+		if e.kind=="submitted" || e.kind=="submission_withdrawn" || e.kind=="reopened" || e.kind=="cancelled" || e.kind=="approved" do break
+		if requested<0 {
+			if e.kind!="changes_requested" do continue
+			value,perr:=json.parse_string(e.payload_json,parse_integers=true,allocator=context.temp_allocator)
+			obj,typed:=value.(json.Object)
+			if perr!=nil || !typed do return "request_failed"
+			attempt,has:=obj["attempt_no"].(json.Integer);if !has do break
+			requested=int(attempt);continue
+		}
 		if e.kind!="review_posted" do continue
 		value,perr:=json.parse_string(e.payload_json,parse_integers=true,allocator=context.temp_allocator)
 		obj,typed:=value.(json.Object)
 		if perr!=nil || !typed do return "request_failed"
 		verdict,_:=obj["verdict"].(json.String)
-		if verdict!="request_changes" do break
+		attempt,_:=obj["attempt_no"].(json.Integer)
+		if verdict!="request_changes" || int(attempt)!=requested do continue
 		// "user" for the user (and reviews on their behalf), else the reviewing
 		// agent's agt_ id or the coordinator's inst_ id.
 		reviewer,_:=obj["reviewer"].(json.String)

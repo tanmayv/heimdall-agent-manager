@@ -411,6 +411,9 @@ mcp_work_pending_test :: proc(w: ^Work_Test) {
 		testing.expect_value(t, work_text(got, "changes_requested_by"), "user")
 		attempt, _ := got["changes_requested_attempt_no"].(json.Integer);testing.expect_value(t, i64(attempt), 1)
 	}
+	testing.expect_value(t, work_text(rows[0], "holder_agent_instance_id"), instance_id)
+	testing.expect_value(t, work_text(rows[0], "holder_label"), "Pending session")
+	testing.expect_value(t, len(pending_records(w, json.Object{"agent_instance_id" = json.String(instance_id), "unclaimed_only" = json.Boolean(true)})), 0)
 	// Once the rework is submitted, the old request no longer shows.
 	again := work_take_args("pending_rework", task);again["label"] = json.String("Pending session")
 	if work_call(w, "work.start", again) == nil do return
@@ -419,11 +422,25 @@ mcp_work_pending_test :: proc(w: ^Work_Test) {
 	detail = work_call(w, "tasks.get", json.Object{"chain_id" = json.String(string(chain.chain_id)), "task_id" = json.String(string(task.task_id))})
 	if items, _ := detail["tasks"].(json.Array); testing.expect_value(t, len(items), 1) {
 		got, _ := items[0].(json.Object)
-		_, stale := got["changes_requested_summary"];testing.expect(t, !stale, "a resubmitted task shows no old request")
+		for key in ([]string{"changes_requested_summary", "changes_requested_by", "changes_requested_attempt_no"}) {
+			_, stale := got[key];testing.expectf(t, !stale, "a resubmitted task shows no old %s", key)
+		}
 	}
-	testing.expect_value(t, work_text(rows[0], "holder_agent_instance_id"), instance_id)
-	testing.expect_value(t, work_text(rows[0], "holder_label"), "Pending session")
-	testing.expect_value(t, len(pending_records(w, json.Object{"agent_instance_id" = json.String(instance_id), "unclaimed_only" = json.Boolean(true)})), 0)
+	// A review posted while the task is held waits for the release; only then
+	// is the rework open and the request shown.
+	held, hok, herr := tv2.task_hold(&g.task_engine, work_task(w, string(task.task_id)), tv2.actor_from_auth(principal), "checking")
+	testing.expectf(t, hok, "hold: %v", herr);_ = held
+	_, posted, rerr = tv2.user_review(&g.task_engine, {user_id = w.view.owner, kind = .Session}, task.task_id, {verdict = "request_changes", summary = "While held"})
+	testing.expectf(t, posted, "held review: %v", rerr)
+	pending_detail :: proc(w: ^Work_Test, chain: domain.Task_Chain, task: domain.Task) -> json.Object {
+		detail := work_call(w, "tasks.get", json.Object{"chain_id" = json.String(string(chain.chain_id)), "task_id" = json.String(string(task.task_id))})
+		items, _ := detail["tasks"].(json.Array);if len(items) != 1 do return nil
+		got, _ := items[0].(json.Object);return got
+	}
+	_, early := pending_detail(w, chain, task)["changes_requested_summary"];testing.expect(t, !early, "nothing shows before the gate acts")
+	_, rok, relerr := tv2.task_release(&g.task_engine, work_task(w, string(task.task_id)), tv2.actor_from_auth(principal))
+	testing.expectf(t, rok, "release: %v", relerr)
+	testing.expect_value(t, work_text(pending_detail(w, chain, task), "changes_requested_summary"), "While held")
 
 	// Paging: two pages of one, in a stable order.
 	page := json.Object{"chain_id" = json.String(string(chain.chain_id)), "limit" = json.Integer(1)}
