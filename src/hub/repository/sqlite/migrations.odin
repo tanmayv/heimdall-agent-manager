@@ -1067,6 +1067,8 @@ MIGRATION_TASK_TOKEN_USAGE_001 :: #load("migrations/task_token_usage_001.sql", s
 
 MIGRATION_393_EXTENSION_VERSION_SYNC :: #load("migrations/393_extension_version_sync_0_5_166.sql", string)
 
+MIGRATION_394_EXTENSION_VERSION_SYNC :: #load("migrations/394_extension_version_sync_0_5_167.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1542,6 +1544,7 @@ migration_order :: [?]string {
 	"remote_bridge_007_enrol_marker.sql",
 	"cloud_bridge_001_hobbyist.sql",
 	"mcp_plan_001_hobbyist.sql",
+	"394_extension_version_sync_0_5_167.sql",
 }
 
 // Test hubs on the sandboxed-agents line applied these under their old numbered
@@ -2272,6 +2275,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "394_extension_version_sync_0_5_167.sql" do return strings.clone(MIGRATION_394_EXTENSION_VERSION_SYNC)
 	if name == "393_extension_version_sync_0_5_166.sql" do return strings.clone(MIGRATION_393_EXTENSION_VERSION_SYNC)
 	if name == "task_token_usage_001.sql" do return strings.clone(MIGRATION_TASK_TOKEN_USAGE_001)
 	if name == "392_extension_version_sync_0_5_165.sql" do return strings.clone(MIGRATION_392_EXTENSION_VERSION_SYNC)
