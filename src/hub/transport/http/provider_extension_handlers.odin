@@ -527,6 +527,8 @@ bridge_extension_frame :: proc(
 		// A finished Re-check ends the re-detection in flight for its provider.
 		if command.kind == "install_acp_adapter" && extension_command_terminal(command.state) {
 			provider_service.acp_redetect_pending_clear(h.providers.redetector, bridge_id, command.provider)
+			// Before the forget below, so a refused command is not repeated in a loop.
+			provider_service.acp_auto_install_finished(h.providers, bridge_id, command.provider, time.now())
 			// Refused before trying: the bridge had not synced this Hub's catalog yet.
 			if command.state == "failed" && json_string(text, "cause", context.temp_allocator) == "provider_catalog_stale" do provider_service.acp_auto_install_forget(h.providers.redetector, bridge_id, command.provider)
 		}

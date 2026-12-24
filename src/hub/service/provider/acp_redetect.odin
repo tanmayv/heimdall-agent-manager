@@ -58,6 +58,7 @@ ACP_Redetector :: struct {
 	dispatch: ACP_Redetect_Dispatcher,
 	ctx: rawptr,
 	last: map[string]time.Time, // bridge \x1f provider [\x1f install] -> last request (heap)
+	installing: map[string]time.Time, // bridge \x1f provider -> automatic install in flight (heap)
 	pending: map[string]ACP_Redetect_Pending, // bridge \x1f provider -> in flight (heap)
 	// Every dispatch runs on a worker counted here; destroy joins them all, so
 	// no worker outlives the handlers it uses. inline runs dispatches on the
@@ -113,6 +114,8 @@ acp_redetector_destroy :: proc(r: ^ACP_Redetector) {
 	sync.mutex_lock(&r.mutex); defer sync.mutex_unlock(&r.mutex)
 	for key in r.last do delete(key, runtime.default_allocator())
 	delete(r.last); r.last = nil
+	for key in r.installing do delete(key, runtime.default_allocator())
+	delete(r.installing); r.installing = nil
 	for key, p in r.pending { delete(key, runtime.default_allocator()); delete(p.command_id, runtime.default_allocator()) }
 	delete(r.pending); r.pending = nil
 }
@@ -145,7 +148,26 @@ acp_redetect_pending_set :: proc(r: ^ACP_Redetector, bridge_id, provider, comman
 acp_redetect_pending_clear :: proc(r: ^ACP_Redetector, bridge_id, provider: string) {
 	if r == nil do return
 	sync.mutex_lock(&r.mutex); defer sync.mutex_unlock(&r.mutex)
-	acp_redetect_pending_remove_locked(r, acp_redetect_key(bridge_id, provider))
+	key := acp_redetect_key(bridge_id, provider)
+	acp_redetect_pending_remove_locked(r, key)
+	acp_installing_remove_locked(r, key)
+}
+
+// Caller holds r.mutex.
+@(private = "file")
+acp_installing_remove_locked :: proc(r: ^ACP_Redetector, key: string) {
+	if _, present := r.installing[key]; !present do return
+	old, _ := delete_key(&r.installing, key)
+	delete(old, runtime.default_allocator())
+}
+
+// acp_installing_busy_locked: an automatic install is in flight on this bridge.
+// Caller holds r.mutex.
+@(private = "file")
+acp_installing_busy_locked :: proc(r: ^ACP_Redetector, bridge_id: string, now: time.Time) -> bool {
+	prefix := strings.concatenate({bridge_id, "\x1f"}, context.temp_allocator)
+	for key, at in r.installing do if strings.has_prefix(key, prefix) && time.diff(at, now) < ACP_REDETECT_INFLIGHT_TTL do return true
+	return false
 }
 
 // acp_redetect_pending_take matches a Discover report to its request: only an
@@ -200,9 +222,11 @@ acp_request_redetect :: proc(r: ^ACP_Redetector, bridge_id, provider: string, ki
 
 // acp_request_dispatch is acp_request_redetect with its dedupe window: at most
 // one request per window_key within interval. Whatever the window, nothing is
-// sent while a request for this bridge + provider is in flight.
+// sent while a request for this bridge + provider is in flight. install marks an
+// automatic install: one at a time per bridge, because each holds one of the
+// bridge's few background workers, which terminal attaches also need.
 @(private = "file")
-acp_request_dispatch :: proc(r: ^ACP_Redetector, bridge_id, provider: string, kind: ACP_Redetect_Kind, now: time.Time, window_key: string, interval: time.Duration) -> bool {
+acp_request_dispatch :: proc(r: ^ACP_Redetector, bridge_id, provider: string, kind: ACP_Redetect_Kind, now: time.Time, window_key: string, interval: time.Duration, install := false) -> bool {
 	if r == nil do return false
 	sync.mutex_lock(&r.mutex)
 	dispatch, ctx := r.dispatch, r.ctx
@@ -211,12 +235,19 @@ acp_request_dispatch :: proc(r: ^ACP_Redetector, bridge_id, provider: string, ki
 	key := window_key
 	// One re-detection in flight per provider, until its result or the TTL.
 	if p, busy := r.pending[acp_redetect_key(bridge_id, provider)]; busy && time.diff(p.sent_at, now) < ACP_REDETECT_INFLIGHT_TTL { sync.mutex_unlock(&r.mutex); return false }
+	if install && acp_installing_busy_locked(r, bridge_id, now) { sync.mutex_unlock(&r.mutex); return false }
 	if last, seen := r.last[key]; seen {
 		if time.diff(last, now) < interval { sync.mutex_unlock(&r.mutex); return false }
 		old, _ := delete_key(&r.last, key)
 		delete(old, runtime.default_allocator())
 	}
 	r.last[strings.clone(key, runtime.default_allocator())] = now
+	if install {
+		if r.installing == nil do r.installing = make(map[string]time.Time, allocator = runtime.default_allocator())
+		slot := acp_redetect_key(bridge_id, provider)
+		acp_installing_remove_locked(r, slot)
+		r.installing[strings.clone(slot, runtime.default_allocator())] = now
+	}
 	inline := r.inline
 	// Counted under the lock, so destroy cannot miss a worker being started.
 	if !inline do sync.wait_group_add(&r.workers, 1)
@@ -231,6 +262,11 @@ acp_request_dispatch :: proc(r: ^ACP_Redetector, bridge_id, provider: string, ki
 		// No worker: undo the count so destroy never waits for it, and free the job.
 		delete(job.bridge_id, heap); delete(job.provider, heap); free(job, heap)
 		sync.wait_group_done(&r.workers)
+		if install {
+			sync.mutex_lock(&r.mutex)
+			acp_installing_remove_locked(r, acp_redetect_key(bridge_id, provider))
+			sync.mutex_unlock(&r.mutex)
+		}
 		return false
 	}
 	return true
@@ -323,11 +359,12 @@ acp_auto_install_each :: proc(service: ^Provider_Service, bridge_id: string, req
 	}
 }
 
-// acp_auto_install runs after a provider report was applied. It never waits:
-// the command is sent from the redetector's worker.
+// acp_auto_install runs after a provider report was applied and after an install
+// finished (acp_auto_install_finished), so providers on one bridge install one after another. It never
+// waits: the command is sent from the redetector's worker.
 acp_auto_install :: proc(service: ^Provider_Service, bridge_id: string) {
 	acp_auto_install_each(service, bridge_id, proc(r: ^ACP_Redetector, bridge_id, provider: string) {
-		acp_request_dispatch(r, bridge_id, provider, .Recheck, time.now(), acp_auto_install_key(bridge_id, provider), ACP_AUTO_INSTALL_RETRY)
+		acp_request_dispatch(r, bridge_id, provider, .Recheck, time.now(), acp_auto_install_key(bridge_id, provider), ACP_AUTO_INSTALL_RETRY, install = true)
 	})
 }
 
@@ -338,6 +375,22 @@ acp_auto_install_on_connect :: proc(service: ^Provider_Service, bridge_id: strin
 	acp_auto_install_each(service, bridge_id, proc(r: ^ACP_Redetector, bridge_id, provider: string) {
 		acp_request_redetect(r, bridge_id, provider, .Discover, time.now())
 	})
+}
+
+// acp_auto_install_finished runs when any install_acp_adapter command ended,
+// the user's and a launch gate's included: that provider's automatic attempt
+// now waits ACP_AUTO_INSTALL_RETRY, and the bridge's next provider gets its turn.
+acp_auto_install_finished :: proc(service: ^Provider_Service, bridge_id, provider: string, now: time.Time) {
+	r := service.redetector
+	if r == nil do return
+	{
+		sync.mutex_lock(&r.mutex); defer sync.mutex_unlock(&r.mutex)
+		if r.last == nil do r.last = make(map[string]time.Time, allocator = runtime.default_allocator())
+		key := acp_auto_install_key(bridge_id, provider)
+		if _, present := r.last[key]; present do r.last[key] = now
+		else do r.last[strings.clone(key, runtime.default_allocator())] = now
+	}
+	acp_auto_install(service, bridge_id)
 }
 
 // acp_auto_install_forget lets the next report install again at once: the

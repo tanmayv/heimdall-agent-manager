@@ -1945,3 +1945,37 @@ auto_install_runs_when_a_provider_is_detected :: proc(t: ^testing.T) {
 		testing.expect_value(t, f.sink_rec.count, 3)
 	}
 }
+
+// One automatic install per bridge at a time: the next provider waits for the
+// first command's result, so installs never hold every background worker.
+@(test)
+auto_install_runs_one_provider_at_a_time :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f := extension_test_setup(t, "auto_install_serial"); defer extension_test_teardown(f)
+	r: provider_service.ACP_Redetector
+	redetect_test_enable(t, f, &r); defer provider_service.acp_redetector_destroy(&r)
+	for c in ([][2]string{
+		{"claude", `{"installed":false,"state":"missing","checked_at":"2026-12-24T00:00:00Z"}`},
+		{"antigravity", `{"installed":true,"state":"error","version":"1.5.25","checked_at":"2026-12-24T00:00:00Z"}`},
+	}) {
+		ok, err := iface.bridge_provider_status_upsert(&f.pr_repo, {bridge_id = f.bridge_id, provider = c[0], profile_id = c[0], state = "present", acp_adapter_json = c[1]})
+		testing.expect(t, ok && err.code == .None)
+	}
+	provider_service.acp_auto_install(&f.pr_svc, f.bridge_id)
+	testing.expect_value(t, f.sink_rec.count, 1)
+	first := json_string(f.sink_rec.last_cmd.body_json, "provider", context.temp_allocator)
+	id := strings.clone(f.sink_rec.last_cmd.command_id, context.temp_allocator)
+	provider_service.acp_auto_install(&f.pr_svc, f.bridge_id)
+	testing.expect_value(t, f.sink_rec.count, 1)
+	// The result starts the next one from a worker thread, as in production.
+	// The recorder's strings then belong to that thread's heap, not this test's.
+	f.sink_rec.sent = false
+	r.inline = false
+	auto_install_test_result(t, f, id, `"status":"failed","error":{"code":"unprocessable_entity","cause":"acp_adapter_install_failed","message":"x"}`)
+	sync.wait_group_wait(&r.workers)
+	testing.expect_value(t, f.sink_rec.count, 2)
+	testing.expect(t, json_string(f.sink_rec.last_cmd.body_json, "provider", context.temp_allocator) != first, "the other provider's turn")
+	cmd := f.sink_rec.last_cmd
+	for text in ([]string{cmd.bridge_id, cmd.command_id, cmd.body_json}) do delete(text, runtime.heap_allocator())
+	f.sink_rec.sent = false
+}
