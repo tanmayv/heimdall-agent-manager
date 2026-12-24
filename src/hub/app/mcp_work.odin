@@ -277,7 +277,9 @@ mcp_work_finish :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.
 		if record && done.task.state == .Done {
 			fresh, fok, _ := iface.taskchain_get_chain(&g.repos.taskchains, chain.chain_id)
 			// Left open if the user added something to it meanwhile.
-			if fok do _, _, _ = tc.complete_chain(chains, principal, chain.chain_id, fresh.work_revision, summary)
+			if fok do if _, closed, xerr := tc.complete_chain(chains, principal, chain.chain_id, fresh.work_revision, summary);!closed {
+				fmt.eprintfln("hub: work.finish left record chain %s open: %s", chain.chain_id, xerr.message)
+			}
 		}
 	case:
 		// Stopped or failed: the report is stored as the attempt's handoff, and

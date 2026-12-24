@@ -920,7 +920,8 @@ nothing. Neither launches an agent.
 - `tasks.comment` on a task this connection holds is stored as the external instance's comment
   (`author_kind: external_agent`).
 - `work.finish` with `outcome: done` submits through the task's review gate. The submitted event
-  carries `reported_by: external_agent`. A record that finishes `done` completes its own chain.
+  carries `reported_by: external_agent`. A record that finishes `done`
+  without a user review completes its own chain; after a later approval the user completes it.
   `stopped` and `failed` store the report as the attempt's handoff; a record is then cancelled, and
   an existing task is ready for its assigned agent again. The external instance is always detached.
 
