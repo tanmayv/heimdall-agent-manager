@@ -138,7 +138,7 @@ test_external_seat_routes_join_and_authenticate :: proc(t: ^testing.T) {
 		{"GET", "/api/v1/bridges"}, {"POST", "/api/v1/agent-actions/chain/set-status"},
 		{"POST", "/api/v1/agent-actions/chain/update"}, {"POST", "/api/v1/agent-actions/chain/propose"},
 		{"POST", "/api/v1/agent-actions/tasks/update"}, {"POST", "/api/v1/agent-actions/lease/transfer"},
-		{"POST", "/api/v1/agent-actions/work/complete"},
+		{"POST", "/api/v1/agent-actions/work/complete"}, {"POST", "/api/v1/agent-actions/start-success"},
 	}) {
 		_, ok, resp = require_auth_any(&f.auth_svc, seat_req(refused[0], refused[1], bearer))
 		testing.expectf(t, !ok && resp.status == 403, "seat %s %s: %d", refused[0], refused[1], resp.status)

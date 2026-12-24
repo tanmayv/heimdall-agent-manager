@@ -36,7 +36,7 @@ SEAT_AGENT_ACTIONS := [?]string{
 	"lease/block", "lease/claim", "lease/handoff", "lease/heartbeat", "lease/next", "lease/submit",
 	"lease/withdraw",
 	"memory/content", "memory/list", "memory/propose", "memory/show",
-	"review/post", "search", "skill/list", "skill/show", "start-success",
+	"review/post", "search", "skill/list", "skill/show",
 	"task/fetch", "task/readiness",
 	"tasks/comment", "tasks/comments", "tasks/list", "tasks/show",
 	"work/graph",

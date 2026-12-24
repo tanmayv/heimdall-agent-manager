@@ -287,6 +287,12 @@ test_external_seat_join_verify_reissue_and_detach :: proc(t: ^testing.T) {
 		testing.expect_value(t, auth.agent_instance_id, id)
 		testing.expect_value(t, auth.user_id, "owner")
 		testing.expect_value(t, auth.bridge_id, "")
+		testing.expect(t, auth.seat_id != "")
+		// An external instance never reports a start, so it stays external.
+		_, started, serr := mark_instance_start_success(&h.service, auth)
+		testing.expect(t, !started && serr.code != .None, "start-success refuses an external instance")
+		_, still_ok, _ := verify_seat_token(&h.service, token)
+		testing.expect(t, still_ok, "the seat still verifies after a refused start")
 		// A join code is not a seat token, and a tampered token is refused.
 		_, as_code_ok, _ := verify_seat_token(&h.service, code.join_code)
 		testing.expect(t, !as_code_ok)

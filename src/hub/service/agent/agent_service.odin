@@ -718,6 +718,12 @@ mark_instance_start_success_locked :: proc(service: ^Agent_Service, auth: contra
 	if !ok do return domain.Agent_Instance{}, false, err
 	if inst.owner_user_id != domain.User_ID(auth.user_id) do return domain.Agent_Instance{}, false, domain.domain_error(.Not_Found, "agent instance not found")
 	if expected_run_count >= 0 && inst.run_count != expected_run_count do return {}, false, domain.domain_error(.Conflict, "superseded startup generation")
+	// No Bridge launched an external instance, so it never reports a start:
+	// marking it running would drop its external status (X2).
+	if xerr := refuse_external(inst); xerr.code != .None {
+		domain.agent_instance_destroy(&inst)
+		return {}, false, xerr
+	}
 	fact := agent_liveness(service, inst, cache_only = true)
 	bot_idle_reopen := inst.kind == "bot" && inst.stop_reason == "bot_idle"
 	if inst.stopped_by != "" || (!bot_idle_reopen && (inst.stop_reason != "" || fact.state == .Exited || fact.reason == .never_started)) {
