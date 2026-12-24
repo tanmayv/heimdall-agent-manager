@@ -46,7 +46,10 @@ mcp_comment_task :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,chain_id,tas
 	chains:=graph.taskchains
 	// Native write-through card projection must not run under this outer UOW.
 	chains.attention=nil
-	comment,_,ok,cerr:=tc.comment_task(&chains,mcp.control_auth(view.owner),{task_id=domain.Task_ID(task_id),body=body,delegated_client_id=view.client,delegated_grant_id=view.grant})
+	// While this connection's external agent holds the task (work.start), the
+	// comment is that agent's, so the task shows who wrote it.
+	external,_,working:=mcp_work_holder(graph,view,domain.Task_ID(task_id))
+	comment,_,ok,cerr:=tc.comment_task(&chains,mcp.control_auth(view.owner),{task_id=domain.Task_ID(task_id),body=body,delegated_client_id=view.client,delegated_grant_id=view.grant,delegated_agent_instance_id=external.agent_instance_id if working else ""})
 	if !ok || cerr.code!=.None {
 		if cerr.code==.Not_Found || cerr.code==.Forbidden do return "","not_found"
 		if cerr.code==.Conflict do return "",mcp_task_error(cerr)

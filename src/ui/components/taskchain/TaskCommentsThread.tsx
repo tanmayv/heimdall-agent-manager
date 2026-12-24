@@ -9,6 +9,7 @@ import { useFetchChainTaskCommentsQuery } from '../../api/endpoints/tasks';
 import { useIsMobile } from '../shell/responsive';
 import { stripArtifactLinks } from '../../utils/artifactUpload';
 import { replaceVaultTokens } from '../../utils/vaultCrypto.ts';
+import { outsideAuthorNote } from '../tasks/taskEvents';
 import { SandboxOriginBadge, isSandboxOrigin } from '../agents/SandboxOriginBadge';
 
 // artifactIdsFromText mirrors the helper in TaskChainOverview; kept local so this
@@ -55,7 +56,7 @@ const CommentAuthor: React.FC<{ instanceId: string; displayName: string; userId:
       <a
         data-debug-id={debugId}
         href={href}
-        title={`Open ${label} (${instanceId})`}
+        title={`Open ${isVaultArmored(label) ? 'agent' : label} (${instanceId})`}
         onClick={() => {
           if (isMobile) {
             window.dispatchEvent(new CustomEvent('heimdall:close-sidebar'));
@@ -63,7 +64,7 @@ const CommentAuthor: React.FC<{ instanceId: string; displayName: string; userId:
         }}
         className="text-accent hover:underline"
       >
-        @{label}
+        @<VaultText value={label} />
       </a>
     );
   }
@@ -203,6 +204,9 @@ export const TaskCommentsThread: React.FC<{
               userId={comment.authorUserId || comment.author_user_id || ''}
               debugId={`taskchain-task-comment-author-${taskId}-${idx}`}
             />
+            {comment.outside && (
+              <span data-debug-id={`taskchain-task-comment-outside-${taskId}-${idx}`} className="font-normal text-faint"> {outsideAuthorNote(Boolean(comment.authorAgentInstanceId || comment.author_agent_instance_id))}</span>
+            )}
             {isSandboxOrigin(comment.origin) && <> <SandboxOriginBadge debugId={`taskchain-task-comment-sandbox-origin-${taskId}-${idx}`} /></>}:
           </div>
           <div className="mt-1 text-primary">

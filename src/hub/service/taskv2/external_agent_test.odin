@@ -69,6 +69,10 @@ test_reuse_scan_does_not_count_external_instance :: proc(t: ^testing.T) {
 	testing.expect_value(t, scan.occupied, 0)
 	testing.expect_value(t, scan.verification_wait, "")
 	testing.expect(t, !scan.have_live && !scan.have_warm, "an external instance is never a reuse candidate")
+	// Nor while it holds a task: the agent's other tasks still launch.
+	ctx.held["inst_ext"] = true
+	scan = reuse_scan(&fx.svc, nil, &ctx, domain.Task{task_id = "task_x", chain_id = chain.chain_id}, fleet, "", "br_1", domain.LEASE_KIND_WORK, "")
+	testing.expect_value(t, scan.occupied, 0)
 }
 
 // An external-runner fleet row (docs/plans/external-agents.md 12.7 R1): the

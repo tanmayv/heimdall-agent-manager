@@ -293,6 +293,8 @@ function normalizeTaskComments(comment: any) {
     authorUserId: comment.author_user_id || '',
     // M1.9: 'sandbox' when a sandboxed agent wrote the comment (hub-stamped).
     origin: comment.origin === 'sandbox' ? 'sandbox' : '',
+    // Written over MCP by an agent Ninjy did not launch.
+    outside: Boolean(comment.outside),
     body: comment.body || '',
     resolved: Boolean(comment.resolved),
     createdUnixMs: Number(comment.created_unix_ms || 0),

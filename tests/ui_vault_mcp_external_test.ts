@@ -64,3 +64,28 @@ test('an external agent inbox is opened and written only under mcp:claims', asyn
   assert.equal(mcpJobScopeAllowed(scope, 'inbox.send', 'seal_comment'), false);
   assert.equal(mcpJobScopeAllowed(scope, 'inbox.read', 'seal_message'), false);
 });
+
+// work.start and work.finish: the record's text is sealed; ids and outcome never reach the worker.
+test('an external agent work record is sealed only with both mcp:claims and mcp:tasks:write', async () => {
+  const both = 'mcp:chains mcp:tasks:write mcp:claims';
+  const f = await mcpWorkerFixture(Date.now(), both);
+  const cases: Record<string, Record<string, string>> = {
+    'work.start': { title: 'Pricing research', goal: 'Compare three vendors', label: 'ChatGPT: pricing', conversation_url: 'https://chatgpt.com/c/a' },
+    'work.finish': { summary: 'Outcome: done.' + ' x'.repeat(8000) },
+  };
+  for (const [tool, fields] of Object.entries(cases)) {
+    const job = { ...f.job, operation: 'seal_resource' as const, tool, payload: JSON.stringify(fields) };
+    job.digest = await mcpJobDigest(job);
+    await verifyMcpWorkerJob(job, f.identity, f.chain, job.resource, f.now);
+    const result = JSON.parse(await transformMcpWorkerJob(job, f.keyring));
+    assert.deepEqual(Object.keys(result).sort(), Object.keys(fields).sort());
+    for (const value of Object.values(result)) assert.match(String(value), /^vault:v2:/);
+    await assert.rejects(transformMcpWorkerJob({ ...job, payload: JSON.stringify({ outcome: 'done' }) }, f.keyring));
+    for (const key of Object.keys(fields)) await assert.rejects(transformMcpWorkerJob({ ...job, payload: JSON.stringify({ [key]: '  ' }) }, f.keyring), key);
+    assert.equal(mcpJobScopeAllowed(both, tool, 'seal_resource'), true);
+    assert.equal(mcpJobScopeAllowed(scope, tool, 'seal_resource'), false);
+    assert.equal(mcpJobScopeAllowed('mcp:chains mcp:tasks:write', tool, 'seal_resource'), false);
+    assert.equal(mcpJobScopeAllowed(both, tool, 'seal_task'), false);
+  }
+  await assert.rejects(transformMcpWorkerJob({ ...f.job, operation: 'seal_resource' as const, tool: 'work.start', payload: JSON.stringify({ label: 'x'.repeat(201) }) }, f.keyring));
+});

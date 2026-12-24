@@ -362,6 +362,9 @@ Task_Comment_Wire :: struct {
 	created_at:               string `json:"created_at"`,
 	// origin: "sandbox" when a sandboxed agent wrote it, else "" (M1.9).
 	origin:                   string `json:"origin"`,
+	// outside: written over MCP by an agent Ninjy did not launch, as itself
+	// (author_agent_instance_id, while it holds the task) or for the user.
+	outside:                  bool `json:"outside"`,
 }
 
 Task_Comment_Response_Wire :: struct {
@@ -718,6 +721,7 @@ make_task_comment_wire :: proc(c: domain.Task_Comment, author_display_name: stri
 		body                     = c.body,
 		created_at               = c.created_at,
 		origin                   = c.content_origin,
+		outside                  = c.delegated_client_id != "",
 	}
 }
 

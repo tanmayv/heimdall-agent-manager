@@ -50,6 +50,8 @@ tool_not_found :: proc(tool:string)->(arguments,tools:string) {
 	case "instances.operations":return "operation_tool, request_id and agent_instance_id","instances.list"
 	case "instances.list":return "agent_id and bridge_id","agents.list and bridges.list"
 	case "instances.get","instances.start","instances.stop":return "agent_instance_id","instances.list"
+	case "work.start":return "task_id and agent_id","tasks.list and agents.list"
+	case "work.finish":return "task_id","tasks.list"
 	case "instances.attach_external":return "agent_id and chain_id","agents.list and chains.list"
 	case "instances.update_external","instances.detach_external","instances.get_external","inbox.read","inbox.send":return "agent_instance_id","instances.list"
 	case "providers.list":return "bridge_id, agent_id and provider_profile","bridges.list, agents.list and providers.list"

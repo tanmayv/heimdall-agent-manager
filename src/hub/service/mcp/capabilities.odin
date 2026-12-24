@@ -48,6 +48,9 @@ scope_allows_tool :: proc(scope,tool:string)->bool {
 	case "chains.list","chains.get","events.wait":capability=DELEGATION_SCOPE
 	case "chains.message":capability="mcp:chains:message"
 	case "instances.attach_external","instances.update_external","instances.detach_external","instances.get_external","inbox.read","inbox.send":capability="mcp:claims"
+	// A record is a task written as an external agent, so it needs both: a
+	// grant signed for one of them gains nothing new.
+	case "work.start","work.finish":return vault.control_scope_has(scope,"mcp:claims") && vault.control_scope_has(scope,"mcp:tasks:write")
 	case "tasks.list","tasks.get":capability="mcp:tasks:read"
 	case "tasks.create","tasks.update","tasks.comment","tasks.control","chains.configure","chains.update":capability="mcp:tasks:write"
 	case "agents.list","agents.get":capability="mcp:agents:read"

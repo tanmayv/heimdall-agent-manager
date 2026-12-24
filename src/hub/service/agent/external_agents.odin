@@ -156,9 +156,9 @@ update_external_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_C
 	return External_Instance{instance = inst, external = saved}, true, {}
 }
 
-// detach_external_instance ends an external instance for good (X5). Claims it
-// holds are untouched here: elapsed time and detach never revoke a claim
-// (X7); the owner or coordinator moves them by takeover (phase 4).
+// detach_external_instance ends an external instance for good (X5). It is
+// refused while the instance holds a task: detach never revokes a claim (X7),
+// and a claim whose holder is gone could be neither finished nor taken over.
 detach_external_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, expected_revision: int, reason: string) -> (External_Instance, bool, domain.Domain_Error) {
 	// Callers detach for themselves; takeover and connection revocation are
 	// recorded by the hub's own paths, never claimed by a caller.
@@ -167,6 +167,11 @@ detach_external_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_C
 	if !ok do return {}, false, err
 	defer domain.agent_instance_destroy(&current.instance)
 	if auth.kind == .Instance_Token do return {}, false, domain.domain_error(.Forbidden, "an agent cannot detach an external instance")
+	if service.taskchains != nil {
+		if _, holds, _ := iface.taskchain_get_lease_by_holder(service.taskchains, instance_id); holds {
+			return {}, false, domain.domain_error(.Conflict, "this external agent still holds a task; the agent finishes it with work.finish, or cancel the task first", domain.EXTERNAL_ERR_HOLDS_TASK)
+		}
+	}
 	now := platform.clock_now(service.clock)
 	saved, derr := service.externals.detach(service.externals.ctx, current.external.owner_user_id, instance_id, expected_revision, reason, now)
 	if derr.code != .None do return {}, false, derr

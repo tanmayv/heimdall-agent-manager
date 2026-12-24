@@ -43,6 +43,8 @@ export function mcpJobScopeAllowed(scope: string, tool: string | undefined, oper
   if (['skills.list', 'skills.get'].includes(tool)) return operation === 'read' && scope.split(' ').includes('mcp:skills:read');
   // External agents seal only the label and conversation link (vault.CONTROL_SEAL_EXTERNAL).
   if (['instances.attach_external', 'instances.update_external'].includes(tool)) return operation === 'seal_resource' && scope.split(' ').includes('mcp:claims');
+  // A record of an external agent's own work is a task it writes, so it needs both (vault.CONTROL_SEAL_WORK_START / _FINISH).
+  if (['work.start', 'work.finish'].includes(tool)) return operation === 'seal_resource' && scope.split(' ').includes('mcp:claims') && scope.split(' ').includes('mcp:tasks:write');
   // An external agent's inbox: messages are opened for reading, a reply is sealed (vault.control_job_scope_ok).
   if (tool === 'inbox.read') return operation === 'read' && scope.split(' ').includes('mcp:claims');
   if (tool === 'inbox.send') return operation === 'seal_message' && scope.split(' ').includes('mcp:claims');

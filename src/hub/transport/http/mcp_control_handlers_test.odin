@@ -335,7 +335,7 @@ test_mcp_control_url_only_http_forwarding_and_sensitive_response :: proc(t:^test
 }
 
 // The server instructions lead with Ninjy's purpose so a model reaches for it on
-// questions about the user's work, then keep every safety rule.
+// questions about the user's work and records its own, then keep every safety rule.
 @(test)
 test_mcp_control_instructions_lead_with_purpose_and_keep_rules :: proc(t:^testing.T) {
 	context.allocator=context.temp_allocator
@@ -348,10 +348,14 @@ test_mcp_control_instructions_lead_with_purpose_and_keep_rules :: proc(t:^testin
 	text,_:=result["instructions"].(json.String)
 	instructions:=string(text)
 	testing.expectf(t,strings.has_prefix(instructions,"Ninjy is the user's system of record"),"%s",instructions)
-	for phrase in ([]string{"what am I working on","this week","status of X","what did we decide","remember","chains.list","memories.list","memories.create","stays pending","no free-text search or recall tool","Use only the tools in tools/list"}) do testing.expectf(t,strings.contains(instructions,phrase),"missing %q",phrase)
+	for phrase in ([]string{"what am I working on","this week","status of X","what did we decide","remember","chains.list","memories.list","memories.create","stays pending","no free-text search or recall tool","Use only the tools in tools/list","without being asked","tasks.comment","ask if several fit","Tell the user you recorded it","If work.start is not in tools/list","ham-ctl instead"}) do testing.expectf(t,strings.contains(instructions,phrase),"missing %q",phrase)
 	testing.expect(t,strings.has_suffix(instructions,strings.concatenate({"Rules: ",MCP_CONTROL_RULES})))
 	testing.expect(t,strings.index(instructions,"Rules: ")>strings.index(instructions,"chains.list"))
-	for rule in ([]string{"Act as the connected user","Task and runtime writes can dispatch work","Reuse a stable request_id","configuration_revision","Runtime acceptance is not readiness","Hold and checkpoint active task leases","Chain creation launches a fresh coordinator","Coordinator messages appear as the connected user","stopping condition and budget","catalog_cursor","Never automatically retry an ambiguous chains.create result","Default decryption requires an approved unlocked device","hosted decryption requires explicit connection consent"}) do testing.expectf(t,strings.contains(MCP_CONTROL_RULES,rule),"rule %q missing",rule)
+	for rule in ([]string{"Act as the connected user","Task and runtime writes can dispatch work","Reuse a stable request_id","configuration_revision","Runtime acceptance is not readiness","Hold and checkpoint active task leases","Coordinator messages appear as the connected user","No review approval authority","stopping condition and budget","Never automatically retry an ambiguous chains.create result","Default decryption requires an approved unlocked device","hosted decryption requires explicit connection consent"}) do testing.expectf(t,strings.contains(MCP_CONTROL_RULES,rule),"rule %q missing",rule)
+	// What a client that cuts the text still shows.
+	testing.expectf(t,len(instructions)<=MCP_CLIENT_TEXT_MAX,"instructions are %d bytes, over %d",len(instructions),MCP_CLIENT_TEXT_MAX)
+	opening:=instructions[:min(len(instructions),MCP_CLIENT_LEAD_MAX)]
+	for phrase in ([]string{"what am I working on","Record: ","work.start","work.finish","without being asked","Never log your own work with tasks.create or chains.create"}) do testing.expectf(t,strings.contains(opening,phrase),"%q is not in the first %d bytes",phrase,MCP_CLIENT_LEAD_MAX)
 }
 
 mcp_large_body :: proc(prefix,suffix:string)->string {

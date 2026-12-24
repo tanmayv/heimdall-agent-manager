@@ -91,6 +91,10 @@ CONTROL_TEXT_SKILL := [?]string{"title","description","body"}
 // instances.attach_external/update_external seal the label and the provider
 // conversation link; kind, ids and revision stay plain.
 CONTROL_SEAL_EXTERNAL := [?]string{"label","conversation_url"}
+// work.start seals the record's title and goal and the external agent's label
+// and link; work.finish seals its one report. Ids and outcome stay plain.
+CONTROL_SEAL_WORK_START := [?]string{"title","goal","label","conversation_url"}
+CONTROL_SEAL_WORK_FINISH := [?]string{"summary"}
 
 control_resource_limits :: proc(tool:string)->(kind:string,keys:[]string) {
 	switch tool {
@@ -103,6 +107,8 @@ control_resource_limits :: proc(tool:string)->(kind:string,keys:[]string) {
 	case "issues.comment":return "issue_comment",CONTROL_SEAL_ISSUE_COMMENT[:]
 	case "apps.create","apps.update":return "app",CONTROL_SEAL_APP[:]
 	case "instances.attach_external","instances.update_external":return "external",CONTROL_SEAL_EXTERNAL[:]
+	case "work.start":return "work",CONTROL_SEAL_WORK_START[:]
+	case "work.finish":return "work",CONTROL_SEAL_WORK_FINISH[:]
 	}
 	return "",nil
 }
@@ -132,6 +138,11 @@ control_seal_resource_fields :: proc(kr:^Vault_Keyring,tool:string,fields:json.O
 		if key=="change_summary" do cap=CONTROL_ARTIFACT_CHANGE_SUMMARY_MAX
 		if kind=="external" {
 			cap=200 if key=="label" else 2048
+			if strings.trim_space(string(text))=="" do return "",false
+		}
+		if kind=="work" {
+			if key=="label" do cap=200
+			if key=="conversation_url" do cap=2048
 			if strings.trim_space(string(text))=="" do return "",false
 		}
 		if kind=="artifact_comment" do cap=CONTROL_ARTIFACT_COMMENT_BODY_MAX if key=="body" else CONTROL_ARTIFACT_QUOTE_MAX

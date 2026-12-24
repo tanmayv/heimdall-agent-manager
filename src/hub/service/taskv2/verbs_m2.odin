@@ -50,7 +50,17 @@ Submit_Input :: struct {
 	artifacts_json: string, // optional object: {items:[{kind,title,uri?,path?,mime?,bytes?,sha256?}]}
 	user_ask_json:  string, // optional v1 contract from the caller
 	plan:           string, // optional sealed Markdown
+	// reported_by is recorded on the submitted event when the result was
+	// reported by a client, not by a Ninjy run (SUBMIT_REPORTED_EXTERNAL).
+	reported_by:    string,
+	// release_claim ends the holder's responsibility with the submit instead
+	// of keeping a waiting claim for rework.
+	release_claim:  bool,
 }
+
+// SUBMIT_REPORTED_EXTERNAL marks a submit whose summary is an external agent's
+// own report: no bridge ran the work and Ninjy checked nothing.
+SUBMIT_REPORTED_EXTERNAL :: "external_agent"
 
 Submit_Result :: struct {
 	task:    domain.Task,
@@ -109,12 +119,13 @@ lease_submit :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Submit_
 	json_int(&p, "requirements_revision", state.revision)
 	json_raw(&p, "requirements", requirements_snapshot(c.task.brief_json, requirements_system_brief(c.task)))
 	json_str(&p, "head", jsonx.extract_string(input.vcs_json, "head", "", true, context.temp_allocator))
+	if input.reported_by != "" do json_str(&p, "reported_by", input.reported_by)
 	if rerr := attention_record_submission(svc, &u, c.lease); rerr.code != .None {
 		_, _ = end_uow(svc, &u, false)
 		return {}, false, rerr
 	}
 	bridge := c.lease.bridge_id if c.lease.bridge_id != "" else c.inst.bridge_id
-	task, rok, rerr := release_in_uow(svc, &u, c.lease, actor, EV_SUBMITTED, json_end(&p), "submitted", vcs=input.vcs_json, submission_bridge=bridge)
+	task, rok, rerr := release_in_uow(svc, &u, c.lease, actor, EV_SUBMITTED, json_end(&p), "submitted", vcs=input.vcs_json, submission_bridge=bridge, release_claim=input.release_claim)
 	// With no agent verdict preceding user approval, submission itself opens
 	// the durable review request. The review gate opens it after agent reviews
 	// when those are required.
