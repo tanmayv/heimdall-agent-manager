@@ -648,6 +648,18 @@ test_bridge_hello_renotifies_unread_messages :: proc(t: ^testing.T) {
 	testing.expect_value(t, notices(c), 0)
 	bridge_renotify_unread(&bh, bridge, {"inst_wake", "inst_missing"})
 	testing.expect_value(t, notices(c), 1)
+	// Once the bridge confirms it typed that notice, a later reconnect does
+	// not repeat it; a newer message stored meanwhile is announced.
+	_, moved, mark_err := iface.content_note_agent_notified(&c.content_repo, c.f.owner, "chat_wake", "msg_offline")
+	testing.expectf(t, moved, "%s", mark_err.message)
+	bridge_renotify_unread(&bh, bridge, {"inst_wake"})
+	testing.expect_value(t, notices(c), 1)
+	_, saved, save_err = iface.content_save_message(&c.content_repo, {message_id = "msg_offline_2", conversation_id = "chat_wake", owner_user_id = c.f.owner, direction = "user_to_agent", body = "second", created_at = "now2"})
+	testing.expectf(t, saved, "%s", save_err.message)
+	bridge_renotify_unread(&bh, bridge, {"inst_wake"})
+	newer := 0
+	for command in c.commands do if strings.contains(command, `"msg_offline_2"`) do newer += 1
+	testing.expect_value(t, newer, 1)
 }
 
 // The chat send itself is not refused by the offline bridge: the message is
@@ -663,6 +675,12 @@ test_user_chat_send_to_offline_bridge_is_pending :: proc(t: ^testing.T) {
 	testing.expectf(t, resp.status == 201, "%d %s", resp.status, resp.body)
 	testing.expectf(t, strings.contains(resp.body, `"delivery":{"state":"pending"`), "%s", resp.body)
 	testing.expect_value(t, coordinator_wake_launches(c), 0)
+	// A removed bridge stores the message too; a wake gives up on it (Not_Found).
+	testing.expect(t, sqlite.exec(&c.f.conn, fmt.tprintf("DELETE FROM bridges WHERE bridge_id='%s';", c.f.bridge_pin)))
+	resp = send_chat_message_handler(&ch, wire_cookie_request(c.f, "POST", "/api/v1/chats/chat_wake/messages", `{"body":"stored after removal"}`))
+	testing.expectf(t, resp.status == 201, "%d %s", resp.status, resp.body)
+	restarted, restart_err := restart_stopped_conversation_instance(&ch, {kind = .Internal_User, user_id = string(c.f.owner)}, "chat_wake", .Coordinator_Wake)
+	testing.expect(t, !restarted && restart_err.code == .Not_Found)
 	rows, err := iface.content_list_messages(&c.content_repo, "chat_wake", c.f.owner, -1, "")
-	testing.expect(t, err.code == .None && len(rows) == 1)
+	testing.expect(t, err.code == .None && len(rows) == 2)
 }

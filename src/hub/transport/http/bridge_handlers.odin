@@ -4561,8 +4561,20 @@ bridge_ws_auth_error :: proc(client: net.TCP_Socket, err: domain.Domain_Error, r
 // offline is stored undelivered, and without this the agent would not learn of
 // it until its next start. Only instances that this bridge runs for its owner
 // are announced; the hello's ids are hints, not authority.
+//
+// Only user messages after the conversation's notified mark (the newest notice
+// the bridge confirmed it typed) are announced, so a reconnect never repeats a
+// notice the agent already saw. Agent-to-agent messages have no such mark and
+// are left to the agent's next start or chat read.
 bridge_renotify_unread :: proc(h: ^Bridge_Handlers, bridge: domain.Bridge, active_instance_ids: []string) {
-	if h.content == nil || h.agents == nil do return
+	if h.content == nil || h.agents == nil || len(active_instance_ids) == 0 do return
+	// Runs on the bridge WS upgrade thread (persistent heap): scope every
+	// lookup to an arena so a reconnect leaks nothing.
+	arena: virtual.Arena
+	if virtual.arena_init_growing(&arena) != nil do return
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+	context.temp_allocator = context.allocator
 	auth := contracts.Auth_Context{kind = .Internal_User, user_id = string(bridge.owner_user_id)}
 	for id in active_instance_ids {
 		inst, found, _ := iface.agent_get_instance(h.agents.agents, id)
@@ -4571,6 +4583,9 @@ bridge_renotify_unread :: proc(h: ^Bridge_Handlers, bridge: domain.Bridge, activ
 		domain.agent_instance_destroy(&inst)
 		if !mine do continue
 		conv, conv_ok, _ := content_service.get_conversation_by_instance(h.content, auth, id)
-		if conv_ok do content_service.notify_newest_unread(h.content, auth, conv)
+		if !conv_ok do continue
+		mark, mark_err := iface.content_agent_notified_through(h.content.content, bridge.owner_user_id, conv.conversation_id)
+		if mark_err.code != .None do continue
+		content_service.notify_newest_unread(h.content, auth, conv, user_after = &mark)
 	}
 }

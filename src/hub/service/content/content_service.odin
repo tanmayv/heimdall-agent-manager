@@ -865,7 +865,10 @@ pane_capture_json_int :: proc(body,key:string,fallback:int)->int{
 // reconnects, so a message stored while the agent could not be reached is not
 // left unread. Scanning all recent messages regardless of read state produced
 // false "New message from user" notices, so only unread receiver rows count.
-notify_newest_unread :: proc(s:^Content_Service, auth:contracts.Auth_Context, c:domain.Chat_Conversation) {
+//
+// With user_after set (a bridge reconnect) only a user message after that
+// notified mark counts, so a notice the agent already saw is not repeated.
+notify_newest_unread :: proc(s:^Content_Service, auth:contracts.Auth_Context, c:domain.Chat_Conversation, user_after: ^iface.Agent_Notified_Through = nil) {
 	unread, unread_err := list_agent_inbox_messages(s, auth, Agent_Inbox_Filter{agent_instance_id=c.agent_instance_id, unread_only=true, receiver_only=true, limit=50})
 	if unread_err.code != .None do return
 	for msg in unread {
@@ -873,9 +876,14 @@ notify_newest_unread :: proc(s:^Content_Service, auth:contracts.Auth_Context, c:
 		// rollover prompt; announcing it as "from User" would be false.
 		if msg.read_at != "" || msg.message_type == MESSAGE_TYPE_PREVIOUS_CONTEXT do continue
 		if msg.direction == "user_to_agent" {
+			if user_after != nil {
+				after := msg.created_at > user_after.created_at || (msg.created_at == user_after.created_at && msg.message_id > user_after.message_id)
+				if !after do return
+			}
 			notify_agent_message(s, c, "user_to_agent", "user", msg.message_id, created_at=msg.created_at)
 			return
 		}
+		if user_after != nil do continue
 		if msg.direction == "agent_to_agent" {
 			notify_agent_message(s, c, "agent_to_agent", msg.sender_agent_instance_id, msg.message_id)
 			return

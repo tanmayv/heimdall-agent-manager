@@ -874,17 +874,18 @@ send_reconfiguration_launch :: proc(service: ^Agent_Service, op: domain.Instance
 }
 
 // instance_bridge_connected reports whether the instance's bridge is
-// connected now, so a send can start a stopped agent there. When it is not,
-// the message is stored and the agent is started when it can be.
-instance_bridge_connected :: proc(service: ^Agent_Service, instance_id: string) -> bool {
+// connected now, so a send can start a stopped agent there, and whether the
+// bridge still exists at all. When it is not connected the message is stored
+// and the agent is started when it can be.
+instance_bridge_connected :: proc(service: ^Agent_Service, instance_id: string) -> (connected: bool, exists: bool) {
 	inst, found, _ := iface.agent_get_instance(service.agents, instance_id)
-	if !found do return false
+	if !found do return false, false
 	defer domain.agent_instance_destroy(&inst)
-	if inst.bridge_id == "" do return false
+	if inst.bridge_id == "" do return false, false
 	bridge, bridge_ok, _ := iface.bridge_get_bridge(service.bridges, inst.bridge_id)
-	if !bridge_ok do return false
+	if !bridge_ok do return false, false
 	defer domain.bridge_destroy(&bridge)
-	return project_service.bridge_is_connected(service.bridge_runtime_registry, bridge)
+	return project_service.bridge_is_connected(service.bridge_runtime_registry, bridge), true
 }
 
 validate_instance_message_configuration :: proc(service: ^Agent_Service, owner: domain.User_ID, instance_id: string) -> (bool, domain.Domain_Error) {

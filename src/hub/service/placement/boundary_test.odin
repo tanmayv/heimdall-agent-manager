@@ -22,7 +22,7 @@ BOUNDARY_EXCEPTIONS :: []Boundary_Exception {
 		"agent/instance_reconfiguration.odin",
 		"instance_bridge_connected",
 		"Connectivity only: a chat send stores its message and skips starting an agent whose bridge is offline.",
-		"return project_service.bridge_is_connected(service.bridge_runtime_registry, bridge)",
+		"return project_service.bridge_is_connected(service.bridge_runtime_registry, bridge), true",
 	},
 	{
 		"agent/agent_service.odin",
