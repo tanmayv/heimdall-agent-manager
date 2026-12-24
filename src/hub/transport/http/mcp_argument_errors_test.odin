@@ -203,6 +203,7 @@ test_mcp_tools_have_own_descriptions_and_known_fields :: proc(t:^testing.T) {
 		other,shared:=seen[tool.description]
 		testing.expectf(t,tool.description!="" && !shared,"%s shares the description of %s",tool.name,other)
 		seen[tool.description]=tool.name
+		testing.expectf(t,len(tool.description)<=MCP_CLIENT_TEXT_MAX,"%s: description is %d bytes, over %d",tool.name,len(tool.description),MCP_CLIENT_TEXT_MAX)
 		for field in tool.inputSchema.properties do fields[field]=true
 	}
 	for name in MCP_FIELD_NAMES {
@@ -212,4 +213,23 @@ test_mcp_tools_have_own_descriptions_and_known_fields :: proc(t:^testing.T) {
 	known:=make(map[string]bool)
 	for name in MCP_FIELD_NAMES do known[name]=true
 	for field in fields do testing.expectf(t,known[field],"%s is missing from MCP_FIELD_NAMES",field)
+}
+
+// The tools that start agents point a caller logging its own work to the one that does not.
+@(test)
+test_mcp_dispatching_tools_send_self_logging_to_comments :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	tools:[]MCP_Tool_Schema
+	if !testing.expect(t,json.unmarshal_string(#load("mcp_tools.json",string),&tools,.JSON,context.temp_allocator)==nil) do return
+	want:=[?][2]string{
+		{"tasks.create","Not for logging work you are doing yourself"},
+		{"chains.create","Not for logging work you are doing yourself"},
+		{"tasks.comment","it starts no agent"},
+		{"instances.attach_external","still log the work with tasks.comment"},
+	}
+	for pair in want {
+		found:=false
+		for tool in tools do if tool.name==pair[0] {found=true;testing.expectf(t,strings.contains(tool.description,pair[1]),"%s lost %q",pair[0],pair[1])}
+		testing.expectf(t,found,"%s is not in the catalog",pair[0])
+	}
 }
