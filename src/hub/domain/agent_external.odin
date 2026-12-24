@@ -141,3 +141,28 @@ external_sealed_valid :: proc(text: string) -> bool {
 external_runtime_error :: proc() -> Domain_Error {
 	return domain_error(.Conflict, "this agent runs outside Heimdall; it cannot be launched, stopped or reconfigured here", EXTERNAL_ERR_RUNTIME)
 }
+
+// Seats (docs/plans/external-agents.md section 11.2): how a Bridge-less agent
+// holds an external instance. A seat is pending until its join code is
+// exchanged, then active until revoked. Only digests are stored.
+SEAT_STATE_PENDING :: "pending"
+SEAT_STATE_ACTIVE  :: "active"
+SEAT_STATE_REVOKED :: "revoked"
+
+SEAT_REVOKE_REISSUED :: "reissued"
+SEAT_REVOKE_DETACHED :: "detached"
+
+Agent_Instance_Seat :: struct {
+	seat_id:           string,
+	agent_instance_id: string,
+	owner_user_id:     string,
+	join_code_hash:    string,
+	join_expires_at:   string,
+	token_hash:        string,
+	state:             string,
+	created_by:        string,
+	created_at:        string,
+	joined_at:         string,
+	revoked_at:        string,
+	revoked_reason:    string,
+}

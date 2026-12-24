@@ -1289,6 +1289,8 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/external", rawptr(&graph.agent_handlers), http.external_agent_get_handler)
 	http.router_add(&graph.router, "PATCH", "/api/v1/agent-instances/*/external", rawptr(&graph.agent_handlers), http.external_agent_update_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-instances/*/external/detach", rawptr(&graph.agent_handlers), http.external_agent_detach_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/agent-instances/*/external/join-code", rawptr(&graph.agent_handlers), http.external_agent_join_code_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/external-seats/join", rawptr(&graph.agent_handlers), http.external_seat_join_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*", rawptr(&graph.agent_handlers), http.agent_instance_detail_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-instances/*/start", rawptr(&graph.agent_handlers), http.start_agent_instance_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-instances/*/restart", rawptr(&graph.agent_handlers), http.restart_agent_instance_handler)

@@ -10,9 +10,12 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useSelector } from 'react-redux';
 import { Badge, Button, Input } from '@ui';
 import { selectActiveVaultKey } from '../../store/vaultSlice';
-import { apiErrorText } from '../../api/cookieFetch';
+import { apiErrorText, apiUrl } from '../../api/cookieFetch';
 import {
+  createExternalJoinCode,
   detachExternalAgent,
+  externalHubBase,
+  externalJoinCommand,
   externalKindLabel,
   externalLastSeenText,
   externalLinkEditError,
@@ -20,6 +23,7 @@ import {
   fetchExternalAgent,
   saveExternalAgentLink,
   type ExternalAgentView,
+  type ExternalJoinCode,
 } from '../../api/externalAgent';
 
 export interface ExternalAgentPanelProps {
@@ -45,6 +49,8 @@ export function ExternalAgentPanel({ instanceId, debugPrefix = 'conversation' }:
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState('');
   const [confirmDetach, setConfirmDetach] = useState(false);
+  const [joinCode, setJoinCode] = useState<ExternalJoinCode | null>(null);
+  const [copied, setCopied] = useState(false);
   const id = (role: string) => `${debugPrefix}-external-${role}`;
 
   const load = useCallback(async () => {
@@ -95,6 +101,29 @@ export function ExternalAgentPanel({ instanceId, debugPrefix = 'conversation' }:
     }
   };
 
+  // A one-time join code for an agent with no Bridge (plan section 11.2).
+  const issueJoinCode = async () => {
+    setBusy(true);
+    setCopied(false);
+    try {
+      setJoinCode(await createExternalJoinCode(instanceId));
+      setActionError('');
+    } catch (error) {
+      setActionError(externalRefusalText(error) || apiErrorText(error, 'Could not make a join code.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const joinCommand = joinCode ? externalJoinCommand(externalHubBase(window.location.href, apiUrl('/health')), joinCode.join_code) : '';
+  const copyJoinCommand = async () => {
+    try {
+      await navigator.clipboard.writeText(joinCommand);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+    }
+  };
+
   if (loadError && !view) {
     return (
       <div data-debug-id={id('panel')} role="status" className="mb-2 rounded-xl border border-subtle bg-surface-raised px-3 py-2 text-xs text-secondary">
@@ -133,6 +162,12 @@ export function ExternalAgentPanel({ instanceId, debugPrefix = 'conversation' }:
           {attached && !editing && (
             <Button size="sm" variant="ghost" data-debug-id={id('edit-btn')} disabled={busy} onClick={startEdit}>Edit link</Button>
           )}
+          {attached && (
+            <Button size="sm" variant="ghost" data-debug-id={id('join-btn')} disabled={busy} onClick={() => void issueJoinCode()}
+              title="Make a one-time code an agent with no Bridge uses to join (replaces any earlier code or session token)">
+              Join code
+            </Button>
+          )}
           {attached && !confirmDetach && (
             <Button size="sm" variant="ghost" data-debug-id={id('detach-btn')} disabled={busy} onClick={() => setConfirmDetach(true)}>Detach</Button>
           )}
@@ -148,6 +183,16 @@ export function ExternalAgentPanel({ instanceId, debugPrefix = 'conversation' }:
         <p className="mt-1" data-debug-id={id('pull-note')}>
           This agent works outside Heimdall. What you send waits in its inbox until it checks in.
         </p>
+      )}
+      {attached && joinCode && joinCommand && (
+        <div className="mt-2 flex flex-col gap-1" data-debug-id={id('join-panel')}>
+          <span>Run this once in the agent's own environment. The code works once and expires at {new Date(joinCode.expires_at).toLocaleTimeString()}. Any earlier session token for this agent has stopped working.</span>
+          <code className="block select-all break-all rounded-md bg-surface-raised px-2 py-1 font-mono text-primary" data-debug-id={id('join-command')}>{joinCommand}</code>
+          <div className="flex gap-1">
+            <Button size="sm" variant="ghost" data-debug-id={id('join-copy-btn')} onClick={() => void copyJoinCommand()}>{copied ? 'Copied' : 'Copy'}</Button>
+            <Button size="sm" variant="ghost" data-debug-id={id('join-hide-btn')} onClick={() => { setJoinCode(null); setCopied(false); }}>Hide</Button>
+          </div>
+        </div>
       )}
       {editing && (
         <form className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-end" onSubmit={save} data-debug-id={id('edit-form')}>

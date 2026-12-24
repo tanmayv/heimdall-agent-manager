@@ -36,7 +36,8 @@ ctl_extension_command :: proc(cmd: []string, args: []string) {
 	}
 	switch verb {
 	case "hook":
-		if !ext.env_ready(env) do return
+		// Provider hooks report to a local Bridge; direct mode has none.
+		if env.endpoint == CTL_DIRECT_ENDPOINT || !ext.env_ready(env) do return
 		provider := cmd[2] if len(cmd) > 2 else ""
 		// Only providers whose registry descriptor has a Heimdall extension.
 		if !ext.hook_provider_supported(provider) do return

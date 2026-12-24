@@ -11,7 +11,8 @@ import iface "odin_test:hub/repository/iface"
 
 new_external_agent_repository :: proc(conn: ^Conn) -> iface.External_Agent_Repository {
 	return {ctx = conn, create = xa_create, get = xa_get, list_by_chain = xa_list_by_chain,
-		update_link = xa_update_link, list_links = xa_list_links, touch = xa_touch, detach = xa_detach}
+		update_link = xa_update_link, list_links = xa_list_links, touch = xa_touch, detach = xa_detach,
+		seat_issue = xa_seat_issue, seat_get = xa_seat_get, seat_activate = xa_seat_activate}
 }
 
 @(private = "file")
@@ -229,10 +230,79 @@ xa_detach :: proc(ctx: rawptr, owner, instance_id: string, expected_revision: in
 	// The instance row keeps runtime_status 'external' (X1); stopped_at records
 	// when it left, for lists that sort by it.
 	if _, ierr := wd_exec(conn, "UPDATE agent_instances SET stopped_at=?, updated_at=?, activity_status='unknown' WHERE owner_user_id=? AND agent_instance_id=?", now, now, owner, instance_id); ierr.code != .None do return {}, ierr
+	// A detached instance has no live seat: its token stops working at once.
+	if serr := xa_seat_revoke_live(conn, owner, instance_id, domain.SEAT_REVOKE_DETACHED, now); serr.code != .None do return {}, serr
 	saved, found, serr := xa_read_one(conn, owner, instance_id)
 	if serr.code != .None do return {}, serr
 	if !found do return {}, xa_not_found()
 	if !xa_release(conn, "external_agent_detach", true) do return {}, wd_error("could not commit external detach")
 	committed = true
 	return saved, {}
+}
+
+// ---- seats (docs/plans/external-agents.md section 11.2) --------------------
+
+@(private = "file")
+XA_SEAT_COLUMNS :: "seat_id, agent_instance_id, owner_user_id, join_code_hash, join_expires_at, token_hash, state, created_by, created_at, joined_at, revoked_at, revoked_reason"
+
+@(private = "file")
+xa_seat_revoke_live :: proc(conn: ^Conn, owner, instance_id, reason, now: string) -> domain.Domain_Error {
+	_, err := wd_exec(conn, "UPDATE agent_instance_seats SET state='revoked', revoked_at=?, revoked_reason=? WHERE owner_user_id=? AND agent_instance_id=? AND state IN ('pending','active')", now, reason, owner, instance_id)
+	return err
+}
+
+xa_seat_issue :: proc(ctx: rawptr, seat: domain.Agent_Instance_Seat) -> domain.Domain_Error {
+	conn := (^Conn)(ctx)
+	if seat.seat_id == "" || seat.agent_instance_id == "" || seat.owner_user_id == "" || len(seat.join_code_hash) != 64 || seat.join_expires_at == "" || seat.created_at == "" {
+		return domain.domain_error(.Validation_Failed, "incomplete seat")
+	}
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	if !xa_savepoint(conn, "external_seat_issue") do return wd_error("could not begin seat issue")
+	committed := false
+	defer if !committed do xa_release(conn, "external_seat_issue", false)
+	cur, found, rerr := xa_read_one(conn, seat.owner_user_id, seat.agent_instance_id)
+	if rerr.code != .None do return rerr
+	if !found do return xa_not_found()
+	if cur.state != domain.EXTERNAL_STATE_ATTACHED do return domain.domain_error(.Conflict, "this external agent is detached", domain.EXTERNAL_ERR_DETACHED)
+	if err := xa_seat_revoke_live(conn, seat.owner_user_id, seat.agent_instance_id, domain.SEAT_REVOKE_REISSUED, seat.created_at); err.code != .None do return err
+	if _, err := wd_exec(conn, `INSERT INTO agent_instance_seats(seat_id, agent_instance_id, owner_user_id, join_code_hash, join_expires_at, state, created_by, created_at)
+VALUES(?,?,?,?,?,'pending',?,?)`, seat.seat_id, seat.agent_instance_id, seat.owner_user_id, seat.join_code_hash, seat.join_expires_at, seat.created_by, seat.created_at); err.code != .None {
+		return wd_error("could not record the seat")
+	}
+	if !xa_release(conn, "external_seat_issue", true) do return wd_error("could not commit seat issue")
+	committed = true
+	return {}
+}
+
+xa_seat_get :: proc(ctx: rawptr, seat_id: string) -> (domain.Agent_Instance_Seat, bool, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	stmt, err := wd_prepare(conn, "SELECT " + XA_SEAT_COLUMNS + " FROM agent_instance_seats WHERE seat_id=?", []WD_Arg{seat_id})
+	if err.code != .None do return {}, false, err
+	defer sqlite3_finalize(stmt)
+	rc := sqlite3_step(stmt)
+	if rc == SQLITE_DONE do return {}, false, {}
+	if rc != SQLITE_ROW do return {}, false, wd_error("could not read the seat")
+	return domain.Agent_Instance_Seat{
+		seat_id = wd_column(stmt, 0), agent_instance_id = wd_column(stmt, 1), owner_user_id = wd_column(stmt, 2),
+		join_code_hash = wd_column(stmt, 3), join_expires_at = wd_column(stmt, 4), token_hash = wd_column(stmt, 5),
+		state = wd_column(stmt, 6), created_by = wd_column(stmt, 7), created_at = wd_column(stmt, 8),
+		joined_at = wd_column(stmt, 9), revoked_at = wd_column(stmt, 10), revoked_reason = wd_column(stmt, 11),
+	}, true, {}
+}
+
+xa_seat_activate :: proc(ctx: rawptr, seat_id, join_code_hash, token_hash, now: string) -> domain.Domain_Error {
+	conn := (^Conn)(ctx)
+	if len(token_hash) != 64 do return domain.domain_error(.Validation_Failed, "invalid seat token digest")
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	n, err := wd_exec(conn, `UPDATE agent_instance_seats SET state='active', token_hash=?, joined_at=?
+WHERE seat_id=? AND state='pending' AND join_code_hash=? AND join_expires_at>?
+  AND EXISTS (SELECT 1 FROM agent_instance_external x WHERE x.agent_instance_id=agent_instance_seats.agent_instance_id AND x.state='attached')`,
+		token_hash, now, seat_id, join_code_hash, now)
+	if err.code != .None do return err
+	if n != 1 do return domain.domain_error(.Unauthenticated, "the join code is invalid, used or expired")
+	return {}
 }

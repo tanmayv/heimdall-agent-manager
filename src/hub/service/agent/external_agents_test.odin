@@ -1,11 +1,13 @@
 package agent
 
+import "core:fmt"
 import "core:strings"
 import "core:testing"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
+import platform "odin_test:hub/platform"
 
 // External agents (docs/plans/external-agents.md sections 6.1 and 6.2).
 
@@ -221,4 +223,115 @@ test_external_liveness_is_never_probed :: proc(t: ^testing.T) {
 	// A row that names a bridge is not external, whatever its status says.
 	inst.bridge_id = "brg"
 	testing.expect(t, !domain.agent_instance_is_external(inst))
+}
+
+// Seats (docs/plans/external-agents.md section 11.2): a join code is issued by
+// the owner, exchanged once for a seat token, and the token resolves to the
+// instance's own Instance_Token context with no bridge. A new code, a detach
+// or an expired code ends what came before.
+@(test)
+test_external_seat_join_verify_reissue_and_detach :: proc(t: ^testing.T) {
+	start_test_run(t, proc(t: ^testing.T, h: ^Start_Test) {
+		x: External_Test
+		if !external_test_setup(t, h, &x) do return
+		in_ := external_test_input()
+		in_.mcp_connection_id = ""
+		got, ok, err := attach_external_instance(&h.service, start_test_auth(), in_)
+		if !testing.expect(t, ok, err.message) do return
+		id := strings.clone(got.instance.agent_instance_id, context.temp_allocator)
+		domain.agent_instance_destroy(&got.instance)
+		// Every code needs a fresh seat id; the fixture's ids are all "fixed".
+		counter := 0
+		h.service.ids = &platform.ID_Generator{ctx = &counter, generate = proc(ctx: rawptr, prefix: string) -> string {
+			n := (^int)(ctx); n^ += 1
+			return fmt.tprintf("%s%d", prefix, n^)
+		}}
+
+		// Agents and bridges never issue codes.
+		_, agent_ok, agent_err := issue_external_join_code(&h.service, contracts.Auth_Context{kind = .Instance_Token, user_id = "owner", agent_instance_id = id}, id)
+		testing.expect(t, !agent_ok)
+		testing.expect_value(t, agent_err.code, domain.Error_Code.Forbidden)
+		// Another owner's instance reads as missing.
+		_, other_ok, _ := issue_external_join_code(&h.service, contracts.Auth_Context{kind = .OIDC, user_id = "intruder"}, id)
+		testing.expect(t, !other_ok)
+
+		code, issued, ierr := issue_external_join_code(&h.service, start_test_auth(), id)
+		if !testing.expect(t, issued, ierr.message) do return
+		testing.expect(t, strings.has_prefix(code.join_code, contracts.SEAT_JOIN_CODE_PREFIX))
+		testing.expect_value(t, code.expires_at, "2026-11-22T12:15:00Z")
+		// The stored row holds a digest, never the code.
+		seat, found, _ := x.xr.seat_get(x.xr.ctx, code.seat_id)
+		testing.expect(t, found)
+		testing.expect_value(t, seat.state, domain.SEAT_STATE_PENDING)
+		testing.expect(t, !strings.contains(code.join_code, seat.join_code_hash))
+
+		// A wrong secret for a real seat id is refused like any other bad code.
+		_, bad_ok, bad_err := join_external_seat(&h.service, strings.concatenate({contracts.SEAT_JOIN_CODE_PREFIX, code.seat_id, ".AAAA"}, context.temp_allocator))
+		testing.expect(t, !bad_ok)
+		testing.expect_value(t, bad_err.code, domain.Error_Code.Unauthenticated)
+
+		joined, join_ok, jerr := join_external_seat(&h.service, code.join_code)
+		if !testing.expect(t, join_ok, jerr.message) do return
+		testing.expect_value(t, joined.agent_instance_id, id)
+		testing.expect_value(t, joined.chain_id, "chain_1")
+		testing.expect(t, strings.has_prefix(joined.seat_token, contracts.SEAT_TOKEN_PREFIX))
+		token := strings.clone(joined.seat_token, context.temp_allocator)
+
+		// The code works once.
+		_, again_ok, _ := join_external_seat(&h.service, code.join_code)
+		testing.expect(t, !again_ok)
+
+		auth, verified, verr := verify_seat_token(&h.service, token)
+		if !testing.expect(t, verified, verr.message) do return
+		testing.expect_value(t, auth.kind, contracts.Auth_Kind.Instance_Token)
+		testing.expect_value(t, auth.agent_instance_id, id)
+		testing.expect_value(t, auth.user_id, "owner")
+		testing.expect_value(t, auth.bridge_id, "")
+		testing.expect(t, auth.seat_id != "")
+		// An external instance never reports a start, so it stays external.
+		_, started, serr := mark_instance_start_success(&h.service, auth)
+		testing.expect(t, !started && serr.code != .None, "start-success refuses an external instance")
+		_, still_ok, _ := verify_seat_token(&h.service, token)
+		testing.expect(t, still_ok, "the seat still verifies after a refused start")
+		// A join code is not a seat token, and a tampered token is refused.
+		_, as_code_ok, _ := verify_seat_token(&h.service, code.join_code)
+		testing.expect(t, !as_code_ok)
+		_, tampered_ok, _ := verify_seat_token(&h.service, strings.concatenate({token[:len(token) - 2], "zz"}, context.temp_allocator))
+		testing.expect(t, !tampered_ok)
+
+		// A new code revokes the joined seat at once.
+		code2, issued2, ierr2 := issue_external_join_code(&h.service, start_test_auth(), id)
+		testing.expect(t, issued2, ierr2.message)
+		_, old_ok, _ := verify_seat_token(&h.service, token)
+		testing.expect(t, !old_ok, "a reissued code revokes the earlier seat")
+		old, _, _ := x.xr.seat_get(x.xr.ctx, joined.seat_id)
+		testing.expect_value(t, old.revoked_reason, domain.SEAT_REVOKE_REISSUED)
+
+		// An expired code is refused.
+		later := platform.Clock{now = proc(_: rawptr) -> string {return "2026-11-22T12:16:00Z"}}
+		saved_clock := h.service.clock
+		h.service.clock = &later
+		_, late_ok, _ := join_external_seat(&h.service, code2.join_code)
+		testing.expect(t, !late_ok, "an expired code is refused")
+		h.service.clock = saved_clock
+
+		code3, _, _ := issue_external_join_code(&h.service, start_test_auth(), id)
+		joined3, join3_ok, _ := join_external_seat(&h.service, code3.join_code)
+		if !testing.expect(t, join3_ok) do return
+		token3 := strings.clone(joined3.seat_token, context.temp_allocator)
+		_, live_ok, _ := verify_seat_token(&h.service, token3)
+		testing.expect(t, live_ok)
+
+		// Detach revokes the live seat in the same savepoint.
+		ext, _, _ := x.xr.get(x.xr.ctx, "owner", id)
+		detached, det_ok, derr := detach_external_instance(&h.service, start_test_auth(), id, ext.revision, domain.EXTERNAL_DETACH_USER)
+		if !testing.expect(t, det_ok, derr.message) do return
+		domain.agent_instance_destroy(&detached.instance)
+		_, after_ok, _ := verify_seat_token(&h.service, token3)
+		testing.expect(t, !after_ok, "a detached instance's seat token is refused")
+		gone, _, _ := x.xr.seat_get(x.xr.ctx, joined3.seat_id)
+		testing.expect_value(t, gone.revoked_reason, domain.SEAT_REVOKE_DETACHED)
+		_, detached_code_ok, _ := issue_external_join_code(&h.service, start_test_auth(), id)
+		testing.expect(t, !detached_code_ok, "a detached instance gets no new code")
+	})
 }

@@ -747,6 +747,8 @@ ctl_task_create_assignee_valid :: proc(args: []string) -> bool {
 agent_mode_endpoint :: proc(args: []string) -> string {
 	if v := option_value(args, "--bridge-endpoint", ""); v != "" do return v
 	if v := os.get_env_alloc("HEIMDALL_BRIDGE_ENDPOINT", context.allocator); v != "" do return v
+	// No Bridge: a seat from `ham-ctl join` selects direct mode (direct_mode.odin).
+	if ctl_direct_mode_available(args) do return CTL_DIRECT_ENDPOINT
 	return ""
 }
 
@@ -1913,6 +1915,7 @@ CTL_HUB_RETRY_FIRST_BACKOFF :: 2 * time.Second
 CTL_HUB_RETRY_MAX_BACKOFF :: 15 * time.Second
 
 ctl_agent_local_send :: proc(endpoint, request: string) -> (string, bool) {
+	if endpoint == CTL_DIRECT_ENDPOINT do return ctl_direct_send(request, os.args)
 	if strings.has_prefix(endpoint, "tcp:") do return ctl_agent_send_tcp(endpoint, request)
 	if strings.has_prefix(endpoint, "unix:") do return ctl_agent_send_unix(endpoint, request)
 	return "", false

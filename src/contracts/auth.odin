@@ -34,6 +34,11 @@ Auth_Context :: struct {
 	// connection (kind Internal_User): the grant id, recorded as the acting
 	// principal of app runs (REQ-MCPAPP-6). Never from a header or token claim.
 	mcp_grant_id: string,
+	// Set only by the Hub when an external agent's seat token (hst_, ham-ctl
+	// direct mode) authenticated this call. A seat context reaches only the
+	// agent routes the transport's seat allowlist names, never routes that
+	// launch, stop or reconfigure processes on a Bridge.
+	seat_id: string,
 }
 
 // is_user_auth reports whether the principal is a human user (as opposed to a

@@ -431,6 +431,34 @@ Change, in later PRs (PR 66 can merge as is):
 9. MCP gaps for MCP-only clients: `automations.*`, conversation read and send.
 10. Takeover between Bridge and Bridge-less holders (phases 4 and 5).
 
+### 11.4.1 Built: steps 2 and 3 (2026-12-22)
+
+- **Seats (Hub).** `POST /api/v1/agent-instances/{id}/external/join-code` (the owner's session)
+  returns a one-time code `hjc_<seat_id>.<secret>` valid for 15 minutes.
+  `POST /api/v1/external-seats/join {join_code}` (no other credential) exchanges it once for a seat
+  token `hst_<seat_id>.<secret>`. Table `agent_instance_seats` (migration
+  `external_agents_002_seats.sql`) stores SHA-256 digests only; one live seat per instance. A new
+  code revokes the earlier seat, and a detach revokes it in the same savepoint.
+- **Auth.** A `Bearer hst_...` resolves, in `resolve_bridge_instance_auth`, `resolve_auth_any` and
+  `resolve_auth_or_bridge_token`, to the same `Instance_Token` context a Bridge relay produces, with
+  `bridge_id = ''`, for an attached external instance only. It is refused on user APIs, with an
+  instance assertion header, in the query or body, and for any other instance named in the body.
+- **Shared route table.** `bridge_agent_route` moved to `src/lib/agentroute`; the Bridge keeps its
+  names as aliases.
+- **ham-ctl direct mode.** `ham-ctl join --hub <url> --code <code>` (or `HEIMDALL_JOIN_CODE`)
+  writes the seat file (owner-only; `--seat-file`, `HEIMDALL_SEAT_FILE` or
+  `~/.config/heimdall/seat.json`; or `HEIMDALL_HUB_URL` + `HEIMDALL_SEAT_TOKEN`). With a seat and no
+  Bridge endpoint, agent commands go through the shared table straight to the Hub. A Bridge endpoint
+  always wins.
+- **UI.** The external agent strip has a "Join code" button that shows the command once.
+
+Not yet (later steps): notices in the event inbox (the agent polls `chat read` and `lease next`),
+bootstrap files, the lease git enrichment and TASK.md (lease verbs are relayed without them),
+Bridge-local ops (topics, recall, search, shell, runs, vault, app seal answer `bridge_required`),
+and opening sealed text (section 11.6). Holding leases as an external instance is step 6: the Hub
+accepts the calls, but the lease engine's Bridge-side effects have not been reviewed for external
+holders.
+
 ### 11.5 Limits
 
 - The thread's environment must reach the Hub over HTTPS (its network allowlist must include the
@@ -483,3 +511,134 @@ What the cloud agents work depends on:
 
 Order change: steps 2 to 6 do not wait on the Cloudflare chain. Sealed text through direct mode
 waits on C7, or uses hosted consent until then. Nothing in this plan changes that chain.
+
+## 12. Ninjy without a local agent: ordered fixes (plan, 2026-12-24)
+
+Goal (user, 2026-12-24): Ninjy is usable with no local agent. Cloud threads (claude.ai, Claude
+Code on the web, ChatGPT, any MCP client) track their work in Ninjy by default, Ninjy knows the
+work was done by an external agent, and nothing needs a coordinator on a laptop.
+
+### 12.1 What we start from
+
+- **MCP is always on.** The Ninjy MCP server runs through the Cloudflare remote bridge, so a
+  device-backed MCP call no longer needs a laptop. P-cloud4 M0 (an MCP call waits for the cloud
+  bridge to wake, then sends a fresh signed job), M2 (cold start under 8 s) and RC1/RC1b/RC3
+  (recall on the cloud bridge) are done, the branch is on main and v0.5.168 runs on the VPS.
+- **C7** (MCP local first, then remote) is therefore met for the "is a device there" half: the
+  remote bridge is the always-present device. What C7 still owes is the order (use an awake
+  local bridge first) and a clear answer when the owner has no cloud bridge (not on the
+  Hobbyist plan): MCP calls that need decryption fail with a named reason instead of hanging.
+- **C8** (move hosted grants to the cloud bridge, then remove hub-side decryption) and **C10**
+  (end-to-end with local-first fallback) are still backlog. Nothing below waits on them, but
+  C8 removes the last reason an MCP client needs "hosted decryption" consent, so it should land
+  before we tell users "MCP only" is the default.
+- **RC2/RC4** (recall ready after a wake; semantic recall on the cloud bridge) are open. Until
+  RC2, the first memory search after a cold start can come back thin; external agents see this
+  as "no memories" rather than an error (edge case E9).
+- **Decided 2026-12-24:** MCP gets `work.start` and `work.finish` (the open card in the MCP
+  audit thread was answered "Add work.start and work.finish"). That thread is building both
+  tools on PR 80's branch, together with the task page naming the external agent instead of the
+  user. This plan depends on that work and does not repeat it (step F1 below).
+- **PR 76** (open): join codes, seat tokens and `ham-ctl` direct mode, so a thread that can run
+  commands joins as a real agent instance without a Bridge.
+
+### 12.2 Two kinds of cloud agent, one record
+
+| Client | Can run commands? | Joins with | Records work with |
+| --- | --- | --- | --- |
+| claude.ai chat, ChatGPT, Claude Desktop chat | No | MCP connection only | `work.start` / `work.finish`, `tasks.comment` |
+| Claude Code (web/CLI), Codex cloud, any shell | Yes | `ham-ctl join` (seat, PR 76) or MCP | `ham-ctl lease ...` as a full worker, or `work.*` |
+
+Both end in the same place: an `agent_instance` with `runtime_status='external'`, an
+`agent_instance_external` row carrying the conversation link and client, and task events whose
+actor is that instance. The task page, the chain graph and the fleet view read that record; they
+never guess from the connection.
+
+### 12.3 Ordered fixes
+
+Each step is one small PR from main. Steps marked (dep) belong to other threads.
+
+| # | Fix | Why | Depends on |
+| --- | --- | --- | --- |
+| F1 (dep) | `work.start` / `work.finish` MCP tools; task comments and events show the external agent, not the user | Gap 1 and 4 of the MCP audit; the base every later step reads | PR 80 thread |
+| F2 | Land PR 76 (seats + direct mode) | A command-capable thread becomes a real instance with its own token | none |
+| F3 | Revoking an MCP connection or a seat detaches its external instance (`connection_revoked`, already named in the domain, not wired) | Today a revoked connection leaves the instance attached, and the next attach answers `external_already_attached`; the user cannot rejoin | F1 |
+| F4 | Re-attach by conversation link: `attach_external` / `work.start` with the same owner, agent and conversation URL returns the existing instance instead of a conflict; a different URL for the same agent and chain still conflicts unless `takeover=true` | Duplicate records across sessions; `request_id` dedupes only per connection | F1, F3 |
+| F5 | `work.start` without an `agent_id` creates or reuses one durable "external" agent per owner and client (template `external`, no launch) | `attach_external` needs an existing durable agent, which a chat client cannot create cleanly | F1 |
+| F6 | External lease holders: an external instance can `lease next/heartbeat/submit/handoff/block` over MCP (`tasks.control` verbs) and seats (already relayed by direct mode); gate and review rules unchanged | Gap 2: an outside agent cannot claim, submit or close a task today | F1, F2 |
+| F7 | `tasks.create` / `chains.create` take `launch: none|bridge` (default `bridge` keeps today's behaviour); `none` publishes the task or chain with no coordinator and no Bridge selection, for external agents to claim | Over MCP, creating a chain always launches a coordinator on a Bridge | F6 |
+| F8 | Activity state for external work: `active` (heartbeat or tool call within the window), `quiet` (no activity past the window), `finished` (only from `work.finish` or `lease submit`). Never show `done` from silence | A session that ends halfway must read "quiet", never "done" | F1 |
+| F9 | Event inbox notices for external instances (section 11.4 step 4): chat messages to an external instance land in its inbox, readable by `chat read` and `events.wait`; MCP description says "poll, you will not be woken" | External agents work pull-only; today chat does not reach the NATS inbox | F2 |
+| F10 | Bridge-less coordinator (11.4 step 7): a chain with `launch: none` names an external instance as its coordinator; `task-chain complete` works over MCP and seats | A chain must finish without a local coordinator | F6, F7 |
+| F11 | Merge-back without a local Bridge (11.4 step 8): external work reports a pushed branch or PR (`work.finish links`, `lease submit --branch`); the hub records "pushed, not merged" and merge-back runs on the cloud bridge (C12 git tokens) or stays a PR for the user | Ninjy must know the work was pushed, and merge cannot need a laptop | F6, C12 (done) |
+| F12 | Takeover both ways (11.4 step 10): an external instance takes over a Bridge agent's task (Bridge agent stopped, work resumes from the last pushed commit), and a coordinator or the user hands it back to a Bridge or cloud-bridge agent | User requirement from the original plan | F4, F6, F11 |
+| F13 | MCP description pass: tool and server text tells agents to call `work.start` at the start of any tracked work and `work.finish` at the end, to poll for messages, and that they are recorded as external | Agents should use Ninjy for tracking by default | F1, F6, F9 |
+
+F1 to F5 make the record right; F6 to F11 let cloud agents do the whole job; F12 and F13 finish
+the user-facing story. F2, F3, F5 and F8 can run in parallel once F1 lands.
+
+### 12.4 Edge cases
+
+- **E1 Revoked or expired connection mid-task.** The instance detaches (F3); its work claim stays
+  waiting with a `connection_revoked` note, so the user can reassign or the agent can rejoin
+  with the same conversation link (F4). The claim is never silently dropped.
+- **E2 Same conversation, many connections.** Claude.ai can open a new MCP session per chat turn.
+  Identity is owner + agent + conversation URL (F4), not the connection; `request_id` stays
+  the retry key inside one call.
+- **E3 Same agent, two conversations.** Second `work.start` on the same task without `takeover`
+  answers a conflict that names the current conversation link, so the user can open it.
+- **E4 No conversation link.** Some clients cannot report their URL. `work.start` then records
+  the client name and connection id; the task page shows "external (no link)" and F4's reuse
+  falls back to connection id.
+- **E5 Session ends halfway.** Shown as `quiet` after the window (F8); the claim stays; a
+  heartbeat or tool call makes it `active` again; only `work.finish`/`submit` ends it.
+- **E6 work.finish without work.start, or twice.** The first is answered with a clear error;
+  the second with the same `request_id` returns the first result; with a new `request_id` it
+  is refused as `already_finished`.
+- **E7 External agent claims review.** Authors never review their own work, and an external
+  instance has no review authority unless a fleet review role names its durable agent; the
+  MCP server text already says "no review approval authority" and stays.
+- **E8 Seat token used as a user.** Already refused (`a seat token cannot call user APIs`).
+  A seat and an MCP connection for the same instance are two credentials; revoking either
+  detaches (F3), and the UI shows both.
+- **E9 Cold cloud bridge.** First device-backed call waits for wake (M0, done); recall may be
+  thin until RC2. Calls that need decryption on an owner with no cloud bridge fail with a named
+  reason (C7 remainder).
+- **E10 Pushed but not merged.** F11 records it; dependents wait on merge-back, not on submit.
+  A force-pushed or deleted branch after submit shows as a merge-back conflict, never as done.
+- **E11 Takeover of a running Bridge agent.** The Bridge agent is stopped first, its claim is
+  handed off, and the external instance starts from the last pushed commit; unpushed local work
+  on the Bridge is reported as possibly lost, not hidden.
+- **E12 Chain with no coordinator.** A `launch: none` chain with no external coordinator still
+  shows in the UI; `task-chain complete` is allowed for the user and the named external
+  coordinator only.
+
+### 12.5 Limits that stay
+
+- External agents cannot be woken; they poll (`chat read`, `lease next`, `events.wait` with a
+  budget). Any "notify" is an inbox entry, not a nudge.
+- MCP-only clients cannot run builds or tests themselves; their `work.finish` says what was and
+  was not checked, and Ninjy shows that as reported, not verified.
+- Merge-back is either the cloud bridge (C12) or a PR the user merges; the hub never merges on
+  its own host.
+
+### 12.6 Waking external agents (added 2026-12-24, not approved for building)
+
+A test of a Claude scheduled task's API trigger showed that the Hub can start a cloud session with no
+Bridge. Each wake starts a new session that cannot see the earlier thread, and the first action came
+about 5 seconds after the call, with no connectors attached. The research write-up is the "wake"
+artifact from the research thread. "External agents are never woken" (10.3, 11.5, 12.5) therefore
+becomes "external agents are woken by starting a new session, never by typing into an old one".
+These entries go after F6:
+
+| # | Fix | Changes |
+| --- | --- | --- |
+| F6a | Runs for external agents: a wake is claimed by the first session that asks (first claim wins); a new session can take over a quiet run of the same agent; each run gets a key, and writes from an older run's key are refused; the run ends with a handoff note | F4: a session that claims a wake takes over the same external instance, chat and task claim without `takeover=true`. Builds on PR 80's `work.start` / `work.finish`. Accept the provider's session id (for example `CLAUDE_CODE_REMOTE_SESSION_ID`) as well as the conversation link |
+| F6b | Wake service with the Claude API trigger: one pending wake per agent, queued within the provider's limits (about 30 starts an hour per task and 100 per account), never retrying an ambiguous call automatically | F9 queues the notice and calls this service; polling stays the fallback |
+| F6c | Automations: Actions can target external agents (today `instance_plan` ends the run with `no_placement` because there is no Bridge), and message and task events become triggers | none |
+| F6d | Later: MCP events for ChatGPT, MCP tools for Actions, and an optional wake from a Bridge (`claude -p ... --cloud <session>`, which would need an exception to X2) | none |
+
+F13 then says: register a wake method if the client has one, otherwise poll. Before stopping, push,
+leave a handoff note and check for more work. Whole chains with no Mac still need F6 and F10.
+The seat token's route allowlist (PR 76, `seat_scope.odin`) stays closed to chain-wide writes until
+F10 adds a check scoped to the seat's own chain.
