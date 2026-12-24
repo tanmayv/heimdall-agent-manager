@@ -40,6 +40,7 @@ new_remote_bridge_repository :: proc(impl: ^Remote_Bridge_Repo_SQLite, conn: ^Co
 		note_stop = remote_bridge_note_stop_sqlite,
 		set_stop_failed = remote_bridge_set_stop_failed_sqlite,
 		clear_stop = remote_bridge_clear_stop_sqlite,
+		set_alerted = remote_bridge_set_alerted_sqlite,
 	}
 }
 
@@ -594,4 +595,20 @@ remote_bridge_clear_stop_sqlite :: proc(ctx: rawptr, owner: domain.User_ID) -> d
 		return domain.domain_error(.Internal_Error, "failed to clear the stop marks")
 	}
 	return {}
+}
+
+// C5.3: one statement; a missing row is inserted with the column defaults (the
+// approved defaults) only when expected is ''.
+remote_bridge_set_alerted_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, month, expected, now: string) -> (bool, domain.Domain_Error) {
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return false, domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	changes, done := rb_exec_owner(impl, "INSERT INTO remote_bridge_settings (owner_user_id, alerted_month, updated_at) SELECT ?1, ?2, ?4 WHERE ?3 = '' ON CONFLICT(owner_user_id) DO UPDATE SET alerted_month = excluded.alerted_month WHERE remote_bridge_settings.alerted_month = ?3;", owner, month, expected, now)
+	if !done do return false, domain.domain_error(.Internal_Error, "failed to store the usage alert month")
+	if changes > 0 do return true, {}
+	if expected == "" do return false, {}
+	changes, done = rb_exec_owner(impl, "UPDATE remote_bridge_settings SET alerted_month = ?2 WHERE owner_user_id = ?1 AND alerted_month = ?3;", owner, month, expected)
+	if !done do return false, domain.domain_error(.Internal_Error, "failed to store the usage alert month")
+	return changes > 0, {}
 }

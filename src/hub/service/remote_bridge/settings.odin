@@ -1,7 +1,8 @@
 // The owner's cloud bridge limits (C5.1; plan docs/plans/c5-idle-limits-increments.md
 // §3.4). settings_put is the ONLY writer of remote_bridge_settings: C6.5's
 // PUT /remote-bridge/settings calls it and never writes the table directly. C5.3 extends
-// it (a raise above usage clears the limit hold, re-arms the alert, re-runs placement).
+// it (C5.3: a raise clears the limit hold when usage is under it, re-arms the alert and
+// re-runs placement).
 package remote_bridge
 
 import "core:fmt"
@@ -47,6 +48,22 @@ settings_validate :: proc(s: domain.Remote_Bridge_Settings) -> domain.Domain_Err
 settings_put :: proc(svc: ^Service, owner: domain.User_ID, s: domain.Remote_Bridge_Settings) -> (domain.Remote_Bridge_Settings, domain.Domain_Error) {
 	if owner == "" do return {}, domain.domain_error(.Validation_Failed, "owner is required")
 	if e := settings_validate(s); e.code != .None do return {}, e
+	before, berr := settings_get(svc, owner)
+	if berr.code != .None do return {}, berr
 	if e := iface.remote_bridge_settings_put(svc.repo, owner, s, platform.clock_now(svc.clock)); e.code != .None do return {}, e
+	// C5.3: a raise of the hour limit re-arms the alert, clears the limit hold when the
+	// month's usage is now under the limit, and re-runs placement (waiting tasks
+	// dispatch). Done after the store, so a failure here leaves the new limit in place;
+	// the sweep (limits_all) clears a hold it missed.
+	if s.monthly_hour_limit > before.monthly_hour_limit {
+		if e := limit_rearm(svc, owner, before.alerted_month); e.code != .None {
+			fmt.eprintfln("hub: remote bridge usage alert of %s not re-armed: %s", string(owner), e.message)
+		}
+		cleared := false
+		if st, lerr := limit_state(svc, owner); lerr.code == .None && !st.reached {
+			cleared, _ = hold_clear_real(svc, owner, .Limit) // re-runs placement when cleared
+		}
+		if !cleared && svc.on_changed != nil do svc.on_changed(svc.on_changed_ctx)
+	}
 	return settings_get(svc, owner)
 }

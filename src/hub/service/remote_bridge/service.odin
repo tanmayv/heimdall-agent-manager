@@ -88,6 +88,12 @@ Service :: struct {
 	busy_check:      Busy_Check,
 	busy_signals:     Busy_Signals,
 	busy_signals_ctx: rawptr,
+	// C5.3 (limits.odin): the usage alert hook, and whether reaching the limit drains
+	// running work (false until C3.6's drain-time WIP push is merged: the limit then
+	// refuses new work only).
+	usage_alert:      Usage_Alert_Hook,
+	usage_alert_ctx:  rawptr,
+	limit_drains:     bool,
 	// note_activity throttle: bridge_id -> the last idle-clock write (unix ms).
 	activity_mu:     sync.Mutex,
 	activity_at:     map[string]i64,

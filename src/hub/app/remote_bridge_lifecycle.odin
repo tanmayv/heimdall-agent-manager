@@ -81,6 +81,12 @@ reaper_monitor_remote_bridges :: proc(graph: ^App_Graph) {
 	} else if n > 0 {
 		fmt.eprintfln("hub: remote bridge idle sweep: %d drained", n)
 	}
+	// C5.3: the monthly hour limit (rollover, drains when enabled) and the usage alert.
+	if n, err := remote_bridge_service.limits_all(&graph.remote_bridges, &graph.remote_worker); err.code != .None {
+		fmt.eprintfln("hub: remote bridge limit sweep failed: %s", err.message)
+	} else if n > 0 {
+		fmt.eprintfln("hub: remote bridge limit sweep: %d drained", n)
+	}
 }
 
 // reaper_monitor_tick_remote_bridges is the monitor alone, between full sweeps (its

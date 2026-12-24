@@ -83,6 +83,10 @@ Remote_Bridge_Note_Stop_Proc :: proc(ctx: rawptr, owner: domain.User_ID, reason,
 // marks (the container stopped).
 Remote_Bridge_Set_Stop_Failed_Proc :: proc(ctx: rawptr, owner: domain.User_ID, at: string) -> domain.Domain_Error
 Remote_Bridge_Clear_Stop_Proc :: proc(ctx: rawptr, owner: domain.User_ID) -> domain.Domain_Error
+// C5.3: set_alerted moves the owner's alerted_month from expected to month (compare-
+// and-set; a missing settings row is the defaults with alerted_month ''). Answer:
+// whether it changed (false: another sweep or a raise moved it first).
+Remote_Bridge_Set_Alerted_Proc :: proc(ctx: rawptr, owner: domain.User_ID, month, expected, now: string) -> (bool, domain.Domain_Error)
 
 Remote_Bridge_Repository :: struct {
 	ctx:              rawptr,
@@ -112,6 +116,7 @@ Remote_Bridge_Repository :: struct {
 	note_stop:          Remote_Bridge_Note_Stop_Proc,
 	set_stop_failed:    Remote_Bridge_Set_Stop_Failed_Proc,
 	clear_stop:         Remote_Bridge_Clear_Stop_Proc,
+	set_alerted:        Remote_Bridge_Set_Alerted_Proc,
 }
 
 remote_bridge_bridge_kind :: proc(repo: ^Remote_Bridge_Repository, bridge_id: string) -> (string, bool, domain.Domain_Error) {
@@ -247,4 +252,9 @@ remote_bridge_set_stop_failed :: proc(repo: ^Remote_Bridge_Repository, owner: do
 remote_bridge_clear_stop :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID) -> domain.Domain_Error {
 	if repo == nil || repo.clear_stop == nil do return remote_bridge_unconfigured()
 	return repo.clear_stop(repo.ctx, owner)
+}
+
+remote_bridge_set_alerted :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID, month, expected, now: string) -> (bool, domain.Domain_Error) {
+	if repo == nil || repo.set_alerted == nil do return false, remote_bridge_unconfigured()
+	return repo.set_alerted(repo.ctx, owner, month, expected, now)
 }

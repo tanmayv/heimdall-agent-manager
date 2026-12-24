@@ -48,8 +48,8 @@ with_admission_check :: proc(svc: ^Service, check: Admission_Check, ctx: rawptr)
 }
 
 // admission answers whether NEW work may be placed on the owner's remote bridge.
-// C5.2: refused while the owner's record holds a hold (then a test check, if one is
-// installed). Never has a side effect.
+// C5.2: refused while the owner's record holds a hold; C5.3: while the month's usage
+// is at the limit (then a test check, if one is installed). Never has a side effect.
 admission :: proc(svc: ^Service, owner: domain.User_ID) -> (Admission, domain.Domain_Error) {
 	allowed, perr := plan_allows(svc, owner)
 	if perr.code != .None do return {}, perr
@@ -59,6 +59,10 @@ admission :: proc(svc: ^Service, owner: domain.User_ID) -> (Admission, domain.Do
 	held, herr := hold_admission(svc, owner)
 	if herr.code != .None do return {}, herr
 	if held != "" do return {ok = false, reason = held}, {}
+	// C5.3: the month's usage at monthly_hour_limit refuses new work (limits.odin).
+	limited, lerr := limit_admission(svc, owner)
+	if lerr.code != .None do return {}, lerr
+	if limited != "" do return {ok = false, reason = limited}, {}
 	if svc.admission_check != nil do return svc.admission_check(svc.admission_ctx, owner), {}
 	return {ok = true}, {}
 }
