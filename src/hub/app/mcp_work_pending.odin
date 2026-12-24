@@ -49,8 +49,11 @@ mcp_work_pending :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, args: 
 		leases, lerr := iface.taskchain_list_leases_by_chain(&g.repos.taskchains, c.chain_id)
 		if lerr.code != .None do return {}, "request_failed"
 		held_external := make(map[domain.Task_ID]string)
+		// Any work claim, active or waiting: work.start can take none of them.
+		leased := make(map[domain.Task_ID]bool)
 		for l in leases {
 			if l.owner_user_id != owner || l.kind != domain.LEASE_KIND_WORK do continue
+			leased[l.task_id] = true
 			if x, ok := mcp_work_pending_external(g, principal, &externals, l.holder_instance_id); ok do held_external[l.task_id] = x.instance.agent_instance_id
 		}
 		if len(external_agents) == 0 && len(held_external) == 0 do continue
@@ -72,17 +75,21 @@ mcp_work_pending :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, args: 
 			folded := tv2.fold_task(events, tv2.fold_input_for_task(task, true))
 			status := mcp.work_pending_status(domain.task_state_string(task.state), folded.has_work_lease, folded.last_release == .Changes_Requested, folded.blocked_on_json != "" || folded.held)
 			if status == "" do continue
-			// work.start attaches one external session per agent and chain: while
-			// another is attached, this task waits for it (queued), naming it.
-			if status == mcp.WORK_PENDING_UNCLAIMED {
-				if other, waits := busy[assignee]; waits {status = mcp.WORK_PENDING_QUEUED;holder = other}
-			}
-			if args.unclaimed_only && status != mcp.WORK_PENDING_UNCLAIMED do continue
+			claimed := leased[task.task_id] || folded.has_work_lease
+			// A waiting claim (kept through review or a lifted block) still holds it.
+			if status == mcp.WORK_PENDING_UNCLAIMED && claimed do status = mcp.WORK_PENDING_CLAIMED
 			// The session that holds the claim, else (rework or a block) the
 			// external session that made the last attempt (12.7 R8). Unclaimed
-			// work names nobody.
-			if !held_by_external && folded.has_work_lease do holder = "" // a bridge agent holds it
-			if holder == "" && !folded.has_work_lease && (status == mcp.WORK_PENDING_CHANGES_REQUESTED || status == mcp.WORK_PENDING_BLOCKED) do holder = mcp_work_pending_last_holder(g, principal, &externals, task)
+			// work names nobody; a bridge agent's claim names nobody either.
+			if !held_by_external do holder = ""
+			if holder == "" && !claimed && (status == mcp.WORK_PENDING_CHANGES_REQUESTED || status == mcp.WORK_PENDING_BLOCKED) do holder = mcp_work_pending_last_holder(g, principal, &externals, task)
+			// work.start attaches one external session per agent and chain: while
+			// another is attached, unclaimed work and rework whose session has
+			// left wait for it (queued), naming it.
+			if !claimed && (status == mcp.WORK_PENDING_UNCLAIMED || status == mcp.WORK_PENDING_CHANGES_REQUESTED) {
+				if other, waits := busy[assignee]; waits && other != holder {status = mcp.WORK_PENDING_QUEUED;holder = other}
+			}
+			if args.unclaimed_only && status != mcp.WORK_PENDING_UNCLAIMED do continue
 			if holder != "" do _, _ = mcp_work_pending_external(g, principal, &externals, holder)
 			if args.agent_instance_id != "" && holder != args.agent_instance_id do continue
 			label, link: string

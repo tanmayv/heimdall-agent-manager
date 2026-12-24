@@ -90,13 +90,14 @@ WORK_PENDING_CLAIMED :: "claimed"
 WORK_PENDING_CHANGES_REQUESTED :: "changes_requested"
 WORK_PENDING_IN_REVIEW :: "in_review"
 WORK_PENDING_BLOCKED :: "blocked"
-// queued: unclaimed, but another session of the same agent is attached in the
-// chain, and work.start allows one at a time.
+// queued: unclaimed work, or rework whose session left, while another session
+// of the same agent is attached in the chain: work.start allows one at a time.
 WORK_PENDING_QUEUED :: "queued"
 
 Work_Pending_Arguments :: struct {
-	// Filters, all optional. agent_instance_id: only work that external agent
-	// holds or last held. unclaimed_only: only work no session holds yet.
+	// Filters, all optional. agent_instance_id: only the work a row names that
+	// session for (it holds it, last worked on it, or is attached ahead of it).
+	// unclaimed_only: only work work.start can take now.
 	chain_id, project_id, agent_id, agent_instance_id: string,
 	unclaimed_only: bool,
 	limit: int,
