@@ -895,7 +895,9 @@ grant_inline_task_for_instance :: proc(svc: ^Service, u: ^Uow, chain: domain.Tas
 
 // puller_fleet_row: the fleet row an instance pulling work (`lease next`) works
 // under. The coordinator needs no row (6.1): it is eligible by assignment and
-// works under a row of its own agent on its own bridge, outside capacity.
+// works under a row of its own agent on its own bridge, outside capacity. Its
+// synthesized row is a bridge row: work assigned to the coordinator's own agent
+// is the coordinator's, even when that agent also has an external-runner row.
 @(private = "file")
 puller_fleet_row :: proc(ctx: ^Match_Context, inst: domain.Agent_Instance, coordinator: bool) -> (domain.Task_Chain_Fleet, bool) {
 	if coordinator do return domain.Task_Chain_Fleet{task_chain_id = ctx.chain.chain_id, agent_id = inst.agent_id, capacity = 1}, true

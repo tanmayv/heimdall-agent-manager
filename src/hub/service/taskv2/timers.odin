@@ -541,17 +541,19 @@ fire_ready_unclaimed :: proc(svc: ^Service, u: ^Uow, t: Timer) -> Fire_Result {
 	p := json_begin()
 	json_str(&p, "since", task.ready_since)
 	reason := ""
+	waiting_external := false
 	if row, has_row := assignee_fleet_row(svc, task); has_row && row.paused {
 		reason = fmt.tprintf("assignee fleet row paused: %s", brief_assignee(task.brief_json))
 		json_str(&p, "reason", reason)
 	} else if has_row && domain.fleet_is_external(row) {
+		waiting_external = true
 		reason = fmt.tprintf("waiting for an external agent: %s", brief_assignee(task.brief_json))
 		json_str(&p, "reason", reason)
 	}
 	if _, aok, _ := append_event(svc.repo, svc.clock, task, hub_actor(), EV_READY_UNCLAIMED, json_end(&p)); !aok do return .Failed
 	effect_publish_task(u, task, "ready_unclaimed")
 	line := fmt.tprintf("[taskv2] ready_unclaimed: task %s (%s) ready since %s", task.task_id, task.title, task.ready_since)
-	if reason != "" && strings.has_prefix(reason, "waiting for an external agent") do line = fmt.tprintf("%s (%s)", line, reason)
+	if waiting_external do line = fmt.tprintf("%s (%s)", line, reason)
 	else if reason != "" do line = fmt.tprintf("%s (%s; resume with task-chain fleet resume)", line, reason)
 	effect_notify_task(svc, u, task, "ready_unclaimed", line)
 	return .Acted

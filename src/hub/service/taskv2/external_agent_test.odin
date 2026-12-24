@@ -97,6 +97,14 @@ test_external_runner_row_is_never_launched_on_a_bridge :: proc(t: ^testing.T) {
 	testing.expect(t, nok && res.status == "none", res.status)
 	testing.expect(t, strings.contains(res.reason, "external agent"), res.reason)
 
+	// An explicit claim is refused the same way, by the instance itself or
+	// for it by the user.
+	_, cok, cerr := lease_claim(&fx.svc, inst_auth("inst_w1"), Lease_Claim_Input{task_id = t1.task_id})
+	testing.expect(t, !cok && strings.contains(cerr.message, "external agent"), cerr.message)
+	_, uok, uerr := lease_claim(&fx.svc, user_auth(), Lease_Claim_Input{task_id = t1.task_id, instance_id = "inst_w1"})
+	testing.expect(t, !uok && strings.contains(uerr.message, "external agent"), uerr.message)
+	_, bridge_held = lease_of(fx, "inst_w1")
+	testing.expect(t, !bridge_held, "no claim reached the bridge instance")
 	// The external instance's own inline grant needs PR 80's bridge-less
 	// grant path; its test lands with the pull-loop change (12.7 R4).
 	blockers := dispatch_blockers(&fx.svc, chain, get_task(fx, "task_1"))

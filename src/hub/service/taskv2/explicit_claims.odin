@@ -49,6 +49,16 @@ lease_claim_in_uow :: proc(svc:^Service,u:^Uow,auth:contracts.Auth_Context,input
  inst,ifound,ierr:=iface.agent_get_instance(svc.agents,target)
  if !ifound || inst.owner_user_id!=task.owner_user_id do return {},false,domain.domain_error(.Not_Found,"target instance not found")
  if inst.agent_id=="" do return {},false,domain.domain_error(.Forbidden,"target has no durable agent identity")
+ // An external-runner row's work and reviews go only to external instances
+ // (docs/plans/external-agents.md 12.7 R1), however they are claimed.
+ if fleets,ferr:=iface.taskchain_list_fleets_by_chain(svc.repo,task.chain_id,task.owner_user_id);ferr.code!=.None {
+  return {},false,ferr
+ } else {
+  defer delete(fleets)
+  if row,has_row:=fleet_row_for_agent(fleets,inst.agent_id);has_row {
+   if reason:=fleet_runner_refusal(row,inst);reason!="" do return {},false,domain.domain_error(.Conflict,reason,`{"code":"external_runner"}`)
+  }
+ }
  if domain.task_state_is_terminal(task.state) do return {},false,domain.domain_error(.Conflict,"task is terminal; reopen it explicitly before claiming")
  if held,exists,_:=iface.taskchain_get_lease_by_holder(svc.repo,target);exists && held.task_id!=task.task_id do return {},false,domain.domain_error(.Conflict,"target already owns another task; use an explicit switch")
  // A waiting participant keeps its existing worker responsibility during review.

@@ -227,6 +227,8 @@ attention_select_instance :: proc(svc: ^Service, u: ^Uow, auth: contracts.Auth_C
 		if fleet_err.code != .None do return {}, fleet_err
 		fleet, fitted := fleet_row_for_agent(fleets, input.agent_id)
 		if fitted && fleet.paused do return {}, domain.domain_error(.Conflict, "the agent's chain fleet is paused")
+		// Never launch a Bridge instance for an external-runner row (12.7 R1).
+		if fitted && domain.fleet_is_external(fleet) do return {}, domain.domain_error(.Conflict, "this agent works in the chain only as an external agent; an external session takes the task", `{"code":"external_runner"}`)
 		if !fitted do fleet.agent_id = input.agent_id
 		p, placed := resolve_placement_for_assignment(svc, chain, fleet, machine)
 		if p.bridge_id == "" && other_machine || machine != "" && p.bridge_id != machine do return {}, attention_wrong_machine()
