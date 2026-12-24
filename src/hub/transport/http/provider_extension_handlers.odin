@@ -217,6 +217,7 @@ provider_acp_redetect_report :: proc(h: ^Bridge_Handlers, bridge_id, command_id,
 		defer domain.bridge_destroy(&bridge)
 		publish_bridge_provider_status_changed(h.event_bus, string(bridge.owner_user_id), bridge_id, provider)
 	}
+	provider_service.acp_auto_install(h.providers, bridge_id)
 	return {}
 }
 
@@ -524,7 +525,11 @@ bridge_extension_frame :: proc(
 		}
 		if save_err := iface.provider_extension_command_save(h.providers.repo, command); save_err.code != .None do return save_err
 		// A finished Re-check ends the re-detection in flight for its provider.
-		if command.kind == "install_acp_adapter" && extension_command_terminal(command.state) do provider_service.acp_redetect_pending_clear(h.providers.redetector, bridge_id, command.provider)
+		if command.kind == "install_acp_adapter" && extension_command_terminal(command.state) {
+			provider_service.acp_redetect_pending_clear(h.providers.redetector, bridge_id, command.provider)
+			// Refused before trying: the bridge had not synced this Hub's catalog yet.
+			if command.state == "failed" && json_string(text, "cause", context.temp_allocator) == "provider_catalog_stale" do provider_service.acp_auto_install_forget(h.providers.redetector, bridge_id, command.provider)
+		}
 		if extension_action_kind(command.kind) {
 			bridge, found, _ := iface.bridge_get_bridge(h.bridges.repo, bridge_id)
 			if found {
@@ -584,6 +589,7 @@ extension_apply_report :: proc(
 		)
 	}
 	if extension_action_kind(command.kind) || command.kind == "install_acp_adapter" do return {}
+	provider_service.acp_auto_install(h.providers, command.bridge_id)
 	views, view_err := provider_service.list_bridge_providers(h.providers, command.bridge_id)
 	if view_err.code != .None do return view_err
 	defer provider_service.bridge_provider_views_destroy(views)

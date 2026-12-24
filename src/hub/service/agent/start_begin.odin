@@ -227,7 +227,7 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	if grouped && req.confirmed_transport == "" && runtime_transport_keep_frozen(group_launch.resolution, keep_frozen) == group_launch.resolution.transport {
 		// The selection already resolved the transport (entry pin, ACP
 		// readiness, Pass 2 fallback); it is what launches.
-		next.runtime_transport = strings.clone(group_launch.resolution.transport)
+		next.runtime_transport = strings.clone(sandbox_runtime_transport(service, next, group_launch.resolution.transport, group_launch.resolution.source))
 	} else if freeze_err := freeze_runtime_transport(service, &next, keep_frozen); freeze_err.code != .None do return {}, freeze_err
 	next.runtime_transport_override = configured_override
 	defer delete(next.runtime_transport)

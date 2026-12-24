@@ -3100,8 +3100,24 @@ freeze_runtime_transport :: proc(service: ^Agent_Service, inst: ^domain.Agent_In
    domain.provider_catalog_entry_destroy(entry)
   } else do transport=resolution.transport
  }
- inst.runtime_transport=strings.clone(transport)
+ inst.runtime_transport=strings.clone(sandbox_runtime_transport(service,inst^,transport,resolution.source))
  return {}
+}
+
+// sandbox_runtime_transport keeps a sandboxed launch on a runtime the sandbox
+// launcher can wrap. A transport that is only the catalog default gives way to
+// PTY when the catalog lists it; the bridge would refuse the launch otherwise.
+// An explicit choice stands, and still fails closed. The result is transport
+// itself or a literal.
+sandbox_runtime_transport :: proc(service: ^Agent_Service, inst: domain.Agent_Instance, transport: string, source: provider_service.Runtime_Transport_Source) -> string {
+ if source!=.Catalog_Default || contracts.runtime_transport_capabilities(transport).sandbox_launch do return transport
+ if instance_execution_mode(service,inst)!=domain.EXECUTION_MODE_SANDBOX do return transport
+ entry,found,err:=iface.provider_catalog_get(service.providers,inst.provider)
+ if err.code!=.None || !found do return transport
+ defer domain.provider_catalog_entry_destroy(entry)
+ fallback:=contracts.runtime_transport_or_pty("")
+ if provider_service.runtime_transport_validate(entry,fallback).code!=.None do return transport
+ return fallback
 }
 
 // runtime_transport_keep_frozen applies REQ-ACP-DEF-2's rule for existing

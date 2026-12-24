@@ -1876,3 +1876,72 @@ r2_failed_redetect_discover_result_clears_in_flight :: proc(t: ^testing.T) {
 	redetect_test_read(t, f)
 	testing.expect_value(t, f.sink_rec.count, 2) // re-detected again
 }
+
+@(private = "file")
+auto_install_test_result :: proc(t: ^testing.T, f: ^extension_handler_fixture, id, rest: string) {
+	frame := strings.concatenate({`{"command_id":"`, id, `",`, rest, `}`}, context.temp_allocator)
+	testing.expect_value(t, bridge_extension_frame(&f.bh, f.bridge_id, "command_result", frame).code, domain.Error_Code.None)
+}
+
+// The bridge connects: one discover goes out, and its report is applied.
+@(private = "file")
+auto_install_test_connect :: proc(t: ^testing.T, f: ^extension_handler_fixture, provider, adapter: string) {
+	provider_service.acp_auto_install_on_connect(&f.pr_svc, f.bridge_id)
+	testing.expect_value(t, json_string(f.sink_rec.last_cmd.body_json, "type", context.temp_allocator), "provider_discover")
+	id := strings.clone(f.sink_rec.last_cmd.command_id, context.temp_allocator)
+	extension_test_report(t, f, id, fmt.tprintf(`[{{"provider":"%s","state":"present","acp_adapter":%s}}]`, provider, adapter))
+}
+
+// REQ-ACP-AUTO-1: a detected provider gets its ACP runtime without a click: the
+// report starts one tracked install, a failure is not hammered, a refusal for a
+// stale catalog is retried, and what only the user can fix sends nothing.
+@(test)
+auto_install_runs_when_a_provider_is_detected :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	MISSING :: `{"installed":false,"state":"missing","checked_at":"2026-12-24T00:00:00Z"}`
+	UNPROBED :: `{"installed":true,"state":"error","version":"1.5.25","checked_at":"2026-12-24T00:00:00Z","error":"ACP initialize probe is required for the selected profile; use Re-check"}`
+	for c in ([][2]string{{"claude", MISSING}, {"antigravity", UNPROBED}}) {
+		provider, adapter := c[0], c[1]
+		f := extension_test_setup(t, "auto_install"); defer extension_test_teardown(f)
+		r: provider_service.ACP_Redetector
+		redetect_test_enable(t, f, &r); defer provider_service.acp_redetector_destroy(&r)
+		ok, upsert_err := iface.bridge_provider_status_upsert(&f.pr_repo, {bridge_id = f.bridge_id, provider = provider, profile_id = provider, state = "present", acp_adapter_json = adapter})
+		testing.expect(t, ok && upsert_err.code == .None)
+
+		auto_install_test_connect(t, f, provider, adapter)
+		if !testing.expect_value(t, f.sink_rec.count, 2) do return
+		testing.expect_value(t, json_string(f.sink_rec.last_cmd.body_json, "type", context.temp_allocator), "install_acp_adapter")
+		testing.expect_value(t, json_string(f.sink_rec.last_cmd.body_json, "provider", context.temp_allocator), provider)
+		first := strings.clone(f.sink_rec.last_cmd.command_id, context.temp_allocator)
+
+		// In flight: another report sends nothing.
+		provider_service.acp_auto_install(&f.pr_svc, f.bridge_id)
+		testing.expect_value(t, f.sink_rec.count, 2)
+		// Refused for a stale catalog: the next report tries again at once.
+		auto_install_test_result(t, f, first, `"status":"failed","error":{"code":"internal_error","cause":"provider_catalog_stale","message":"x"}`)
+		provider_service.acp_auto_install(&f.pr_svc, f.bridge_id)
+		testing.expect_value(t, f.sink_rec.count, 3)
+		second := strings.clone(f.sink_rec.last_cmd.command_id, context.temp_allocator)
+		testing.expect(t, second != first)
+		// A real failure waits for ACP_AUTO_INSTALL_RETRY.
+		auto_install_test_result(t, f, second, `"status":"failed","error":{"code":"unprocessable_entity","cause":"acp_adapter_install_failed","message":"npm install failed"}`)
+		provider_service.acp_auto_install(&f.pr_svc, f.bridge_id)
+		testing.expect_value(t, f.sink_rec.count, 3)
+
+		// The transport setting is never written: ACP stays a default, not a choice.
+		transport, terr := iface.get_provider_transport(&f.pr_repo, f.bridge_id, provider)
+		testing.expect(t, terr.code == .None && transport == "")
+
+		// Not detected, or disabled by the user: nothing.
+		provider_service.acp_redetector_clear_window(&r)
+		extension_test_status(t, f, provider, "absent", "")
+		provider_service.acp_auto_install(&f.pr_svc, f.bridge_id)
+		_, serr := iface.bridge_provider_status_upsert(&f.pr_repo, {bridge_id = f.bridge_id, provider = provider, profile_id = provider, state = "present", acp_adapter_json = adapter})
+		testing.expect_value(t, serr.code, domain.Error_Code.None)
+		_, eerr := iface.bridge_provider_setting_upsert(&f.pr_repo, {bridge_id = f.bridge_id, provider = provider, enabled = false})
+		testing.expect_value(t, eerr.code, domain.Error_Code.None)
+		provider_service.acp_auto_install(&f.pr_svc, f.bridge_id)
+		provider_service.acp_auto_install_on_connect(&f.pr_svc, f.bridge_id)
+		testing.expect_value(t, f.sink_rec.count, 3)
+	}
+}

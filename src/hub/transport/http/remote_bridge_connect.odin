@@ -162,6 +162,7 @@ on_bridge_catalogue_reported :: proc(h: ^Bridge_Handlers, bridge_id: string, gen
 		publish_bridge_provider_status_changed(h.event_bus, string(bridge.owner_user_id), bridge_id, "")
 		domain.bridge_destroy(&bridge)
 	}
+	provider_service.acp_auto_install(h.providers, bridge_id)
 	if !project_service.bridge_runtime_registry_mark_catalogue_seen(h.bridge_runtime_registry, bridge_id, generation) do return {}
 	if h.agents != nil do _ = agent_service.launch_pending_starts(h.agents, bridge_id)
 	taskv2.on_bridge_placement_changed(h.task_engine)

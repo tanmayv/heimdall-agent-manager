@@ -212,3 +212,34 @@ test_acp_redetector_failed_worker_start_does_not_block_destroy :: proc(t: ^testi
 	testing.expect(t, sync.atomic_load(&done), "destroy returned")
 	if sync.atomic_load(&done) { thread.join(waiter); thread.destroy(waiter) }
 }
+
+// REQ-ACP-AUTO-1: only states install_acp_adapter can fix without the user are
+// installed automatically, and only while ACP is the provider's default.
+@(test)
+test_acp_auto_install_wanted :: proc(t: ^testing.T) {
+	CAPS :: `{"features":["acp_runtime_v1"]}`
+	ANTIGRAVITY_RECIPE :: `{"command":"agy","args":["acp"],"env":{},"protocol_version":1,"adapter_package":"agy","adapter_version":"1.5.0"}`
+	Case :: struct {name, provider, recipe, default_transport, caps, adapter: string, want: bool}
+	for c in ([]Case{
+		{"missing adapter", "claude", TRANSPORT_TEST_RECIPE, "acp", CAPS, `{"installed":false,"state":"missing"}`, true},
+		{"corrupt adapter tree", "claude", TRANSPORT_TEST_RECIPE, "acp", CAPS, `{"installed":false,"state":"outdated"}`, true},
+		{"earlier npm failure", "claude", TRANSPORT_TEST_RECIPE, "acp", CAPS, `{"installed":false,"state":"error","error":"acp_adapter_install_failed"}`, true},
+		{"earlier adapter pin", "claude", TRANSPORT_TEST_RECIPE, "acp", CAPS, `{"installed":true,"state":"ready","version":"0.1.0","checked_at":"now","adapter_package":"@agentclientprotocol/claude-agent-acp","adapter_version":"0.1.0"}`, true},
+		{"ready", "claude", TRANSPORT_TEST_RECIPE, "acp", CAPS, `{"installed":true,"state":"ready","version":"0.108.0","checked_at":"now"}`, false},
+		{"installing", "claude", TRANSPORT_TEST_RECIPE, "acp", CAPS, `{"installed":false,"state":"installing"}`, false},
+		{"no Node.js", "claude", TRANSPORT_TEST_RECIPE, "acp", CAPS, `{"installed":false,"state":"missing_node"}`, false},
+		{"no npm", "claude", TRANSPORT_TEST_RECIPE, "acp", CAPS, `{"installed":false,"state":"missing_npm"}`, false},
+		{"unsupported platform", "claude", TRANSPORT_TEST_RECIPE, "acp", CAPS, `{"installed":false,"state":"error","error":"acp_adapter_unsupported_platform"}`, false},
+		{"never reported", "claude", TRANSPORT_TEST_RECIPE, "acp", CAPS, "", false},
+		{"PTY default", "claude", TRANSPORT_TEST_RECIPE, "pty", CAPS, `{"installed":false,"state":"missing"}`, false},
+		{"old bridge", "claude", TRANSPORT_TEST_RECIPE, "acp", `{"features":[]}`, `{"installed":false,"state":"missing"}`, false},
+		{"CLI not probed", "antigravity", ANTIGRAVITY_RECIPE, "acp", CAPS, `{"installed":true,"state":"error","version":"1.5.25","error":"ACP initialize probe is required for the selected profile; use Re-check"}`, true},
+		{"CLI too old", "antigravity", ANTIGRAVITY_RECIPE, "acp", CAPS, `{"installed":false,"state":"outdated","version":"1.2.16"}`, false},
+		{"CLI missing", "antigravity", ANTIGRAVITY_RECIPE, "acp", CAPS, `{"installed":false,"state":"missing"}`, false},
+		{"CLI not runnable", "antigravity", ANTIGRAVITY_RECIPE, "acp", CAPS, `{"installed":false,"state":"error","error":"acp_antigravity_not_runnable"}`, false},
+	}) {
+		entry := domain.Provider_Catalog_Entry{provider = c.provider, state = "active", default_transport = c.default_transport, acp_recipe_json = c.recipe}
+		testing.expectf(t, acp_auto_install_wanted(entry, c.caps, c.adapter) == c.want, "%s: want %v", c.name, c.want)
+	}
+	free_all(context.temp_allocator)
+}
