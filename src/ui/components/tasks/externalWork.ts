@@ -12,6 +12,17 @@ export interface ExternalWorkStatus {
   holderInstanceId: string;
   /** No session holds the work yet. */
   waiting: boolean;
+  /**
+   * What the work is doing now:
+   * - waiting: no one holds it; an external session can take it.
+   * - external: an external session holds it (working, or waiting on rework).
+   * - bridge_holder: a Bridge agent still holds it from before the row moved
+   *   to external agents; an external session takes it over with work.start.
+   * - in_review: submitted and in review.
+   */
+  stage: 'waiting' | 'external' | 'bridge_holder' | 'in_review';
+  /** The holder is an external session (its claim has no bridge). */
+  externalHolder: boolean;
 }
 
 export function externalWorkStatus(task: TaskWire, fleets: TaskChainFleet[]): ExternalWorkStatus | null {
@@ -23,7 +34,12 @@ export function externalWorkStatus(task: TaskWire, fleets: TaskChainFleet[]): Ex
   if (state === 'done' || state === 'cancelled') return null;
   const lease: any = workLease(task);
   const holderInstanceId = String(lease?.holder_instance_id || '');
-  return { holderInstanceId, waiting: !holderInstanceId };
+  // An external agent's claim is bridge-less; a Bridge instance's names its bridge.
+  const externalHolder = Boolean(holderInstanceId) && !lease?.bridge_id;
+  let stage: ExternalWorkStatus['stage'] = 'waiting';
+  if (state === 'in_review') stage = 'in_review';
+  else if (holderInstanceId) stage = externalHolder ? 'external' : 'bridge_holder';
+  return { holderInstanceId, waiting: !holderInstanceId, stage, externalHolder };
 }
 
 /**

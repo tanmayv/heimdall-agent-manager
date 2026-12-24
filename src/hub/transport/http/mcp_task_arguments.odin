@@ -14,7 +14,7 @@ mcp_task_write_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Arg
 	case "tasks.create":allowed=[]string{"chain_id","request_id","title","description","goal","acceptance","assignee_agent_id","bridge_id","reviewers","depends_on","requires_user_approval","priority"}
 	case "tasks.update":allowed=[]string{"chain_id","task_id","request_id","expected_revision","reason","title","description","goal","acceptance","assignee_agent_id","bridge_id","reviewers","depends_on","requires_user_approval","priority"}
 	case "tasks.control":allowed=[]string{"chain_id","task_id","request_id","expected_revision","action","reason"}
-	case "chains.configure":allowed=[]string{"chain_id","request_id","expected_revision","action","agent_id","bridge_id","provider","model","provider_profile","provider_group_id","provider_group_strategy","roles","capacity","paused","max_parallel","review_reserve"}
+	case "chains.configure":allowed=[]string{"chain_id","request_id","expected_revision","action","agent_id","bridge_id","provider","model","provider_profile","provider_group_id","provider_group_strategy","roles","capacity","paused","max_parallel","review_reserve","runner"}
 	case "chains.update":allowed=[]string{"chain_id","request_id","expected_revision","title","description","action","work_revision","summary"}
 	case:return mcp_refuse("unknown tool")
 	}
@@ -81,7 +81,13 @@ mcp_task_write_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Arg
 		// Whether provider/model are required or refused depends on the bridge's
 		// Fleet settings, which the mutation reads in its transaction.
 		if args.action=="fleet" && args.agent_id=="" do return mcp_need_field(obj,"agent_id")
-		if args.action=="fleet" && args.bridge_id=="" do return mcp_need_field(obj,"bridge_id")
+		if mcp.task_argument_present(args,"runner") && args.runner!="bridge" && args.runner!="external" do return mcp_bad_field("runner")
+		if args.action!="fleet" && mcp.task_argument_present(args,"runner") do return mcp_extra_field("runner")
+		// An external row needs no bridge: runner external alone switches it.
+		if args.action=="fleet" && args.bridge_id=="" && args.runner!="external" do return mcp_need_field(obj,"bridge_id")
+		if args.action=="fleet" && args.bridge_id=="" {
+			for key in ([]string{"provider","model","provider_profile","provider_group_id","provider_group_strategy"}) do if mcp.task_argument_present(args,key) do return mcp_refuse(strings.concatenate({key," needs bridge_id"},context.temp_allocator))
+		}
 		if args.action=="publish" {for key in obj do if key!="chain_id" && key!="request_id" && key!="expected_revision" && key!="action" do return mcp_extra_field(key)}
 	}
 	if tool=="chains.update" {

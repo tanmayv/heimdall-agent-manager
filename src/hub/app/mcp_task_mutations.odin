@@ -100,6 +100,9 @@ mcp_configure_fleet :: proc(g:^App_Graph,chains:^tc.Taskchain_Service,principal:
 	a,exists,aerr:=iface.agent_get(&g.repos.agents,input.agent_id)
 	if !exists || aerr.code!=.None || a.owner_user_id!=owner do return mcp.not_found("agent_id","agents.list")
 	if a.state!=.Active do return "agent_archived"
+	// runner external without a bridge (12.7 R1): switch the row to external
+	// agents, keeping its bridge, runtime and staffing for a later switch back.
+	if input.runner!=nil && input.runner^==domain.FLEET_RUNNER_EXTERNAL && (input.bridge_id==nil || input.bridge_id^=="") do return mcp_configure_fleet_runner(chains,principal,chain,input)
 	if input.bridge_id==nil do return "placement_required"
 	b,bridge_exists,berr:=iface.bridge_get_bridge(&g.repos.bridges,input.bridge_id^)
 	if !bridge_exists || berr.code!=.None || b.owner_user_id!=owner do return mcp.not_found("bridge_id","bridges.list")
@@ -384,4 +387,27 @@ mcp_mutate_task :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,command:mcp.C
 	if !commit_ok || commit_err.code!=.None do return "","request_failed"
 	if !chain_tool do contracts.attention_notify(g.taskchains.attention,view.owner,contracts.ATTENTION_SOURCE_TASK,id)
 	return string(encoded),""
+}
+
+// mcp_configure_fleet_runner repeats the stored row with only the runner (and
+// any capacity or pause sent) changed. An agent with no row gets an external
+// row of capacity 1, which needs no bridge, provider or model.
+mcp_configure_fleet_runner :: proc(chains:^tc.Taskchain_Service,principal:contracts.Auth_Context,chain:domain.Task_Chain,input:tc.Upsert_Fleet_Input)->string {
+	rows,err:=tc.list_fleets(chains,principal,chain.chain_id)
+	if err.code!=.None do return mcp_task_error(err)
+	fleet:=input
+	fleet.bridge_id=nil;fleet.provider="";fleet.model="";fleet.provider_profile=""
+	fleet.has_runtime=false;fleet.has_provider_profile=false
+	fleet.provider_group_id=nil;fleet.provider_group_strategy=""
+	for row in rows do if row.agent_id==input.agent_id {
+		fleet.provider,fleet.model,fleet.provider_profile=row.provider,row.model,row.provider_profile
+		fleet.has_runtime=row.provider!="" || row.model!=""
+		fleet.has_provider_profile=row.provider_profile!=""
+		if fleet.capacity==0 do fleet.capacity=row.capacity
+		fleet.min_warm,fleet.idle_ttl_seconds=row.min_warm,row.idle_ttl_seconds
+		break
+	}
+	if fleet.capacity==0 do fleet.capacity=1
+	_,uerr:=tc.upsert_fleet(chains,principal,fleet)
+	return mcp_task_error(uerr)
 }

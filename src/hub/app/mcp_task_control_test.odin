@@ -331,10 +331,29 @@ mcp_task_test_placement :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	testing.expect_value(t,mcp_task_target(g,owner,chain.chain_id,"agt_missing","brg_placement_b"),"not_found: check assignee_agent_id with agents.list")
 	// An external-only row needs no bridge, provider or model (12.7 R1).
 	testing.expect_value(t,mcp_task_target(g,owner,chain.chain_id,"agt_placement",""),"placement_required")
-	testing.expect(t,sqlite.exec(&g.db,"UPDATE task_chain_fleets SET runner = 'external' WHERE agent_id = 'agt_placement'"))
+	// chains.configure runner external needs no bridge and keeps the row's
+	// bridge and runtime; runner bridge switches back and needs a bridge again.
+	runner_call :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers,headers:[]contracts.HTTP_Header,service:^mcp.Control_Service,request_id,runner:string,with_bridge:bool,model:string)->string {
+		c,_,_:=iface.taskchain_get_chain(&g.repos.taskchains,"chain_placement")
+		rev,_,_:=mcp.control_configuration(service,c)
+		args:=json.Object{"chain_id"=json.String(c.chain_id),"request_id"=json.String(request_id),"expected_revision"=json.String(rev),"action"=json.String("fleet"),"agent_id"=json.String("agt_placement"),"runner"=json.String(runner)}
+		if with_bridge {args["bridge_id"]=json.String("brg_placement_b");args["provider"]=json.String("codex");args["model"]=json.String(model)}
+		return mcp_task_test_call(h,headers,"chains.configure",args).body
+	}
+	testing.expect(t,strings.contains(runner_call(t,g,h,headers,&service,"runner_bad","bridge",false,model),"bridge_id"),"runner bridge still needs a bridge")
+	external_body:=runner_call(t,g,h,headers,&service,"runner_ext","external",false,model)
+	testing.expectf(t,!strings.contains(external_body,`"isError":true`),"runner external: %s",external_body)
+	{
+		rows,_:=iface.taskchain_list_fleets_by_chain(&g.repos.taskchains,chain.chain_id,owner)
+		for row in rows do if row.agent_id=="agt_placement" do testing.expectf(t,row.runner==domain.FLEET_RUNNER_EXTERNAL && row.bridge_id=="brg_placement_b" && row.provider=="codex" && row.model==model,"runner-only switch keeps the row: %v",row)
+	}
 	testing.expect_value(t,mcp_task_target(g,owner,chain.chain_id,"agt_placement",""),"")
 	testing.expect_value(t,mcp_task_target(g,owner,chain.chain_id,"agt_placement","brg_placement_offline"),"")
-	testing.expect(t,sqlite.exec(&g.db,"UPDATE task_chain_fleets SET runner = 'bridge' WHERE agent_id = 'agt_placement'"))
+	back_body:=runner_call(t,g,h,headers,&service,"runner_back","bridge",true,model)
+	{
+		rows,_:=iface.taskchain_list_fleets_by_chain(&g.repos.taskchains,chain.chain_id,owner)
+		for row in rows do if row.agent_id=="agt_placement" do testing.expectf(t,row.runner==domain.FLEET_RUNNER_BRIDGE,"switched back: %s",back_body)
+	}
 	foreign_owner:=domain.User_ID("foreign_owner")
 	_,user_ok,_:=iface.user_save(&g.repos.users,{user_id=foreign_owner,name="Synthetic foreign owner",status=.Active})
 	testing.expect(t,user_ok)

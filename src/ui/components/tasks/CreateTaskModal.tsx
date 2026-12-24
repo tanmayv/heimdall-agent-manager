@@ -12,6 +12,7 @@ import { ReviewerPicker } from './ReviewerPicker';
 import { Combobox } from '@ui';
 import { useListReposQuery } from '../../api/endpoints/delivery';
 import { deliveryRefHint } from '../delivery/deliveryModel';
+import { useDecryptedAgents } from '../vault/useDecryptedAgents';
 
 export interface CreateTaskModalProps {
   chainId: string;
@@ -32,7 +33,7 @@ export const CreateTaskModal: React.FC<CreateTaskModalProps> = ({
   const authUser = useAuthUser();
   const username = String(authUser?.user_id || '').trim();
   const agentIdentitiesQuery = useListAgentIdentitiesQuery();
-  const agentIdentities = agentIdentitiesQuery.data?.agents || [];
+  const agentIdentities: any[] = useDecryptedAgents(agentIdentitiesQuery.data?.agents || []);
   // REQ-TB-5: the owner's bridges for the optional per-task bridge pin. Skipped
   // while the modal is closed.
   const bridgesQuery = useListBridgesQuery(undefined, { skip: !isOpen });

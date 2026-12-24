@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { externalWorkStatus, staffingRuntime } from '../src/ui/components/tasks/externalWork.ts';
+import { needsYouHeadline, upNextContext } from '../src/ui/components/tasks/ticketModel.ts';
 
 const fleets: any[] = [
   { agent_id: 'agt_ext', runner: 'external' },
@@ -10,7 +11,7 @@ const task = (over: any) => ({ task_id: 't1', state: 'ready', brief: { assignee:
 
 test('external work: an external-runner assignee with no claim waits for a session', () => {
   const s = externalWorkStatus(task({}), fleets);
-  assert.deepEqual(s, { holderInstanceId: '', waiting: true });
+  assert.deepEqual(s, { holderInstanceId: '', waiting: true, stage: 'waiting', externalHolder: false });
 });
 
 test('external work: the work claim holder is the session to link', () => {
@@ -30,4 +31,23 @@ test('external work: bridge rows, unassigned and finished tasks are not external
 test('a staffing save repeats the row runtime', () => {
   assert.deepEqual(staffingRuntime({ agent_id: 'agt_a', capacity: 1, provider: 'codex', model: 'gpt-5', provider_profile: 'work' } as any), { provider: 'codex', model: 'gpt-5', provider_profile: 'work' });
   assert.deepEqual(staffingRuntime({ agent_id: 'agt_a', capacity: 1 } as any), {});
+});
+
+test('external work: the ticket says what the work is doing now', () => {
+  assert.equal(externalWorkStatus(task({ state: 'in_review', leases: [{ kind: 'work', holder_instance_id: 'inst_x', bridge_id: '', phase: 'waiting' }] }), fleets)?.stage, 'in_review');
+  const bridge = externalWorkStatus(task({ state: 'in_progress', leases: [{ kind: 'work', holder_instance_id: 'inst_b', bridge_id: 'br_1', phase: 'active' }] }), fleets);
+  assert.equal(bridge?.stage, 'bridge_holder');
+  assert.equal(bridge?.externalHolder, false);
+  const ext = externalWorkStatus(task({ state: 'in_progress', leases: [{ kind: 'work', holder_instance_id: 'inst_x', bridge_id: '', phase: 'active' }] }), fleets);
+  assert.equal(ext?.stage, 'external');
+  assert.equal(ext?.externalHolder, true);
+  assert.equal(externalWorkStatus(task({}), fleets)?.stage, 'waiting');
+});
+
+test('board: a ready external ticket says it waits for an external agent', () => {
+  const t = task({});
+  const names: any = { agent: (id: string) => (id === 'agt_ext' ? 'Builder' : ''), participant: () => '', instance: () => '' };
+  assert.equal(upNextContext(t, new Map(), [t], names, new Set(['agt_ext'])), 'External agent · waiting for a session to take it · Builder');
+  assert.equal(upNextContext(t, new Map(), [t], names), 'Ready for Builder');
+  assert.match(needsYouHeadline([t], new Map(), new Set(['agt_ext'])).subtitle, /waiting for an external agent/);
 });

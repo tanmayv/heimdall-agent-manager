@@ -11,7 +11,7 @@ import { buildRouteHash } from '../../utils/appLocation';
 import { VaultText } from '../vault/VaultText';
 import { BoardTicketCard, type TicketOpenFocus } from './BoardTicketCard';
 import { useGetChainDeliveryRowsQuery } from '../../api/endpoints/delivery';
-import { useGetTaskChainTokenUsageByTaskQuery } from '../../api/endpoints/taskChains';
+import { useGetTaskChainFleetsQuery, useGetTaskChainTokenUsageByTaskQuery } from '../../api/endpoints/taskChains';
 import { retainChainTokenUsageView } from '../../api/chainTokenUsageRefresh';
 import { indexChainTaskTokenRows, normalizeChainTaskTokenUsage, type ChainTaskTokenRow } from '../taskchain/taskTokenUsageModel';
 import { BOARD_USAGE_FULL_MIN_PX, BoardUsageFigure } from './BoardUsageFigure';
@@ -156,7 +156,9 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
   const progress = useMemo(() => progressCounts(summaryTasks), [summaryTasks]);
   const segments = progressSegments(progress);
   const caption = progressCaption(progress);
-  const headline = useMemo(() => needsYouHeadline(summaryTasks, keys), [summaryTasks, keys]);
+  const fleetsQuery = useGetTaskChainFleetsQuery({ chainId }, { skip: !chainId });
+  const externalAgents = useMemo(() => new Set((fleetsQuery.data || []).filter((f) => f.runner === 'external').map((f) => f.agent_id)), [fleetsQuery.data]);
+  const headline = useMemo(() => needsYouHeadline(summaryTasks, keys, externalAgents), [summaryTasks, keys, externalAgents]);
   const masked = !vaultUnlocked && tasks.some((t) => isVaultArmored(t.title));
 
   const menuItems = [
@@ -327,6 +329,7 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
                       deliveryRow={deliveryByTask.get(t.task_id)}
                       usageRow={usageByTask.get(t.task_id)}
                       usageCompact={usageCompact}
+                      externalAgents={externalAgents}
                     />
                   ))
                 )}
