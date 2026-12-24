@@ -155,6 +155,15 @@ monitor_all :: proc(svc: ^Service, worker: ^Worker_Client) -> (int, domain.Domai
 				}
 			}
 		}
+		// C5.4: a connected record under a pause is drained without waiting for an
+		// answered status read (a drain needs none), so an unreachable or rate-limited
+		// Worker never keeps it connected under the kill switch.
+		if rec.state == .Connected && rec.stop_requested_at == "" {
+			if p, by_hub := pause_view_covers(pauses, rec.owner_user_id); p {
+				_, _ = drain(svc, rec.owner_user_id, &quick, .Hub_Paused if by_hub else .Account_Paused)
+				continue
+			}
+		}
 		st := monitor_state(svc, rec.owner_user_id)
 		rec_paused, _ := pause_view_covers(pauses, rec.owner_user_id)
 		gap := i64(STATUS_READ_MIN_GAP_MS) if monitor_prompt(rec, has_run, now, rec_paused) else i64(MONITOR_INTERVAL_MS)

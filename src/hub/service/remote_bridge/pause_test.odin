@@ -26,6 +26,7 @@ Pt_Env :: struct {
 	stops:   map[string]int,
 	kicks:   int,
 	changed: int,
+	status_down: bool, // the Worker's status read fails (unreachable)
 }
 
 @(private = "file")
@@ -34,6 +35,7 @@ pt_send :: proc(ctx: rawptr, req: httpc.Request) -> (int, string, bool, httpc.Er
 	owner := req.path[2]
 	switch req.path[len(req.path) - 1] {
 	case "status":
+		if e.status_down do return 503, `{"error":"unavailable"}`, true, .None
 		st := e.states[owner]
 		if st == "" do st = "stopped"
 		return 200, fmt.tprintf(`{{"state":"%s","start_id":"s1","boot_verifier":"%s","enrolled":true,"state_lost":false,"last_restore":"none","generation":1}}`, st, "" if st == "stopped" else "v"), true, .None
@@ -403,4 +405,23 @@ test_paused_a_long_disconnected_running_container_is_stopped_within_a_tick :: pr
 		pt_sweep(e, 420)
 		testing.expectf(t, e.stops[string(O)] > before, "%v: stopped within a tick of the pause", kind)
 	}
+}
+
+// Review of C5 (umbrella): a connected bridge under the hub pause is drained even while
+// the Worker's status read fails; the drain needs no answered read.
+@(test)
+test_paused_a_connected_bridge_is_drained_while_status_reads_fail :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := pt_env(t)
+	defer pt_env_destroy(e)
+	O :: domain.User_ID("usr_p_down")
+	pt_owner(t, e, O, .Starting, .Connected)
+	e.states[string(O)] = "running"
+	e.status_down = true
+	pt_pause(t, e, .Hub, O)
+	testing.expect_value(t, pt_rec(e, O).state, domain.Remote_Bridge_State.Connected) // the hub pause drains in the sweep
+	pt_sweep(e, 30)
+	rec := pt_rec(e, O)
+	testing.expectf(t, rec.state == .Draining && rec.stop_requested_at != "", "drained with no answered read, got %v", rec.state)
+	testing.expect_value(t, rec.hold_reason, "")
 }

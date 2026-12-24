@@ -62,6 +62,36 @@ start_reason_may_wait :: proc(reason: Start_Reason) -> bool {
 	return reason == .User_Start || reason == .Instance_Create || reason == .Chain_Create
 }
 
+// start_reason_new_work: the starts that do not wait for a remote bridge but begin
+// new work on it, so a record-named remote bridge admits them first (shared rules §3:
+// start_begin consults admission whatever the bridge's state, connected included).
+// Over the monthly limit or under a pause they are refused with the admission reason.
+// Not gated, because they continue work that was already admitted: Lease_Wake (the
+// grant passed the grant re-read), Context_Rollover, Provider_Failover and
+// Reconfiguration (a live agent relaunched), Remote_Pending_Start (admitted when the
+// pending start was recorded). The waiting starts (start_reason_may_wait) are admitted
+// in start_remote_decide's own branch.
+start_reason_new_work :: proc(reason: Start_Reason) -> bool {
+	#partial switch reason {
+	case .User_Restart, .User_Message, .Chain_Message, .Coordinator_Wake, .Coordinator_Dispatch, .Event_Wake, .Bridge_Wake:
+		return true
+	}
+	return false
+}
+
+// remote_start_admission refuses a new-work start on a record-named remote bridge
+// that admission does not admit (C5: monthly limit, pause, hold, plan).
+@(private = "file")
+remote_start_admission :: proc(service: ^Agent_Service, bridge: domain.Bridge) -> domain.Domain_Error {
+	_, named, rerr := iface.remote_bridge_find_by_bridge(service.remote_bridges.repo, bridge.bridge_id)
+	if rerr.code != .None do return rerr // fail closed
+	if !named do return {}
+	adm, aerr := remote_bridge_service.admission(service.remote_bridges, bridge.owner_user_id)
+	if aerr.code != .None do return aerr
+	if !adm.ok do return placement.choice_error(placement.admission_refusal(adm.reason))
+	return {}
+}
+
 // remote_bridge_reported: the bridge has a live connection that applied its catalogue
 // report.
 remote_bridge_reported :: proc(service: ^Agent_Service, bridge: domain.Bridge) -> bool {
@@ -90,7 +120,13 @@ start_remote_not_live :: proc(service: ^Agent_Service, inst: domain.Agent_Instan
 // start_remote_decide is start_begin's remote branch. It has no side effect besides
 // clearing the owner's user_stop hold for an owner UI action (clear, then admit).
 start_remote_decide :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, bridge: domain.Bridge, reason: Start_Reason) -> (Remote_Start_Decision, remote_bridge_service.Start_Retry, domain.Domain_Error) {
-	if !start_reason_may_wait(reason) || bridge.kind != "remote" || service.remote_bridges == nil do return .Not_Remote, .Never_After_Failure, {}
+	if bridge.kind != "remote" || service.remote_bridges == nil do return .Not_Remote, .Never_After_Failure, {}
+	if !start_reason_may_wait(reason) {
+		if start_reason_new_work(reason) {
+			if aerr := remote_start_admission(service, bridge); aerr.code != .None do return .Not_Remote, .Never_After_Failure, aerr
+		}
+		return .Not_Remote, .Never_After_Failure, {}
+	}
 	rec, named, rerr := iface.remote_bridge_find_by_bridge(service.remote_bridges.repo, bridge.bridge_id)
 	if rerr.code != .None do return .Not_Remote, .Never_After_Failure, rerr
 	if !named do return .Not_Remote, .Never_After_Failure, {}

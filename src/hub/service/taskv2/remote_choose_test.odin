@@ -441,3 +441,64 @@ test_c53_placement_on_a_connected_bridge_over_the_limit_is_refused :: proc(t: ^t
 	lease, now_held := lease_of(fx, "inst_w1")
 	testing.expect(t, now_held && lease.bridge_id == "br_r", "granted on the cloud bridge after the raise")
 }
+
+// Review of C5 (umbrella): start_begin on a CONNECTED cloud bridge admits every start
+// reason that begins new work (a message, a restart, a coordinator dispatch or wake,
+// an event wake, a bridge wake): over the limit or paused it is refused with the
+// admission reason, and admitted again after a raise or a resume. Continuations of
+// admitted work (a lease holder's wake, a context rollover, a provider failover, a
+// reconfiguration) are not gated.
+@(private = "file")
+Adm_Answer :: struct {reason: string}
+
+@(private = "file")
+adm_answer :: proc(ctx: rawptr, owner: domain.User_ID) -> rb.Admission {
+	a := (^Adm_Answer)(ctx)
+	if a.reason != "" do return {ok = false, reason = a.reason}
+	return {ok = true}
+}
+
+@(private = "file")
+stop_s1 :: proc(fx: ^Fixture) {
+	_ = sqlite.exec(&fx.conn, "UPDATE agent_instances SET runtime_status = 'stopped', startup_status = 'stopped' WHERE agent_instance_id = 'inst_s1';")
+}
+
+@(test)
+test_c5_new_work_starts_on_a_connected_bridge_pass_admission :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "c5_start_admission")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	r := choose_attach(fx, log); defer choose_detach(fx, log, r)
+	answer := Adm_Answer{}
+	rb.with_admission_check(&r.svc, adm_answer, &answer)
+	seed_agent(fx, "agt_w")
+	chain := seed_chain(t, fx, "chain_c5_start", true)
+	seed_bridge(fx, "br_r")
+	remote_record(fx, "br_r", "connected")
+	seed_instance(fx, chain, "inst_s1", "agt_w", "br_r", "stopped")
+	gated := []agent.Start_Reason{.User_Restart, .User_Message, .Chain_Message, .Coordinator_Wake, .Coordinator_Dispatch, .Event_Wake, .Bridge_Wake}
+	continuing := []agent.Start_Reason{.Lease_Wake, .Context_Rollover, .Provider_Failover, .Reconfiguration}
+	for why in ([]string{rb.ADMISSION_LIMIT_REACHED, rb.ADMISSION_PAUSED}) {
+		answer.reason = why
+		want := placement_service.admission_reason(why)
+		for reason in gated {
+			ticket, err := agent.start_begin(&log.service, user_auth(), "inst_s1", {reason = reason, if_live = .Keep})
+			agent.start_ticket_destroy(&ticket)
+			testing.expectf(t, err.code == .Conflict && strings.contains(err.details_json, want), "%v %s: refused with %s, got %v %s", reason, why, want, err.code, err.details_json)
+		}
+		for reason in continuing {
+			ticket, err := agent.start_begin(&log.service, user_auth(), "inst_s1", {reason = reason, if_live = .Keep})
+			agent.start_ticket_destroy(&ticket)
+			testing.expectf(t, !strings.contains(err.details_json, want), "%v %s: not gated, got %s", reason, why, err.details_json)
+			stop_s1(fx) // a continuation may have launched it: stopped again for the next start
+		}
+	}
+	// A raise (or a resume): admission says yes and nothing is refused for it.
+	answer.reason = ""
+	for reason in gated {
+		ticket, err := agent.start_begin(&log.service, user_auth(), "inst_s1", {reason = reason, if_live = .Keep})
+		agent.start_ticket_destroy(&ticket)
+		testing.expectf(t, !strings.contains(err.details_json, "remote_limit_reached") && !strings.contains(err.details_json, "remote_paused"), "%v admitted, got %s", reason, err.details_json)
+		stop_s1(fx)
+	}
+}
