@@ -2004,6 +2004,7 @@ require_instance_action_auth :: proc(h: ^Agent_Action_Handlers, req: Request) ->
 	// Task System v2: every authenticated instance call is an implicit lease
 	// heartbeat (plan §2.3). Cheap when the instance holds nothing.
 	taskv2.touch_instance(h.task_engine, auth.agent_instance_id)
+	note_instance_activity(auth) // C5.2: keeps a remote bridge from idling
 	return auth, inst, true, Response{}
 }
 

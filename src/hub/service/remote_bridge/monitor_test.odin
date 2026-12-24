@@ -26,6 +26,7 @@ Mt_Worker :: struct {
 	lost:     map[string]bool,
 	wiped:    map[string]bool,   // enrolled: false
 	down:     bool,              // every call fails (503)
+	failing:  map[string]bool,   // this owner's status reads fail (503)
 	reads:    map[string]int,
 	stops:    map[string]int,
 	destroys: map[string]int,
@@ -41,6 +42,7 @@ mt_send :: proc(ctx: rawptr, req: httpc.Request) -> (int, string, bool, httpc.Er
 	owner := req.path[2]
 	switch req.path[len(req.path) - 1] {
 	case "status":
+		if w.failing[owner] do return 503, `{"error":"unavailable"}`, true, .None
 		w.reads[owner] += 1
 		st := w.states[owner]
 		if st == "" do st = "stopped"
@@ -80,6 +82,7 @@ mt_env :: proc(t: ^testing.T) -> ^Mt_Env {
 	e.fake.stops = make(map[string]int)
 	e.fake.destroys = make(map[string]int)
 	e.fake.starts = make(map[string]int)
+	e.fake.failing = make(map[string]bool)
 	e.w = new_worker_client("https://rb.example.test", "hubkey-0123456789abcdef0123456789abcdef")
 	e.w.send, e.w.send_ctx, e.w.sleep = mt_send, &e.fake, mt_no_sleep
 	with_start_spawn(&e.f.svc, proc(ctx: rawptr, job: ^Start_Job) {(^Mt_Env)(ctx).kicks += 1}, e)
@@ -95,7 +98,7 @@ mt_env_destroy :: proc(e: ^Mt_Env) {
 	start_state_destroy(&e.f.svc)
 	worker_client_destroy(&e.w)
 	delete(e.fake.states); delete(e.fake.lost); delete(e.fake.wiped)
-	delete(e.fake.reads); delete(e.fake.stops); delete(e.fake.destroys); delete(e.fake.starts)
+	delete(e.fake.reads); delete(e.fake.stops); delete(e.fake.destroys); delete(e.fake.starts); delete(e.fake.failing)
 	sqlite.close(&e.f.conn)
 	free(e)
 }
@@ -731,8 +734,15 @@ test_max_uptime_drains_after_12_h_even_when_busy :: proc(t: ^testing.T) {
 }
 
 // After an idle drain the record has no hold, so the next notice for a drained
-// coordinator (an ensure_started from the wake path: C4's pending start) restarts the
-// bridge; on_bridge_hello then re-sends its wake grants (taskv2).
+// coordinator restarts the bridge. This test covers the remote bridge end only (no
+// hold, ensure_started starts). The path a notice takes to it, read but not driven
+// end to end here: taskv2 notice -> app task_engine_wake_coordinator ->
+// http.coordinator_wake_after_task_notice -> restart_stopped_conversation_instance ->
+// agent_service.ensure_running -> start_begin (decision .Pending on a sleeping remote
+// bridge) -> start_pending_ticket -> pending_start_kick -> ensure_started; the reaper's
+// sweep_pending_starts re-kicks a sleeping, error-free record (C4's
+// test_c42a_draining_then_sleeping_the_sweep_starts_the_bridge_again_and_the_instance_launches).
+// on_bridge_hello then re-sends the wake grants (taskv2).
 @(test)
 test_a_drained_coordinator_is_woken_by_its_next_notice_after_the_restart :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
@@ -749,4 +759,116 @@ test_a_drained_coordinator_is_woken_by_its_next_notice_after_the_restart :: proc
 	st, err := ensure_started(&e.f.svc, O, &e.w, .Never_After_Failure)
 	testing.expect(t, err.code == .None && st.kind == .Starting && e.kicks == 1, "the notice restarts the bridge")
 	testing.expect_value(t, mt_rec(e, O).state, domain.Remote_Bridge_State.Starting)
+}
+
+// ── Review round 1 (C5.2) ───────────────────────────────────────────────────
+
+// A max-uptime drain with work waiting: the container stops, the record sleeps and the
+// bridge restarts before the monitor's stopped read. The restart clears the stop
+// marks, so no stop failure is reported, and the run is split at the stop: the
+// stopped interval is the only gap.
+@(test)
+test_a_restart_before_the_stopped_read_clears_the_stop_marks_and_splits_the_run_at_the_stop :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := mt_env(t)
+	defer mt_env_destroy(e)
+	O :: domain.User_ID("usr_r_restart")
+	mt_owner(t, e, O, .Connected) // the run opens at 0
+	mt_set(e, O, "running")
+	with_stop_failed_hook(&e.f.svc, proc(ctx: rawptr, owner: domain.User_ID) {(^Mt_Env)(ctx).hook_calls += 1}, e)
+	H :: i64(12 * 3600)
+	mt_sweep(e, H - 10)
+	testing.expect_value(t, mt_idle(e, H), 1) // max uptime
+	testing.expect(t, mt_rec(e, O).stop_requested_at != "", "the drain marks the stop")
+	mt_set(e, O, "stopped")
+	mt_at(e, H + 4)
+	mt_move(t, e, O, .Sleeping) // the bridge disconnected
+	mt_set(e, O, "running")     // restarted before any read saw it stopped
+	mt_at(e, H + 6)
+	mt_move(t, e, O, .Starting)
+	rec := mt_rec(e, O)
+	testing.expect(t, rec.stop_requested_at == "" && rec.stop_failed_at == "", "the restart clears the stop marks")
+	mt_at(e, H + 40)
+	mt_move(t, e, O, .Connected)
+	for secs := H + 50; secs <= H + 3600; secs += 10 do mt_sweep(e, secs)
+	rec = mt_rec(e, O)
+	testing.expect(t, rec.state == .Connected && rec.stop_requested_at == "" && rec.stop_failed_at == "", "no stop failure")
+	testing.expect_value(t, e.hook_calls, 0)
+	runs := mt_runs(e, O)
+	testing.expect_value(t, len(runs), 2)
+	if len(runs) == 2 {
+		testing.expect(t, runs[0].ended_unix == MT_T0 + H + 4 && runs[0].end_kind == "stopped", "the first run ends at the disconnect")
+		testing.expect(t, runs[1].started_unix == MT_T0 + H + 6 && runs[1].ended_unix == 0, "the next run opens at the restart and stays open")
+	}
+	used, _ := usage_seconds(&e.f.svc, O, "2026-12") // now = H + 3600
+	testing.expect_value(t, used, H + 3600 - 2) // only the 2 s stopped gap
+}
+
+// A drain whose Worker stop keeps failing: after STOP_FAIL_AFTER_MS the run is closed
+// at the stop request, polling ends (whatever the state) and the run is not reopened.
+@(test)
+test_a_drain_whose_stop_keeps_failing_ends_polling_and_does_not_reopen_its_run :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := mt_env(t)
+	defer mt_env_destroy(e)
+	O :: domain.User_ID("usr_r_drainfail")
+	mt_owner(t, e, O, .Connected)
+	mt_set(e, O, "running") // and it never stops
+	with_stop_failed_hook(&e.f.svc, proc(ctx: rawptr, owner: domain.User_ID) {(^Mt_Env)(ctx).hook_calls += 1}, e)
+	mt_sweep(e, 0)
+	mt_at(e, 100)
+	r, _ := drain(&e.f.svc, O, &e.w, .User_Stop)
+	testing.expect_value(t, r, Drain_Result.Drained)
+	for secs: i64 = 110; secs <= 3600; secs += 10 do mt_sweep(e, secs)
+	rec := mt_rec(e, O)
+	testing.expect(t, rec.state == .Draining && rec.stop_failed_at != "", "stop failed while draining")
+	testing.expect_value(t, e.hook_calls, 1)
+	reads := e.fake.reads[string(O)]
+	for secs: i64 = 3610; secs <= 3 * 3600; secs += 10 do mt_sweep(e, secs)
+	testing.expect_value(t, e.fake.reads[string(O)], reads) // polling ended
+	runs := mt_runs(e, O)
+	testing.expect(t, len(runs) == 1 && runs[0].ended_unix == MT_T0 + 100 && runs[0].end_kind == "stop_failed", "one run, closed at the stop request")
+	testing.expect(t, !mt_open(e, O), "not reopened")
+}
+
+// Owners whose reads keep failing do not keep the owners after them unread.
+@(test)
+test_failing_owners_do_not_starve_later_owners_of_reads :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := mt_env(t)
+	defer mt_env_destroy(e)
+	owners := []domain.User_ID{"usr_r_f1", "usr_r_f2", "usr_r_f3", "usr_r_ok"}
+	for o in owners {
+		mt_owner(t, e, o, .Connected)
+		mt_set(e, o, "running")
+	}
+	// The failing owners (listed first: connected, by owner id) are read at the prompt
+	// pace (held, so drained once a read answers), so without rotation they would fill
+	// every 10 s sweep's failure budget.
+	for o in owners[:3] {
+		_, herr := set_hold(&e.f.svc, o, .User_Stop, .User, string(o))
+		testing.expect_value(t, herr.code, domain.Error_Code.None)
+		e.fake.failing[string(o)] = true
+	}
+	for secs: i64 = 0; secs <= 60; secs += 10 do mt_sweep(e, secs)
+	testing.expect(t, e.fake.reads[string("usr_r_ok")] >= 1, "the healthy owner is read")
+}
+
+// A drain whose stop note failed leaves a draining record with no stop mark; the
+// monitor stops it after DRAIN_UNMARKED_AFTER_MS and writes the note.
+@(test)
+test_a_draining_record_with_no_stop_mark_is_stopped_by_the_monitor :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := mt_env(t)
+	defer mt_env_destroy(e)
+	O :: domain.User_ID("usr_r_unmarked")
+	mt_owner(t, e, O, .Connected)
+	mt_set(e, O, "running")
+	mt_at(e, 0)
+	mt_move(t, e, O, .Draining) // as if the note had failed
+	mt_sweep(e, 30)
+	testing.expect_value(t, e.fake.stops[string(O)], 0)
+	mt_sweep(e, 70)
+	testing.expect_value(t, e.fake.stops[string(O)], 1)
+	testing.expect(t, mt_rec(e, O).stop_requested_at != "", "the note is written")
 }

@@ -124,14 +124,16 @@ drain :: proc(svc: ^Service, owner: domain.User_ID, worker: ^Worker_Client, reas
 		})
 		return .Still_Busy, rerr
 	}
+	// The stop is made even when the note fails: the monitor stops a draining record
+	// with no stop mark (DRAIN_UNMARKED_AFTER_MS) and the note is written then.
 	now := platform.clock_now(svc.clock)
-	if nerr := iface.remote_bridge_note_stop(svc.repo, owner, DRAIN_REASON_IDS[reason], now); nerr.code != .None do return .Drained, nerr
+	nerr := iface.remote_bridge_note_stop(svc.repo, owner, DRAIN_REASON_IDS[reason], now)
 	if worker != nil && worker.enabled {
 		if _, wres := worker_stop(worker, string(owner)); wres.err != .None {
 			fmt.eprintfln("hub: remote bridge drain (%s): worker stop failed: %v; the monitor retries", DRAIN_REASON_IDS[reason], wres.err)
 		}
 	}
-	return .Drained, {}
+	return .Drained, nerr
 }
 
 // stop_unconnected stops a container that runs while its record has no connection

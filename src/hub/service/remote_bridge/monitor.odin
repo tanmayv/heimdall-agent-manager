@@ -36,9 +36,13 @@ DISABLED_METER_MS :: 10 * 60 * 1000
 // Status reads failing or rate-limited this long close the open run (status_unknown).
 STATUS_UNKNOWN_AFTER_MS :: 30 * 60 * 1000
 // Reads run on the reaper thread: one attempt, a short timeout, and a sweep stops
-// after MONITOR_MAX_FAILED_PER_SWEEP unanswered reads (the rest are read next sweep).
+// after MONITOR_MAX_FAILED_PER_SWEEP unanswered reads (the next sweep starts after
+// the last owner it read, so failing owners never starve the rest).
 MONITOR_TIMEOUT_MS :: 5_000
 MONITOR_MAX_FAILED_PER_SWEEP :: 2
+// DRAIN_UNMARKED_AFTER_MS: a draining record with no stop mark this long after the
+// move (the drain's note failed) is stopped by the monitor, which writes the note.
+DRAIN_UNMARKED_AFTER_MS :: 60_000
 
 // Monitor_Owner is the monitor's memory of one owner (heap-owned, under monitor_mu).
 Monitor_Owner :: struct {
@@ -72,6 +76,11 @@ ms_of :: proc(s: string) -> (i64, bool) {
 
 // monitor_watched: whether the monitor reads this owner at all (see the header).
 monitor_watched :: proc(svc: ^Service, rec: domain.Remote_Bridge, has_run: bool) -> bool {
+	// A stop that failed for STOP_FAIL_AFTER_MS ends polling in every state: its run
+	// was closed at the stop request and is not reopened (the user is not charged for a
+	// hub-side stop failure); the Worker's hub-silence backstop stops the container. A
+	// restart clears the mark (transition), and polling resumes with it.
+	if rec.stop_failed_at != "" do return false
 	marker, _ := enrol_marker(svc, rec)
 	stop_pending := rec.stop_requested_at != "" && rec.stop_failed_at == ""
 	#partial switch rec.state {
@@ -87,6 +96,10 @@ monitor_watched :: proc(svc: ^Service, rec: domain.Remote_Bridge, has_run: bool)
 monitor_prompt :: proc(rec: domain.Remote_Bridge, has_run: bool, now: i64) -> bool {
 	if rec.stop_requested_at != "" && rec.stop_failed_at == "" do return true
 	#partial switch rec.state {
+	case .Starting, .Connected:
+		return rec.hold_reason != "" // a held record that connects is drained at once
+	case .Draining:
+		return true // the stop is in flight (or its note is missing: DRAIN_UNMARKED_AFTER_MS)
 	case .Sleeping:
 		moved, ok := ms_of(rec.updated_at)
 		return has_run && ok && now - moved < PROMPT_AFTER_DISCONNECT_MS
@@ -108,8 +121,15 @@ monitor_all :: proc(svc: ^Service, worker: ^Worker_Client) -> (int, domain.Domai
 	quick.max_attempts = 1
 	quick.timeout_ms = MONITOR_TIMEOUT_MS
 	reads, failed := 0, 0
-	for rec in rows {
-		if failed >= MONITOR_MAX_FAILED_PER_SWEEP do break
+	// The sweep starts where the last one ended early, so owners whose reads keep
+	// failing cannot keep every later owner unread (each sweep reads past them).
+	start := monitor_cursor_take(svc, len(rows))
+	for i in 0 ..< len(rows) {
+		rec := rows[(start + i) % len(rows)]
+		if failed >= MONITOR_MAX_FAILED_PER_SWEEP {
+			monitor_cursor_store(svc, (start + i) % len(rows))
+			break
+		}
 		run, has_run, rerr := iface.remote_bridge_open_run(svc.repo, rec.owner_user_id)
 		if rerr.code != .None do continue
 		if !monitor_watched(svc, rec, has_run) {
@@ -197,6 +217,12 @@ monitor_answer :: proc(svc: ^Service, worker: ^Worker_Client, rec: domain.Remote
 	}
 	hold, held := hold_from_string(rec.hold_reason)
 	#partial switch rec.state {
+	case .Draining:
+		// A drain whose stop note failed: no mark, so nothing else retries the stop.
+		if moved, ok := ms_of(rec.updated_at); ok && now - moved >= DRAIN_UNMARKED_AFTER_MS {
+			_ = iface.remote_bridge_note_stop(svc.repo, owner, "drain", platform.clock_now(svc.clock))
+			_, _ = worker_stop(worker, string(owner))
+		}
 	case .Needs_Reenroll:
 		_ = stop_unconnected(svc, owner, worker, .Reenroll)
 	case .Sleeping:
@@ -268,6 +294,22 @@ monitor_store :: proc(svc: ^Service, owner: domain.User_ID, st: Monitor_Owner) {
 
 // monitor_forget drops an owner the monitor no longer watches, so one that comes back
 // is read at once and the map stays bounded.
+@(private = "file")
+monitor_cursor_take :: proc(svc: ^Service, n: int) -> int {
+	sync.mutex_lock(&svc.monitor_mu)
+	defer sync.mutex_unlock(&svc.monitor_mu)
+	c := svc.monitor_cursor
+	svc.monitor_cursor = 0
+	return c % n if n > 0 && c > 0 else 0
+}
+
+@(private = "file")
+monitor_cursor_store :: proc(svc: ^Service, c: int) {
+	sync.mutex_lock(&svc.monitor_mu)
+	defer sync.mutex_unlock(&svc.monitor_mu)
+	svc.monitor_cursor = c
+}
+
 @(private = "file")
 monitor_forget :: proc(svc: ^Service, owner: domain.User_ID) {
 	sync.mutex_lock(&svc.monitor_mu)

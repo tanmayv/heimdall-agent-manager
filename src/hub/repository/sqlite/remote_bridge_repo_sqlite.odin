@@ -123,9 +123,11 @@ remote_bridge_transition_sqlite :: proc(ctx: rawptr, c: domain.Remote_Bridge_Cha
 		// (optionally) the enrolled bridge id, and the clearing of the stored start
 		// (migration 397) on a move to disabled or needs_reenroll, and the enrolment
 		// marker (migration 402) on every move; a move into starting or connected restarts
-		// the idle clock (C5.2: a bridge that just connected gets the full idle window). The guard trigger
+		// the idle clock (C5.2: a bridge that just connected gets the full idle window), and a
+		// restart (into starting, or connected from sleeping, disabled or needs_reenroll)
+		// clears the stop marks: they belong to the container before it. The guard trigger
 		// refuses a transition that is not allowed.
-		stmt, p_ok := rb_prepare(impl, "UPDATE remote_bridges SET state = ?1, state_version = state_version + 1, last_error = ?2, last_reason = ?3, last_actor_kind = ?4, last_actor_id = ?5, bridge_id = CASE WHEN ?6 != '' THEN ?7 ELSE bridge_id END, updated_at = ?8, start_id = CASE WHEN ?1 IN ('disabled', 'needs_reenroll') THEN '' ELSE start_id END, boot_verifier = CASE WHEN ?1 IN ('disabled', 'needs_reenroll') THEN '' ELSE boot_verifier END, enrol_nonce = '', enrol_expires_at = '', last_busy_at = CASE WHEN ?1 IN ('starting', 'connected') THEN ?8 ELSE last_busy_at END WHERE owner_user_id = ?9 AND state = ?10 AND state_version = ?11;")
+		stmt, p_ok := rb_prepare(impl, "UPDATE remote_bridges SET state = ?1, state_version = state_version + 1, last_error = ?2, last_reason = ?3, last_actor_kind = ?4, last_actor_id = ?5, bridge_id = CASE WHEN ?6 != '' THEN ?7 ELSE bridge_id END, updated_at = ?8, start_id = CASE WHEN ?1 IN ('disabled', 'needs_reenroll') THEN '' ELSE start_id END, boot_verifier = CASE WHEN ?1 IN ('disabled', 'needs_reenroll') THEN '' ELSE boot_verifier END, enrol_nonce = '', enrol_expires_at = '', last_busy_at = CASE WHEN ?1 IN ('starting', 'connected') THEN ?8 ELSE last_busy_at END, stop_requested_at = CASE WHEN ?1 = 'starting' OR (?1 = 'connected' AND ?10 IN ('sleeping', 'disabled', 'needs_reenroll')) THEN '' ELSE stop_requested_at END, stop_failed_at = CASE WHEN ?1 = 'starting' OR (?1 = 'connected' AND ?10 IN ('sleeping', 'disabled', 'needs_reenroll')) THEN '' ELSE stop_failed_at END WHERE owner_user_id = ?9 AND state = ?10 AND state_version = ?11;")
 		if !p_ok do return {}, false, domain.domain_error(.Internal_Error, "failed to prepare remote bridge transition")
 		defer sqlite3_finalize(stmt)
 		bind_text(stmt, 1, domain.remote_bridge_state_string(c.to_state))

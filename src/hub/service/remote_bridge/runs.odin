@@ -49,18 +49,33 @@ unix_s_to_rfc3339 :: proc(s: i64) -> string {
 // opened: this move opened a run (false when one was already open or the move opens
 // none). A move never closes a run.
 run_on_transition :: proc(svc: ^Service, owner: domain.User_ID, from, to: domain.Remote_Bridge_State) -> (opened: bool, err: domain.Domain_Error) {
-	kind: domain.Remote_Bridge_Run_Start_Kind
-	switch {
-	case to == .Starting:
-		kind = .Starting
-	case to == .Connected && (from == .Sleeping || from == .Disabled || from == .Needs_Reenroll):
-		kind = .Reconnect
-	case:
-		return false, {}
-	}
+	if !is_restart_move(from, to) do return false, {}
+	kind: domain.Remote_Bridge_Run_Start_Kind = .Starting if to == .Starting else .Reconnect
 	now, unix, ok := now_unix_s(svc)
 	if !ok do return false, domain.domain_error(.Internal_Error, "the clock has no time")
 	return iface.remote_bridge_run_open(svc.repo, owner, now, unix, kind)
+}
+
+// is_restart_move: a move that starts a new container (into starting, or connected
+// from a state with no wanted container). The repository clears the stop marks on it.
+is_restart_move :: proc(from, to: domain.Remote_Bridge_State) -> bool {
+	return to == .Starting || (to == .Connected && (from == .Sleeping || from == .Disabled || from == .Needs_Reenroll))
+}
+
+// run_close_restart (C5.2): a restart that lands before the monitor's stopped read
+// for the hub's pending stop. The open run belongs to the container before it, so it
+// closes at the stop: the move to sleeping (the bridge disconnected), else the stop
+// request; never before the run started. The restart's own move then opens the next
+// run, so the stopped interval is the only gap. closed: false when no run was open.
+run_close_restart :: proc(svc: ^Service, current: domain.Remote_Bridge) -> (bool, domain.Domain_Error) {
+	if current.stop_requested_at == "" || current.stop_failed_at != "" do return false, {} // a failed stop closed its run already
+	run, has_run, err := iface.remote_bridge_open_run(svc.repo, current.owner_user_id)
+	if err.code != .None || !has_run do return false, err
+	at := current.updated_at if current.state == .Sleeping else current.stop_requested_at
+	at_ms, ok := platform.rfc3339_to_unix_ms(at)
+	if !ok do return false, domain.domain_error(.Validation_Failed, "the stop time is not a hub timestamp")
+	if at_ms / 1000 < run.started_unix do at, at_ms = run.started_at, run.started_unix * 1000
+	return iface.remote_bridge_run_close(svc.repo, current.owner_user_id, at, at_ms / 1000, .Stopped)
 }
 
 // Run_Status_Effect is what a status answer did to the owner's runs.

@@ -80,6 +80,7 @@ Service :: struct {
 	// Monitor (monitor.odin): owner -> its read state. Heap-owned, under monitor_mu.
 	monitor_mu:      sync.Mutex,
 	monitor_owners:  map[string]Monitor_Owner,
+	monitor_cursor:  int, // where the next monitor sweep starts (monitor_mu)
 	stop_failed:     Stop_Failed_Hook, // nil: logged only
 	stop_failed_ctx: rawptr,
 	// Idle stop (idle.odin): the busy re-check drain makes after its CAS, and the
@@ -150,6 +151,13 @@ transition :: proc(svc: ^Service, req: Transition_Request) -> (domain.Remote_Bri
 	})
 	if terr.code != .None do return current, terr
 	if !changed do return row, domain.domain_error(.Conflict, "the remote bridge changed; reload and retry")
+	// C5.2: a restart before the monitor's stopped read ends the earlier container's run
+	// at its stop (the repository cleared the stop marks in the same statement).
+	if is_restart_move(current.state, req.to) {
+		if _, cerr := run_close_restart(svc, current); cerr.code != .None {
+			fmt.eprintfln("hub: remote bridge run not closed at the restart (%v -> %v): %s", current.state, req.to, cerr.message)
+		}
+	}
 	// C5.1 metering: a move into starting, or a reconnect, opens a run (runs.odin).
 	if _, rerr := run_on_transition(svc, req.owner, current.state, req.to); rerr.code != .None {
 		fmt.eprintfln("hub: remote bridge run not opened (%v -> %v): %s", current.state, req.to, rerr.message)
