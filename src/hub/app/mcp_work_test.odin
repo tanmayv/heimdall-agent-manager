@@ -437,10 +437,14 @@ mcp_work_pending_test :: proc(w: ^Work_Test) {
 		items, _ := detail["tasks"].(json.Array);if len(items) != 1 do return nil
 		got, _ := items[0].(json.Object);return got
 	}
-	_, early := pending_detail(w, chain, task)["changes_requested_summary"];testing.expect(t, !early, "nothing shows before the gate acts")
+	early_row := pending_detail(w, chain, task);if !testing.expect(t, early_row != nil) do return
+	_, early := early_row["changes_requested_summary"];testing.expect(t, !early, "nothing shows before the gate acts")
 	_, rok, relerr := tv2.task_release(&g.task_engine, work_task(w, string(task.task_id)), tv2.actor_from_auth(principal))
 	testing.expectf(t, rok, "release: %v", relerr)
-	testing.expect_value(t, work_text(pending_detail(w, chain, task), "changes_requested_summary"), "While held")
+	shown := pending_detail(w, chain, task);if !testing.expect(t, shown != nil) do return
+	testing.expect_value(t, work_text(shown, "changes_requested_summary"), "While held")
+	testing.expect_value(t, work_text(shown, "changes_requested_by"), "user")
+	shown_attempt, _ := shown["changes_requested_attempt_no"].(json.Integer);testing.expect_value(t, i64(shown_attempt), 2)
 
 	// Paging: two pages of one, in a stable order.
 	page := json.Object{"chain_id" = json.String(string(chain.chain_id)), "limit" = json.Integer(1)}

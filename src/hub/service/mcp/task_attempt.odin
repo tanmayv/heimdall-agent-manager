@@ -34,7 +34,10 @@ control_task_attempt :: proc(s:^Control_Service,task:domain.Task,row:^json.Objec
 	// The gate's changes_requested event opens the rework; it names the attempt
 	// whose reviews asked for it (any request_changes on it wins, also one
 	// posted while the task was held, so later approves are skipped).
-	requested:=-1
+	// It names the reviewer too; a reviewer's later verdict replaces their row,
+	// so only that reviewer's request is read. Legacy reviews without attempt_no
+	// never match, and then nothing shows.
+	requested:=-1;by_agent,by_instance:string
 	#reverse for e in events {
 		if e.kind=="submitted" || e.kind=="submission_withdrawn" || e.kind=="reopened" || e.kind=="cancelled" || e.kind=="approved" do break
 		if requested<0 {
@@ -43,7 +46,8 @@ control_task_attempt :: proc(s:^Control_Service,task:domain.Task,row:^json.Objec
 			obj,typed:=value.(json.Object)
 			if perr!=nil || !typed do return "request_failed"
 			attempt,has:=obj["attempt_no"].(json.Integer);if !has do break
-			requested=int(attempt);continue
+			agent_id,_:=obj["reviewer_agent_id"].(json.String);instance_id,_:=obj["reviewer_instance_id"].(json.String)
+			requested=int(attempt);by_agent=string(agent_id);by_instance=string(instance_id);continue
 		}
 		if e.kind!="review_posted" do continue
 		value,perr:=json.parse_string(e.payload_json,parse_integers=true,allocator=context.temp_allocator)
@@ -51,12 +55,14 @@ control_task_attempt :: proc(s:^Control_Service,task:domain.Task,row:^json.Objec
 		if perr!=nil || !typed do return "request_failed"
 		verdict,_:=obj["verdict"].(json.String)
 		attempt,_:=obj["attempt_no"].(json.Integer)
-		if verdict!="request_changes" || int(attempt)!=requested do continue
+		agent_id,_:=obj["reviewer_agent_id"].(json.String);instance_id,_:=obj["reviewer_instance_id"].(json.String)
+		if int(attempt)!=requested || string(agent_id)!=by_agent || string(instance_id)!=by_instance do continue
+		if verdict!="request_changes" do break // that reviewer took it back
 		// "user" for the user (and reviews on their behalf), else the reviewing
 		// agent's agt_ id or the coordinator's inst_ id.
 		reviewer,_:=obj["reviewer"].(json.String)
 		row["changes_requested_by"]=json.String(string(reviewer))
-		if attempt,has:=obj["attempt_no"].(json.Integer);has do row["changes_requested_attempt_no"]=attempt
+		row["changes_requested_attempt_no"]=json.Integer(requested)
 		if summary,has:=obj["summary"].(json.String);has {
 			if len(summary)>256*1024 {row["changes_requested_summary_error"]=json.String("summary_too_large")} else {row["changes_requested_summary"]=summary}
 		}
