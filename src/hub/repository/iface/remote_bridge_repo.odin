@@ -87,6 +87,20 @@ Remote_Bridge_Clear_Stop_Proc :: proc(ctx: rawptr, owner: domain.User_ID) -> dom
 // and-set; a missing settings row is the defaults with alerted_month ''). Answer:
 // whether it changed (false: another sweep or a raise moved it first).
 Remote_Bridge_Set_Alerted_Proc :: proc(ctx: rawptr, owner: domain.User_ID, month, expected, now: string) -> (bool, domain.Domain_Error)
+// C5.4 (migration remote_bridge_009): the hub-wide kill switch row. switch_set writes
+// paused and moves version; switch_bump moves version only (a per-account pause or
+// resume, so a running hub notices a CLI change and re-runs placement).
+Remote_Bridge_Switch_Get_Proc :: proc(ctx: rawptr) -> (domain.Remote_Bridge_Switch, domain.Domain_Error)
+Remote_Bridge_Switch_Set_Proc :: proc(ctx: rawptr, paused: bool, actor, now: string) -> domain.Domain_Error
+Remote_Bridge_Switch_Bump_Proc :: proc(ctx: rawptr, actor, now: string) -> domain.Domain_Error
+// switch_set_forced records whether the running hub is env-forced (no version move).
+Remote_Bridge_Switch_Set_Forced_Proc :: proc(ctx: rawptr, forced: bool) -> domain.Domain_Error
+// The per-account pause (remote_bridge_paused_owners). owner_pause_set/clear answer
+// whether the row changed; paused_owners lists every paused account.
+Remote_Bridge_Owner_Pause_Set_Proc :: proc(ctx: rawptr, owner: domain.User_ID, actor, now: string) -> (bool, domain.Domain_Error)
+Remote_Bridge_Owner_Pause_Clear_Proc :: proc(ctx: rawptr, owner: domain.User_ID) -> (bool, domain.Domain_Error)
+Remote_Bridge_Owner_Paused_Proc :: proc(ctx: rawptr, owner: domain.User_ID) -> (bool, domain.Domain_Error)
+Remote_Bridge_Paused_Owners_Proc :: proc(ctx: rawptr) -> ([]domain.User_ID, domain.Domain_Error)
 
 Remote_Bridge_Repository :: struct {
 	ctx:              rawptr,
@@ -116,6 +130,14 @@ Remote_Bridge_Repository :: struct {
 	note_stop:          Remote_Bridge_Note_Stop_Proc,
 	set_stop_failed:    Remote_Bridge_Set_Stop_Failed_Proc,
 	clear_stop:         Remote_Bridge_Clear_Stop_Proc,
+	switch_get:         Remote_Bridge_Switch_Get_Proc,
+	switch_set:         Remote_Bridge_Switch_Set_Proc,
+	switch_bump:        Remote_Bridge_Switch_Bump_Proc,
+	switch_set_forced:  Remote_Bridge_Switch_Set_Forced_Proc,
+	owner_pause_set:    Remote_Bridge_Owner_Pause_Set_Proc,
+	owner_pause_clear:  Remote_Bridge_Owner_Pause_Clear_Proc,
+	owner_paused:       Remote_Bridge_Owner_Paused_Proc,
+	paused_owners:      Remote_Bridge_Paused_Owners_Proc,
 	set_alerted:        Remote_Bridge_Set_Alerted_Proc,
 }
 
@@ -252,6 +274,46 @@ remote_bridge_set_stop_failed :: proc(repo: ^Remote_Bridge_Repository, owner: do
 remote_bridge_clear_stop :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID) -> domain.Domain_Error {
 	if repo == nil || repo.clear_stop == nil do return remote_bridge_unconfigured()
 	return repo.clear_stop(repo.ctx, owner)
+}
+
+remote_bridge_switch_get :: proc(repo: ^Remote_Bridge_Repository) -> (domain.Remote_Bridge_Switch, domain.Domain_Error) {
+	if repo == nil || repo.switch_get == nil do return {}, remote_bridge_unconfigured()
+	return repo.switch_get(repo.ctx)
+}
+
+remote_bridge_switch_set :: proc(repo: ^Remote_Bridge_Repository, paused: bool, actor, now: string) -> domain.Domain_Error {
+	if repo == nil || repo.switch_set == nil do return remote_bridge_unconfigured()
+	return repo.switch_set(repo.ctx, paused, actor, now)
+}
+
+remote_bridge_switch_bump :: proc(repo: ^Remote_Bridge_Repository, actor, now: string) -> domain.Domain_Error {
+	if repo == nil || repo.switch_bump == nil do return remote_bridge_unconfigured()
+	return repo.switch_bump(repo.ctx, actor, now)
+}
+
+remote_bridge_switch_set_forced :: proc(repo: ^Remote_Bridge_Repository, forced: bool) -> domain.Domain_Error {
+	if repo == nil || repo.switch_set_forced == nil do return remote_bridge_unconfigured()
+	return repo.switch_set_forced(repo.ctx, forced)
+}
+
+remote_bridge_owner_pause_set :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID, actor, now: string) -> (bool, domain.Domain_Error) {
+	if repo == nil || repo.owner_pause_set == nil do return false, remote_bridge_unconfigured()
+	return repo.owner_pause_set(repo.ctx, owner, actor, now)
+}
+
+remote_bridge_owner_pause_clear :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID) -> (bool, domain.Domain_Error) {
+	if repo == nil || repo.owner_pause_clear == nil do return false, remote_bridge_unconfigured()
+	return repo.owner_pause_clear(repo.ctx, owner)
+}
+
+remote_bridge_owner_paused :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID) -> (bool, domain.Domain_Error) {
+	if repo == nil || repo.owner_paused == nil do return false, remote_bridge_unconfigured()
+	return repo.owner_paused(repo.ctx, owner)
+}
+
+remote_bridge_paused_owners :: proc(repo: ^Remote_Bridge_Repository) -> ([]domain.User_ID, domain.Domain_Error) {
+	if repo == nil || repo.paused_owners == nil do return nil, remote_bridge_unconfigured()
+	return repo.paused_owners(repo.ctx)
 }
 
 remote_bridge_set_alerted :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID, month, expected, now: string) -> (bool, domain.Domain_Error) {

@@ -179,6 +179,9 @@ Hub_Config :: struct {
 	// Worker's HUB_KEY secret; never logged.
 	remote_worker_url: string,
 	remote_worker_key: string, // secret; never logged
+	// C5.4: HEIMDALL_REMOTE_BRIDGES_PAUSED=1 forces the cloud bridge kill switch on;
+	// `ham-hub remote-bridges resume` is refused while it is set.
+	remote_bridges_paused: bool,
 	// The enrol-ticket signing key (C6.1): a P-256 PKCS#8 PEM read from the file named
 	// by HEIMDALL_REMOTE_TICKET_KEY_FILE (never the database). Empty: Enable answers
 	// not_configured. Malformed: the hub refuses to start. Secret; never logged.
