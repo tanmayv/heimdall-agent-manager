@@ -388,6 +388,12 @@ path wherever it can.
 
 ### 11.2 How a thread joins
 
+> **Parked (2026-12-24).** Join codes and seat credentials are parked: an agent joined with a code
+> cannot send chat or submit work, because it holds no vault key. External agents use the Ninjy MCP
+> connector, which seals and opens text for them. The UI no longer offers the Join code button
+> (`JOIN_CODES_OFFERED` in `ExternalAgentPanel.tsx`); the merged hub and `ham-ctl join` code stays in
+> place until this is picked up again.
+
 1. The owner (UI) or the cloud coordinator (MCP or `ham-ctl`) creates a seat: an external instance
    of a durable agent in a chain, with a role. This is `instances.attach_external` from PR 66,
    extended to return a one-time **join code** (shown once, short-lived, hashed at rest).
@@ -700,3 +706,36 @@ Findings while building the rest:
   asked for changes is open; findings stay in the task pack, so rework is one fetch. Rework of an external-runner task
   is never launched on a bridge (a task taken from an ordinary row is reworked by its bridge agent); `work.pending` names the session that did it (`changes_requested`),
   or the attached session it waits for (`queued`).
+
+### 12.8 Scope cut: MCP is the one way in (2026-12-24)
+
+Tanmay's choice (2026-12-24): park join codes and seats, cut complexity, and focus on the end result.
+**End result:** an external agent on the Ninjy MCP connector, including a scheduled run with no
+memory, finds work (`work.pending`), takes it (`work.start`), records progress (`tasks.comment`),
+submits it (`work.finish`) and handles requested changes. Ninjy shows which session does it and links
+to that session.
+
+**Needed, and where it stands**
+
+| Item | State |
+| --- | --- |
+| F1 `work.start` / `work.finish`, external attribution | Done (PR 80) |
+| R1 + R2 external-runner rows, task page and board show the external agent and its link | Done (PR 81, 86, 87, 88) |
+| R3 `work.pending`, R4 claim, R8 rework offered to any session once its session is gone, R10 MCP-only loop | Done (PR 85 to 88) |
+| R5 one fetch: brief, revision, review text and findings, previous report | Done (PR 87) |
+| R7 + resume: a later run continues an unfinished task by passing `holder_agent_instance_id`; only that session finishes it | Done (PR 87, 88) |
+| F3 removing a connection frees its sessions' tasks | Done (PR 87) |
+| Takeover of a Bridge agent's waiting claim (F12, one way) | Done (PR 86); waiting on an offline bridge is explained (PR 88) |
+| F13 tool texts that make agents track work by default | Done, reworded with each PR |
+| Inbox for external agents (`inbox.read` / `inbox.send`, F9 for MCP) | Done, question options included (PR 88) |
+
+**Later (not needed for the end result)**
+
+- F2, seats and `ham-ctl` direct mode, and section 11.2 join codes: parked. The code stays; the UI
+  does not offer join codes.
+- F4 re-attach by conversation link, R6 provider session id and run keys: resume by
+  `agent_instance_id` covers the scheduled-run case.
+- F6 lease verbs for external instances over MCP, F7 `launch: none`, F10 coordinator-less chains
+  created over MCP: `work.start` already opens coordinator-less record chains.
+- F8 / R9 quiet sessions, F6a to F6d wakes and automations, F11 cloud merge-back, F12 hand-back
+  from an external session to a Bridge agent (the user can switch the row back and reassign).

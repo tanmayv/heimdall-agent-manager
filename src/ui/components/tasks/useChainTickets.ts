@@ -6,6 +6,7 @@ import { useListAgentIdentitiesQuery } from '../../api/endpoints/agents';
 import { useGetAgentsLiveQuery, type LiveChain } from '../../api/endpoints/agentsLive';
 import type { TaskWire } from '../../api/taskWire';
 import { buildTaskNames, type TaskNames } from './taskNames';
+import { useDecryptedAgents } from '../vault/useDecryptedAgents';
 import { buildFleetMachines, ticketKeys, type FleetMachine } from './ticketModel';
 
 export interface ChainTickets {
@@ -53,7 +54,11 @@ export function useChainTickets(chainId: string, { includeAgentStatus = false } 
 
   const tickets = useMemo(() => tasks.filter((t) => !t.workflow_run_id), [tasks]);
   const keys = useMemo(() => ticketKeys(tasks), [tasks]);
-  const names = useMemo(() => buildTaskNames({ tasks, members, bridges, identities }), [tasks, members, bridges, identities]);
+  // Agent names may be sealed: open them on this device (masked while locked),
+  // so the board, ticket page and activity never show ciphertext. Member names
+  // are opened at fetch time and masked by buildTaskNames.
+  const plainIdentities = useDecryptedAgents(identities);
+  const names = useMemo(() => buildTaskNames({ tasks, members, bridges, identities: plainIdentities }), [tasks, members, bridges, plainIdentities]);
   const machines = useMemo(
     () =>
       includeAgentStatus ? buildFleetMachines({

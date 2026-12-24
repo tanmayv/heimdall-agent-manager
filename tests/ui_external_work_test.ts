@@ -75,5 +75,6 @@ test('external work: a takeover waits while the bridge stop is unconfirmed', () 
   assert.equal(pendingTakeoverStop([req]), true);
   assert.equal(pendingTakeoverStop([req, ok]), false);
   assert.equal(pendingTakeoverStop([ok, req]), false); // newest-first lists fold the same
+  assert.equal(pendingTakeoverStop([req, req, ok]), false); // a repeated request is one stop
   assert.equal(pendingTakeoverStop([]), false);
 });

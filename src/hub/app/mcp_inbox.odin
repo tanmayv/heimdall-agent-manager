@@ -75,7 +75,7 @@ mcp_inbox_read :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, args: mc
 mcp_inbox_options :: proc(metadata: string) -> json.Array {
 	out := make(json.Array, 0, 0, context.temp_allocator)
 	for label in content.flat_question_labels(metadata) {
-		if label == "" || len(label) > 200 || strings.has_prefix(label, "vault:") do continue
+		if label == "" || len(label) > 200 || strings.contains(label, "vault:v") do continue
 		append(&out, json.String(label))
 		if len(out) == 20 do break
 	}

@@ -11,6 +11,7 @@ import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import content_service "odin_test:hub/service/content"
 import project_service "odin_test:hub/service/project"
+import sqlite "odin_test:hub/repository/sqlite"
 
 // Hub-side ACP delivery evidence and conversation-level Send now. Uses the real
 // SQLite schema (including acp_delivery_001), unit of work and HTTP handlers.
@@ -580,4 +581,22 @@ ad_pty_read_settles_stale_acp_ledger_and_cross_agent_read_is_observation :: proc
     testing.expect(t, row.agent_read_at != "" && row.state == "delivered" && row.mode == "read", "PTY read settles the stale ACP record")
     testing.expect(t, strings.contains(ad_message_json(&f, id), `"status":"read"`), ad_message_json(&f, id))
     testing.expect_value(t, ad_count(&f, contracts.ACP_INPUTS_READ_COMMAND), 0)
+}
+
+// An external agent pulls its inbox: Send now is not offered for it, and a
+// direct request is refused with external_pull rather than "bridge offline".
+@(test)
+ad_external_agent_has_no_send_now :: proc(t: ^testing.T) {
+    arena := ad_arena(); defer virtual.arena_destroy(&arena)
+    context.allocator = virtual.arena_allocator(&arena); context.temp_allocator = context.allocator
+    f: ACP_Chat_Fixture; ad_open(t, &f); defer mq_http_base_close(f.mq.base)
+    // An instance never becomes external in place (a schema guard); this
+    // fixture's chat is bound to inst_mq, so lift the guard for the test row.
+    testing.expect(t, sqlite.exec(&f.mq.base.conn, "DROP TRIGGER agent_instance_external_update_guard; UPDATE agent_instances SET runtime_status='external', bridge_id='' WHERE agent_instance_id='inst_mq';"))
+    a := ad_send(t, &f, "a")
+    g := get_send_now_handler(&f.mq.handlers, mq_http_req(f.mq.base, "/api/v1/chats/chat_mq/send-now", ""))
+    testing.expect(t, g.status == 200 && strings.contains(g.body, `"send_now":""`), g.body)
+    r := ad_send_now(&f, "req_x", ids = {a})
+    testing.expect(t, r.status == 409 && strings.contains(r.body, "external_pull"), r.body)
+    testing.expect_value(t, ad_count(&f, "acp_send_now_batch"), 0)
 }

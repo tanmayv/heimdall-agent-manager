@@ -770,7 +770,6 @@ task_answer_impl :: proc(svc: ^Service, task_in: domain.Task, actor: Actor, note
 	note := note_in
 	if guard:=task_control_precondition(svc,task,actor,"answer");guard.code!=.None do return {},false,guard
 	if strings.trim_space(task.blocked_on_json) == "" do return {}, false, domain.domain_error(.Conflict, "task is not blocked")
-	if is_recovery_block(task.blocked_on_json) do return {}, false, domain.domain_error(.Conflict, "task waits for its recovery task; finish or cancel that task", `{"code":"recovery_managed"}`)
 	if task_is_held(task) do return {}, false, domain.domain_error(.Conflict, "task is held; release it with `task release`")
 	u, uok, uerr := begin_uow(svc)
 	if !uok do return {}, false, uerr

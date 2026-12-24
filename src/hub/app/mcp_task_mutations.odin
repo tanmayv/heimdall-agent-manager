@@ -172,7 +172,9 @@ mcp_configure_fleet :: proc(g:^App_Graph,chains:^tc.Taskchain_Service,principal:
 // inheriting another provider or falling back to the coordinator's machine.
 mcp_task_target :: proc(g:^App_Graph,owner:domain.User_ID,chain:domain.Task_Chain_ID,agent_id,bridge_id:string)->string {
 	if agent_id=="" && bridge_id=="" do return ""
-	if agent_id=="" || !strings.has_prefix(agent_id,"agt_") do return "placement_required"
+	// A task always keeps an assignee: clearing it (bridge kept) names that, not placement.
+	if agent_id=="" do return "assignee_required"
+	if !strings.has_prefix(agent_id,"agt_") do return "placement_required"
 	a,found,err:=iface.agent_get(&g.repos.agents,agent_id)
 	if !found || err.code!=.None || a.owner_user_id!=owner do return mcp.not_found("assignee_agent_id","agents.list")
 	if a.state!=.Active do return "agent_archived"

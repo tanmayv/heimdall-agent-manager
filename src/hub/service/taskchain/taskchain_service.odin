@@ -2219,14 +2219,15 @@ upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 	if capacity < 1 do return domain.Task_Chain_Fleet{}, domain.domain_error(.Validation_Failed, "capacity must be at least 1; to stop new dispatch to this agent use `task-chain fleet pause --agent <agent>`")
 	min_warm := input.min_warm
 	if min_warm < 0 do min_warm = 0
-	idle_ttl := input.idle_ttl_seconds
-	if idle_ttl <= 0 do idle_ttl = 600
-
 	prior, prior_err := iface.taskchain_list_fleets_by_chain(service.repo, chain.chain_id, chain.owner_user_id)
 	if prior_err.code != .None do return {}, prior_err
 	defer delete(prior)
 	existing := domain.Task_Chain_Fleet{}
 	for row in prior { if row.agent_id == trimmed_agent { existing = row; break } }
+	// An omitted idle limit keeps the row's own (a runner switch, say), and
+	// only a new row gets the default.
+	idle_ttl := input.idle_ttl_seconds
+	if idle_ttl <= 0 do idle_ttl = existing.idle_ttl_seconds if existing.agent_id != "" && existing.idle_ttl_seconds > 0 else 600
 	// Runtime kept from the stored row because the caller sent none.
 	runtime_preserved := false
 	if service.agent_service != nil {
