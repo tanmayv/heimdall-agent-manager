@@ -12,4 +12,4 @@ Desktop order is the array order. Mobile excludes Activity and orders the other 
 
 LocalStorage checks run synchronously within one adapter write; the adapter is provisional and does not promise transactional writes between independently scheduled browser processes. Server-side If-Match in T4 provides authoritative cross-device conflict detection.
 
-Focused tests: `tests/ui_home_layout_test.ts`. The real dashboard visual fixture is `tests/fixtures/home-widgets/index.html`; `capture.mjs <output-dir> [1440,390]` drives a headless Chromium CDP endpoint on port 9338 (override `HOME_CDP_PORT`) against Vite on port 5188 (override `HOME_FIXTURE_ORIGIN`). It captures normal, edit, Fleet-expanded and widget-empty states and verifies native keyboard reorder and reload persistence.
+Focused tests: `tests/ui_home_layout_test.ts`. Shared widget fixture data lives in `tests/fixtures/home-widgets/homeWidgetFixtures.ts`. The one-off Vite/Chromium dashboard capture harness (`tests/fixtures/home-widgets/{index.html,capture.mjs}`) has since been removed; git history at 0b3302289.

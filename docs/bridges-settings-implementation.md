@@ -52,10 +52,7 @@ git diff --check
 
 PASS: production renderer and Electron build, including typecheck; **89/89 tests**; whitespace check. Existing Vite login/logout environment-placeholder and large-chunk warnings remain. Final managed session: `sh_4865e0cd069d034828f5aa3a673276fc`.
 
-```bash
-PLAYWRIGHT_MODULE=/tmp/provider-layout-browser/node_modules/playwright BRIDGES_FONT_DIR=/var/home/tanmay/bridges-recovery-20261101/design/site/assets node tests/e2e/bridges_layout_browser_check.mjs
-PLAYWRIGHT_MODULE=/tmp/provider-layout-browser/node_modules/playwright PROVIDER_FONT_DIR=/var/home/tanmay/bridges-recovery-20261101/design/site/assets PROVIDER_LAYOUT_EVIDENCE=/tmp/bridges-provider-regression node tests/e2e/provider_layout_browser_check.mjs
-```
+One-off Playwright browser checks (`tests/e2e/bridges_layout_browser_check.mjs` and `tests/e2e/provider_layout_browser_check.mjs`, since removed; git history at 0b3302289) produced this result:
 
 PASS: **60 Bridges states** at 1440/1024/768/390/320px, and **39 provider regression states** at 1440/768/390px. Final sessions: `sh_6227bd6bcea02b7b98f2712ec9acad77`, `sh_d233bdd665ebbc6d72e28f0e0978245a`.
 
@@ -75,7 +72,7 @@ This is real React UI exercised with isolated in-memory API and Electron fixture
 
 Settings now offers an enabled **Resume setup** entry after **Back to Bridges** hides an active setup or unfinished identity review. It reopens the retained step without starting another operation, changing the target/options, or resetting the shared identity controller. Failed/cancelled setup remains reachable for its existing retry behavior.
 
-Regression coverage in `tests/e2e/bridges_layout_browser_check.mjs` exercises install → Back → resume, Settings/wizard host switches, pending identity lookup → Back → resume without duplicate requests, preserved lookup failure, return to install, cancellation/rollback and reopening the exact retry. Identity choice, pending attempt and approval wait retention are also covered by the existing shared-controller test.
+Regression coverage in the one-off browser check `tests/e2e/bridges_layout_browser_check.mjs` (since removed; git history at 0b3302289) exercised install → Back → resume, Settings/wizard host switches, pending identity lookup → Back → resume without duplicate requests, preserved lookup failure, return to install, cancellation/rollback and reopening the exact retry. Identity choice, pending attempt and approval wait retention are also covered by the existing shared-controller test.
 
 Validation: `npm run build` and `npm run typecheck` pass; focused bridge/setup/enrollment suite passes 78/78. Browser checks pass 80 responsive states across five widths (1440/1024/768/390/320) with isolated in-memory APIs and Electron operations. State screenshots reset modal scroll to the top so clipped offscreen controls are not measured as overlaps. [Resume regression screenshots](artifact://art_18e3eeecd054d3b2) contain 20 focused captures; downloaded bundle matched all 21 source files and its manifest.
 

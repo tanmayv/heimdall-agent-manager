@@ -146,31 +146,10 @@ service and real SQLite repositories. Its test-only login route mints a normal
 SQLite-backed session in place of completing OIDC. It is not a production Hub
 entrypoint or a test of the identity provider. Never point it at a live database.
 
-`tests/fixtures/home-widgets/capture-sync.mjs` launches this composition and Vite
-with fresh evidence/database/profile directories, and uses independent Chromium
-browser contexts. Layout requests use the production browser adapter and real
-HTTP/SQLite route. Other widget data remains a visual fixture and is not evidence
-of Activity, Uptime, task-chain or Fleet persistence. The harness records actual
-wire revisions/statuses, native desktop/mobile editing, a process restart and
-DB reopen, offline recovery, conditional imports and switched-cookie refusal.
-The sibling SQLite tests separately exercise upgrade from the pre-layout schema
-and preserve the historical migration ledger. Screenshots cover 1440px desktop
-and 390px mobile, including saved layout and recovery states.
-
-Build the fixture with the repository's pinned toolchain, then run the harness
-with an available Chromium binary and a new output directory:
-
-```bash
-nix develop --command bash scripts/dev-odin.sh build-debug tests/fixtures/home-layout-hub
-HOME_HUB_BINARY=/path/printed/by/build \
-HOME_CHROMIUM=/path/to/chromium \
-HOME_CAPTURE_SHA="$(git rev-parse HEAD)" \
-HOME_CAPTURE_TREE="$(git rev-parse HEAD^{tree})" \
-node tests/fixtures/home-widgets/capture-sync.mjs /new/evidence/directory
-```
-
-Ports default to UI 5196, Hub 5197 and CDP 9346; override with `HOME_UI_PORT`,
-`HOME_HUB_PORT`, and `HOME_CDP_PORT`. Existing suites/builds are delegated to the
-designated Test Runner. Final commit/tree, commands, warning/skip counts, browser
-reports and independent review are recorded in the integration task handoff;
-source coverage descriptions here do not assert that every suite is leak-free.
+The one-off browser capture harness that drove this composition with Vite and
+Chromium (`tests/fixtures/home-widgets/capture-sync.mjs`, since removed; git
+history at 0b3302289) recorded wire revisions/statuses, native desktop/mobile
+editing, a process restart and DB reopen, offline recovery, conditional imports
+and switched-cookie refusal. The sibling SQLite tests separately exercise
+upgrade from the pre-layout schema and preserve the historical migration ledger.
+Source coverage descriptions here do not assert that every suite is leak-free.

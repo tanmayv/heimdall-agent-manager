@@ -1,5 +1,5 @@
 // Opt-in, authenticated smoke against a named local Hub/Bridge; never production.
-// See docs/codex-app-server-smoke.md for setup and commands.
+// Its setup doc (docs/codex-app-server-smoke.md) was removed; git history at 0b3302289.
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
