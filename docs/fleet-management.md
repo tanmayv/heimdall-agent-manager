@@ -131,7 +131,7 @@ continues refusing excluded-to-chain promotion.
 ## Apply, status and retry (REQ-FLEET-3, 4, 6, 7)
 
 Wire shapes live in `src/contracts/fleet_settings.odin` with the TypeScript mirror
-in `src/ui/api/fleetSettings.ts`. `Fleet_Settings_Draft` has
+in `src/ui/api/endpoints/bridgeFleet.ts`. `Fleet_Settings_Draft` has
 `expected_revision`, `default_runtime`, and the complete `overrides` array. Reads
 return `Fleet_Settings` with `bridge_id` and `revision`.
 

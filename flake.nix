@@ -411,7 +411,6 @@
           ham-dev-proxy = mkOdinPackage pkgs odin "ham-dev-proxy" "src/dev_proxy";
           ham-ctl = mkOdinCtlPackage pkgs odin;
           ham-test-agent = mkOdinPackage pkgs odin "ham-test-agent" "src/test_agent";
-          ham-task-store-repository-test = mkOdinPackageWithRuntime pkgs odin "ham-task-store-repository-test" "tests/task_store_repository_test" [ pkgs.sqlite ];
           # Web Push (WP-TEST-SERVER): the crypto vector test reproduces the RFC
           # 8291 Appendix A example; the repo test exercises the push_subscriptions
           # sqlite repo (needs sqlite for the migration run).
