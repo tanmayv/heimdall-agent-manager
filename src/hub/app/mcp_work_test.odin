@@ -399,10 +399,17 @@ mcp_work_pending_test :: proc(w: ^Work_Test) {
 	testing.expect_value(t, work_text(done, "task_state"), "in_review")
 	rows = pending_row(pending_records(w, only), task);if !testing.expect_value(t, len(rows), 1) do return
 	testing.expect_value(t, work_text(rows[0], "status"), "in_review")
-	_, posted, rerr := tv2.user_review(&g.task_engine, {user_id = w.view.owner, kind = .Session}, task.task_id, {verdict = "request_changes", summary = "vault:v2:changes"})
+	_, posted, rerr := tv2.user_review(&g.task_engine, {user_id = w.view.owner, kind = .Session}, task.task_id, {verdict = "request_changes", summary = "Add the missing tests"})
 	testing.expectf(t, posted, "review: %v", rerr)
 	rows = pending_row(pending_records(w, only), task);if !testing.expect_value(t, len(rows), 1) do return
 	testing.expect_value(t, work_text(rows[0], "status"), "changes_requested")
+	// The same fetch that shows the brief says what the review asked for (R5).
+	detail := work_call(w, "tasks.get", json.Object{"chain_id" = json.String(string(chain.chain_id)), "task_id" = json.String(string(task.task_id))})
+	if items, _ := detail["tasks"].(json.Array); testing.expect_value(t, len(items), 1) {
+		got, _ := items[0].(json.Object)
+		testing.expect_value(t, work_text(got, "changes_requested_summary"), "Add the missing tests")
+		testing.expect_value(t, work_text(got, "changes_requested_by"), "user")
+	}
 	testing.expect_value(t, work_text(rows[0], "holder_agent_instance_id"), instance_id)
 	testing.expect_value(t, work_text(rows[0], "holder_label"), "Pending session")
 	testing.expect_value(t, len(pending_records(w, json.Object{"agent_instance_id" = json.String(instance_id), "unclaimed_only" = json.Boolean(true)})), 0)
