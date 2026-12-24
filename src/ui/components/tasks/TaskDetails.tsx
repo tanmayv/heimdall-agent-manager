@@ -22,6 +22,8 @@ import { ReviewVoteMark } from './ReviewVoteMark';
 import { describeEffectivePlacement, taskEffectivePlacement } from './fleetSelection';
 import { TaskComposer } from './TaskComposer';
 import { TaskCommentsThread } from '../taskchain/TaskCommentsThread';
+import { ExternalWorkBlock } from './ExternalWorkBlock';
+import { externalWorkStatus } from './externalWork';
 
 export interface TaskDetailsProps {
   chainId: string;
@@ -278,6 +280,7 @@ export const TaskDetails: React.FC<TaskDetailsProps> = ({
   ];
 
   const visibleEvents = showAllEvents ? events : events.slice(-TIMELINE_PREVIEW);
+  const external = externalWorkStatus(task, chainFleets);
 
   return (
     <div data-debug-id={`task-details-${taskId}`} className="space-y-4 border-t border-subtle pb-4 pl-5 pr-3 pt-3 text-xs">
@@ -287,6 +290,7 @@ export const TaskDetails: React.FC<TaskDetailsProps> = ({
           <Text as="p" role="body-sm" tone="muted">Check the agent’s bridge, provider, and model settings. Updating its fleet settings retries dispatch.</Text>
         </Block>
       )}
+      {external && <ExternalWorkBlock taskId={taskId} status={external} />}
       {hold && (
         <Block title={hold.checkpoint_requested ? 'Held · checkpoint requested' : 'Held'} debugId="task-hold-block">
           {hold.reason ? <AuthoredText value={hold.reason} debugId="task-hold-reason" /> : null}

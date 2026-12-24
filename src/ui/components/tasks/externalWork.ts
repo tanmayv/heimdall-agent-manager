@@ -1,0 +1,27 @@
+import type { TaskWire } from '../../api/taskWire';
+import type { TaskChainFleet } from '../../api/endpoints/taskChains';
+import { getTaskPeople, normalizeTaskState, workLease } from './taskV2Types';
+
+/**
+ * External work (docs/plans/external-agents.md 12.7 R1/R2): the task's
+ * assignee works in this chain only as an external agent, so Ninjy never
+ * launches it; an external session pulls the task over MCP or ham-ctl.
+ */
+export interface ExternalWorkStatus {
+  /** The instance holding the work claim, if any; its session link is fetched from it. */
+  holderInstanceId: string;
+  /** No session holds the work yet. */
+  waiting: boolean;
+}
+
+export function externalWorkStatus(task: TaskWire, fleets: TaskChainFleet[]): ExternalWorkStatus | null {
+  const assignee = getTaskPeople(task).assignee;
+  if (!assignee) return null;
+  const row = fleets.find((f) => f.agent_id === assignee);
+  if (row?.runner !== 'external') return null;
+  const state = normalizeTaskState(task.state);
+  if (state === 'done' || state === 'cancelled') return null;
+  const lease: any = workLease(task);
+  const holderInstanceId = String(lease?.holder_instance_id || '');
+  return { holderInstanceId, waiting: !holderInstanceId };
+}

@@ -163,9 +163,9 @@ seed_instance :: proc(fx: ^Fixture, chain: domain.Task_Chain, id, agent_id, brid
 	return saved
 }
 
-seed_fleet :: proc(fx: ^Fixture, chain: domain.Task_Chain, agent_id: string, capacity := 1, bridge_id := "", idle_ttl := 0, paused := false) {
+seed_fleet :: proc(fx: ^Fixture, chain: domain.Task_Chain, agent_id: string, capacity := 1, bridge_id := "", idle_ttl := 0, paused := false, runner := "") {
 	now := platform.clock_now(&fx.clock)
-	_, _ = iface.taskchain_upsert_fleet(&fx.repo, domain.Task_Chain_Fleet{task_chain_id = chain.chain_id, agent_id = agent_id, capacity = capacity, idle_ttl_seconds = idle_ttl, bridge_id = bridge_id, paused = paused, created_at = now, updated_at = now})
+	_, _ = iface.taskchain_upsert_fleet(&fx.repo, domain.Task_Chain_Fleet{task_chain_id = chain.chain_id, agent_id = agent_id, capacity = capacity, idle_ttl_seconds = idle_ttl, bridge_id = bridge_id, paused = paused, runner = runner, created_at = now, updated_at = now})
 }
 
 seed_directory :: proc(fx: ^Fixture, chain: domain.Task_Chain, id, bridge_id: string, vcs_kind: string = "") {

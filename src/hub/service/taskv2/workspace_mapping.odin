@@ -48,7 +48,7 @@ workspace_mapping_candidate :: proc(svc: ^Service, task_id: domain.Task_ID) -> (
 		resolved = p.bridge_id != ""
 	} else {
 		fleet, row := fleet_row_for_agent(ctx.fleets[:], assignee)
-		if !row || fleet.paused do return {}, false
+		if !row || fleet.paused || domain.fleet_is_external(fleet) do return {}, false
 		p, resolved = resolve_placement(&ctx, task, fleet, true)
 	}
 	if reason, _ := placement_problem(svc, &ctx, p, resolved, assignee); reason != "workspace_missing" do return {}, false

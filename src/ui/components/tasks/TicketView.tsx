@@ -35,6 +35,8 @@ import { TicketRecallCard } from './TicketRecallCard';
 import { TicketDetailsCard } from './TicketDetailsCard';
 import { TicketSkeleton } from './TicketCard';
 import { TicketPlacement } from './TicketPlacement';
+import { ExternalWorkBlock } from './ExternalWorkBlock';
+import { externalWorkStatus } from './externalWork';
 
 /** Below this width the side column stacks above the main column (REQ-T3). */
 export const TICKET_TWO_COLUMN_MIN_PX = 900;
@@ -211,6 +213,7 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
   const attempt = attemptInfo(task);
   const lease = workClaim(task);
   const hold = taskHold(task);
+  const external = externalWorkStatus(task, ctx.fleets || []);
   const ask = ticketAsk(task);
   const rework = isRework(task);
   const isGate = task.kind === 'gate';
@@ -413,6 +416,7 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
           {actions.error}
         </Text>
       )}
+      {external && <ExternalWorkBlock taskId={taskId} status={external} />}
     </div>
   );
 

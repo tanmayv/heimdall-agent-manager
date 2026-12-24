@@ -541,28 +541,31 @@ fire_ready_unclaimed :: proc(svc: ^Service, u: ^Uow, t: Timer) -> Fire_Result {
 	p := json_begin()
 	json_str(&p, "since", task.ready_since)
 	reason := ""
-	if assignee_fleet_paused(svc, task) {
+	if row, has_row := assignee_fleet_row(svc, task); has_row && row.paused {
 		reason = fmt.tprintf("assignee fleet row paused: %s", brief_assignee(task.brief_json))
+		json_str(&p, "reason", reason)
+	} else if has_row && domain.fleet_is_external(row) {
+		reason = fmt.tprintf("waiting for an external agent: %s", brief_assignee(task.brief_json))
 		json_str(&p, "reason", reason)
 	}
 	if _, aok, _ := append_event(svc.repo, svc.clock, task, hub_actor(), EV_READY_UNCLAIMED, json_end(&p)); !aok do return .Failed
 	effect_publish_task(u, task, "ready_unclaimed")
 	line := fmt.tprintf("[taskv2] ready_unclaimed: task %s (%s) ready since %s", task.task_id, task.title, task.ready_since)
-	if reason != "" do line = fmt.tprintf("%s (%s; resume with task-chain fleet resume)", line, reason)
+	if reason != "" && strings.has_prefix(reason, "waiting for an external agent") do line = fmt.tprintf("%s (%s)", line, reason)
+	else if reason != "" do line = fmt.tprintf("%s (%s; resume with task-chain fleet resume)", line, reason)
 	effect_notify_task(svc, u, task, "ready_unclaimed", line)
 	return .Acted
 }
 
-// assignee_fleet_paused: the fleet row of the task's assignee is paused.
+// assignee_fleet_row: the fleet row of the task's assignee, if any.
 @(private = "file")
-assignee_fleet_paused :: proc(svc: ^Service, task: domain.Task) -> bool {
+assignee_fleet_row :: proc(svc: ^Service, task: domain.Task) -> (domain.Task_Chain_Fleet, bool) {
 	assignee := brief_assignee(task.brief_json)
-	if assignee == "" do return false
+	if assignee == "" do return {}, false
 	fleets, ferr := iface.taskchain_list_fleets_by_chain(svc.repo, task.chain_id, task.owner_user_id)
-	if ferr.code != .None do return false
+	if ferr.code != .None do return {}, false
 	defer delete(fleets)
-	f, ok := fleet_row_for_agent(fleets, assignee)
-	return ok && f.paused
+	return fleet_row_for_agent(fleets, assignee)
 }
 
 // fire_rematch: the task is still Ready / In review (same state as when armed)

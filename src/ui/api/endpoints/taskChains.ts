@@ -37,6 +37,9 @@ export type UpdateTaskChainInput = {
   coordinatorAgentInstanceId?: string;
 };
 
+/** Who runs a fleet row's agent: a Bridge launch (default) or an external agent that pulls the work. */
+export type FleetRunner = 'bridge' | 'external';
+
 export interface TaskChainFleet {
   bridge_models?: Record<string, { provider: string; provider_profile?: string; model: string }>;
   task_chain_id?: string;
@@ -58,6 +61,8 @@ export interface TaskChainFleet {
   provider_group_strategy?: string;
   /** REQ-SCHED-2: the row's one pause switch; no new lease of any kind, live leases continue. */
   paused?: boolean;
+  /** 'external': this agent works in the chain only as an external agent and is never launched. */
+  runner?: FleetRunner;
   /** Advisory text from a fleet PUT. */
   warning?: string;
   /** What the matcher would apply for this row (hub-resolved, plan REQ-UI-12). */
@@ -148,6 +153,7 @@ export function normalizeFleet(f: any): TaskChainFleet {
     bridge_id: bridgeId,
     bridgeId,
     paused: f?.paused === true,
+    runner: f?.runner === 'external' ? 'external' : 'bridge',
     warning: typeof f?.warning === 'string' && f.warning ? f.warning : undefined,
     effective: f?.effective && typeof f.effective === 'object' ? (f.effective as EffectivePlacement) : null,
     restarted_instance_ids: Array.isArray(f?.restarted_instance_ids)
@@ -240,6 +246,8 @@ export const taskChainsApi = heimdallApi.injectEndpoints({
       model?: string;
       bridgeId?: string;
       bridge_id?: string;
+      /** 'external' keeps the row for external agents only; omitted keeps the row's runner. */
+      runner?: FleetRunner;
       /** Ask the hub to relaunch this row's live instances with the new provider/model. */
       restartLiveInstances?: boolean;
       /** A Provider Group for the row ('' clears it; omitted keeps it while provider/model are unchanged). */
@@ -266,9 +274,11 @@ export const taskChainsApi = heimdallApi.injectEndpoints({
         bridge_models,
         provider_group_id,
         provider_group_strategy,
+        runner,
       }) => {
         try {
           const body: any = { capacity };
+          if (runner !== undefined) body.runner = runner;
           if (provider !== undefined) body.provider = provider;
           if (model !== undefined) body.model = model;
           if (provider_profile !== undefined) body.provider_profile = provider_profile;

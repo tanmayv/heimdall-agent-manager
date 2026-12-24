@@ -2161,6 +2161,9 @@ Upsert_Fleet_Input :: struct {
 	// paused (REQ-SCHED-2): nil keeps the row's pause switch; set, it is saved
 	// in the same write as the rest of the row.
 	paused:           ^bool,
+	// runner (docs/plans/external-agents.md 12.7 R1): nil keeps the row's runner;
+	// set, "bridge" or "external".
+	runner:           ^string,
 	// provider_group_id (REQ-PG-5): nil keeps the row's group, unless the call
 	// names a concrete provider/model (which clears it); set, the row launches
 	// from that Provider Group ("" clears it) with provider_group_strategy.
@@ -2286,6 +2289,7 @@ upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 		s := agent.fleet_service(service.agent_service)
 		if e := fleet_settings.group_check(&s, chain.owner_user_id, bridge_id, trimmed_agent, {provider_group_id = group_id, provider_group_strategy = group_strategy}); e.code != .None do return {}, e
 	}
+	if input.runner != nil && !domain.fleet_runner_valid(input.runner^) do return {}, domain.domain_error(.Validation_Failed, "runner must be bridge or external")
 	now := platform.clock_now(service.clock)
 	fleet := domain.Task_Chain_Fleet{
 		provider_group_id = group_id,
@@ -2301,6 +2305,7 @@ upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 		model             = input.model,
 		bridge_id        = bridge_id,
 		paused           = input.paused^ if input.paused != nil else existing.paused,
+		runner           = input.runner^ if input.runner != nil else existing.runner,
 		created_at       = existing.created_at if existing.created_at != "" else now,
 		updated_at       = now,
 	}

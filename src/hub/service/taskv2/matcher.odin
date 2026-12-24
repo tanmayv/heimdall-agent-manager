@@ -434,7 +434,9 @@ grant_work :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.Tas
 	}
 	fleet, has_row := fleet_row_for_agent(ctx.fleets[:], assignee)
 	if !has_row && sandboxed do fleet, has_row = sandbox_soloist_fleet(ctx, assignee)
-	if !has_row || fleet.paused do return
+	// An external-runner row is never launched or woken: an external agent
+	// pulls the work (docs/plans/external-agents.md 12.7 R1).
+	if !has_row || fleet.paused || domain.fleet_is_external(fleet) do return
 	evs, _ := task_fold_events(svc, task)
 	view := fold_task(evs, fold_input_for_task(task, true))
 	prefer := ""
@@ -514,7 +516,7 @@ grant_reviews :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 		}
 		fleet, has_row := fleet_row_for_agent(ctx.fleets[:], agent_id)
 		if !has_row && ctx_sandboxed(svc, ctx) do fleet, has_row = sandbox_soloist_fleet(ctx, agent_id)
-		if !has_row || fleet.paused do continue
+		if !has_row || fleet.paused || domain.fleet_is_external(fleet) do continue
 		base, pok := resolve_placement(ctx, task, fleet, false)
 		pick := pick_instance(svc, u, ctx, task, fleet, base, pok, placement_restriction(task, fleet, false), domain.LEASE_KIND_REVIEW, "")
 		if !pick.found {
@@ -794,6 +796,7 @@ grant_inline_for_instance :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_Cha
 		if !listed do continue
 		if review_lease_live_for(&ctx, svc, task.task_id, inst.agent_id) do continue
 		if fleet.paused { note_refusal(&refusal, task.task_id, "this agent's fleet row is paused"); continue }
+		if reason := fleet_runner_refusal(fleet, inst); reason != "" { note_refusal(&refusal, task.task_id, reason); continue }
 		if task_is_held(task) { note_refusal(&refusal, task.task_id, "task is held"); continue }
 		if requirements_stale_review(svc, task) { note_refusal(&refusal, task.task_id, "task requirements changed; the review waits for the worker"); continue }
 		if restrict := placement_restriction(task, fleet, false); restrict != "" && restrict != inst.bridge_id { note_refusal(&refusal, task.task_id, "this agent's fleet row is placed on another bridge"); continue }
@@ -818,6 +821,7 @@ grant_inline_for_instance :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_Cha
 		if brief_assignee(task.brief_json) != inst.agent_id do continue
 		if task_has_live_lease(&ctx, task.task_id, domain.LEASE_KIND_WORK) do continue
 		if fleet.paused { note_refusal(&refusal, task.task_id, "this agent's fleet row is paused"); continue }
+		if reason := fleet_runner_refusal(fleet, inst); reason != "" { note_refusal(&refusal, task.task_id, reason); continue }
 		if reason := inline_bridge_refusal(task, fleet, inst); reason != "" { note_refusal(&refusal, task.task_id, reason); continue }
 		placement := inline_placement(&ctx, fleet, inst)
 		if placement.directory_id != "" && directory_has_work_lease_ctx(&ctx, placement.directory_id) { note_refusal(&refusal, task.task_id, "another work lease is live on this chain directory"); continue }
@@ -867,6 +871,7 @@ grant_inline_task_for_instance :: proc(svc: ^Service, u: ^Uow, chain: domain.Tas
 		fleet = {task_chain_id = chain.chain_id, agent_id = inst.agent_id, capacity = 1}
 	}
 	if fleet.paused do return {}, {}, false, domain.domain_error(.Conflict, "this agent's fleet row is paused on the chain")
+	if reason := fleet_runner_refusal(fleet, inst); reason != "" do return {}, {}, false, domain.domain_error(.Conflict, reason)
 	// One point read of the named task, not the chain's tasks.
 	if task, found, _ := iface.taskchain_get_task(svc.repo, task_id); found && task.chain_id == chain.chain_id && task.owner_user_id == chain.owner_user_id {
 		if task.state != .Ready || task.kind == .Gate do return {}, {}, false, domain.domain_error(.Conflict, "task is not ready")
@@ -1002,6 +1007,10 @@ dispatch_blockers :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.
 		append(&out, fmt.tprintf("%s: fleet row is paused", fleet.agent_id))
 		return out[:]
 	}
+	if domain.fleet_is_external(fleet) {
+		append(&out, fmt.tprintf("%s: waiting for an external agent to take it", fleet.agent_id))
+		return out[:]
+	}
 	placement, pok := resolve_placement(&ctx, task, fleet, true)
 	if !pok {
 		// choose_bridge's refusal (C4.1) when it gave one, so this agrees with the card.
@@ -1105,4 +1114,13 @@ record_grant_placement_failure :: proc(ctx: ^Match_Context, task: domain.Task, f
 	reason := jsonx.extract_string(err.details_json, "code", "launch_refused", true, context.temp_allocator)
 	append_placement_failure(&failures, ctx, task, fleet, placement, phase, reason, err.message, "grant")
 	for failure in failures do append(&ctx.grant_failures, Grant_Placement_Failure{task.task_id, failure})
+}
+
+// fleet_runner_refusal: on an external-runner row only an external instance
+// takes work or reviews (docs/plans/external-agents.md 12.7 R1). A Bridge
+// instance of the same agent is refused, so the row's work never runs on a
+// Bridge by accident.
+fleet_runner_refusal :: proc(fleet: domain.Task_Chain_Fleet, inst: domain.Agent_Instance) -> string {
+	if domain.fleet_is_external(fleet) && !domain.agent_instance_is_external(inst) do return "this agent works in the chain only as an external agent"
+	return ""
 }

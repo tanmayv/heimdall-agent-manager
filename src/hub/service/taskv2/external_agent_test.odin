@@ -1,5 +1,6 @@
 package taskv2
 
+import "core:strings"
 import "core:testing"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
@@ -68,4 +69,38 @@ test_reuse_scan_does_not_count_external_instance :: proc(t: ^testing.T) {
 	testing.expect_value(t, scan.occupied, 0)
 	testing.expect_value(t, scan.verification_wait, "")
 	testing.expect(t, !scan.have_live && !scan.have_warm, "an external instance is never a reuse candidate")
+}
+
+// An external-runner fleet row (docs/plans/external-agents.md 12.7 R1): the
+// matcher never launches or wakes a Bridge instance for its work, a Bridge
+// instance of the same agent is refused on lease next, and dispatch says
+// the work waits for an external agent.
+@(test)
+test_external_runner_row_is_never_launched_on_a_bridge :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "m_external_runner")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	fx.svc.fixture_process_fact = external_process_fact
+	chain := seed_live_chain(t, fx, "chain_xr")
+	seed_fleet(fx, chain, "agt_w", capacity = 1, runner = domain.FLEET_RUNNER_EXTERNAL)
+	seed_instance(fx, chain, "inst_w1", "agt_w", "br_1", "idle")
+	seed_instance(fx, chain, "inst_ext", "agt_w", "", domain.RUNTIME_STATUS_EXTERNAL)
+
+	t1 := publish_task(t, fx, chain, "task_1")
+	testing.expect_value(t, t1.state, domain.Task_State.Ready)
+	_, bridge_held := lease_of(fx, "inst_w1")
+	testing.expect(t, !bridge_held, "the bridge instance is never granted external work")
+	testing.expect(t, !wake_log_has_run(log, "inst_w1"), "the bridge instance is never woken for it")
+	testing.expect(t, !wake_log_has_run(log, "inst_ext"), "the external instance is never woken")
+
+	res, nok, _ := lease_next(&fx.svc, inst_auth("inst_w1"), Lease_Next_Input{})
+	testing.expect(t, nok && res.status == "none", res.status)
+	testing.expect(t, strings.contains(res.reason, "external agent"), res.reason)
+
+	// The external instance's own inline grant needs PR 80's bridge-less
+	// grant path; its test lands with the pull-loop change (12.7 R4).
+	blockers := dispatch_blockers(&fx.svc, chain, get_task(fx, "task_1"))
+	found := false
+	for b in blockers do if strings.contains(b, "external agent") do found = true
+	testing.expect(t, found, "dispatch blockers say the work waits for an external agent")
 }

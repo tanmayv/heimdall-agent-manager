@@ -35,12 +35,13 @@ Control_Configuration_Fleet :: struct {
 	idle_ttl_seconds:   int,
 	paused:             bool,
 	bridge_models_json: string,
+	runner:             string,
 }
 Control_Configuration_Fields :: struct {chain:Control_Configuration_Chain,fleet:[]Control_Configuration_Fleet}
 
 control_configuration_fields :: proc(chain:domain.Task_Chain,rows:[]domain.Task_Chain_Fleet)->Control_Configuration_Fields {
 	fleet:=make([]Control_Configuration_Fleet,len(rows),context.temp_allocator)
-	for row,i in rows do fleet[i]={row.agent_id,row.bridge_id,row.provider,row.provider_profile,row.model,row.capacity,row.min_warm,row.idle_ttl_seconds,row.paused,row.bridge_models_json}
+	for row,i in rows do fleet[i]={row.agent_id,row.bridge_id,row.provider,row.provider_profile,row.model,row.capacity,row.min_warm,row.idle_ttl_seconds,row.paused,row.bridge_models_json,row.runner if row.runner!="" else domain.FLEET_RUNNER_BRIDGE}
 	return {chain={chain.chain_id,chain.owner_user_id,chain.title,chain.description,chain.publish_state,chain.status,chain.kind,chain.coordinator_agent_instance_id,chain.max_parallel,chain.review_reserve},fleet=fleet}
 }
 
@@ -55,7 +56,7 @@ control_configuration :: proc(s:^Control_Service,chain:domain.Task_Chain)->(revi
 	defer if len(encoded)>0 do crypto.zero_explicit(raw_data(encoded),len(encoded))
 	if eerr!=nil do return "",nil,false
 	visible:=make(json.Array,0,len(rows),context.temp_allocator)
-	for row in rows do append(&visible,json.Object{"agent_id"=json.String(row.agent_id),"bridge_id"=json.String(row.bridge_id),"provider"=json.String(row.provider),"provider_profile"=json.String(row.provider_profile),"model"=json.String(row.model),"capacity"=json.Integer(row.capacity),"paused"=json.Boolean(row.paused),"bridge_models_json"=json.String(row.bridge_models_json)})
+	for row in rows do append(&visible,json.Object{"agent_id"=json.String(row.agent_id),"bridge_id"=json.String(row.bridge_id),"provider"=json.String(row.provider),"provider_profile"=json.String(row.provider_profile),"model"=json.String(row.model),"capacity"=json.Integer(row.capacity),"paused"=json.Boolean(row.paused),"runner"=json.String(row.runner if row.runner!="" else domain.FLEET_RUNNER_BRIDGE),"bridge_models_json"=json.String(row.bridge_models_json)})
 	return auth.sha256_hex(string(encoded)),visible,true
 }
 
