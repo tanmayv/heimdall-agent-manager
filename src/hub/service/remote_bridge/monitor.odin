@@ -93,14 +93,17 @@ monitor_watched :: proc(svc: ^Service, rec: domain.Remote_Bridge, has_run: bool)
 }
 
 // monitor_prompt: whether this owner is read at the prompt pace (see the header).
-monitor_prompt :: proc(rec: domain.Remote_Bridge, has_run: bool, now: i64, hub_paused := false) -> bool {
+monitor_prompt :: proc(rec: domain.Remote_Bridge, has_run: bool, now: i64, paused := false) -> bool {
 	if rec.stop_requested_at != "" && rec.stop_failed_at == "" do return true
+	// Held or paused (C5.4): a record with a container is stopped within a tick.
+	held_or_paused := rec.hold_reason != "" || paused
 	#partial switch rec.state {
 	case .Starting, .Connected:
-		return rec.hold_reason != "" || hub_paused // a held record that connects is drained at once
+		return held_or_paused // a held or paused record that connects is drained at once
 	case .Draining:
 		return true // the stop is in flight (or its note is missing: DRAIN_UNMARKED_AFTER_MS)
 	case .Sleeping:
+		if held_or_paused && has_run do return true
 		moved, ok := ms_of(rec.updated_at)
 		return has_run && ok && now - moved < PROMPT_AFTER_DISCONNECT_MS
 	case .Disabled, .Needs_Reenroll:
@@ -121,7 +124,7 @@ monitor_all :: proc(svc: ^Service, worker: ^Worker_Client) -> (int, domain.Domai
 	quick.max_attempts = 1
 	quick.timeout_ms = MONITOR_TIMEOUT_MS
 	// C5.4: the kill switch, read once per sweep (a CLI change re-runs placement).
-	paused := pause_sweep(svc)
+	pauses := pause_sweep(svc)
 	reads, failed := 0, 0
 	// The sweep starts where the last one ended early, so owners whose reads keep
 	// failing cannot keep every later owner unread (each sweep reads past them).
@@ -153,7 +156,8 @@ monitor_all :: proc(svc: ^Service, worker: ^Worker_Client) -> (int, domain.Domai
 			}
 		}
 		st := monitor_state(svc, rec.owner_user_id)
-		gap := i64(STATUS_READ_MIN_GAP_MS) if monitor_prompt(rec, has_run, now, paused) else i64(MONITOR_INTERVAL_MS)
+		rec_paused, _ := pause_view_covers(pauses, rec.owner_user_id)
+		gap := i64(STATUS_READ_MIN_GAP_MS) if monitor_prompt(rec, has_run, now, rec_paused) else i64(MONITOR_INTERVAL_MS)
 		if st.last_read_ms != 0 && now - st.last_read_ms < gap do continue
 		status, answered, limited := read_status(svc, rec.owner_user_id, &quick, .Monitor)
 		if !limited {
@@ -174,14 +178,15 @@ monitor_all :: proc(svc: ^Service, worker: ^Worker_Client) -> (int, domain.Domai
 		st.failing_since = 0
 		if worker_state_running(status.state) do st.last_running_ms = now
 		monitor_store(svc, rec.owner_user_id, st)
-		monitor_answer(svc, &quick, rec, status, now, paused)
+		monitor_answer(svc, &quick, rec, status, now, pauses)
 	}
 	return reads, {}
 }
 
 // monitor_answer acts on one answered read (plan §3.2's table).
 @(private = "file")
-monitor_answer :: proc(svc: ^Service, worker: ^Worker_Client, rec: domain.Remote_Bridge, status: Worker_Status, now: i64, hub_paused := false) {
+monitor_answer :: proc(svc: ^Service, worker: ^Worker_Client, rec: domain.Remote_Bridge, status: Worker_Status, now: i64, pauses: Pause_View = {}) {
+	paused, by_hub := pause_view_covers(pauses, rec.owner_user_id)
 	owner := rec.owner_user_id
 	if status.state_lost && rec.bridge_id != "" && is_active(rec.state) {
 		_ = mark_needs_reenroll(svc, rec.bridge_id, "state_lost")
@@ -230,16 +235,16 @@ monitor_answer :: proc(svc: ^Service, worker: ^Worker_Client, rec: domain.Remote
 	case .Sleeping:
 		if held && rec.hold_reason != "" {
 			_ = stop_unconnected(svc, owner, worker, hold_stop_reason(hold))
-		} else if hub_paused {
-			_ = stop_unconnected(svc, owner, worker, .Hub_Paused)
+		} else if paused {
+			_ = stop_unconnected(svc, owner, worker, .Hub_Paused if by_hub else .Account_Paused)
 		} else if moved, ok := ms_of(rec.updated_at); ok && now - moved > ORPHAN_AFTER_MS {
 			_ = stop_unconnected(svc, owner, worker, .Orphan)
 		}
 	case .Connected:
 		if held && rec.hold_reason != "" {
 			_, _ = drain(svc, owner, worker, hold_drain_reason(hold))
-		} else if hub_paused {
-			_, _ = drain(svc, owner, worker, .Hub_Paused) // no per-owner hold
+		} else if paused {
+			_, _ = drain(svc, owner, worker, .Hub_Paused if by_hub else .Account_Paused) // no hold stored
 		}
 	}
 	// Disabled (no marker): no Worker call (C6.1's expiry pass owns the destroy retry).

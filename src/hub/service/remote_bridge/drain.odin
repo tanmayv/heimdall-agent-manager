@@ -28,7 +28,8 @@ Drain_Reason :: enum u8 {
 	Limit_Reached,
 	Paused,
 	User_Stop,
-	Hub_Paused, // the hub operator's kill switch (C5.4): no per-owner hold is stored
+	Hub_Paused,     // the kill switch (C5.4), operator-wide: no hold is stored
+	Account_Paused, // the kill switch for one account: no hold is stored (pause.odin)
 }
 
 DRAIN_REASON_IDS := [Drain_Reason]string{
@@ -38,6 +39,7 @@ DRAIN_REASON_IDS := [Drain_Reason]string{
 	.Paused        = "paused",
 	.User_Stop     = "user_stop",
 	.Hub_Paused    = "hub_paused",
+	.Account_Paused = "account_paused",
 }
 
 Stop_Reason :: enum u8 {
@@ -47,6 +49,7 @@ Stop_Reason :: enum u8 {
 	Limit_Reached,
 	Reenroll,
 	Hub_Paused,
+	Account_Paused,
 }
 
 STOP_REASON_IDS := [Stop_Reason]string{
@@ -56,6 +59,7 @@ STOP_REASON_IDS := [Stop_Reason]string{
 	.Limit_Reached = "limit_reached",
 	.Reenroll      = "reenroll",
 	.Hub_Paused    = "hub_paused",
+	.Account_Paused = "account_paused",
 }
 
 // HOLD_IDS: the stored hold_reason values (migration remote_bridge_008).

@@ -92,6 +92,7 @@ Service :: struct {
 	// last monitor sweep saw (only the reaper thread's sweep touches it).
 	env_paused:          bool,
 	switch_seen_version: i64,
+	switch_last_paused:  bool, // the last switch value read (kept on a failed read)
 	// note_activity throttle: bridge_id -> the last idle-clock write (unix ms).
 	activity_mu:     sync.Mutex,
 	activity_at:     map[string]i64,

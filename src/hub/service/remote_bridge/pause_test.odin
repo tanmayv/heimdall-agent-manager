@@ -168,7 +168,7 @@ test_paused_a_hello_from_a_container_the_hub_did_not_start_is_drained :: proc(t:
 		rec := pt_rec(e, O)
 		testing.expectf(t, rec.state == .Draining && rec.stop_requested_at != "", "%v: drained, got %v", kind, rec.state)
 		testing.expectf(t, e.stops[string(O)] == 1, "%v: one stop", kind)
-		testing.expect_value(t, rec.hold_reason, "paused" if kind == .Owner else "") // the hub switch stores no per-owner hold
+		testing.expect_value(t, rec.hold_reason, "") // neither kind stores a hold on the record
 	}
 }
 
@@ -292,5 +292,115 @@ test_resume_re_runs_placement :: proc(t: ^testing.T) {
 		before = e.changed
 		pt_resume(t, e, kind, O)
 		testing.expectf(t, e.changed > before, "%v: in-process resume re-runs placement", kind)
+	}
+}
+
+// ── Review round 1 (C5.4) ───────────────────────────────────────────────────
+
+// An account can be paused whatever its record's state, or before it has one; its
+// Enable and starts are then refused (enable_test.odin covers Enable).
+@(test)
+test_an_account_is_paused_in_every_record_state_and_before_it_has_one :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := pt_env(t)
+	defer pt_env_destroy(e)
+	D :: domain.User_ID("usr_p_disabled")
+	N :: domain.User_ID("usr_p_reenroll")
+	X :: domain.User_ID("usr_p_none")
+	pt_owner(t, e, D, .Disabled)
+	pt_owner(t, e, N, .Needs_Reenroll)
+	for o in ([]domain.User_ID{D, N, X}) {
+		r, err := pause_owner(&e.f.svc, o, &e.w, "operator")
+		testing.expectf(t, err.code == .None && r.newly_paused, "%s: paused (%s)", o, err.message)
+		adm, _ := admission(&e.f.svc, o)
+		testing.expectf(t, !adm.ok && adm.reason == ADMISSION_PAUSED, "%s: refused", o)
+		again, _ := pause_owner(&e.f.svc, o, &e.w, "operator")
+		testing.expectf(t, !again.newly_paused, "%s: already paused", o)
+	}
+	_, found, _ := iface.remote_bridge_get(&e.f.repo, X)
+	testing.expect(t, !found, "pausing creates no record")
+}
+
+// The account pause is separate from the record's hold: the owner's own Stop and the
+// limit hold survive a pause and its resume.
+@(test)
+test_a_pause_and_resume_keep_the_owners_own_stop :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := pt_env(t)
+	defer pt_env_destroy(e)
+	O :: domain.User_ID("usr_p_userstop")
+	pt_owner(t, e, O)
+	_, herr := set_hold(&e.f.svc, O, .User_Stop, .User, string(O))
+	testing.expect_value(t, herr.code, domain.Error_Code.None)
+	pt_pause(t, e, .Owner, O)
+	testing.expect_value(t, pt_rec(e, O).hold_reason, HOLD_IDS[.User_Stop])
+	pt_resume(t, e, .Owner, O)
+	testing.expect_value(t, pt_rec(e, O).hold_reason, HOLD_IDS[.User_Stop])
+	adm, _ := admission(&e.f.svc, O)
+	testing.expect(t, !adm.ok && adm.reason == ADMISSION_USER_STOP, "the owner's Stop still applies")
+}
+
+// The sweep never stops work on a failed switch read: it keeps the last value read.
+// Admission fails closed on the same failure.
+@(test)
+test_a_failed_switch_read_drains_nothing_and_admission_fails_closed :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := pt_env(t)
+	defer pt_env_destroy(e)
+	O :: domain.User_ID("usr_p_readfail")
+	pt_owner(t, e, O, .Starting, .Connected)
+	e.states[string(O)] = "running"
+	pt_sweep(e, 0) // read: not paused
+	testing.expect(t, sqlite.exec(&e.f.conn, "DROP TABLE hub_remote_bridge_switch;"), "drop the switch")
+	testing.expect(t, sqlite.exec(&e.f.conn, "DROP TABLE remote_bridge_paused_owners;"), "drop the account pauses")
+	for secs: i64 = 10; secs <= 120; secs += 10 do pt_sweep(e, secs)
+	testing.expect_value(t, pt_rec(e, O).state, domain.Remote_Bridge_State.Connected)
+	testing.expect_value(t, e.stops[string(O)], 0)
+	adm, err := admission(&e.f.svc, O)
+	testing.expect(t, !adm.ok && err.code != .None, "admission fails closed")
+}
+
+// A hub started with HEIMDALL_REMOTE_BRIDGES_PAUSED records it; the CLI (another
+// process, without the env) then refuses resume and reports the force.
+@(test)
+test_the_cli_refuses_resume_while_the_running_hub_is_env_forced :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := pt_env(t)
+	defer pt_env_destroy(e)
+	O :: domain.User_ID("usr_p_forced")
+	pt_owner(t, e, O)
+	with_env_paused(&e.f.svc, true)
+	pt_sweep(e, 0) // the hub records the force
+	cli := new_service(&e.f.repo, &e.f.clock)
+	err := set_hub_paused(&cli, false, "operator")
+	testing.expect_value(t, err.code, domain.Error_Code.Conflict)
+	sw, _ := iface.remote_bridge_switch_get(&e.f.repo)
+	testing.expect(t, sw.env_forced && !sw.paused, "forced recorded; the row itself unpaused")
+	// The hub restarted without the env: its sweep clears the record, resume works.
+	with_env_paused(&e.f.svc, false)
+	pt_sweep(e, 10)
+	testing.expect_value(t, set_hub_paused(&cli, false, "operator").code, domain.Error_Code.None)
+}
+
+// While paused, a sleeping record whose container still runs long after its
+// disconnect is read at the prompt pace and stopped within a tick, not 5 min.
+@(test)
+test_paused_a_long_disconnected_running_container_is_stopped_within_a_tick :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	for kind in Pause_Kind {
+		e := pt_env(t)
+		defer pt_env_destroy(e)
+		O :: domain.User_ID("usr_p_longsleep")
+		pt_owner(t, e, O, .Starting, .Connected)
+		e.states[string(O)] = "running"
+		pt_sweep(e, 0)
+		pt_at(e, 10)
+		pt_move(t, e, O, .Sleeping)
+		pt_sweep(e, 400) // well past the prompt window: read at the 5 min pace
+		before := e.stops[string(O)]
+		pt_pause(t, e, kind, O)
+		pt_sweep(e, 410)
+		pt_sweep(e, 420)
+		testing.expectf(t, e.stops[string(O)] > before, "%v: stopped within a tick of the pause", kind)
 	}
 }

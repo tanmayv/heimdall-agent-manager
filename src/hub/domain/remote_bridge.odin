@@ -185,6 +185,7 @@ REMOTE_BRIDGE_DEFAULT_SETTINGS :: Remote_Bridge_Settings{
 Remote_Bridge_Switch :: struct {
 	paused:     bool,
 	version:    i64,
+	env_forced: bool, // the running hub was started with HEIMDALL_REMOTE_BRIDGES_PAUSED
 	actor:      string,
 	updated_at: string,
 }

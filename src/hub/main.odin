@@ -169,14 +169,70 @@ is_remote_bridges_command :: proc() -> bool {
 REMOTE_BRIDGES_USAGE :: "usage: ham-hub remote-bridges pause|resume [--owner <user_id>] | remote-bridges status"
 
 run_remote_bridges_command :: proc(config: ^app.Hub_Config) -> (bool, string) {
-	if len(os.args) < 3 do return false, REMOTE_BRIDGES_USAGE
-	action := os.args[2]
-	parse_token_global_args(config)
-	graph: app.App_Graph
-	ok, message := app.build_graph(&graph, config^)
+	args, ok, message := remote_bridges_args(os.args[:])
 	if !ok do return false, message
+	parse_token_global_args(config)
+	// Every remaining flag must be a known hub flag (a mistyped --user must not turn a
+	// per-account command into the hub-wide one).
+	if gok, gmsg := parse_arg_list(config, args.global, true); !gok do return false, gmsg
+	graph: app.App_Graph
+	built, bmsg := app.build_graph(&graph, config^)
+	if !built do return false, bmsg
 	defer app.shutdown_graph(&graph)
-	return app.remote_bridges_switch_command(&graph, action, arg_value("--owner"))
+	return app.remote_bridges_switch_command(&graph, args.action, args.owner)
+}
+
+Remote_Bridges_Args :: struct {
+	action: string,
+	owner:  string,
+	global: []string, // [program, the hub's own flags...] for parse_arg_list
+}
+
+// remote_bridges_args validates `ham-hub remote-bridges <action> [--owner <id>]
+// [hub flags]`. A kill switch must not widen its scope on a typo: --owner needs a
+// value, may appear once and not with status; any other word after the action is
+// refused here, and any other flag by parse_arg_list (strict).
+remote_bridges_args :: proc(argv: []string) -> (Remote_Bridges_Args, bool, string) {
+	if len(argv) < 3 || argv[1] != "remote-bridges" do return {}, false, REMOTE_BRIDGES_USAGE
+	out := Remote_Bridges_Args{action = argv[2]}
+	switch out.action {
+	case "pause", "resume", "status":
+	case:
+		return {}, false, REMOTE_BRIDGES_USAGE
+	}
+	global := make([dynamic]string, 0, len(argv), context.temp_allocator)
+	append(&global, argv[0])
+	owner_seen := false
+	for i := 3; i < len(argv); i += 1 {
+		a := argv[i]
+		if a == "--owner" || strings.has_prefix(a, "--owner=") {
+			if owner_seen do return {}, false, "--owner may be given once"
+			owner_seen = true
+			v := ""
+			if a == "--owner" {
+				if i + 1 < len(argv) {
+					v = argv[i + 1]
+					i += 1
+				}
+			} else {
+				v = a[len("--owner="):]
+			}
+			v = strings.trim_space(v)
+			if v == "" || strings.has_prefix(v, "-") do return {}, false, "--owner needs an account id (user_id)"
+			out.owner = v
+			continue
+		}
+		if !strings.has_prefix(a, "--") do return {}, false, fmt.tprintf("unexpected argument %q; %s", a, REMOTE_BRIDGES_USAGE)
+		append(&global, a)
+		// A hub flag's value travels with it.
+		if !strings.contains(a, "=") && i + 1 < len(argv) && !strings.has_prefix(argv[i + 1], "--") {
+			append(&global, argv[i + 1])
+			i += 1
+		}
+	}
+	if out.action == "status" && owner_seen do return {}, false, "status takes no --owner"
+	out.global = global[:]
+	return out, true, ""
 }
 
 USERS_USAGE :: "usage: ham-hub users create --name <name> --email <email> | users link-oidc --user <user_id> [--issuer <iss>] --subject <sub> | users unlink-oidc --user <user_id> [--issuer <iss>] | users logout --user <user_id> | users disable|enable --user <user_id>"
