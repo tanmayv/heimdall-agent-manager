@@ -329,6 +329,12 @@ mcp_task_test_placement :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	testing.expect_value(t,mcp_task_target(g,owner,chain.chain_id,"agt_placement","brg_placement_a"),"placement_configuration_required")
 	testing.expect_value(t,mcp_task_target(g,owner,chain.chain_id,"agt_placement","brg_placement_offline"),"bridge_offline")
 	testing.expect_value(t,mcp_task_target(g,owner,chain.chain_id,"agt_missing","brg_placement_b"),"not_found: check assignee_agent_id with agents.list")
+	// An external-only row needs no bridge, provider or model (12.7 R1).
+	testing.expect_value(t,mcp_task_target(g,owner,chain.chain_id,"agt_placement",""),"placement_required")
+	testing.expect(t,sqlite.exec(&g.db,"UPDATE task_chain_fleets SET runner = 'external' WHERE agent_id = 'agt_placement'"))
+	testing.expect_value(t,mcp_task_target(g,owner,chain.chain_id,"agt_placement",""),"")
+	testing.expect_value(t,mcp_task_target(g,owner,chain.chain_id,"agt_placement","brg_placement_offline"),"")
+	testing.expect(t,sqlite.exec(&g.db,"UPDATE task_chain_fleets SET runner = 'bridge' WHERE agent_id = 'agt_placement'"))
 	foreign_owner:=domain.User_ID("foreign_owner")
 	_,user_ok,_:=iface.user_save(&g.repos.users,{user_id=foreign_owner,name="Synthetic foreign owner",status=.Active})
 	testing.expect(t,user_ok)

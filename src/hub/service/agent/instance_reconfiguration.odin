@@ -873,23 +873,49 @@ send_reconfiguration_launch :: proc(service: ^Agent_Service, op: domain.Instance
 	return start_command_send(service,inst.bridge_id,op.launch_command_id,inst.chain_id,{{bridge_id=inst.bridge_id,deliver=contracts.START_DELIVER_LAUNCH,launch_json=frame}},nil)
 }
 
+// instance_bridge_connected reports whether the instance's bridge is
+// connected now, so a send can start a stopped agent there, and whether the
+// bridge row still exists: a deleted bridge never comes back. A failed
+// lookup counts as offline (retryable), never as removed. When it is not
+// connected the message is stored and the agent is started when it can be.
+instance_bridge_connected :: proc(service: ^Agent_Service, instance_id: string) -> (connected: bool, exists: bool) {
+	inst, found, inst_err := iface.agent_get_instance(service.agents, instance_id)
+	if !found do return false, inst_err.code != .None && inst_err.code != .Not_Found
+	defer domain.agent_instance_destroy(&inst)
+	if inst.bridge_id == "" do return false, false
+	bridge, bridge_ok, bridge_err := iface.bridge_get_bridge(service.bridges, inst.bridge_id)
+	if !bridge_ok do return false, bridge_err.code != .None && bridge_err.code != .Not_Found
+	defer domain.bridge_destroy(&bridge)
+	// A revoked row still exists and can return: a sunset revocation is undone
+	// when its replacement enrollment rolls back. So it counts as offline.
+	return project_service.bridge_is_connected(service.bridge_runtime_registry, bridge), true
+}
+
 validate_instance_message_configuration :: proc(service: ^Agent_Service, owner: domain.User_ID, instance_id: string) -> (bool, domain.Domain_Error) {
 	inst, found, err := iface.agent_get_instance(service.agents, instance_id)
 	if !found do return false, err
 	defer domain.agent_instance_destroy(&inst)
 	if inst.owner_user_id != owner do return false, domain.domain_error(.Not_Found, "agent instance not found")
 	if idle, idle_err := reconfiguration_require_idle(service, instance_id); !idle do return false, idle_err
-	bridge, bridge_ok, bridge_err := iface.bridge_get_bridge(service.bridges, inst.bridge_id)
-	if !bridge_ok do return false, bridge_err
-	defer domain.bridge_destroy(&bridge)
-	// Messaging an existing runtime is not a launch: disabled, revoked and
-	// pending enrollment flags do not make a connected conversation read-only.
-	if !project_service.bridge_is_connected(service.bridge_runtime_registry, bridge) do return false, domain.domain_error(.Bridge_Offline, "conversation is read-only: reconnect the bridge or choose an online bridge")
+	// A message is always stored, and waits unread when it cannot be delivered
+	// now: an external agent pulls it (inbox.read, ham-ctl chat read), and a
+	// bridge agent gets it when its bridge reconnects or it next starts. The
+	// send answers delivery pending with the reason (message_delivery_for).
 	if inst.project_id != "" {
 		project, project_ok, project_err := iface.project_get(service.projects, inst.project_id)
 		if !project_ok do return false, project_err
 		if project.owner_user_id != owner || project.state != .Active do return false, domain.domain_error(.Conflict, "conversation is read-only: choose an accessible active project or clear the project")
 	}
+	if domain.agent_instance_is_external(inst) do return true, {}
+	bridge, bridge_ok, bridge_err := iface.bridge_get_bridge(service.bridges, inst.bridge_id)
+	if !bridge_ok && bridge_err.code != .None && bridge_err.code != .Not_Found do return false, bridge_err
+	defer if bridge_ok do domain.bridge_destroy(&bridge)
+	// Messaging an existing runtime is not a launch: disabled, revoked and
+	// pending enrollment flags do not make a connected conversation read-only.
+	// An offline bridge's catalog may be stale, so its provider is checked again
+	// at the next start, not here.
+	connected := bridge_ok && project_service.bridge_is_connected(service.bridge_runtime_registry, bridge)
+	if !connected do return true, {}
 	_, valid, validation_err := validate_pinned_provider_model(service, contracts.Auth_Context{kind = .Internal_User, user_id = string(owner)}, inst, inst.provider, inst.model)
 	return valid, validation_err
 }

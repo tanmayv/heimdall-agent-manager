@@ -138,8 +138,14 @@ mcp_external_inbox_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Contr
 	body_of :: proc(row: json.Value) -> string {obj, _ := row.(json.Object);text, _ := obj["body"].(json.String);return string(text)}
 	conv, conv_found, _ := iface.content_conversation_by_instance(&g.repos.content, domain.User_ID(owner), instance_id)
 	if !testing.expect(t, conv_found, "inbox conversation") do return
-	_, saved, perr := content.persist_user_message(&g.content, mcp.control_auth(owner), conv.conversation_id, {body = "Please rebase on main", message_type = "text"})
+	// The same check the UI's send runs: an external agent has no bridge, and
+	// its message is stored and waits for it to pull.
+	g.content.agent_configuration_service = &g.agents
+	queued_msg, saved, perr := content.persist_user_message(&g.content, mcp.control_auth(owner), conv.conversation_id, {body = "Please rebase on main", message_type = "text"})
 	if !testing.expectf(t, saved, "user message: %v", perr) do return
+	delivery, _ := content.deliver_user_message(&g.content, mcp.control_auth(owner), conv.conversation_id, queued_msg)
+	testing.expect_value(t, delivery.state, content.Message_Delivery_State.Pending)
+	testing.expect_value(t, delivery.reason, contracts.MESSAGE_DELIVERY_REASON_EXTERNAL_PULL)
 
 	pull := json.Object{"agent_instance_id" = json.String(instance_id)}
 	first := records(t, mcp_task_test_output(t, mcp_task_test_call(h, headers, "inbox.read", pull)))

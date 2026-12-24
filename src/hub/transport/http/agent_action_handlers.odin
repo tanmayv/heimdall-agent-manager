@@ -1796,35 +1796,9 @@ agent_action_start_success_handler :: proc(ctx: rawptr, req: Request) -> Respons
 	// The system banner moves last_message_at/unread_count; it gets the id-only
 	// message_created hint (no preview, no toast) so sidebars stay current.
 	if conv_ok && note_saved do publish_chat_message_created(h.event_bus, conv, startup_note)
-	if conv_ok && note_saved {
-		// Only re-notify for genuinely unread inbound messages. Scanning all recent
-		// messages and notifying for the first user_to_agent row (regardless of read
-		// state) produced false "New message from user" notifications on every
-		// start-success, even when the inbox was empty/already read.
-		inbox_filter := content_service.Agent_Inbox_Filter{
-			agent_instance_id = inst.agent_instance_id,
-			unread_only       = true,
-			receiver_only     = true,
-			include_outgoing  = false,
-			include_debug     = false,
-			limit             = 50,
-		}
-		unread, unread_err := content_service.list_agent_inbox_messages(h.content, auth, inbox_filter)
-		if unread_err.code == .None {
-			for msg in unread {
-				// A previous_context handoff is the agent's own note, read via the
-				// rollover prompt; announcing it as "from User" would be false.
-				if msg.direction == "user_to_agent" && msg.read_at == "" && msg.message_type != content_service.MESSAGE_TYPE_PREVIOUS_CONTEXT {
-					content_service.notify_agent_message(h.content, conv, "user_to_agent", "user", msg.message_id, created_at=msg.created_at)
-					break
-				}
-				if msg.direction == "agent_to_agent" && msg.read_at == "" && msg.message_type != content_service.MESSAGE_TYPE_PREVIOUS_CONTEXT {
-					content_service.notify_agent_message(h.content, conv, "agent_to_agent", msg.sender_agent_instance_id, msg.message_id)
-					break
-				}
-			}
-		}
-	}
+	// Only re-notify for genuinely unread inbound messages (the banner itself
+	// is never announced as "New message from user").
+	if conv_ok && note_saved do content_service.notify_newest_unread(h.content, auth, conv)
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"instance\":")
 	write_agent_instance_json(&b, inst)

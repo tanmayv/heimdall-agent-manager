@@ -15,8 +15,14 @@ BOUNDARY_EXCEPTIONS :: []Boundary_Exception {
 	{
 		"agent/instance_reconfiguration.odin",
 		"validate_instance_message_configuration",
-		"Messages to existing runtimes retain connectivity checks, not launch restrictions (requirements revision 4).",
-		"if !project_service.bridge_is_connected(service.bridge_runtime_registry, bridge)",
+		"Messages are always stored; connectivity only decides whether the provider is checked now (requirements revision 4).",
+		"connected := bridge_ok && project_service.bridge_is_connected(service.bridge_runtime_registry, bridge)",
+	},
+	{
+		"agent/instance_reconfiguration.odin",
+		"instance_bridge_connected",
+		"Connectivity only: a chat send stores its message and skips starting an agent whose bridge is offline.",
+		"return project_service.bridge_is_connected(service.bridge_runtime_registry, bridge), true",
 	},
 	{
 		"agent/agent_service.odin",

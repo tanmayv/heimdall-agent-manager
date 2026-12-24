@@ -271,7 +271,10 @@ send_chat_message :: proc(h: ^Content_Handlers, req: Request, auth: contracts.Au
         m, delivery, created, err = send_generation_message(h, auth, cid, input, req.body)
     } else {
         if allow_wake {
-            if restarted, start_err := restart_stopped_conversation_instance(h, auth, cid, .User_Message); !restarted do return respond_error(start_err, req.request_id)
+            // An offline or removed bridge does not refuse the send: the message
+            // is stored and answers delivery pending (for a stopped agent,
+            // agent_not_running) until the agent next starts.
+            if restarted, start_err := restart_stopped_conversation_instance(h, auth, cid, .User_Message); !restarted && !message_start_blocked_by_bridge(start_err) do return respond_error(start_err, req.request_id)
         }
         m, delivery, ok, err = content_service.send_message_delivered(h.content, auth, cid, input)
         if !ok do return respond_error(err, req.request_id)
@@ -709,6 +712,14 @@ create_template_handler :: proc(ctx:rawptr, req:Request)->Response{ h:=(^Content
 update_template_handler :: proc(ctx:rawptr, req:Request)->Response{ h:=(^Content_Handlers)(ctx); auth,ok,resp:=require_auth(h.auth,req); if !ok do return resp; t,saved,err:=content_service.update_template(h.content,auth,path_part(req.path,4),template_input(req.body)); if !saved do return respond_error(err,req.request_id); b:=strings.builder_make(); write_template_json(&b,t); return respond_success(strings.to_string(b),req.request_id,auth_ctx_server_time(req)) }
 delete_template_handler :: proc(ctx:rawptr, req:Request)->Response{ h:=(^Content_Handlers)(ctx); auth,ok,resp:=require_auth(h.auth,req); if !ok do return resp; deleted,err:=content_service.delete_template(h.content,auth,path_part(req.path,4)); if !deleted do return respond_error(err,req.request_id); return Response{status=204,content_type="application/json",body=""} }
 
+MESSAGE_BRIDGE_REMOVED_DETAILS :: `{"code":"bridge_removed"}`
+
+// A send stores its message when the agent cannot start only because its
+// bridge is offline or removed; any other start failure still refuses it.
+message_start_blocked_by_bridge :: proc(err: domain.Domain_Error) -> bool {
+ return err.code == .Bridge_Offline || (err.code == .Not_Found && err.details_json == MESSAGE_BRIDGE_REMOVED_DETAILS)
+}
+
 // Ensures the conversation's agent runs before a message is delivered (the
 // one lifecycle path, agent_service.ensure_running).
 restart_stopped_conversation_instance :: proc(h:^Content_Handlers, auth:contracts.Auth_Context, cid:string, reason:agent_service.Start_Reason, guard_ctx:rawptr=nil, guard:proc(ctx:rawptr)->domain.Domain_Error=nil)->(bool,domain.Domain_Error) {
@@ -719,6 +730,13 @@ restart_stopped_conversation_instance :: proc(h:^Content_Handlers, auth:contract
  if agent_service.instance_is_external(h.agents, c.agent_instance_id) do return true, {}
  if h.content.agent_configuration_service != nil {
   if valid, validity_err := agent_service.validate_instance_message_configuration(h.agents,c.owner_user_id,c.agent_instance_id); !valid do return false,validity_err
+  // With its bridge offline (or revoked) or deleted the agent cannot
+  // start now. Wakes retry an offline bridge and give up on a deleted one; a
+  // chat send stores the message either way (send_chat_message).
+  if connected, exists := agent_service.instance_bridge_connected(h.agents, c.agent_instance_id); !connected {
+   if !exists do return false, domain.domain_error(.Not_Found, "the agent's bridge was removed", MESSAGE_BRIDGE_REMOVED_DETAILS)
+   return false, domain.domain_error(.Bridge_Offline, "the agent's bridge is offline")
+  }
  }
  inst, kept, started, start_err := agent_service.ensure_running(h.agents, auth, c.agent_instance_id, reason, guard_ctx, guard)
  if !started do return false, start_err
