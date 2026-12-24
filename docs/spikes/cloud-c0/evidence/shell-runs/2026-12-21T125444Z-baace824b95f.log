@@ -1,9 +1,0 @@
-# run run_18ef88801525dbe1_baace824b95f
-# start 2026-12-21T12:54:44Z status killed exit 1 ms 81693
-$ python3 $HOME/c0-bin/enroll-r.py r1 https://<quick-tunnel>.trycloudflare.com
-
-start {'ok': True}
-1757 {"ev": "boot", "ms": 15, "keyctl": "ok"}
-4325 {"ev": "enroll_prompt", "line": "<pairing-code>", "log": "bridge enroll: POST https://<quick-tunnel>.trycloudflare.com/api/v1/device/authorize (no token \u2014 host=cloudchamber user=box)\n\nEnroll this machine\n  On a device that already uses Ninjy, open:\n\n  http://127.0.0.1:47173/api/v1/device/add\n\n  and type this pairing code once:\n\n      <pairing-code>\n\n  The code is a secret: type it only on your own device. It expires shortly.\n  It is bound to the hub https://<quick-tunnel>.trycloudflare.com:443: approve on that hub's UI; the hub must list this\n  address as one of its pairing origins (its own API address, or --pairing-hub-origins).\n  (bridge identity fingerprint, shown on the approval page: f4f1 1165 be09 ada6)\n  This process retrieves its credential directly from the Hub using PKCE-protected polling.\n\nWaiting for approval (expires in 5m00s)\u2026\n"}
-approve rc 1 approver: no pending bridge pairing on this hub (403 {"error":{"code":"csrf_rejected","message":"Origin does not match the UI origin"}})
-

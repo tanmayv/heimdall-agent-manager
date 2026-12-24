@@ -118,8 +118,7 @@ rendering:
     selector in sync. `data-hb-page`/`data-hb-fragment` stay on the link as inert metadata.
   - Why polling: WebKit (Safari, including iPad) never runs listeners the host registers
     on a script-disabled frame (`click`, `pointerdown`, `hashchange`, `scroll`), so the
-    earlier host click handler did nothing there. See
-    `docs/investigations/html-bundle-navigation-diagnosis.md`.
+    earlier host click handler did nothing there.
   - Route validation: only `hb-page=` plus an optional `hb-fragment=` is accepted, with
     strict percent-decoding, a valid member path and an `.html`/`.htm` page that exists in
     the bundle being shown. Anything else is ignored. Authored fragments are always

@@ -19,7 +19,7 @@ The following are **removed**: trusted-proxy / forward-auth identity headers
 grant. A `hut_` bearer gets `401 "Heimdall user tokens are no longer supported;
 sign in with OIDC"`.
 
-Design and history: `docs/plans/oidc-only-auth.md`.
+This document is the reference for OIDC login; the original rollout plan has been retired.
 
 ## How a request is authenticated
 

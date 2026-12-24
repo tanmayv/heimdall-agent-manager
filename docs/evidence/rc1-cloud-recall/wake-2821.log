@@ -1,8 +1,0 @@
-hello_ms=544
-t=0s 5 2 VmRSS:	   16896 kB 
-t=3s 53 9 VmRSS:	   22368 kB 
-t=5s 96 15 VmRSS:	   26836 kB 
-t=7s 144 20 VmRSS:	   33380 kB 
-t=9s 152 23 VmRSS:	   32324 kB 
-t=11s 152 24 VmRSS:	   32324 kB 
-t=14s 152 24 VmRSS:	   32324 kB 

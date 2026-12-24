@@ -2,7 +2,7 @@ package iface
 
 import domain "odin_test:hub/domain"
 
-// Browser session and pending-login persistence (docs/plans/oidc-only-auth.md).
+// Browser session and pending-login persistence (docs/auth-oidc.md).
 // Only hashes of the session id are ever stored or queried.
 
 User_Session :: struct {

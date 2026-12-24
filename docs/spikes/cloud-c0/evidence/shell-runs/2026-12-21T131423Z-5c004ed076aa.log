@@ -1,8 +1,0 @@
-# run run_18ef88801525dbe1_5c004ed076aa
-# start 2026-12-21T13:14:23Z status exited exit 0 ms 564
-$ node --import ./tests/helpers/vaultEndpointHarness.ts c0-pane.tmp.mjs inst_18f346ca15ac1890 2>&1 | tail -32
-
-kr 2cf17c62ce8b3af5 [ 'userId', 'vaultId', 'currentEpoch', 'keys', 'ptyBaseKeys' ] [ 1 ]
-pane status 200 lines 25
-decryptVaultCommand failed OperationError: The operation failed for an operation-specific reason
-decryptVaultText failed OperationError: The operation failed for an operation-specific reason

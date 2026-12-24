@@ -323,7 +323,5 @@ legacy/catalog precedence, manual/task promotion and non-task exclusions. Existi
 suites run only through the chain's designated Test Runner; task comments and
 handoffs record the exact committed SHA, commands and results.
 
-The [integrated verification map](fleet-management-verification.md) ties each
-requirement to executable coverage and records the retained compatibility
-boundaries, browser evidence and limits. Synthetic transports prove Hub command
+Synthetic transports prove Hub command
 ordering and persistence; they do not prove physical provider execution.

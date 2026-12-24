@@ -1,7 +1,7 @@
 import type { AuthUserIdentity } from '../components/auth/AuthUserContext';
 
 /**
- * Browser sign-in helpers for the Hub's OIDC login (docs/plans/oidc-only-auth.md).
+ * Browser sign-in helpers for the Hub's OIDC login (docs/auth-oidc.md).
  *
  * The Hub runs the OIDC authorization-code flow itself and keeps tokens server
  * side; the browser only holds an HttpOnly session cookie. So the UI never sees

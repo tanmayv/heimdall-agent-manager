@@ -1,6 +1,0 @@
-# run run_18ef88801525dbe1_d3300611c951
-# start 2026-12-21T12:34:27Z status exited exit 0 ms 3647
-$ npx wrangler secret put SPIKE_KEY < $HOME/c0-secrets/spike_key 2>&1 | tail -1; npx wrangler secret put STATE_KEY < $HOME/c0-secrets/state_key 2>&1 | tail -1
-
-✨ Success! Uploaded secret SPIKE_KEY
-✨ Success! Uploaded secret STATE_KEY

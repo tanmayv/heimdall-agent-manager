@@ -19,7 +19,7 @@ import chacha20poly1305 "core:crypto/chacha20poly1305"
 import vault "odin_test:lib/vault"
 import budget "odin_test:lib/budget"
 
-// Browser login (docs/plans/oidc-only-auth.md, "Browser session flow"): the Hub
+// Browser login (docs/auth-oidc.md, "Browser login, sessions and cookies"): the Hub
 // is an OIDC client of the SAME provider/issuer as the native app, using the
 // authorization code flow with PKCE (S256), state and nonce. Tokens never reach
 // the browser; the browser holds only an opaque, server-side session id.

@@ -1,2 +1,0 @@
-cycle=1 start_resp_ms=1553 first_state_call_ms=1467 resp={"state":"running","start_id":"…","boot_verifier":"…"}
-cycle=2 start_resp_ms=1661 first_state_call_ms=1350 resp={"state":"running","start_id":"…","boot_verifier":"…"}

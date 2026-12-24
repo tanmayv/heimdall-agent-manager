@@ -6,8 +6,8 @@
  * re-deriving them. Nothing in this file renders: it is product knowledge that is
  * specific to memory, so it lives beside the pages and NOT in `@ui`.
  *
- * Spec: `docs/ui-rebuild/memory.md` (revision 3 + Amendment 1). Section numbers in
- * the comments below refer to it.
+ * Spec: the retired Memory UI plan, revision 3 + Amendment 1 (`docs/ui-rebuild/memory.md`
+ * in git history at 0b3302289). Section numbers in the comments below refer to it.
  */
 import { buildRouteHash } from '../../utils/appLocation';
 import type { Tone } from '@ui';
