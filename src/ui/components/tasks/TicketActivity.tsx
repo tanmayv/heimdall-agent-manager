@@ -4,7 +4,7 @@ import type { TaskWire } from '../../api/taskWire';
 import { useFetchTaskEventsQuery, useFetchTaskFacetQuery } from '../../api/endpoints/tasks';
 import { TaskCommentsThread } from '../taskchain/TaskCommentsThread';
 import { DecryptedMarkdown, VaultText } from '../vault/VaultText';
-import { describeTaskEvent, type TaskEventWire } from './taskEvents';
+import { describeTaskEvent, reviewEventNote, type TaskEventWire } from './taskEvents';
 import type { TaskNames } from './taskNames';
 import { TicketAgentAvatar } from './TicketAgentAvatar';
 import { diffAcceptance, formatAgo, type RequirementRevisionEntry } from './ticketModel';
@@ -193,6 +193,7 @@ const EventRow = React.memo(function EventRow({ event: e, chainId, taskId, names
   const actor = actorLabel(names, String(e.actor_kind || ''), String(e.actor_id || ''));
   const text = useMemo(() => describeTaskEvent(e, names).text, [e, names]);
   const attemptNo = Number(e.payload?.attempt_no) || 0;
+  const note = reviewEventNote(e);
   return (
     <li data-debug-id="task-timeline-event" className="flex gap-3">
       <TicketAgentAvatar name={actor} {...actorAvatar(String(e.actor_kind || ''), String(e.actor_id || ''))} />
@@ -201,6 +202,11 @@ const EventRow = React.memo(function EventRow({ event: e, chainId, taskId, names
           <span className="font-semibold">{actor}</span>{isSandboxOrigin(e.origin) && <> <SandboxOriginBadge debugId={`task-timeline-event-sandbox-origin-${e.event_id ?? ''}`} /></>} <span className="text-muted">{text}</span>
         </span>
         {HANDOFF_KINDS.has(String(e.kind)) && attemptNo > 0 && <HandoffSummary chainId={chainId} taskId={taskId} attemptNo={attemptNo} />}
+        {note && (
+          <span data-debug-id={`task-timeline-review-note-${e.event_id ?? ''}`} className="mt-1 block border-l-2 border-strong pl-3 text-body-sm text-primary">
+            <DecryptedMarkdown source={note} compact copyAll={false} />
+          </span>
+        )}
         <span className="block text-caption text-faint">{e.ts_ms ? formatAgo(e.ts_ms, now) : ''}</span>
       </span>
     </li>

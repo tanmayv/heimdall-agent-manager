@@ -82,14 +82,23 @@ mcp_work_pending :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, args: 
 			// external session that made the last attempt (12.7 R8). Unclaimed
 			// work names nobody; a bridge agent's claim names nobody either.
 			if !held_by_external do holder = ""
-			if holder == "" && !claimed && (status == mcp.WORK_PENDING_CHANGES_REQUESTED || status == mcp.WORK_PENDING_BLOCKED) do holder = mcp_work_pending_last_holder(g, principal, &externals, task)
+			if holder == "" && !claimed && (status == mcp.WORK_PENDING_CHANGES_REQUESTED || status == mcp.WORK_PENDING_BLOCKED || status == mcp.WORK_PENDING_IN_REVIEW) do holder = mcp_work_pending_last_holder(g, principal, &externals, task)
+			// Held by a session of this connection: a later run resumes it.
+			// The same test work.start resumes by: in progress, active claim.
+			if status == mcp.WORK_PENDING_CLAIMED && held_by_external && task.state == .In_Progress {
+				if side, _, mine := mcp_work_holder(g, view, task.task_id); mine && side.agent_instance_id == holder do status = mcp.WORK_PENDING_YOURS
+			}
+			// Rework whose session is gone (detached, or never external) is
+			// anyone's to start (12.7 R8); the review text stays on tasks.get.
+			rework := status == mcp.WORK_PENDING_CHANGES_REQUESTED
+			if rework && !claimed && !mcp_work_pending_attached(externals[holder]) do status = mcp.WORK_PENDING_UNCLAIMED
 			// work.start attaches one external session per agent and chain: while
 			// another is attached, unclaimed work and rework whose session has
 			// left wait for it (queued), naming it.
 			if !claimed && (status == mcp.WORK_PENDING_UNCLAIMED || status == mcp.WORK_PENDING_CHANGES_REQUESTED) {
 				if other, waits := busy[assignee]; waits && other != holder {status = mcp.WORK_PENDING_QUEUED;holder = other}
 			}
-			if args.unclaimed_only && status != mcp.WORK_PENDING_UNCLAIMED do continue
+			if args.unclaimed_only && status != mcp.WORK_PENDING_UNCLAIMED && status != mcp.WORK_PENDING_YOURS do continue
 			if holder != "" do _, _ = mcp_work_pending_external(g, principal, &externals, holder)
 			if args.agent_instance_id != "" && holder != args.agent_instance_id do continue
 			label, link: string
@@ -99,7 +108,7 @@ mcp_work_pending :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, args: 
 				"chain_title" = json.String(c.title), "project_id" = json.String(project), "title" = json.String(task.title),
 				"state" = json.String(domain.task_state_string(task.state)), "status" = json.String(status), "assignee_agent_id" = json.String(assignee),
 				"holder_agent_instance_id" = json.String(holder), "holder_label" = json.String(label), "holder_conversation_url" = json.String(link),
-				"attempt_no" = json.Integer(task.attempt_no), "requirements_revision" = json.Integer(tv2.requirements_state(events).revision),
+				"rework" = json.Boolean(rework), "attempt_no" = json.Integer(task.attempt_no), "requirements_revision" = json.Integer(tv2.requirements_state(events).revision),
 				"updated_at" = json.String(task.updated_at),
 			})
 		}
@@ -137,6 +146,11 @@ mcp_work_pending_busy :: proc(g: ^App_Graph, view: mcp.Access_View, c: domain.Ta
 		busy[row.agent_id] = row.agent_instance_id
 	}
 	return busy, false
+}
+
+@(private = "file")
+mcp_work_pending_attached :: proc(x: agent.External_Instance) -> bool {
+	return x.instance.agent_instance_id != "" && x.external.state == domain.EXTERNAL_STATE_ATTACHED
 }
 
 // The external row of an instance the owner holds, read once per call.

@@ -51,7 +51,7 @@ configure_mcp_delegation :: proc(graph: ^App_Graph) -> (bool, string) {
 	// Read outside the MCP write transaction (handlers call it before any MCP write).
 	graph.mcp_delegation.entitlements=billing_service.entitlement_lookup(&graph.billing)
 	mcp.init(&graph.mcp_spike) // bounded transient pre-login request handles only
-	graph.mcp_delegation_handlers={auth=&graph.auth,directory=&graph.vault_directory,grant_directory=&graph.mcp_vault_view,service=&graph.mcp_delegation,login_requests=&graph.mcp_spike,origin=origin}
+	graph.mcp_delegation_handlers={auth=&graph.auth,directory=&graph.vault_directory,grant_directory=&graph.mcp_vault_view,service=&graph.mcp_delegation,login_requests=&graph.mcp_spike,origin=origin,on_revoked=mcp_connection_revoked,on_revoked_ctx=graph}
 	graph.mcp_control_handlers={delegation=&graph.mcp_delegation_handlers,control={chains=&graph.taskchains,agents=&graph.agents,providers=&graph.providers,bridges=&graph.repos.bridges},bus=&graph.event_bus,bridge_ctx=graph,bridge_transform=mcp_bridge_transform,bridge_wait=mcp_bridge_wait,create_ctx=graph,create=mcp_create_chain,message=mcp_send_chain_message}
 	graph.mcp_control_handlers.comment=mcp_comment_task
 	graph.mcp_control_handlers.mutate_task=mcp_mutate_task

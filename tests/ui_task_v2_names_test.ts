@@ -16,7 +16,7 @@ import {
   unknownReviewerLabel,
   GENERIC_AGENT_LABEL,
 } from '../src/ui/components/tasks/taskNames.ts';
-import { describeTaskEvent, EXPIRE_REASON_TEXT, outsideAuthorNote, reviewsPostedForAttempt, whoById } from '../src/ui/components/tasks/taskEvents.ts';
+import { describeTaskEvent, EXPIRE_REASON_TEXT, outsideAuthorNote, reviewEventNote, reviewsPostedForAttempt, whoById } from '../src/ui/components/tasks/taskEvents.ts';
 import { reviewParticipantIds, reviewVotes, voteFor } from '../src/ui/components/tasks/taskActions.ts';
 import { getTaskBadges, getTaskStatusLines } from '../src/ui/components/tasks/taskV2Types.ts';
 import type { TaskWire } from '../src/ui/api/taskWire.ts';
@@ -449,4 +449,11 @@ test('the in-review sentence names each review-lease holder; reviewer agents wit
   assert.equal(getTaskStatusLines(inReview([]), [], now, names)[0], 'Waiting on Backend Dev, Security Reviewer');
   assert.equal(getTaskStatusLines(inReview([{ kind: 'work', holder_instance_id: 'inst_member02' }]), [], now, names)[0], 'Waiting on Backend Dev, Security Reviewer');
   assert.equal(getTaskStatusLines(inReview([], { requires_user_approval: true }), [], now, names)[0], 'Waiting on Backend Dev, Security Reviewer and you');
+});
+
+test('the activity row of a review shows the note written with it', () => {
+  assert.equal(reviewEventNote({ kind: 'review_posted', payload: { verdict: 'request_changes', reviewer: 'user', summary: ' Add the missing tests ' } } as any), 'Add the missing tests');
+  assert.equal(reviewEventNote({ kind: 'review_posted', payload: { verdict: 'approve', reviewer: 'user' } } as any), '');
+  assert.equal(reviewEventNote({ kind: 'changes_requested', payload: { reviewer: 'user', summary: 'echo' } } as any), '');
+  assert.equal(reviewEventNote({ kind: 'comment', payload: { summary: 'x' } } as any), '');
 });

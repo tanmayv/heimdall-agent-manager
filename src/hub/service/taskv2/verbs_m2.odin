@@ -182,6 +182,11 @@ Handoff_Input :: struct {
 	summary:      string,
 	handoff_json: string,
 	vcs_json:     string,
+	// An external session's stopped or failed report (MCP work.finish): it ends
+	// the attempt, so the next session starts its own and both reports stay.
+	// A failed one counts toward the budget; a stopped one does not.
+	ends_attempt: bool,
+	counting:     bool,
 }
 
 // lease_handoff: the holder gives the attempt up for a fresh holder (same
@@ -256,9 +261,15 @@ lease_handoff :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Handof
 	p := json_begin()
 	json_str(&p, "lease_id", c.lease.lease_id)
 	json_int(&p, "attempt_no", i64(c.lease.attempt_no))
+	outcome := "handoff"
+	if input.ends_attempt {
+		json_bool(&p, "ends_attempt", true)
+		json_bool(&p, "counting", input.counting)
+		outcome = "failed" if input.counting else "stopped"
+	}
 	// The agent asked for a fresh context window: the only voluntary release
 	// that stops the holder.
-	task, rok, rerr := release_in_uow(svc, &u, c.lease, Actor{kind = ACTOR_AGENT, id = c.inst.agent_instance_id}, EV_HANDOFF, json_end(&p), "handoff", stop_holder = true, vcs=input.vcs_json)
+	task, rok, rerr := release_in_uow(svc, &u, c.lease, Actor{kind = ACTOR_AGENT, id = c.inst.agent_instance_id}, EV_HANDOFF, json_end(&p), outcome, stop_holder = true, vcs=input.vcs_json)
 	if rok do rok, rerr = after_chain_change(svc, &u, c.task.chain_id, c.task.owner_user_id, .Lease_Released)
 	_, cerr := end_uow(svc, &u, rok)
 	if !rok do return {}, false, rerr

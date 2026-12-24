@@ -22,7 +22,7 @@ mcp_work_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_Argu
 		allowed = []string{"request_id", "task_id", "outcome", "summary", "checked", "not_checked", "links", "requirements_revision"}
 		required = []string{"request_id", "task_id", "outcome", "summary"}
 	} else {
-		allowed = []string{"request_id", "kind", "label", "conversation_url", "task_id", "title", "goal", "agent_id", "user_review"}
+		allowed = []string{"request_id", "kind", "label", "conversation_url", "task_id", "title", "goal", "agent_id", "user_review", "agent_instance_id"}
 		required = []string{"request_id", "kind", "label", "conversation_url", "title", "goal"}
 		if existing do required = []string{"request_id", "kind", "label", "conversation_url", "task_id"}
 	}
@@ -55,6 +55,7 @@ mcp_work_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_Argu
 		case "request_id": if len(s) < 1 || len(s) > 128 || !vault.valid_id_value(s) do return mcp_bad_field(key);a.request_id = s
 		case "task_id": if !mcp_runtime_id(s, "task_") do return mcp_bad_field(key);a.task_id = s
 		case "agent_id": if !mcp_runtime_id(s, "agt_") do return mcp_bad_field(key);a.agent_id = s
+		case "agent_instance_id": if !mcp_runtime_id(s, "inst_") do return mcp_bad_field(key);a.agent_instance_id = s
 		case "kind": if !domain.external_kind_valid(s) do return mcp_bad_field(key);a.kind = s
 		case "outcome": if s != mcp.WORK_DONE && s != mcp.WORK_STOPPED && s != mcp.WORK_FAILED do return mcp_bad_field(key);a.outcome = s
 		case "label": if !domain.external_label_valid(s) do return mcp_bad_field(key);a.fields[key] = json.String(s)
@@ -67,6 +68,7 @@ mcp_work_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_Argu
 		}
 	}
 	for field in required do if _, present := obj[field]; !present do return mcp_need_field(obj, field)
+	if a.agent_instance_id != "" && !existing do return mcp_need_field(obj, "task_id")
 	// An existing task keeps its own title, goal, assignee and reviewers.
 	if tool == "work.start" && existing do for key in ([]string{"title", "goal", "agent_id", "user_review"}) do if _, sent := obj[key]; sent do return mcp_extra_field(key)
 	if tool == "work.finish" do a.fields["summary"] = json.String(mcp.work_report(a.outcome, summary, checked, not_checked, links[:]))

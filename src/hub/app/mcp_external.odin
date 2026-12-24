@@ -7,6 +7,8 @@ import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
 import agent "odin_test:hub/service/agent"
 import mcp "odin_test:hub/service/mcp"
+import taskv2 "odin_test:hub/service/taskv2"
+import http "odin_test:hub/transport/http"
 
 // MCP instances.attach_external, instances.update_external and
 // instances.detach_external (docs/plans/external-agents.md 6.3, scope
@@ -130,4 +132,42 @@ mcp_external_write :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, comm
 	committed, commit_err := iface.unit_of_work_commit(&uow);finished = true
 	if !committed || commit_err.code != .None do return "", "request_failed"
 	return string(encoded), ""
+}
+
+// mcp_connection_revoked (plan F3): the external sessions a revoked MCP
+// connection attached can never call again. Their claims are released as a
+// user stop would (non-counting; waiting rework is offered to other sessions,
+// R8) and they are detached with reason connection_revoked, so the agent's one
+// attachment per chain (X4) is free for the next session.
+mcp_connection_revoked :: proc(ctx: rawptr, owner, grant: string) {
+	g := (^App_Graph)(ctx)
+	repo := g.agents.externals
+	if repo == nil || repo.list_attached_by_connection == nil do return
+	// Pages of at most 500; stop when a page frees nothing (each detached row
+	// leaves the list, so a page that detaches some is followed by the next).
+	for {
+		rows, err := repo.list_attached_by_connection(repo.ctx, owner, grant)
+		if err.code != .None {
+			fmt.eprintfln("hub: revoked connection: could not list its external sessions: %s", err.message)
+			return
+		}
+		detached := 0
+		for row in rows {
+			taskv2.on_instance_user_stopped(&g.task_engine, row.agent_instance_id)
+			// Detach only once nothing is held: a claim whose holder is gone could
+			// be neither finished nor taken over.
+			if _, holds, _ := iface.taskchain_get_lease_by_holder(&g.repos.taskchains, row.agent_instance_id); holds {
+				fmt.eprintfln("hub: revoked connection: %s still holds a task; left attached", row.agent_instance_id)
+				continue
+			}
+			if out, ok, derr := agent.detach_revoked_connection_instance(&g.agents, domain.User_ID(owner), row.agent_instance_id, row.revision); ok {
+				http.publish_instance_changed(&g.event_bus, out.instance, "status_changed")
+				domain.agent_instance_destroy(&out.instance)
+				detached += 1
+			} else {
+				fmt.eprintfln("hub: revoked connection: could not detach %s: %s", row.agent_instance_id, derr.message)
+			}
+		}
+		if len(rows) < 500 || detached == 0 do return
+	}
 }

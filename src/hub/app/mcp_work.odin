@@ -80,7 +80,7 @@ mcp_work_write :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, command:
 	if !committed || commit_err.code != .None do return "", "request_failed"
 	// The committed attachment (and a new chain) reach the owner's live clients,
 	// as they do from POST /task-chains.
-	if command.tool == "work.start" {
+	if command.tool == "work.start" && !result.resumed {
 		if inst, found, _ := iface.agent_get_instance(&g.repos.agents, result.agent_instance_id); found {
 			http.publish_instance_created(&g.event_bus, inst)
 			domain.agent_instance_destroy(&inst)
@@ -141,6 +141,17 @@ mcp_work_start :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.A
 		owned: bool;terr: domain.Domain_Error
 		task, owned, terr = tc.get_task_for_read(chains, principal, domain.Task_ID(a.task_id))
 		if !owned || terr.code != .None do return {}, "not_found"
+		// A session of this connection holds it (an earlier run that did not
+		// finish). One connection serves many conversations, so only a caller
+		// naming that session resumes it; the edit check is not acknowledged
+		// for it: work.finish still asks for the new revision.
+		if task.state == .In_Progress {
+			if side, lease, mine := mcp_work_holder(g, view, task.task_id); mine {
+				if a.agent_instance_id != side.agent_instance_id do return {}, "conflict: task_in_progress: a session of this connection works on it; if that session is you, call work.start again with the agent_instance_id it returned, otherwise tell the user before doing the same work"
+				current, known, rerr := tv2.requirements_acknowledged(&g.task_engine, task, lease);if rerr.code != .None do return {}, "request_failed"
+				return {task_id = string(task.task_id), chain_id = string(task.chain_id), agent_id = side.agent_id, agent_instance_id = side.agent_instance_id, resumed = true, requirements_changed = !known, requirements_revision = current}, ""
+			}
+		}
 		if code := mcp_work_startable(task);code != "" do return {}, code
 		chain_id = string(task.chain_id);agent_id = tv2.brief_assignee(task.brief_json)
 		if agent_id == "" do return {}, "conflict: assignee_required"
@@ -278,15 +289,15 @@ mcp_work_finish :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.
 	task, owned, terr := tc.get_task_for_read(chains, principal, domain.Task_ID(a.task_id))
 	if !owned || terr.code != .None do return {}, "not_found"
 	ext, lease, held := mcp_work_holder(g, view, task.task_id)
-	if !held do return {}, "conflict: work_not_held: this connection holds no open work.start on this task"
+	if !held do return {}, mcp_work_not_held(task)
 	chain, found, cerr := iface.taskchain_get_chain(&g.repos.taskchains, task.chain_id)
 	if !found || cerr.code != .None do return {}, "request_failed"
 	record := mcp_work_record_chain(g, chain, task)
 	summary := mcp_work_text(command.sealed, "summary")
 	self := mcp_work_instance_auth(view.owner, ext.agent_instance_id)
+	current, known, rerr := tv2.requirements_acknowledged(&g.task_engine, task, lease);if rerr.code != .None do return {}, "request_failed"
 	switch {
 	case a.outcome == mcp.WORK_DONE:
-		current, known, rerr := tv2.requirements_acknowledged(&g.task_engine, task, lease);if rerr.code != .None do return {}, "request_failed"
 		if !known {
 			// Edited while it worked. Naming the revision is the caller's word
 			// that it read the new goal and acceptance.
@@ -305,7 +316,9 @@ mcp_work_finish :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.
 	case:
 		// Stopped or failed: the report is stored as the attempt's handoff, and
 		// the user's own task goes back to its assignee with it.
-		if _, ok, herr := tv2.lease_handoff(&g.task_engine, self, {lease_id = lease.lease_id, summary = summary});!ok do return {}, mcp_work_error(herr)
+		// Each session's report is its own attempt's, so a later session's
+		// report never replaces it.
+		if _, ok, herr := tv2.lease_handoff(&g.task_engine, self, {lease_id = lease.lease_id, summary = summary, ends_attempt = true, counting = a.outcome == mcp.WORK_FAILED});!ok do return {}, mcp_work_error(herr)
 		// A record of the caller's own closes: nobody else picks it up.
 		if record {
 			reason := "the external agent reported that it failed" if a.outcome == mcp.WORK_FAILED else "the external agent stopped before the goal was met"
@@ -317,5 +330,17 @@ mcp_work_finish :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.
 	if out, ok, derr := agent.detach_external_instance(&g.agents, principal, ext.agent_instance_id, ext.revision, domain.EXTERNAL_DETACH_CLIENT);ok {
 		domain.agent_instance_destroy(&out.instance)
 	} else do return {}, mcp_external_error(derr)
-	return {task_id = string(task.task_id), chain_id = string(chain.chain_id), agent_id = ext.agent_id, agent_instance_id = ext.agent_instance_id, outcome = a.outcome}, ""
+	return {task_id = string(task.task_id), chain_id = string(chain.chain_id), agent_id = ext.agent_id, agent_instance_id = ext.agent_instance_id, outcome = a.outcome, new_record = record, requirements_revision = current}, ""
+}
+
+// work_not_held names the next step for a finish this connection cannot make.
+@(private = "file")
+mcp_work_not_held :: proc(task: domain.Task) -> string {
+	#partial switch task.state {
+	case .In_Review: return "conflict: work_not_held: this task was already finished and waits for review; nothing to do until the review asks for changes"
+	case .Done, .Cancelled: return "conflict: work_not_held: this task is closed; nothing to finish"
+	case .Ready: return "conflict: work_not_held: nobody works on this task now; call work.start with its task_id first, then work.finish"
+	case .In_Progress: return "conflict: work_not_held: another session or agent works on this task; tell the user instead of finishing it"
+	}
+	return "conflict: work_not_held: this connection holds no open work.start on this task; read it with tasks.get"
 }

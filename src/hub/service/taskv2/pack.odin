@@ -401,7 +401,7 @@ previous_attempt_and_vcs_json :: proc(svc: ^Service, task: domain.Task, lease: d
 	return json_end(&o), vcs, prev.outcome
 }
 
-@(private = "file")
+@(private = "package")
 last_heartbeat_note_for_attempt :: proc(evs: []domain.Task_Event, target_attempt: int) -> string {
 	cur_attempt := 0
 	last_rel := Last_Release.None
@@ -415,7 +415,11 @@ last_heartbeat_note_for_attempt :: proc(evs: []domain.Task_Event, target_attempt
 				last_rel = .None
 			}
 		case EV_HANDOFF:
+			// Mirrors fold.odin: a review handoff leaves the attempt alone, and
+			// an external session's ends_attempt handoff closes it.
+			if jsonx.extract_string(e.payload_json, "kind", "", true, context.temp_allocator) == domain.LEASE_KIND_REVIEW do continue
 			last_rel = .Handoff
+			if payload_bool(e.payload_json, "ends_attempt") do last_rel = .Released_Noncounting
 		case EV_SUBMITTED:
 			last_rel = .Submitted
 		case EV_BLOCKED:

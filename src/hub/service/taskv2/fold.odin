@@ -200,6 +200,16 @@ fold_task :: proc(events: []domain.Task_Event, input: Fold_Input) -> Task_View {
 			}
 			v.has_work_lease = false
 			v.last_release = .Handoff
+			// An external session's stopped or failed report ends its attempt:
+			// the next session's grant opens a new one (its report is kept).
+			if payload_bool(ev.payload_json, "ends_attempt") {
+				if c, cok := jsonx.extract_bool_literal(ev.payload_json, "counting", true); cok && c {
+					v.last_release = .Expired
+					apply_budget(&v, max_attempts, ev.ts_ms)
+				} else {
+					v.last_release = .Released_Noncounting
+				}
+			}
 		case EV_LEASE_EXPIRED:
 			kind := jsonx.extract_string(ev.payload_json, "kind", domain.LEASE_KIND_WORK, true, context.temp_allocator)
 			if kind == domain.LEASE_KIND_REVIEW {
@@ -532,7 +542,7 @@ derive_state :: proc(v: Task_View, input: Fold_Input) -> domain.Task_State {
 }
 
 // payload_bool accepts JSON true/false and 0/1 (the migration writes integers).
-@(private = "file")
+@(private = "package")
 payload_bool :: proc(payload, key: string) -> bool {
 	if b, ok := jsonx.extract_bool_literal(payload, key, true); ok do return b
 	if n, ok := jsonx.extract_int_found(payload, key, true); ok do return n != 0

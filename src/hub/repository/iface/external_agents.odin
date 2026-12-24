@@ -13,6 +13,8 @@ External_Agent_Repository :: struct {
 	create:       proc(ctx: rawptr, inst: domain.Agent_Instance, ext: domain.Agent_Instance_External, changed_by: string) -> (domain.Agent_Instance_External, domain.Domain_Error),
 	get:          proc(ctx: rawptr, owner, instance_id: string) -> (domain.Agent_Instance_External, bool, domain.Domain_Error),
 	list_by_chain: proc(ctx: rawptr, owner, chain_id: string) -> ([]domain.Agent_Instance_External, domain.Domain_Error),
+	// The attached instances an MCP connection (grant) attached, over every chain.
+	list_attached_by_connection: proc(ctx: rawptr, owner, connection_id: string) -> ([]domain.Agent_Instance_External, domain.Domain_Error),
 	// Revision-checked; writes a link history row in the same savepoint.
 	update_link:  proc(ctx: rawptr, owner, instance_id: string, expected_revision: int, label, url, changed_by, now: string) -> (domain.Agent_Instance_External, domain.Domain_Error),
 	list_links:   proc(ctx: rawptr, owner, instance_id: string) -> ([]domain.Agent_Instance_External_Link, domain.Domain_Error),
