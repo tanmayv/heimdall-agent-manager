@@ -43,7 +43,7 @@ The first two are closed: comments show the external agent, and new records need
 | The agent says done without proof | The submit and the stored report say an external agent reported it and Ninjy did not check it; `checked` and `not_checked` are separate | None |
 | No unlocked device or remote bridge | The write fails with `decryption_unavailable` | Tell the user; retry with the same `request_id` |
 | The connection lacks `mcp:tasks:write` or `mcp:claims` (`work.*` needs both) | The tools are absent from `tools/list`; permissions are never added to an existing connection | The user reconnects and ticks them |
-| The user disconnects and reconnects the client | `delegation_revoke_transaction` only marks the grant. The design's `connection_revoked` detach is not implemented, so the old external agent stays attached, its inbox refuses the new connection, and a new attach returns `external_already_attached` | Detach on revoke. A task held by the old connection has to be cancelled by the user |
+| The user disconnects and reconnects the client | `delegation_revoke_transaction` only marks the grant. The design's `connection_revoked` detach is not implemented, so the old external agent stays attached, its inbox refuses the new connection, and a new attach returns `external_already_attached` | Detach on revoke. A task held by the old connection has to be cancelled or sent for review by the user |
 | Private content | "Never include secrets"; the text is sealed at rest, but passes through the hub in plaintext as every MCP write does | None |
 | The client cuts or ignores the instructions | Under 2048 characters, with both defaults in the first 512 | Nothing can force a model to follow them. A line in the user's own CLAUDE.md, AGENTS.md or project instructions is stronger |
 | The client asks before each write | The user sees approval prompts | The user allows `tasks.comment` in the client |
@@ -71,9 +71,12 @@ the choices behind it:
 Limits:
 
 - When a Ninjy agent worked first and an outside agent finishes the task, the earlier branch is not merged.
+- A record opened with `user_review` keeps its chain active after the approval, until the user completes it.
 - A task with an output contract cannot be started, because the report carries no structured output.
 - An external agent cannot be detached while it holds a task. For an abandoned session, the user cancels
-  the task, then can reopen it.
+  the task and can reopen it, or sends it for review, which ends the claim. A later `work.finish` is then
+  refused with `work_not_held` and its report is not stored. An agent that joined with a seat keeps its
+  claim when the task is sent for review, and pulls the rework itself.
 - `request_id` is the only guard against duplicates. Two conversations that record the same work
   under different ids make two records: the conversation link is sealed, so the hub cannot compare it.
 - One connection can serve many conversations. The hub knows the connection, not the conversation, so

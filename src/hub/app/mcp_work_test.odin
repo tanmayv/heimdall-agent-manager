@@ -282,6 +282,31 @@ mcp_work_edges_test :: proc(w: ^Work_Test) {
 	testing.expect_value(t, old.state, domain.EXTERNAL_STATE_DETACHED)
 	_ = work_call(w, "work.finish", work_finish_args("edge_4_stop", string(task.task_id), "stopped"))
 
+	// The owner sends it for review and asks for changes: no claim is left that
+	// nobody can use, and an edit while held writes no notices for it.
+	task = work_user_task(w, `{"goal":"vault:v2:goal","acceptance":["vault:v2:item"],"assignee":"agt_placement","reviewers":["user"]}`)
+	started = work_call(w, "work.start", work_take_args("edge_send", task));if started == nil do return
+	g.repos.chain_lists = sqlite.new_chain_lists_repository(&g.db);g.task_engine.chain_lists = &g.repos.chain_lists
+	work_edit(w, task, "noticed")
+	events, _ := iface.taskchain_list_events_by_task(&g.repos.taskchains, task.task_id, domain.User_ID(w.view.owner))
+	for e in events do testing.expect(t, e.kind != tv2.EV_REQUIREMENTS_NOTICE_ATTEMPTED, "no notice for an external holder")
+	sent, serr := tv2.owner_workflow_action(&g.task_engine, {user_id = w.view.owner, kind = .Session}, string(task.task_id), {request_id = "send_1", action = "send_for_review"});testing.expectf(t, sent.ok, "send: %v", serr)
+	leases, _ := iface.taskchain_list_leases_by_task(&g.repos.taskchains, task.task_id)
+	testing.expect_value(t, len(leases), 0)
+	testing.expect_value(t, work_task(w, string(task.task_id)).state, domain.Task_State.In_Review)
+	_, _, rerr := tv2.user_review(&g.task_engine, {user_id = w.view.owner, kind = .Session}, task.task_id, {verdict = "request_changes", summary = "vault:v2:changes", requirements_revision = 2, expected_attempt_no = work_task(w, string(task.task_id)).attempt_no})
+	testing.expectf(t, work_task(w, string(task.task_id)).state == .Ready, "changes requested: %v", rerr)
+	started = work_call(w, "work.start", work_take_args("edge_send_again", task));if started == nil do return
+	testing.expect_value(t, work_text(started, "task_state"), "in_progress")
+	// An agent that joined with a seat pulls its rework, so it keeps the claim.
+	seat := domain.Agent_Instance_Seat{seat_id = "seat_work", agent_instance_id = work_text(started, "agent_instance_id"), owner_user_id = w.view.owner, join_code_hash = strings.repeat("a", 64, context.temp_allocator), join_expires_at = "2999-01-01T00:00:00Z", created_by = w.view.owner, created_at = mcp_task_test_now(nil)}
+	xa := &g.repos.external_agents
+	testing.expect_value(t, xa.seat_issue(xa.ctx, seat).code, domain.Error_Code.None)
+	testing.expect_value(t, xa.seat_activate(xa.ctx, seat.seat_id, seat.join_code_hash, strings.repeat("b", 64, context.temp_allocator), mcp_task_test_now(nil)).code, domain.Error_Code.None)
+	sent, serr = tv2.owner_workflow_action(&g.task_engine, {user_id = w.view.owner, kind = .Session}, string(task.task_id), {request_id = "send_2", action = "send_for_review"});testing.expectf(t, sent.ok, "send: %v", serr)
+	leases, _ = iface.taskchain_list_leases_by_task(&g.repos.taskchains, task.task_id)
+	testing.expect(t, len(leases) == 1 && leases[0].phase == domain.LEASE_PHASE_WAITING && leases[0].holder_instance_id == seat.agent_instance_id, "the seat's claim waits")
+
 	// A bridge agent worked on it first; the outside agent finished it, so there
 	// is no branch to wait for.
 	task = work_user_task(w);now := mcp_task_test_now(nil)

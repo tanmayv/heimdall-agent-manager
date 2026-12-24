@@ -175,6 +175,8 @@ requirements_reconcile_in_uow :: proc(svc: ^Service, u: ^Uow, task_in: domain.Ta
 	pending := false
 	for lease in leases {
 		if lease.phase == domain.LEASE_PHASE_WAITING do continue
+		// No notice reaches an external agent; work.finish makes it acknowledge.
+		if instance_id_is_external(svc, lease.holder_instance_id) do continue
 		// A reviewer must checkpoint even if it acknowledged the new brief;
 		// that does not turn the old submission into compliant work.
 		if !stale_review && requirements_lease_revision(events, lease.lease_id, EV_REQUIREMENTS_ACKNOWLEDGED) == state.revision do continue

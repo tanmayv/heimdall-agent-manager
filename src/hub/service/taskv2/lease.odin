@@ -317,6 +317,13 @@ grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stoppin
 	return saved, true, domain.Domain_Error{}
 }
 
+instance_id_is_external :: proc(svc: ^Service, instance_id: string) -> bool {
+	inst, found, _ := iface.agent_get_instance(svc.agents, instance_id)
+	if !found do return false
+	defer domain.agent_instance_destroy(&inst)
+	return domain.agent_instance_is_external(inst)
+}
+
 // release_in_uow is the SHARED release path for submit / block / handoff (M2 adds
 // the verbs on top): delete the lease, append `event_kind`, refold, close the
 // attempt row, clear the pointer, arm idle_ttl for the released instance.
@@ -334,8 +341,9 @@ release_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease, actor: 
 	// A coordinator's leases are active-only (REQ-SCHED-14): its submit or block
 	// deletes the lease (below) so it can pull its next item at once; rework
 	// returns to it as a ready task assigned to its agent.
-	// release_claim does the same for an external agent (work.finish): its
-	// session is over, so a waiting claim would block the rework for good.
+	// release_claim does the same for an external agent that takes no rework by
+	// itself (work.finish, and the owner's "Send for review" when it has no seat):
+	// a waiting claim would then block the rework for good.
 	coordinator := holder_is_coordinator(svc, task.chain_id, lease.holder_instance_id)
 	if (event_kind == EV_SUBMITTED || event_kind == EV_BLOCKED || outcome == "dispatch_failed") && !(coordinator && outcome != "dispatch_failed") && !release_claim {
 		waiting := lease; waiting.phase = domain.LEASE_PHASE_WAITING
