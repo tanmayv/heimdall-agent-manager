@@ -873,6 +873,22 @@ send_reconfiguration_launch :: proc(service: ^Agent_Service, op: domain.Instance
 	return start_command_send(service,inst.bridge_id,op.launch_command_id,inst.chain_id,{{bridge_id=inst.bridge_id,deliver=contracts.START_DELIVER_LAUNCH,launch_json=frame}},nil)
 }
 
+// message_waits_for_cloud_bridge (C9 9.4): bridge is a cloud bridge (a remote_bridges
+// record names it) in a state a wake can start from or wait for. Disabled and
+// needs_reenroll stay read-only (a wake there is refused anyway).
+@(private = "file")
+message_waits_for_cloud_bridge :: proc(service: ^Agent_Service, bridge: domain.Bridge) -> bool {
+	if service.remote_bridges == nil || bridge.kind != "remote" do return false
+	context.allocator = context.temp_allocator
+	rec, named, err := iface.remote_bridge_find_by_bridge(service.remote_bridges.repo, bridge.bridge_id)
+	if err.code != .None || !named do return false
+	#partial switch rec.state {
+	case .Sleeping, .Starting, .Connected, .Draining:
+		return true
+	}
+	return false
+}
+
 validate_instance_message_configuration :: proc(service: ^Agent_Service, owner: domain.User_ID, instance_id: string) -> (bool, domain.Domain_Error) {
 	inst, found, err := iface.agent_get_instance(service.agents, instance_id)
 	if !found do return false, err
@@ -884,7 +900,9 @@ validate_instance_message_configuration :: proc(service: ^Agent_Service, owner: 
 	defer domain.bridge_destroy(&bridge)
 	// Messaging an existing runtime is not a launch: disabled, revoked and
 	// pending enrollment flags do not make a connected conversation read-only.
-	if !project_service.bridge_is_connected(service.bridge_runtime_registry, bridge) do return false, domain.domain_error(.Bridge_Offline, "conversation is read-only: reconnect the bridge or choose an online bridge")
+	// C9 9.4: a cloud bridge that sleeps (or is starting, or draining) takes the
+	// message; its wake records a pending start and the relaunched agent reads it.
+	if !project_service.bridge_is_connected(service.bridge_runtime_registry, bridge) && !message_waits_for_cloud_bridge(service, bridge) do return false, domain.domain_error(.Bridge_Offline, "conversation is read-only: reconnect the bridge or choose an online bridge")
 	if inst.project_id != "" {
 		project, project_ok, project_err := iface.project_get(service.projects, inst.project_id)
 		if !project_ok do return false, project_err

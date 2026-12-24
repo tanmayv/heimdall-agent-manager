@@ -190,10 +190,12 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	defer domain.bridge_destroy(&bridge)
 	if bridge.owner_user_id != inst.owner_user_id do return {}, domain.domain_error(.Not_Found, "bridge not found")
 	// C4.2a: a user's start (or a new chain's coordinator) on a remote bridge that is
-	// not live and reported is admitted, then recorded as a pending start.
+	// not live and reported is admitted, then recorded as a pending start; so is a
+	// message, coordinator or event wake (C9 9.4), except an automatic wake of an
+	// instance its owner stopped (refused user_stopped, nothing recorded).
 	decision, retry, decide_err := start_remote_decide(service, auth, bridge, req.reason)
 	if decide_err.code != .None do return {}, decide_err
-	if decision == .Pending do return start_pending_ticket(service, inst, retry)
+	if decision == .Pending do return start_pending_ticket(service, inst, retry, req.reason)
 	ps := agent_placement(service)
 	if eligible, reason := placement.bridge_eligible(&ps, bridge, {owner=string(bridge.owner_user_id)}); !eligible do return {}, agent_placement_error(&ps, bridge, reason, "pinned bridge is offline")
 	// REQ-SBX-2: a sandbox-mode instance needs a bridge that can sandbox. Fail
