@@ -239,6 +239,9 @@ Update_Task_Input :: struct {
 
 Task_Comment_Input :: struct {
 	delegated_client_id,delegated_grant_id:string,
+	// The external instance the delegated client works as. The caller verified
+	// that it holds the task's claim and is bound to that grant.
+	delegated_agent_instance_id:string,
 	task_id: domain.Task_ID,
 	body: string,
 	notify: []string,
@@ -1623,6 +1626,7 @@ send_chain_level_wake :: proc(service: ^Taskchain_Service, chain: domain.Task_Ch
 // an agent may fetch). The returned `notified` list is always empty.
 comment_task_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, input: Task_Comment_Input) -> (domain.Task_Comment, []string, bool, domain.Domain_Error) {
 	if (input.delegated_client_id!="" || input.delegated_grant_id!="") && auth.kind!=.Internal_User do return {},nil,false,domain.domain_error(.Forbidden,"delegated provenance requires internal user authorization")
+	if input.delegated_agent_instance_id!="" && input.delegated_grant_id=="" do return {},nil,false,domain.domain_error(.Forbidden,"an external author requires its grant")
 	if strings.trim_space(input.body) == "" do return domain.Task_Comment{}, nil, false, domain.domain_error(.Validation_Failed, "comment body is required")
 	task, ok, err := get_task(service, auth, input.task_id)
 	if !ok do return domain.Task_Comment{}, nil, false, err
@@ -1631,12 +1635,17 @@ comment_task_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 	now := platform.clock_now(service.clock)
 	comment := domain.Task_Comment{comment_id = platform.generate_id(service.ids, "cmt_"), task_id = task.task_id, chain_id = task.chain_id, owner_user_id = task.owner_user_id, author_agent_instance_id = auth.agent_instance_id, body = input.body, created_at = now, updated_at = now}
 	comment.delegated_client_id=input.delegated_client_id;comment.delegated_grant_id=input.delegated_grant_id
+	author:=engine_actor(auth)
+	if input.delegated_agent_instance_id!="" {
+		comment.author_agent_instance_id=input.delegated_agent_instance_id
+		author={kind=taskv2.ACTOR_AGENT,id=input.delegated_agent_instance_id}
+	}
 	// M1.9: provenance comes from the hub's launch record for the author instance.
 	if auth.kind == .Instance_Token do comment.content_origin = iface.agent_instance_id_content_origin(service.agents, auth.agent_instance_id)
 	saved, ok2, err2 := save_comment(service, comment)
 	if !ok2 do return saved, nil, ok2, err2
 	if service.engine != nil {
-		if eerr:=taskv2.task_comment(service.engine, task, engine_actor(auth), saved.comment_id);eerr.code!=.None do return {},nil,false,eerr
+		if eerr:=taskv2.task_comment(service.engine, task, author, saved.comment_id);eerr.code!=.None do return {},nil,false,eerr
 	}
 	return saved, nil, true, domain.Domain_Error{}
 }

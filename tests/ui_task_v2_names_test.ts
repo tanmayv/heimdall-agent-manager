@@ -16,7 +16,7 @@ import {
   unknownReviewerLabel,
   GENERIC_AGENT_LABEL,
 } from '../src/ui/components/tasks/taskNames.ts';
-import { describeTaskEvent, EXPIRE_REASON_TEXT, reviewsPostedForAttempt, whoById } from '../src/ui/components/tasks/taskEvents.ts';
+import { describeTaskEvent, EXPIRE_REASON_TEXT, outsideAuthorNote, reviewsPostedForAttempt, whoById } from '../src/ui/components/tasks/taskEvents.ts';
 import { reviewParticipantIds, reviewVotes, voteFor } from '../src/ui/components/tasks/taskActions.ts';
 import { getTaskBadges, getTaskStatusLines } from '../src/ui/components/tasks/taskV2Types.ts';
 import type { TaskWire } from '../src/ui/api/taskWire.ts';
@@ -98,6 +98,14 @@ test('legacy claim conversion events explain restoration and repair without raw 
   ] as const) {
     assert.deepEqual(describeTaskEvent({ kind, payload }, names), { known: true, text });
   }
+});
+
+test('a result an external agent reported never reads as checked by Ninjy', () => {
+  const names = buildTaskNames({ members: [{ agentInstanceId: 'inst_x', agentId: 'agt_x', displayName: 'ChatGPT: pricing' }] });
+  const text = describeTaskEvent({ kind: 'submitted', actor_kind: 'agent', actor_id: 'inst_x', payload: { attempt_no: 1, reported_by: 'external_agent' } }, names).text;
+  assert.match(text, /reported the work done from outside Ninjy; Ninjy did not check it/);
+  assert.match(outsideAuthorNote(false), /external agent/);
+  assert.match(outsideAuthorNote(true), /external agent/);
 });
 
 test('withdrawal is readable in task history with the original attempt and reason', () => {

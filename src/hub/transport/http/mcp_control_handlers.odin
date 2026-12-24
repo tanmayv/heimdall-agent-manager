@@ -40,6 +40,7 @@ MCP_Control_Handlers :: struct {
 	skills:mcp.Skills_Proc,
 	mutate_skills:mcp.Skills_Write_Proc,
 	mutate_external:mcp.External_Write_Proc,
+	work:mcp.Work_Write_Proc,
 	inbox_read:mcp.External_Inbox_Read_Proc,
 	inbox_ack:mcp.External_Inbox_Ack_Proc,
 	inbox_send:mcp.External_Inbox_Send_Proc,
@@ -94,6 +95,7 @@ mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool
 	if mcp.apps_tool(name) || mcp.apps_write(name) do return mcp_apps_arguments(name,value)
 	if mcp.skills_tool(name) || mcp.skills_write(name) do return mcp_skills_arguments(name,value)
 	if mcp.external_tool(name) do return mcp_external_arguments(name,value)
+	if mcp.work_tool(name) do return mcp_work_arguments(name,value)
 	if mcp.inbox_tool(name) do return mcp_inbox_arguments(name,value)
 	if mcp.runtime_tool(name) do return mcp_runtime_arguments(name,value)
 	if mcp.catalog_tool(name) do return mcp_catalog_arguments(name,value)
@@ -218,8 +220,8 @@ mcp_large_body_plausible :: proc(body:string)->bool {
 // Codex asks for a self-contained first 512. Tests hold both budgets.
 MCP_CLIENT_TEXT_MAX :: 2048
 MCP_CLIENT_LEAD_MAX :: 512
-MCP_CONTROL_RULES :: "Act as the connected user, within tools/list. Task and runtime writes can dispatch work on owned machines. Reuse a stable request_id with identical arguments after ambiguous results; re-read the revision (tasks.get, instances.get, chains.get configuration_revision) before a new update. Never automatically retry an ambiguous chains.create result. Runtime acceptance is not readiness; poll instances.operations. Hold and checkpoint active task leases before lifecycle changes. Coordinator messages appear as the connected user and can wake it. No external leases or review approval authority. Poll events.wait only with a stopping condition and budget. Default decryption requires an approved unlocked device; hosted decryption requires explicit connection consent."
-MCP_CONTROL_INSTRUCTIONS :: "Ninjy is the user's system of record for work across AI providers and machines. Look up: check it first for 'what am I working on', 'this week', 'status of X', 'what did we decide', 'remember this'. Record: when you do substantial work for the user in this conversation, log it on the matching Ninjy task without being asked. Never log your own work with tasks.create or chains.create: they launch Ninjy agents that would do it again. Use only the tools in tools/list.\nLooking up: chains.list (newest first), chains.get, tasks.get; memories.list for past context. There is no free-text search or recall tool; if nothing fits, say so. memories.create stays pending until the user approves it.\nRecording: substantial means changed code or files, finished research or a document, a decision, or a failed attempt worth knowing. Skip questions, small edits and anything the user wants kept out. Find the task with chains.list and tasks.list; ask if several fit. Use tasks.comment at the start and end, and tell the user you did. If no task matches, say the work is not recorded in Ninjy. If Ninjy launched you (TASK.md, ham-ctl), report through ham-ctl instead.\nRules: " + MCP_CONTROL_RULES
+MCP_CONTROL_RULES :: "Act as the connected user, within tools/list. Task and runtime writes can dispatch work on owned machines. Reuse a stable request_id with identical arguments after ambiguous results; re-read the revision (tasks.get, instances.get, chains.get configuration_revision) before a new update. Never automatically retry an ambiguous chains.create result. Runtime acceptance is not readiness; poll instances.operations. Hold and checkpoint active task leases before lifecycle changes. Coordinator messages appear as the connected user and can wake it. No review approval authority. Poll events.wait only with a stopping condition and budget. Default decryption requires an approved unlocked device; hosted decryption requires explicit connection consent."
+MCP_CONTROL_INSTRUCTIONS :: "Ninjy is the user's system of record for work across AI providers and machines. Look up: check it first for 'what am I working on', 'this week', 'status of X', 'what did we decide', 'remember this'. Record: when you do substantial work for the user in this conversation, open a record with work.start and close it with work.finish, without being asked. Never log your own work with tasks.create or chains.create: they launch Ninjy agents that would do it again. Use only the tools in tools/list.\nLooking up: chains.list (newest first), chains.get, tasks.get; memories.list for past context. There is no free-text search or recall tool; if nothing fits, say so. memories.create stays pending until the user approves it.\nRecording: substantial means changed code or files, finished research or a document, a decision, or a failed attempt worth knowing. Skip questions, small edits and anything the user wants kept out. Check chains.list and tasks.list for a matching task and pass its task_id; ask if several fit. Log milestones with tasks.comment. Tell the user you recorded it. If work.start is not in tools/list, use tasks.comment on the matching task. If Ninjy launched you (TASK.md, ham-ctl), report through ham-ctl instead.\nRules: " + MCP_CONTROL_RULES
 
 mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 	h:=(^MCP_Control_Handlers)(ctx)
@@ -327,6 +329,7 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		return mcp_tool_result(id,result,false)
 	}
 	if mcp.external_tool(string(name)) do return mcp_external_call(h,id,raw,view,string(name),args.external,handle,started)
+	if mcp.work_tool(string(name)) do return mcp_work_call(h,id,raw,view,string(name),args.work,handle,started)
 	if mcp.inbox_tool(string(name)) do return mcp_inbox_call(h,id,raw,view,string(name),args.external,handle,started)
 	if mcp.runtime_tool(string(name)) {
 		if h.runtime==nil do return mcp_tool_result(id,"request_failed",true)

@@ -26,7 +26,7 @@ mcp_argument_sample :: proc(tool,field:string)->json.Value {
 	case "sections": return json.Array{json.String(mq_http_seal("sample section"))}
 	case "header", "review_text", "sealed_key", "freshness": return json.String(mq_http_seal("sample token"))
 	}
-	if tool=="instances.attach_external" || tool=="instances.update_external" || tool=="instances.detach_external" do switch field {
+	if tool=="instances.attach_external" || tool=="instances.update_external" || tool=="instances.detach_external" || tool=="work.start" do switch field {
 	case "expected_revision":return json.Integer(1)
 	case "kind":return json.String("claude_cloud")
 	case "conversation_url":return json.String("https://claude.ai/code/session_a")
@@ -36,6 +36,7 @@ mcp_argument_sample :: proc(tool,field:string)->json.Value {
 	case "acceptance":return json.Array{json.String("ok")}
 	case "agent_id","assignee_agent_id","coordinator_agent_id":return json.String("agt_a")
 	case "agent_instance_id":return json.String("inst_a")
+	case "outcome":return json.String("done")
 	case "application_id":return json.String("fleet_apply_a")
 	case "artifact_id":return json.String("art_a")
 	case "thread_id":return json.String("ath_a")
@@ -75,6 +76,7 @@ mcp_argument_minimum :: proc(tool:MCP_Tool_Schema)->json.Object {
 	case "chains.configure":extra=[]string{"max_parallel"}
 	// provider, provider_profile and model, unless provider_group_id stands in.
 	case "instances.create","instances.reconfigure":extra=[]string{"provider","provider_profile","model"}
+	case "work.start":extra=[]string{"title","goal"} // or task_id
 	case "artifacts.create":extra=[]string{"content","content_type"}
 	case "apps.runs":extra=[]string{"run_id"}
 	}
@@ -217,15 +219,17 @@ test_mcp_tools_have_own_descriptions_and_known_fields :: proc(t:^testing.T) {
 
 // The tools that start agents point a caller logging its own work to the one that does not.
 @(test)
-test_mcp_dispatching_tools_send_self_logging_to_comments :: proc(t:^testing.T) {
+test_mcp_dispatching_tools_send_self_logging_to_work_records :: proc(t:^testing.T) {
 	context.allocator=context.temp_allocator
 	tools:[]MCP_Tool_Schema
 	if !testing.expect(t,json.unmarshal_string(#load("mcp_tools.json",string),&tools,.JSON,context.temp_allocator)==nil) do return
 	want:=[?][2]string{
-		{"tasks.create","Not for logging work you are doing yourself"},
-		{"chains.create","Not for logging work you are doing yourself"},
+		{"tasks.create","Not for logging work you are doing yourself, because the assignee would be launched to do it again; use work.start"},
+		{"chains.create","Not for logging work you are doing yourself, because the coordinator starts running at once; use work.start"},
 		{"tasks.comment","it starts no agent"},
-		{"instances.attach_external","still log the work with tasks.comment"},
+		{"instances.attach_external","to record your own work use work.start"},
+		{"work.start","It launches no Ninjy agent"},
+		{"work.finish","not checked by Ninjy"},
 	}
 	for pair in want {
 		found:=false

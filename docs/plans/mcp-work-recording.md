@@ -1,14 +1,14 @@
-# Recording outside work over MCP: audit and proposal
+# Recording outside work over MCP
 
-Status: the wording is implemented with this file. The `work.*` tools in section 4 are **proposed**,
-not built. Audited 2026-12-24 against v0.5.168.
+Status: the wording and the `work.*` tools (section 4) are implemented with this file. Sections 1 and 2
+record what was missing when it was audited, 2026-12-24 against v0.5.168.
 
 Goal: an agent that is connected to Ninjy over MCP, but was not launched by Ninjy, records its work by
 default, and Ninjy shows that an external agent did it.
 
-## 1. What an outside agent can record today
+## 1. What an outside agent could record before
 
-| Situation | Today |
+| Situation | Before |
 | --- | --- |
 | A matching published task exists | `tasks.comment` works and starts nothing. It cannot change the task's state. |
 | A matching task is a draft | `tasks.comment` returns `conflict: task_draft`. |
@@ -16,9 +16,11 @@ default, and Ninjy shows that an external agent did it.
 | The outside agent finishes the work | It cannot claim, submit or close the task. The task stays open, or Ninjy's own agent does it again. |
 | Ninjy should show who did it | `instances.attach_external` shows an external agent in the chain, but it claims nothing, and comments are not linked to it. |
 
-Wording can therefore cover the first row. The other rows need tools.
+Wording could therefore cover only the first row. `work.start` and `work.finish` cover the others.
 
 ## 2. Attribution gaps
+
+The first two are closed: comments show the external agent, and new records need no borrowed identity.
 
 - A comment stores the MCP client and grant (`delegated_client_id`, `delegated_grant_id`), but the UI
   does not read them: `TaskCommentsThread.tsx` shows the comment under the user's own id. Until that
@@ -31,32 +33,44 @@ Wording can therefore cover the first row. The other rows need tools.
 
 | Case | Handling now | Still needed |
 | --- | --- | --- |
-| The agent logs its work with a tool that launches agents | Instructions and both tool descriptions forbid it | A tool that records without launching |
-| A Ninjy agent already works on the task | `tasks.comment` says to read the task and ask first | An external claim, so the matcher does not launch the assignee |
+| The agent logs its work with a tool that launches agents | Instructions and both tool descriptions forbid it and name `work.start` | None |
+| A Ninjy agent already works on the task | `work.start` refuses with `task_in_progress`; while the outside agent holds a task, the matcher does not launch its assignee | None |
 | A Ninjy-launched agent also has the MCP connector and records twice | Instructions send it to `ham-ctl` | Nothing in the hub detects it |
 | Trivial asks fill the log | Instructions define substantial work | None |
-| Several tasks fit, or none | Ask; or say it is not recorded | `work.start` with a project |
-| A retry or a second session records the same work | `request_id` deduplicates within one connection only | Match on conversation link |
-| The session ends halfway | The start comment remains, with no end | Show "quiet" after 30 minutes without a call, never "done" |
-| The agent says done without proof | Comment says "reported done"; state does not change | A "reported by external agent" state, separate from verified |
+| Several tasks fit, or none | Ask if several fit; otherwise `work.start` opens a new record | Placing a record under a project |
+| A retry or a second session records the same work | `request_id` deduplicates within one connection only | See the limits in section 4 |
+| The session ends halfway | The task stays in progress and its timeline shows it as quiet, never done | A reminder to the user |
+| The agent says done without proof | The submit and the stored report say an external agent reported it and Ninjy did not check it; `checked` and `not_checked` are separate | None |
 | No unlocked device or remote bridge | The write fails with `decryption_unavailable` | Tell the user; retry with the same `request_id` |
-| The connection lacks `mcp:tasks:write` or `mcp:claims` | The tools are absent from `tools/list`; permissions are never added to an existing connection | The user reconnects and ticks them |
-| The user disconnects and reconnects the client | `delegation_revoke_transaction` only marks the grant. The design's `connection_revoked` detach is not implemented, so the old external agent stays attached, its inbox refuses the new connection, and a new attach returns `external_already_attached` | Detach on revoke |
+| The connection lacks `mcp:tasks:write` or `mcp:claims` (`work.*` needs both) | The tools are absent from `tools/list`; permissions are never added to an existing connection | The user reconnects and ticks them |
+| The user disconnects and reconnects the client | `delegation_revoke_transaction` only marks the grant. The design's `connection_revoked` detach is not implemented, so the old external agent stays attached, its inbox refuses the new connection, and a new attach returns `external_already_attached` | Detach on revoke. A task held by the old connection has to be cancelled by the user |
 | Private content | "Never include secrets"; the text is sealed at rest, but passes through the hub in plaintext as every MCP write does | None |
 | The client cuts or ignores the instructions | Under 2048 characters, with both defaults in the first 512 | Nothing can force a model to follow them. A line in the user's own CLAUDE.md, AGENTS.md or project instructions is stronger |
 | The client asks before each write | The user sees approval prompts | The user allows `tasks.comment` in the client |
 
-## 4. Proposal: `work.start` and `work.finish`
+## 4. `work.start` and `work.finish`
 
-Two tools under `mcp:claims`:
+Built. The behaviour is documented in [mcp-capabilities.md](../mcp-capabilities.md#work-records);
+the choices behind it:
 
-- `work.start {request_id, title, goal, conversation_url, client, task_id? | project_id?}`: with a
-  `task_id`, an external claim on it; without one, a new task in a chain that has no coordinator. No
-  agent is launched. A repeat with the same conversation link returns the open record.
-- `work.finish {request_id, work_id, outcome: done | stopped | failed, summary, links, checked, not_checked}`:
-  submits through the normal review gate, and labels the result as reported by an external agent.
+- **No launch.** The external instance holds the claim, and a record's own chain pauses its agent, so
+  the matcher has nothing to start and raises no "Start agent" card.
+- **The report is a report.** `done` goes through the normal review gate and is stored as reported by
+  an external agent. New records skip user review unless `user_review` is true.
+- **The claim ends with the session.** Submit does not keep a waiting claim, because an outside
+  session cannot be woken for rework. After a request for changes the task is ready, and a new
+  `work.start` with its `task_id` continues it.
+- **Two scopes.** Both tools need `mcp:claims` and `mcp:tasks:write`; an older grant gains no right.
 
-Progress between the two stays in `tasks.comment`, shown under the external agent's name.
+Limits:
+
+- `request_id` is the only guard against duplicates. Two conversations that record the same work
+  under different ids make two records: the conversation link is sealed, so the hub cannot compare it.
+- One connection can serve many conversations. The hub knows the connection, not the conversation, so
+  another conversation of the same connection can comment on or finish an open record.
+- A session that ends without `work.finish` leaves its task in progress. The timeline shows it as quiet
+  after about 40 minutes; the user can cancel the task.
+- New records are not placed under a project, and `work.start` cannot add a task to an existing chain.
 
 This reopens a decision in [external-agents.md](external-agents.md) section 11.3, which dropped MCP
 claim tools in favour of `ham-ctl` direct mode. Direct mode still suits agents that can run a command.

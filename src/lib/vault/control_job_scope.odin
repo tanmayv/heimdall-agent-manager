@@ -20,6 +20,7 @@ control_job_scope_ok :: proc(scope,tool,operation:string)->bool {
 	// become jobs.
 	case "skills.list","skills.get":return operation=="read" && control_scope_has(scope,"mcp:skills:read")
 	case "instances.attach_external","instances.update_external":return operation=="seal_resource" && control_scope_has(scope,"mcp:claims")
+	case "work.start","work.finish":return operation=="seal_resource" && control_scope_has(scope,"mcp:claims") && control_scope_has(scope,"mcp:tasks:write")
 	case "inbox.read":return operation=="read" && control_scope_has(scope,"mcp:claims")
 	case "inbox.send":return operation=="seal_message" && control_scope_has(scope,"mcp:claims")
 	case "memories.create","memories.update":return operation=="seal_resource" && control_scope_has(scope,"mcp:memories:write")

@@ -5,8 +5,8 @@
 task, agent, instance, memory, project, issue, artifact or apps permissions through a
 refresh, deployment or hosted-decryption opt-in. `chains.message` sends to a chain's
 coordinator and has its own scope, `mcp:chains:message`. `chains.create` needs
-`mcp:instances:control`, because it launches a coordinator. External task leases are
-excluded.
+`mcp:instances:control`, because it launches a coordinator. An external agent can
+hold a task only through `work.start` ([Work records](#work-records)).
 
 The catalog is filtered by the connection's signed permissions. Task read adds
 `tasks.list` and `tasks.get`; task write adds `tasks.comment`, `tasks.create`,
@@ -847,7 +847,8 @@ archived agent returns `agent_archived`. No alternate target is silently chosen.
 Task control supports `publish`, `cancel`, `reopen`, `answer`, `hold`, `release`
 and `recheck`; hold/cancel/answer require an encrypted reason. Native restrictions
 on leased edits and workflow-managed tasks remain authoritative. There is no
-arbitrary state setter, messaging tool, review approval or external lease tool.
+arbitrary state setter, messaging tool, review approval or general lease tool; an agent
+outside Ninjy claims a task only through [`work.start`](#work-records).
 Write does not imply task-read permission: clients that need revisions should
 request both capabilities explicitly.
 
@@ -904,3 +905,27 @@ In the UI choose **Change requirements**, edit goal/acceptance and supply a reas
 For CLI access, read the numeric `requirements_revision` from `task show` and pass it as `--expected-requirements-revision` with `--reason` to `task update`. Repeated `--acceptance` values replace the list; retain every applicable item. The MCP concurrency value remains the opaque `revision`/`expected_revision` pair described above, not that numeric CLI field. Workers read refreshed `TASK.md` before acknowledging their own lease; stale submissions and verdicts cannot satisfy the current gate.
 
 If the objective, deliverable or approach changes significantly enough to invalidate the original plan or review basis, record the decision on the original task: rationale, original/new scope, retained work and disposition. Create a self-contained replacement task linked to the original, retain required approvals, and record the replacement ID on the original. Checkpoint active work and explicitly rewire future dependencies. Preserve the original history; do not silently overwrite it into a new assignment. A provenance link does not require making the replacement depend on success of a superseded task.
+
+## Work records
+
+`work.start` and `work.finish` let an agent that Ninjy did not launch record its own work.
+Both need `mcp:claims` and `mcp:tasks:write`, so a grant signed for only one of them gains
+nothing. Neither launches an agent.
+
+- `work.start` with `title` and `goal` opens a chain without a coordinator, with one task. The
+  task's agent is `agent_id`, or the owner's "External agent" (slug `external-agent`, created on
+  first use), and it is paused in that chain, so the matcher never starts it. With `task_id` it
+  takes an existing published, ready task that nobody holds. Either way the caller is attached as an
+  external instance and holds the task's work claim.
+- `tasks.comment` on a task this connection holds is stored as the external instance's comment
+  (`author_kind: external_agent`).
+- `work.finish` with `outcome: done` submits through the task's review gate. The submitted event
+  carries `reported_by: external_agent`. A record that finishes `done` completes its own chain.
+  `stopped` and `failed` store the report as the attempt's handoff; a record is then cancelled, and
+  an existing task is ready for its assigned agent again. The external instance is always detached.
+
+Work done only by external agents has no worktree, so its merge state is `none`. Refusals:
+`conflict: task_in_progress`, `task_in_review`, `task_draft`, `task_terminal`, `task_not_ready`,
+`external_already_attached`, `sandbox_required`, `work_not_held`. The title, goal, label, link and
+report are sealed by the connected device or hosted keyring. A browser or bridge older than this
+release cannot seal them and answers `decryption_unavailable`.

@@ -36,7 +36,7 @@ mcp_task_comment_call :: proc(h:^MCP_Control_Handlers,id:json.Value,raw:string,v
 	if code!="" do return mcp_tool_error(id,"tasks.comment",code)
 	if h.control.chains.repo.get_comment==nil do return mcp_tool_result(id,"request_failed",true)
 	stored,found,serr:=h.control.chains.repo.get_comment(h.control.chains.repo.ctx,comment,domain.User_ID(view.owner))
-	if !found || serr.code!=.None || string(stored.chain_id)!=args.chain_id || string(stored.task_id)!=args.task_id || stored.author_agent_instance_id!="" || stored.delegated_client_id!=view.client || stored.delegated_grant_id!=view.grant do return mcp_tool_result(id,"request_failed",true)
-	output,_:=json.marshal(struct {chain_id,task_id,comment_id,created_at,author_kind,author_user_id,delegated_client_id,delegated_grant_id:string}{args.chain_id,args.task_id,comment,stored.created_at,"delegated_user",view.owner,stored.delegated_client_id,stored.delegated_grant_id},allocator=context.temp_allocator)
+	if !found || serr.code!=.None || string(stored.chain_id)!=args.chain_id || string(stored.task_id)!=args.task_id || stored.delegated_client_id!=view.client || stored.delegated_grant_id!=view.grant do return mcp_tool_result(id,"request_failed",true)
+	output,_:=json.marshal(struct {chain_id,task_id,comment_id,created_at,author_kind,author_user_id,author_agent_instance_id,delegated_client_id,delegated_grant_id:string}{args.chain_id,args.task_id,comment,stored.created_at,"external_agent" if stored.author_agent_instance_id!="" else "delegated_user",view.owner,stored.author_agent_instance_id,stored.delegated_client_id,stored.delegated_grant_id},allocator=context.temp_allocator)
 	return mcp_tool_result(id,string(output),false)
 }

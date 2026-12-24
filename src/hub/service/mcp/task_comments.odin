@@ -8,7 +8,7 @@ CONTROL_COMMENT_MAX_BYTES :: 256*1024
 CONTROL_COMMENT_PAGE_BYTES :: 1024*1024
 control_comment :: proc(c:domain.Task_Comment)->json.Object {
 	kind:="agent" if c.author_agent_instance_id!="" else "user"
-	if c.delegated_client_id!="" do kind="delegated_user"
+	if c.delegated_client_id!="" do kind="external_agent" if c.author_agent_instance_id!="" else "delegated_user"
 	return json.Object{"owner_user_id"=json.String(c.owner_user_id),"comment_id"=json.String(c.comment_id),"chain_id"=json.String(c.chain_id),"task_id"=json.String(c.task_id),"body"=json.String(c.body),"created_at"=json.String(c.created_at),"author_kind"=json.String(kind),"author_user_id"=json.String(c.owner_user_id),"author_agent_instance_id"=json.String(c.author_agent_instance_id),"delegated_client_id"=json.String(c.delegated_client_id),"delegated_grant_id"=json.String(c.delegated_grant_id)}
 }
 control_comment_page :: proc(s:^Control_Service,owner:string,args:Control_Arguments)->([]json.Object,string,string) {
