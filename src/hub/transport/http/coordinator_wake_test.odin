@@ -677,13 +677,19 @@ test_user_chat_send_to_offline_bridge_is_pending :: proc(t: ^testing.T) {
 	testing.expectf(t, resp.status == 201, "%d %s", resp.status, resp.body)
 	testing.expectf(t, strings.contains(resp.body, `"delivery":{"state":"pending"`), "%s", resp.body)
 	testing.expect_value(t, coordinator_wake_launches(c), 0)
-	// A revoked (removed) bridge stores the message too; a wake gives up on it
-	// (Not_Found) instead of retrying a bridge that will never return.
+	// A revoked bridge can still return (a sunset is undone on rollback), so a
+	// wake keeps retrying it; the send still stores the message.
 	testing.expect(t, sqlite.exec(&c.f.conn, fmt.tprintf("UPDATE bridges SET status='revoked', revoked_at='now' WHERE bridge_id='%s';", c.f.bridge_pin)))
+	resp = send_chat_message_handler(&ch, wire_cookie_request(c.f, "POST", "/api/v1/chats/chat_wake/messages", `{"body":"stored while revoked"}`))
+	testing.expectf(t, resp.status == 201, "%d %s", resp.status, resp.body)
+	revoked_restarted, revoked_err := restart_stopped_conversation_instance(&ch, {kind = .Internal_User, user_id = string(c.f.owner)}, "chat_wake", .Coordinator_Wake)
+	testing.expect(t, !revoked_restarted && revoked_err.code == .Bridge_Offline)
+	// A deleted bridge stores the message too; a wake gives up on it (Not_Found).
+	testing.expect(t, sqlite.exec(&c.f.conn, fmt.tprintf("DELETE FROM bridges WHERE bridge_id='%s';", c.f.bridge_pin)))
 	resp = send_chat_message_handler(&ch, wire_cookie_request(c.f, "POST", "/api/v1/chats/chat_wake/messages", `{"body":"stored after removal"}`))
 	testing.expectf(t, resp.status == 201, "%d %s", resp.status, resp.body)
 	restarted, restart_err := restart_stopped_conversation_instance(&ch, {kind = .Internal_User, user_id = string(c.f.owner)}, "chat_wake", .Coordinator_Wake)
 	testing.expect(t, !restarted && restart_err.code == .Not_Found)
 	rows, err := iface.content_list_messages(&c.content_repo, "chat_wake", c.f.owner, -1, "")
-	testing.expect(t, err.code == .None && len(rows) == 2)
+	testing.expect(t, err.code == .None && len(rows) == 3)
 }
