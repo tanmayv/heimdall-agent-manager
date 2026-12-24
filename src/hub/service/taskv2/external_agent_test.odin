@@ -150,12 +150,22 @@ test_external_takeover_of_waiting_bridge_claim :: proc(t: ^testing.T) {
 	testing.expect(t, terr.code == .None && target == "" && !restartable, "recovery never restarts the Bridge holder")
 
 	seed_instance(fx, chain, "inst_ext", "agt_w", "", domain.RUNTIME_STATUS_EXTERNAL)
-	claim, claimed, cerr := lease_claim(&fx.svc, inst_auth("inst_ext"), Lease_Claim_Input{task_id = task.task_id})
-	if !testing.expectf(t, claimed, "external takeover: %s", cerr.message) do return
-	testing.expect_value(t, claim.status, "granted")
+	// The Bridge holder may still be running in its worktree: the takeover
+	// revokes its claim with a fenced stop and grants nothing until the stop
+	// is confirmed.
+	pending, accepted, perr := lease_claim(&fx.svc, inst_auth("inst_ext"), Lease_Claim_Input{task_id = task.task_id})
+	if !testing.expectf(t, accepted && pending.status == "stop_pending", "external takeover waits for the stop: %s %s", pending.status, perr.message) do return
 	_, still := lease_of(fx, "inst_w1")
-	testing.expect(t, !still, "the Bridge holder's waiting claim is released")
-	testing.expect_value(t, count_events(fx, "task_xt", EV_CLAIM_RELEASED), 1)
+	testing.expect(t, !still, "the Bridge holder's waiting claim is revoked")
+	_, early := lease_of(fx, "inst_ext")
+	testing.expect(t, !early, "nothing is granted before the stop is confirmed")
+	testing.expect(t, ownership_cleanup_pending(&fx.svc, get_task(fx, "task_xt")), "a fenced stop is pending")
+	_, again, aerr := lease_claim(&fx.svc, inst_auth("inst_ext"), Lease_Claim_Input{task_id = task.task_id})
+	testing.expect(t, !again && aerr.code == .Conflict, "a retry before confirmation is refused")
+	confirm_pending_ownership_stop_for_test(t, fx, get_task(fx, "task_xt"), "inst_w1")
+	claim, claimed, cerr := lease_claim(&fx.svc, inst_auth("inst_ext"), Lease_Claim_Input{task_id = task.task_id})
+	if !testing.expectf(t, claimed, "external claim after the stop: %s", cerr.message) do return
+	testing.expect_value(t, claim.status, "granted")
 	ext, ext_held := lease_of(fx, "inst_ext")
 	testing.expect(t, ext_held && ext.task_id == task.task_id, "the external agent holds the work")
 }

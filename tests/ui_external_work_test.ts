@@ -11,7 +11,7 @@ const task = (over: any) => ({ task_id: 't1', state: 'ready', brief: { assignee:
 
 test('external work: an external-runner assignee with no claim waits for a session', () => {
   const s = externalWorkStatus(task({}), fleets);
-  assert.deepEqual(s, { holderInstanceId: '', waiting: true, stage: 'waiting', externalHolder: false });
+  assert.deepEqual(s, { holderInstanceId: '', waiting: true, stage: 'waiting', externalHolder: false, bridgeWorking: false });
 });
 
 test('external work: the work claim holder is the session to link', () => {
@@ -38,6 +38,10 @@ test('external work: the ticket says what the work is doing now', () => {
   const bridge = externalWorkStatus(task({ state: 'in_progress', leases: [{ kind: 'work', holder_instance_id: 'inst_b', bridge_id: 'br_1', phase: 'active' }] }), fleets);
   assert.equal(bridge?.stage, 'bridge_holder');
   assert.equal(bridge?.externalHolder, false);
+  assert.equal(bridge?.bridgeWorking, true);
+  const parked = externalWorkStatus(task({ state: 'ready', leases: [{ kind: 'work', holder_instance_id: 'inst_b', bridge_id: 'br_1', phase: 'waiting' }] }), fleets);
+  assert.equal(parked?.stage, 'bridge_holder');
+  assert.equal(parked?.bridgeWorking, false);
   const ext = externalWorkStatus(task({ state: 'in_progress', leases: [{ kind: 'work', holder_instance_id: 'inst_x', bridge_id: '', phase: 'active' }] }), fleets);
   assert.equal(ext?.stage, 'external');
   assert.equal(ext?.externalHolder, true);

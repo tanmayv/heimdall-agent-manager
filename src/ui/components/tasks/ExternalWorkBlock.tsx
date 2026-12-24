@@ -32,7 +32,9 @@ export function ExternalWorkBlock({ taskId, status }: { taskId: string; status: 
       )}
       {status.stage === 'bridge_holder' && (
         <Text as="p" role="body-sm" tone="muted" data-debug-id={debug('bridge-holder')}>
-          A Bridge agent still holds this task from before it moved to external agents. It will not be restarted; an external session takes it over with work.start.
+          {status.bridgeWorking
+            ? 'A Bridge agent is still working on this task from before it moved to external agents. Let it finish or stop it; then an external session can take it.'
+            : 'A Bridge agent still holds this task from before it moved to external agents. It will not be restarted; an external session takes it over with work.start once that agent has stopped.'}
         </Text>
       )}
       {status.stage === 'waiting' && (

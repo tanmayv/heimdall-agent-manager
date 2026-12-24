@@ -4,7 +4,6 @@ import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
-import agent "odin_test:hub/service/agent"
 import jsonx "odin_test:lib/jsonx"
 
 // Explicit claims authenticate the beneficiary's durable identity. Fleet rows
@@ -77,20 +76,29 @@ lease_claim_in_uow :: proc(svc:^Service,u:^Uow,auth:contracts.Auth_Context,input
  }
  claims,lerr:=iface.taskchain_list_leases_by_task(svc.repo,task.task_id)
  if lerr.code!=.None do return {},false,lerr
+ taken_over:=false
  for claim in claims {
   if claim.holder_instance_id==target do continue
   other,ofound,_:=iface.agent_get_instance(svc.agents,claim.holder_instance_id)
   if claim.kind==kind && (kind==domain.LEASE_KIND_WORK || (ofound && other.agent_id==inst.agent_id)) {
    // An external agent takes over waiting work (rework, a parked review) from
    // a Bridge instance its row no longer runs (12.7 R1): that holder could
-   // never resume it, so the claim is released and its process stopped.
+   // never resume it. A waiting holder may still be running in its worktree,
+   // so this is a revocation with a fenced stop, as a transfer is: nothing is
+   // granted until the Bridge confirms the stop (stop_pending), and the
+   // external agent then claims the work again.
    if ofound && claim.phase==domain.LEASE_PHASE_WAITING && domain.agent_instance_is_external(inst) && instance_runner_refusal(svc,task,other).code!=.None {
-    if rerr:=release_for_external_takeover_in_uow(svc,u,task,claim,other,actor);rerr.code!=.None do return {},false,rerr
+    if revoked,rerr:=revoke_claim_in_uow(svc,u,task,claim,actor,EXTERNAL_TAKEOVER_REASON);!revoked do return {},false,rerr
+    taken_over=true
     continue
    }
    detail:=json_begin();json_str(&detail,"code","transfer_required");json_str(&detail,"holder_instance_id",claim.holder_instance_id);json_str(&detail,"lease_id",claim.lease_id)
    return {},false,domain.domain_error(.Conflict,"another instance owns this responsibility; use explicit transfer",json_end(&detail))
   }
+ }
+ if taken_over {
+  fresh,_,_:=iface.taskchain_get_task(svc.repo,task.task_id)
+  return Lease_Claim_Result{status="stop_pending",task=fresh,target_instance_id=target,agent_id=inst.agent_id,role=kind,delivery="stop_pending"},true,{}
  }
  delivery:=domain.LEASE_DELIVERY_INLINE
  if target!=auth.agent_instance_id do delivery=domain.LEASE_DELIVERY_WAKE
@@ -250,19 +258,7 @@ instance_runner_refusal :: proc(svc: ^Service, task: domain.Task, inst: domain.A
 	return {}
 }
 
-EXPIRE_EXTERNAL_TAKEOVER :: "external_takeover" // an external agent took over a Bridge holder's waiting claim; non-counting
 
-// release_for_external_takeover_in_uow ends a Bridge instance's waiting claim
-// when an external agent of an external-runner row takes the work over. The
-// holder was not working (its claim waited), so this is a release like a user
-// stop, not a fenced revocation: the external agent never shares its worktree.
-// A live holder process is stopped after commit.
-release_for_external_takeover_in_uow :: proc(svc:^Service,u:^Uow,task:domain.Task,claim:domain.Task_Lease,holder:domain.Agent_Instance,actor:Actor)->domain.Domain_Error {
- deleted,derr:=delete_claim(svc,claim)
- if !deleted do return derr if derr.code!=.None else domain.domain_error(.Conflict,"waiting claim changed")
- p:=json_begin();json_str(&p,"lease_id",claim.lease_id);json_str(&p,"kind",claim.kind);json_str(&p,"reason",EXPIRE_EXTERNAL_TAKEOVER);json_str(&p,"holder_instance_id",holder.agent_instance_id)
- if _,_,written,werr:=record_event(svc,u,task,actor,EV_CLAIM_RELEASED,json_end(&p));!written do return werr
- mark_instance_idle(svc,u,holder.agent_instance_id,platform.clock_now(svc.clock))
- if _,serr:=stop_instance_in_uow(svc,u,holder,string(task.chain_id),agent.STOP_LEASE_REVOKED);serr.code!=.None do return serr
- return {}
-}
+// The administrative reason of an external agent's takeover of a Bridge
+// holder's waiting claim (revoke_claim_in_uow).
+EXTERNAL_TAKEOVER_REASON :: "external_takeover"

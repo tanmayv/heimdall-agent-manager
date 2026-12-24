@@ -15,7 +15,8 @@ export function useDecryptedAgents<T extends { name?: string; display_name?: str
   const masked = (list: readonly T[] = agents) => list.map((a) => ({ ...a, name: a.name ? maskVaultArmored(a.name) : a.name, display_name: a.display_name ? maskVaultArmored(a.display_name) : a.display_name }));
   const [out, setOut] = useState<T[]>(masked);
   // Callers often pass a fresh array each render; re-decrypt only on change.
-  const key = agents.map((a: any) => `${a.agent_id || a.id || ''}\u0000${a.name || ''}\u0000${a.display_name || ''}`).join('\u0001');
+  // Every field callers read is in the key, so the rows never go stale.
+  const key = JSON.stringify(agents);
   const latest = useRef(agents);
   latest.current = agents;
   useEffect(() => {
