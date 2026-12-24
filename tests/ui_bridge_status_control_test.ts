@@ -880,10 +880,8 @@ test('F24: desktopCapabilities is the one desktop check; no odinApi.deviceAuth r
       if (!/\.tsx?$/.test(entry.name)) continue;
       const source = fs.readFileSync(full, 'utf8');
       assert.doesNotMatch(source, /odinApi\??\.deviceAuth/, full);
-      // The explicitly guarded dev demo installs a fixture preload; production
-      // capability probes still belong exclusively to desktopBridge.ts.
-      const relative = path.relative(ROOT, full).split(path.sep).join('/');
-      if (/\bodinApi\b/.test(source) && relative !== 'src/ui/dev/setupWizardDemo.tsx') probes.push(relative);
+      // Capability probes belong exclusively to desktopBridge.ts.
+      if (/\bodinApi\b/.test(source)) probes.push(path.relative(ROOT, full).split(path.sep).join('/'));
     }
   };
   walk(path.join(ROOT, 'src/ui'));

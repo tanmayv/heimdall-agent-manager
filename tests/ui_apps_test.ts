@@ -530,6 +530,4 @@ test('no console output, no other sharing, and no simulated store in the shipped
     const text = fs.readFileSync(path.join(dir, name), 'utf8');
     assert.doesNotMatch(text, /console\.|localStorage|sessionStorage|appsMock|ViewerId|SharePolicy|ShareMode|build\.mutation/, name);
   }
-  // Production CSS leaves out only the mock.
-  assert.match(fs.readFileSync(path.join(REPO_ROOT, 'tailwind.config.js'), 'utf8'), /'!\.\/src\/ui\/dev\/appsMock\/\*\*\/\*', '!\.\/src\/ui\/dev\/appsDemo\*'/);
 });

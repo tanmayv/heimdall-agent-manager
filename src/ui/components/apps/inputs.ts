@@ -1,4 +1,4 @@
-/** Script inputs: defaults, validation and redaction. Pure; tested in tests/ui_apps_test.ts and ui_apps_mock_test.ts. */
+/** Script inputs: defaults, validation and redaction. Pure; tested in tests/ui_apps_test.ts. */
 import type { InputDef, InputValue, InputValues, PickedFile } from './inputTypes.ts';
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
