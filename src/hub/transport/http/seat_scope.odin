@@ -10,8 +10,15 @@ import domain "odin_test:hub/domain"
 // events, leases, reviews, tasks it works on, memory, skills, artifacts) and
 // nothing that creates agents or templates, starts, stops or reconfigures an
 // instance, launches work on a Bridge (task create, workflow runs,
-// automations) or reports Bridge-only runtime data. Anything not listed is
-// refused, so a new route stays closed to seats until it is added here.
+// automations) or reports Bridge-only runtime data. Owner-wide writes that
+// reach other agents' work are closed too: chain status, title, update,
+// propose and summary, task update and depend, lease transfer and switch, and
+// work complete/depend/scope can stop leases or make the matcher launch an
+// assignee on a Bridge. A coordinating seat (plan section 12, F10) reopens
+// chain verbs only with a check scoped to the seat's own chain. Anything not
+// listed is refused, so a new route stays closed to seats until it is added
+// here. Lease submit and review post keep the normal workflow effects
+// (merge-back, reviewer wakes), which run on the owner's Bridges by design.
 
 @(private = "file")
 SEAT_AGENT_ACTIONS := [?]string{
@@ -20,20 +27,19 @@ SEAT_AGENT_ACTIONS := [?]string{
 	"artifacts/threads/create", "artifacts/threads/list", "artifacts/threads/reply", "artifacts/threads/resolve",
 	"artifacts/update", "artifacts/versions",
 	"cards/create", "cards/list", "cards/show",
-	"chain/knowledge-check", "chain/propose", "chain/set-description", "chain/set-status", "chain/set-title",
-	"chain/show", "chain/summary", "chain/summary/get", "chain/summary/set", "chain/update",
+	"chain/knowledge-check", "chain/show", "chain/summary/get",
 	"channel/history", "channel/read", "channel/send",
 	"chat/assistant-message", "chat/fetch", "chat/prepare-reply", "chat/previous-context", "chat/read",
 	"chat/send-to-agent", "chat/send-to-user",
 	"context", "conversation/set-title",
 	"events/ack", "events/next", "events/subscriptions", "events/unwatch", "events/watch",
 	"lease/block", "lease/claim", "lease/handoff", "lease/heartbeat", "lease/next", "lease/submit",
-	"lease/switch", "lease/transfer", "lease/withdraw",
+	"lease/withdraw",
 	"memory/content", "memory/list", "memory/propose", "memory/show",
 	"review/post", "search", "skill/list", "skill/show", "start-success",
 	"task/fetch", "task/readiness",
-	"tasks/comment", "tasks/comments", "tasks/depend", "tasks/list", "tasks/show", "tasks/update",
-	"work/complete", "work/depend", "work/graph", "work/remove-dependency", "work/scope",
+	"tasks/comment", "tasks/comments", "tasks/list", "tasks/show",
+	"work/graph",
 	"workflow/history", "workflow/list", "workflow/output", "workflow/runs", "workflow/status", "workflow/templates",
 }
 

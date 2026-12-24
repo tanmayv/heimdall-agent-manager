@@ -621,3 +621,24 @@ the user-facing story. F2, F3, F5 and F8 can run in parallel once F1 lands.
   was not checked, and Ninjy shows that as reported, not verified.
 - Merge-back is either the cloud bridge (C12) or a PR the user merges; the hub never merges on
   its own host.
+
+### 12.6 Waking external agents (added 2026-12-24, not approved for building)
+
+A test of a Claude scheduled task's API trigger showed that the Hub can start a cloud session with no
+Bridge. Each wake starts a new session that cannot see the earlier thread, and the first action came
+about 5 seconds after the call, with no connectors attached. The research write-up is the "wake"
+artifact from the research thread. "External agents are never woken" (10.3, 11.5, 12.5) therefore
+becomes "external agents are woken by starting a new session, never by typing into an old one".
+These entries go after F6:
+
+| # | Fix | Changes |
+| --- | --- | --- |
+| F6a | Runs for external agents: a wake is claimed by the first session that asks (first claim wins); a new session can take over a quiet run of the same agent; each run gets a key, and writes from an older run's key are refused; the run ends with a handoff note | F4: a session that claims a wake takes over the same external instance, chat and task claim without `takeover=true`. Builds on PR 80's `work.start` / `work.finish`. Accept the provider's session id (for example `CLAUDE_CODE_REMOTE_SESSION_ID`) as well as the conversation link |
+| F6b | Wake service with the Claude API trigger: one pending wake per agent, queued within the provider's limits (about 30 starts an hour per task and 100 per account), never retrying an ambiguous call automatically | F9 queues the notice and calls this service; polling stays the fallback |
+| F6c | Automations: Actions can target external agents (today `instance_plan` ends the run with `no_placement` because there is no Bridge), and message and task events become triggers | none |
+| F6d | Later: MCP events for ChatGPT, MCP tools for Actions, and an optional wake from a Bridge (`claude -p ... --cloud <session>`, which would need an exception to X2) | none |
+
+F13 then says: register a wake method if the client has one, otherwise poll. Before stopping, push,
+leave a handoff note and check for more work. Whole chains with no Mac still need F6 and F10.
+The seat token's route allowlist (PR 76, `seat_scope.odin`) stays closed to chain-wide writes until
+F10 adds a check scoped to the seat's own chain.

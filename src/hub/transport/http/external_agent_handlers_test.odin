@@ -135,7 +135,10 @@ test_external_seat_routes_join_and_authenticate :: proc(t: ^testing.T) {
 		{"POST", "/api/v1/agent-instances/inst_x/stop"}, {"POST", "/api/v1/agents"}, {"POST", "/api/v1/templates"},
 		{"POST", "/api/v1/task-chains"}, {"POST", "/api/v1/agent-actions/workflow/run"},
 		{"POST", "/api/v1/agent-actions/tasks/create"}, {"POST", "/api/v1/agent-actions/automations/create"},
-		{"GET", "/api/v1/bridges"},
+		{"GET", "/api/v1/bridges"}, {"POST", "/api/v1/agent-actions/chain/set-status"},
+		{"POST", "/api/v1/agent-actions/chain/update"}, {"POST", "/api/v1/agent-actions/chain/propose"},
+		{"POST", "/api/v1/agent-actions/tasks/update"}, {"POST", "/api/v1/agent-actions/lease/transfer"},
+		{"POST", "/api/v1/agent-actions/work/complete"},
 	}) {
 		_, ok, resp = require_auth_any(&f.auth_svc, seat_req(refused[0], refused[1], bearer))
 		testing.expectf(t, !ok && resp.status == 403, "seat %s %s: %d", refused[0], refused[1], resp.status)
@@ -174,6 +177,9 @@ test_seat_route_allowlist :: proc(t: ^testing.T) {
 	testing.expect(t, !seat_route_allowed("GET", "/api/v1/agent-instances/inst_a/reconfigurations"))
 	testing.expect(t, !seat_route_allowed("POST", "/api/v1/agent-instances/inst_a/restart"))
 	testing.expect(t, !seat_route_allowed("POST", "/api/v1/agent-actions/workflow/retry"))
+	testing.expect(t, !seat_route_allowed("POST", "/api/v1/agent-actions/chain/set-status"))
+	testing.expect(t, !seat_route_allowed("POST", "/api/v1/agent-actions/tasks/update"))
+	testing.expect(t, !seat_route_allowed("POST", "/api/v1/agent-actions/lease/transfer"))
 	testing.expect(t, !seat_route_allowed("POST", "/api/v1/agent-actions/not-a-route"))
 	testing.expect(t, !seat_route_allowed("GET", "/api/v1/agent-actions/context"))
 	testing.expect(t, !seat_route_allowed("DELETE", "/api/v1/agents"))
