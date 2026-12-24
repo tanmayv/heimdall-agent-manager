@@ -240,13 +240,14 @@ reuse_scan :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.Tas
 		if inst.agent_id != fleet.agent_id do continue
 		if ctx_is_coordinator(svc, ctx, inst.agent_instance_id) do continue
 		in_scope := restrict == "" || inst.bridge_id == restrict
+		// An external agent runs outside Heimdall: it is never woken, reused or
+		// counted against bridge capacity (docs/plans/external-agents.md X2),
+		// not even while it holds a task: the agent's other tasks still launch.
+		if domain.agent_instance_is_external(inst) do continue
 		// A lease holder always occupies its slot, whatever its runtime state
 		// (a failed holder keeps its waiting claim).
 		held := ctx.held[inst.agent_instance_id]
 		if held { scan.held += 1; scan.occupied += 1; continue }
-		// An external agent runs outside Heimdall: it is never woken, reused or
-		// counted against bridge capacity (docs/plans/external-agents.md X2).
-		if domain.agent_instance_is_external(inst) do continue
 		if busy, err := iface.agent_runtime_busy(svc.agents, inst.agent_instance_id); busy || err.code != .None {
 			if !held do scan.occupied += 1
 			if in_scope && !held do scan.failure = launch_failure("instance has a pending runtime action")

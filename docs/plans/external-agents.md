@@ -408,6 +408,9 @@ Keep: the external instance model, the side table and link history, the refusal 
 link edit, detach, the REST routes and the chat UI. Keep `inbox.read`/`inbox.send` as the MCP-only
 path for clients that cannot run a command.
 
+Later change: `work.start` and `work.finish` give MCP-only clients a claim and a submit for their own
+work ([mcp-work-recording.md](mcp-work-recording.md)).
+
 Change, in later PRs (PR 66 can merge as is):
 - Binding: today an external instance is bound to the MCP connection that attached it. Add the seat
   credential as a second binding, so an instance attached by the owner or a coordinator can be held

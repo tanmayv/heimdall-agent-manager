@@ -80,6 +80,15 @@ export function reviewerIdFromPayload(p: any): string {
   return s(p?.reviewer_agent_id) || s(p?.reviewer) || s(p?.reviewer_instance_id);
 }
 
+/**
+ * Beside a comment written over MCP. While its author holds the task
+ * (work.start) the comment carries the external agent's own name; otherwise it
+ * was written with the user's identity, which must not read as the user typing.
+ */
+export function outsideAuthorNote(hasAgent: boolean): string {
+  return hasAgent ? '(external agent)' : '(written by an external agent)';
+}
+
 function actorName(ev: TaskEventWire, names: TaskNames): string {
   switch (s(ev.actor_kind)) {
     case 'user':
@@ -148,6 +157,8 @@ export function describeTaskEvent(ev: TaskEventWire, names: TaskNames): Describe
       return known(s(p.note) ? `${who}: ${s(p.note)}` : `${who} is still working`);
     case 'submitted':
       if (p.owner_action === 'send_for_review') return known(`${who} sent the ticket for review on behalf of the worker${attempt(p)}`);
+      // An agent Ninjy did not launch closed its own record (MCP work.finish).
+      if (p.reported_by === 'external_agent') return known(`${who} reported the work done from outside Ninjy; Ninjy did not check it${attempt(p)}`);
       if (p.gate) return known(`Gate is waiting for a decision${attempt(p)}`);
       // Legacy rows may carry auto / skip_verify_reason (D2): history only.
       if (p.auto || s(p.skip_verify_reason)) {

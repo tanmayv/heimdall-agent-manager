@@ -182,7 +182,10 @@ grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stoppin
 		if prior.phase != domain.LEASE_PHASE_WAITING || prior.task_id != task.task_id || prior.kind != req.kind do return {}, false, domain.domain_error(.Conflict, "instance already owns a task")
 		if deleted, err := delete_claim(svc, prior); !deleted do return {}, false, err
 	}
-	if !bridge_online(svc, req.placement.bridge_id) do return {}, false, domain.domain_error(.Bridge_Offline, "placement bridge is offline")
+	// An external agent has no bridge: nothing is launched for it, so its own
+	// inline claim needs none.
+	external_inline := req.delivery == domain.LEASE_DELIVERY_INLINE && domain.agent_instance_is_external(inst)
+	if !external_inline && !bridge_online(svc, req.placement.bridge_id) do return {}, false, domain.domain_error(.Bridge_Offline, "placement bridge is offline")
 	if req.kind == domain.LEASE_KIND_WORK && req.placement.directory_id != "" {
 		if directory_has_work_lease(svc, req.chain, req.placement.directory_id) do return {}, false, domain.domain_error(.Conflict, "another work lease is live on this chain directory")
 	}
@@ -324,15 +327,17 @@ grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stoppin
 // or cancelled (clear_task_claims_in_uow) or its context rolls over on the
 // bridge. stop_holder=true is for the agent's own `lease handoff` (it asked for
 // a fresh context window) and for a dispatch failure on a live-but-broken child.
-release_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease, actor: Actor, event_kind: string, payload_json: string, outcome: string, stop_holder := false, vcs := "", submission_bridge := "") -> (domain.Task, bool, domain.Domain_Error) {
+release_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease, actor: Actor, event_kind: string, payload_json: string, outcome: string, stop_holder := false, vcs := "", submission_bridge := "", release_claim := false) -> (domain.Task, bool, domain.Domain_Error) {
 	task, tok, terr := iface.taskchain_get_task(svc.repo, lease.task_id)
 	if !tok do return {}, false, terr
 	// Submission and blocking pause execution while preserving responsibility.
 	// A coordinator's leases are active-only (REQ-SCHED-14): its submit or block
 	// deletes the lease (below) so it can pull its next item at once; rework
 	// returns to it as a ready task assigned to its agent.
+	// release_claim does the same for an external agent (work.finish): its
+	// session is over, so a waiting claim would block the rework for good.
 	coordinator := holder_is_coordinator(svc, task.chain_id, lease.holder_instance_id)
-	if (event_kind == EV_SUBMITTED || event_kind == EV_BLOCKED || outcome == "dispatch_failed") && !(coordinator && outcome != "dispatch_failed") {
+	if (event_kind == EV_SUBMITTED || event_kind == EV_BLOCKED || outcome == "dispatch_failed") && !(coordinator && outcome != "dispatch_failed") && !release_claim {
 		waiting := lease; waiting.phase = domain.LEASE_PHASE_WAITING
 		if _, saved, err := iface.taskchain_save_lease(svc.repo, waiting); !saved do return {}, false, err
 		match_scope_note_claim_freed(lease)

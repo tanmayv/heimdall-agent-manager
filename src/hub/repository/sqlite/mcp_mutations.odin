@@ -50,6 +50,26 @@ mcp_receipt_result :: proc(conn:^Conn,owner,grant,tool,request_id:string)->(stri
 	return strings.clone(column_text_unowned(stmt,0),context.temp_allocator),true
 }
 
+// What a work.start receipt of this owner says, whatever the connection: the
+// task it opened a new record for, and the external instance it attached. The
+// receipt is the only provenance; a chain's shape could be the user's own.
+mcp_work_receipt_opened_record :: proc(conn:^Conn,owner,task_id:string)->(bool,domain.Domain_Error) {
+	return mcp_work_receipt_exists(conn,"SELECT 1 FROM mcp_mutation_receipts WHERE owner_user_id=? AND tool='work.start' AND result_id=? AND json_extract(result_json,'$.new_record')=1 LIMIT 1;",owner,task_id)
+}
+mcp_work_receipt_attached :: proc(conn:^Conn,owner,instance_id:string)->(bool,domain.Domain_Error) {
+	return mcp_work_receipt_exists(conn,"SELECT 1 FROM mcp_mutation_receipts WHERE owner_user_id=? AND tool='work.start' AND json_extract(result_json,'$.agent_instance_id')=? LIMIT 1;",owner,instance_id)
+}
+@(private="file")
+mcp_work_receipt_exists :: proc(conn:^Conn,query,owner,value:string)->(bool,domain.Domain_Error) {
+	stmt,ok:=prepare(conn,query)
+	if !ok do return false,repo_err("cannot read MCP mutation receipt")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt,1,owner);bind_text(stmt,2,value)
+	rc:=sqlite3_step(stmt)
+	if rc!=SQLITE_ROW && rc!=SQLITE_DONE do return false,repo_err("cannot read MCP mutation receipt")
+	return rc==SQLITE_ROW,{}
+}
+
 // Only runtime intents change progress after dispatch. Agent/task mutation
 // receipts stay immutable. The caller holds the native UOW.
 mcp_runtime_receipt_update :: proc(conn:^Conn,owner,grant,tool,request_id,result_json:string)->domain.Domain_Error {
