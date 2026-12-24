@@ -17,6 +17,7 @@ import { useDispatch } from 'react-redux';
 import { bridgeIdOf, bridgeLabel } from '../../utils/bridgeLaunchOptions';
 import { apiErrorText } from '../../api/cookieFetch';
 import { staffingRuntime } from './externalWork';
+import { useDecryptedAgents } from '../vault/useDecryptedAgents';
 import { formatFleetRoleName } from './fleetNames';
 import { fleetFocusHref } from '../home/fleetDraft';
 
@@ -45,7 +46,7 @@ export function ChainStaffingModal({ chainId, open, onClose }: { chainId: string
     // The PUT replaces the row's runtime, so send what it has: a capacity or
     // runner change must not clear its provider and model.
     update({ chainId, agentId: row.agent_id, capacity: row.capacity, minWarm: row.min_warm, idleTtlSeconds: row.idle_ttl_seconds, ...staffingRuntime(row), ...patch }).unwrap();
-  const agents: any[] = identities.data?.agents || [];
+  const agents: any[] = useDecryptedAgents(identities.data?.agents || []);
   const staffed = new Set((rows.data || []).map((r) => r.agent_id));
   const failed = rows.isError || identities.isError || bridges.isError;
   return <Modal open={open} onOpenChange={(next) => !next && onClose()} title="Chain staffing" size="md" data-debug-id="chain-staffing-modal">

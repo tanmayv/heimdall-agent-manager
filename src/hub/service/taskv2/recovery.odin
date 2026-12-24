@@ -642,7 +642,7 @@ recovery_restart_in_uow :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_Chain
 // recovery_restart_target: the one instance to start. A retained claim names
 // the holder, and only it may take the work back; otherwise a lease-free
 // instance of the agent. An instance a person stopped is never started.
-@(private = "file")
+@(private = "package")
 recovery_restart_target :: proc(svc: ^Service, task: domain.Task, problem: Recovery_Problem) -> (id: string, startable: bool, user_stopped: bool, err: domain.Domain_Error) {
 	instances, ierr := iface.agent_list_instances_by_chain(svc.agents, task.owner_user_id, string(task.chain_id))
 	if ierr.code != .None do return "", false, false, ierr
@@ -652,6 +652,9 @@ recovery_restart_target :: proc(svc: ^Service, task: domain.Task, problem: Recov
 		if inst.agent_id != problem.agent_id do continue
 		for claim in claims {
 			if claim.phase != domain.LEASE_PHASE_WAITING || claim.holder_instance_id != inst.agent_instance_id do continue
+			// A row that runs only external agents never restarts its Bridge
+			// holder (12.7 R1); an external agent takes the work over.
+			if instance_runner_refusal(svc, task, inst).code != .None do return "", false, false, {}
 			return inst.agent_instance_id, inst.stopped_by != agent.STOPPED_BY_USER, inst.stopped_by == agent.STOPPED_BY_USER, {}
 		}
 	}

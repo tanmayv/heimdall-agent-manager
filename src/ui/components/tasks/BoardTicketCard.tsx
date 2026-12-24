@@ -52,6 +52,8 @@ export interface BoardTicketCardProps {
   usageRow?: ChainTaskTokenRow;
   /** A narrow board: the token figure shows tokens only. */
   usageCompact?: boolean;
+  /** Agents whose chain row runs only external agents (12.7 R2). */
+  externalAgents?: ReadonlySet<string>;
 }
 
 /**
@@ -74,6 +76,7 @@ export const BoardTicketCard = React.memo(function BoardTicketCard({
   deliveryRow,
   usageRow,
   usageCompact = false,
+  externalAgents,
 }: BoardTicketCardProps) {
   const id = task.task_id;
   const key = keyFor(keys, id);
@@ -167,7 +170,7 @@ export const BoardTicketCard = React.memo(function BoardTicketCard({
             : 'Waiting for a reviewer'}${attempt.no > 1 || attempt.exhausted ? ` · ${attempt.label}` : ''}`
         : hold
           ? holdSummary(hold, now, names)
-          : upNextContext(task, keys, tasks, names);
+          : upNextContext(task, keys, tasks, names, externalAgents);
   const showAttempt = Boolean(lease && state !== 'in_review' && !ask);
   const statusDebugId = !ask && hold && !(lease && state !== 'in_review') && state !== 'in_review' ? `task-card-hold-${id}` : `task-card-status-${id}`;
   const stateLabel = hold ? 'Held' : TASK_STATE_LABELS[state];

@@ -7,6 +7,7 @@ import { TASK_STATE_LABELS, TASK_STATE_TONE, briefReviewerAgents, normalizeTaskS
 import { ReviewerPicker } from './ReviewerPicker';
 import { actionErrorMessage } from './useTaskActions';
 import { EMPTY_TASK_NAMES, type TaskNames } from './taskNames';
+import { useDecryptedAgents } from '../vault/useDecryptedAgents';
 
 export type TaskEditField = 'assignee' | 'reviewers' | 'deps' | 'requirements';
 
@@ -48,7 +49,7 @@ export const TaskEditModal: React.FC<TaskEditModalProps> = ({
   // Mounted once per TaskCard while closed: only an open assignee/reviewer picker needs
   // the identity catalogue.
   const { data: identitiesData } = useListAgentIdentitiesQuery(undefined, { skip: field !== 'assignee' && field !== 'reviewers' });
-  const agents: any[] = identitiesData?.agents || [];
+  const agents: any[] = useDecryptedAgents(identitiesData?.agents || []);
 
   const currentAssignee = String(task.brief?.assignee || '');
   const currentDeps: string[] = task.depends_on || [];

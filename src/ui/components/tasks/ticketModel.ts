@@ -307,7 +307,7 @@ export function dependentsOf(tasks: readonly TaskWire[], taskId: string): TaskWi
  * The header's lead: "2 tickets need you" / "Nothing needs you", and one line
  * naming the first ask ("Review T-19, then T-21 can ship").
  */
-export function needsYouHeadline(tasks: readonly TaskWire[], keys: Map<string, string>): { count: number; title: string; subtitle: string; firstTaskId: string | null } {
+export function needsYouHeadline(tasks: readonly TaskWire[], keys: Map<string, string>, externalAgents?: ReadonlySet<string>): { count: number; title: string; subtitle: string; firstTaskId: string | null } {
   const needing = tasks.filter((t) => !isFinishedTask(t) && taskNeedsYou(t)).sort(compareOpen);
   const count = needing.length;
   if (!count) {
@@ -318,7 +318,7 @@ export function needsYouHeadline(tasks: readonly TaskWire[], keys: Map<string, s
       : working
         ? `${working} ticket${working === 1 ? ' is' : 's are'} moving`
         : c.ready
-          ? `${c.ready} ticket${c.ready === 1 ? '' : 's'} waiting for a worker`
+          ? readyWaitingLine(tasks, c.ready, externalAgents)
           : 'Every ticket is finished';
     return { count, title: 'Nothing needs you', subtitle, firstTaskId: null };
   }
@@ -950,12 +950,26 @@ export function needsYouContext(task: TaskWire, names: ContextNames): string {
 }
 
 /** "Starts after T-21 · Builder" for a ticket that is up next. */
-export function upNextContext(task: TaskWire, keys: Map<string, string>, tasks: readonly TaskWire[], names: ContextNames): string {
+/**
+ * `externalAgents` names the agents whose chain row runs only external agents
+ * (12.7 R2): their ready ticket waits for an external session, not a worker.
+ */
+export function upNextContext(task: TaskWire, keys: Map<string, string>, tasks: readonly TaskWire[], names: ContextNames, externalAgents?: ReadonlySet<string>): string {
   if (recoveryTaskId(task)) return 'Waiting on recovery · the coordinator is on it';
   const open = new Set(tasks.filter((t) => !isFinishedTask(t)).map((t) => t.task_id));
   const waits = (task.depends_on || []).filter((d) => open.has(d)).map((d) => keyFor(keys, d));
   const worker = task.brief?.assignee ? names.agent(String(task.brief.assignee)) : 'no assignee';
   if (isDraft(task)) return `Draft · ${worker}`;
-  if (waits.length) return `Starts after ${waits.join(', ')} · ${worker}`;
-  return `Ready for ${worker}`;
+  const external = Boolean(task.brief?.assignee && externalAgents?.has(String(task.brief.assignee)));
+  if (waits.length) return `Starts after ${waits.join(', ')} · ${worker}${external ? ' · External agent' : ''}`;
+  return external ? `External agent · waiting for a session to take it · ${worker}` : `Ready for ${worker}`;
+}
+
+/** "2 tickets waiting for a worker", or for an external agent when every ready one is external work. */
+function readyWaitingLine(tasks: readonly TaskWire[], ready: number, externalAgents?: ReadonlySet<string>): string {
+  const plural = ready === 1 ? '' : 's';
+  if (!externalAgents?.size) return `${ready} ticket${plural} waiting for a worker`;
+  const external = tasks.filter((t) => normalizeTaskState(t.state) === 'ready' && t.brief?.assignee && externalAgents.has(String(t.brief.assignee))).length;
+  if (external >= ready) return `${ready} ticket${plural} waiting for an external agent`;
+  return external ? `${ready} ticket${plural} waiting for a worker (${external} for an external agent)` : `${ready} ticket${plural} waiting for a worker`;
 }

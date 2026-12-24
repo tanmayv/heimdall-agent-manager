@@ -76,13 +76,29 @@ lease_claim_in_uow :: proc(svc:^Service,u:^Uow,auth:contracts.Auth_Context,input
  }
  claims,lerr:=iface.taskchain_list_leases_by_task(svc.repo,task.task_id)
  if lerr.code!=.None do return {},false,lerr
+ taken_over:=false
  for claim in claims {
   if claim.holder_instance_id==target do continue
   other,ofound,_:=iface.agent_get_instance(svc.agents,claim.holder_instance_id)
   if claim.kind==kind && (kind==domain.LEASE_KIND_WORK || (ofound && other.agent_id==inst.agent_id)) {
+   // An external agent takes over waiting work (rework, a parked review) from
+   // a Bridge instance its row no longer runs (12.7 R1): that holder could
+   // never resume it. A waiting holder may still be running in its worktree,
+   // so this is a revocation with a fenced stop, as a transfer is: nothing is
+   // granted until the Bridge confirms the stop (stop_pending), and the
+   // external agent then claims the work again.
+   if ofound && claim.phase==domain.LEASE_PHASE_WAITING && domain.agent_instance_is_external(inst) && instance_runner_refusal(svc,task,other).code!=.None {
+    if revoked,rerr:=revoke_claim_in_uow(svc,u,task,claim,actor,EXTERNAL_TAKEOVER_REASON);!revoked do return {},false,rerr
+    taken_over=true
+    continue
+   }
    detail:=json_begin();json_str(&detail,"code","transfer_required");json_str(&detail,"holder_instance_id",claim.holder_instance_id);json_str(&detail,"lease_id",claim.lease_id)
    return {},false,domain.domain_error(.Conflict,"another instance owns this responsibility; use explicit transfer",json_end(&detail))
   }
+ }
+ if taken_over {
+  fresh,_,_:=iface.taskchain_get_task(svc.repo,task.task_id)
+  return Lease_Claim_Result{status="stop_pending",task=fresh,target_instance_id=target,agent_id=inst.agent_id,role=kind,delivery="stop_pending"},true,{}
  }
  delivery:=domain.LEASE_DELIVERY_INLINE
  if target!=auth.agent_instance_id do delivery=domain.LEASE_DELIVERY_WAKE
@@ -241,3 +257,8 @@ instance_runner_refusal :: proc(svc: ^Service, task: domain.Task, inst: domain.A
 	if reason := fleet_runner_refusal(row, inst); reason != "" do return domain.domain_error(.Conflict, reason, `{"code":"external_runner"}`)
 	return {}
 }
+
+
+// The administrative reason of an external agent's takeover of a Bridge
+// holder's waiting claim (revoke_claim_in_uow).
+EXTERNAL_TAKEOVER_REASON :: "external_takeover"

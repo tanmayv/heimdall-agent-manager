@@ -173,6 +173,7 @@ mcp_work_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Handler
 	mcp_work_existing_task_test(&w)
 	mcp_work_edges_test(&w)
 	mcp_work_pending_test(&w)
+	mcp_work_takeover_test(&w)
 }
 
 // An existing task of the user's: taken only while nobody works on it, given
@@ -463,4 +464,39 @@ mcp_work_pending_test :: proc(w: ^Work_Test) {
 	testing.expect(t, strings.contains(mcp_task_test_call(w.h, w.headers, "work.pending", json.Object{"limit" = json.Integer(500)}).body, "limit is invalid"))
 	testing.expect(t, strings.contains(mcp_task_test_call(w.h, w.headers, "work.pending", json.Object{"status" = json.String("x")}).body, "is not accepted"))
 	testing.expect(t, strings.contains(work_refusal(w, "work.pending", json.Object{"chain_id" = json.String("chain_nobody")}), "not_found"))
+}
+
+// work.start on rework a Bridge instance still holds (the row switched to
+// external agents, 12.7 R1): the claim is revoked with a fenced stop and the
+// session is told to retry; nothing is granted or left attached until the
+// Bridge confirms the stop, and then work.start takes the work.
+@(private = "file")
+mcp_work_takeover_test :: proc(w: ^Work_Test) {
+	t := w.t;g := w.g;now := mcp_task_test_now(nil);owner := domain.User_ID(w.view.owner)
+	task := work_user_task(w)
+	_, iok, _ := iface.agent_save_instance(&g.repos.agents, {agent_instance_id = "inst_takeover", owner_user_id = owner, agent_id = "agt_placement", bridge_id = "brg_placement_a", display_name = "inst_takeover", provider = "codex", chain_id = string(task.chain_id), runtime_status = "running", activity_status = "idle", run_count = 1, created_at = now, updated_at = now, last_seen_at = now})
+	if !testing.expect(t, iok) do return
+	_, lok, lerr := iface.taskchain_save_lease(&g.repos.taskchains, {phase = domain.LEASE_PHASE_WAITING, lease_id = "lease_takeover", task_id = task.task_id, chain_id = task.chain_id, owner_user_id = owner, attempt_no = 1, holder_instance_id = "inst_takeover", kind = "work", bridge_id = "brg_placement_a", granted_at = now, confirmed_at = now})
+	if !testing.expectf(t, lok, "lease: %v", lerr) do return
+	testing.expect(t, sqlite.exec(&g.db, strings.concatenate({"UPDATE task_chain_fleets SET runner='external', paused=0 WHERE task_chain_id='", string(task.chain_id), "'"}, context.temp_allocator)))
+
+	refused := work_refusal(w, "work.start", work_take_args("takeover_1", task))
+	testing.expectf(t, strings.contains(refused, "takeover_pending"), "the session is told to retry: %s", refused)
+	_, held, _ := iface.taskchain_get_lease_by_holder(&g.repos.taskchains, "inst_takeover")
+	testing.expect(t, !held, "the Bridge holder's claim is revoked")
+	current := work_task(w, string(task.task_id))
+	testing.expect(t, tv2.ownership_cleanup_pending(&g.task_engine, current), "a fenced stop is pending")
+	rows, _ := g.agents.externals.list_by_chain(g.agents.externals.ctx, w.view.owner, string(task.chain_id))
+	for row in rows do testing.expect(t, row.state != domain.EXTERNAL_STATE_ATTACHED, "the session is not left attached")
+	testing.expect(t, strings.contains(work_refusal(w, "work.start", work_take_args("takeover_2", task)), "conflict"), "a retry before the stop is refused")
+
+	for stop in tv2.ownership_pending_stops(&g.task_engine, current) {
+		result := strings.concatenate({`{"type":"command_result","command_id":"`, stop.command_id, `","ok":true,"payload":{"status":"succeeded","result":{"runtime_status":"stopped","agent_instance_id":"`, stop.instance_id, `","expected_run_count":1}}}`}, context.temp_allocator)
+		_, _ = tv2.confirm_ownership_stop_result(&g.task_engine, stop.bridge_id, stop.command_id, result)
+	}
+	testing.expect(t, !tv2.ownership_cleanup_pending(&g.task_engine, work_task(w, string(task.task_id))), "the stop is confirmed")
+	started := work_call(w, "work.start", work_take_args("takeover_3", task))
+	if started == nil do return
+	testing.expect_value(t, work_task(w, string(task.task_id)).state, domain.Task_State.In_Progress)
+	_ = work_call(w, "work.finish", work_finish_args("takeover_done", string(task.task_id), "stopped"))
 }

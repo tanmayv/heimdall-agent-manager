@@ -118,3 +118,54 @@ test_external_runner_row_is_never_launched_on_a_bridge :: proc(t: ^testing.T) {
 	for b in blockers do if strings.contains(b, "external agent") do found = true
 	testing.expect(t, found, "dispatch blockers say the work waits for an external agent")
 }
+
+// Switching a row to external agents while a Bridge instance waits on its
+// task (submitted, then changes requested): the rework never wakes or
+// restarts that instance, and an external agent's claim takes the work over,
+// releasing the waiting claim and stopping the Bridge holder (12.7 R1).
+@(test)
+test_external_takeover_of_waiting_bridge_claim :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "m_external_takeover")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	fx.svc.fixture_process_fact = external_process_fact
+	chain := seed_live_chain(t, fx, "chain_xt")
+	seed_fleet(fx, chain, "agt_w", capacity = 1)
+	seed_instance(fx, chain, "inst_w1", "agt_w", "br_1", "idle")
+	task := publish_task(t, fx, chain, "task_xt")
+	task.requires_user_approval = true
+	_, _, _ = iface.taskchain_save_task(&fx.repo, task)
+	confirm_holder(fx, "inst_w1")
+	_, submitted, serr := lease_submit(&fx.svc, inst_auth("inst_w1"), Submit_Input{summary = "first revision"})
+	if !testing.expect(t, submitted, serr.message) do return
+	// The user switches the row to external agents only.
+	seed_fleet(fx, chain, "agt_w", capacity = 1, runner = domain.FLEET_RUNNER_EXTERNAL)
+	wake_log_reset(log)
+	_, reviewed, rerr := user_review(&fx.svc, user_auth(), task.task_id, Review_Input{verdict = "request_changes", summary = "revise"})
+	if !testing.expect(t, reviewed, rerr.message) do return
+	testing.expect(t, !wake_log_has_run(log, "inst_w1"), "rework does not wake the Bridge holder")
+	waiting, held := lease_of(fx, "inst_w1")
+	testing.expect(t, held && waiting.phase == domain.LEASE_PHASE_WAITING, "the claim waits for a takeover")
+	target, restartable, _, terr := recovery_restart_target(&fx.svc, get_task(fx, "task_xt"), Recovery_Problem{agent_id = "agt_w"})
+	testing.expect(t, terr.code == .None && target == "" && !restartable, "recovery never restarts the Bridge holder")
+
+	seed_instance(fx, chain, "inst_ext", "agt_w", "", domain.RUNTIME_STATUS_EXTERNAL)
+	// The Bridge holder may still be running in its worktree: the takeover
+	// revokes its claim with a fenced stop and grants nothing until the stop
+	// is confirmed.
+	pending, accepted, perr := lease_claim(&fx.svc, inst_auth("inst_ext"), Lease_Claim_Input{task_id = task.task_id})
+	if !testing.expectf(t, accepted && pending.status == "stop_pending", "external takeover waits for the stop: %s %s", pending.status, perr.message) do return
+	_, still := lease_of(fx, "inst_w1")
+	testing.expect(t, !still, "the Bridge holder's waiting claim is revoked")
+	_, early := lease_of(fx, "inst_ext")
+	testing.expect(t, !early, "nothing is granted before the stop is confirmed")
+	testing.expect(t, ownership_cleanup_pending(&fx.svc, get_task(fx, "task_xt")), "a fenced stop is pending")
+	_, again, aerr := lease_claim(&fx.svc, inst_auth("inst_ext"), Lease_Claim_Input{task_id = task.task_id})
+	testing.expect(t, !again && aerr.code == .Conflict, "a retry before confirmation is refused")
+	confirm_pending_ownership_stop_for_test(t, fx, get_task(fx, "task_xt"), "inst_w1")
+	claim, claimed, cerr := lease_claim(&fx.svc, inst_auth("inst_ext"), Lease_Claim_Input{task_id = task.task_id})
+	if !testing.expectf(t, claimed, "external claim after the stop: %s", cerr.message) do return
+	testing.expect_value(t, claim.status, "granted")
+	ext, ext_held := lease_of(fx, "inst_ext")
+	testing.expect(t, ext_held && ext.task_id == task.task_id, "the external agent holds the work")
+}

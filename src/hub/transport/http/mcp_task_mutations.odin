@@ -104,6 +104,9 @@ mcp_task_write_call :: proc(h:^MCP_Control_Handlers,id:json.Value,raw:string,vie
 	}
 	// chains.configure `paused` (REQ-SCHED-2) is saved in the same row write.
 	if mcp.task_argument_present(args,"paused") {paused:=new(bool,context.temp_allocator);paused^=args.paused;command.fleet.paused=paused}
+	if mcp.task_argument_present(args,"runner") {runner:=new(string,context.temp_allocator);runner^=args.runner;command.fleet.runner=runner}
+	// A runner-only switch keeps the row's capacity unless one is sent.
+	if tool=="chains.configure" && args.bridge_id=="" && !mcp.task_argument_present(args,"capacity") do command.fleet.capacity=0
 	command.caps={max_parallel=args.max_parallel,has_max_parallel=mcp.task_argument_present(args,"max_parallel"),review_reserve=args.review_reserve,has_review_reserve=mcp.task_argument_present(args,"review_reserve")}
 	command.edit={title=get_text(sealed,"title"),title_source="user" if mcp.task_argument_present(args,"title") else "",description=get_text(sealed,"description"),has_description=mcp.task_argument_present(args,"description")}
 	command.work_revision=args.work_revision.? or_else -1

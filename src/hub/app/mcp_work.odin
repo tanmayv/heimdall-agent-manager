@@ -18,6 +18,12 @@ import http "odin_test:hub/transport/http"
 // here launches an agent: the external instance holds the work claim, and a
 // record's own chain pauses its fleet row, so the matcher has nothing to start.
 
+// work.start's answer while a Bridge holder's waiting claim is being revoked.
+@(private = "file")
+MCP_WORK_TAKEOVER_PENDING :: "takeover_pending"
+@(private = "file")
+MCP_WORK_TAKEOVER_PENDING_TEXT :: "conflict: takeover_pending: a Ninjy agent on a bridge held this task and is being stopped; call work.start again once it has stopped (seconds while its bridge is online; it waits while the bridge is offline)"
+
 // The durable agent new records are filed under when the caller names none.
 WORK_AGENT_SLUG :: "external-agent"
 WORK_AGENT_NAME :: "External agent"
@@ -54,6 +60,12 @@ mcp_work_write :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, command:
 	case "work.start": result, code = mcp_work_start(g, &chains, view, command)
 	case "work.finish": result, code = mcp_work_finish(g, &chains, view, command)
 	case: return "", "unknown_tool"
+	}
+	if code == MCP_WORK_TAKEOVER_PENDING {
+		// Commit the revocation (no receipt: a retry runs again), then refuse.
+		committed, commit_err := iface.unit_of_work_commit(&uow);finished = true
+		if !committed || commit_err.code != .None do return "", "request_failed"
+		return "", MCP_WORK_TAKEOVER_PENDING_TEXT
 	}
 	if code != "" do return "", code
 	task, task_ok, terr := iface.taskchain_get_task(&g.repos.taskchains, domain.Task_ID(result.task_id))
@@ -144,6 +156,14 @@ mcp_work_start :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.A
 	instance_id := strings.clone(out.instance.agent_instance_id, context.temp_allocator)
 	claim, claimed, lerr := tv2.lease_claim(&g.task_engine, mcp_work_instance_auth(view.owner, instance_id), {task_id = task.task_id})
 	if !claimed do return {}, mcp_work_error(lerr)
+	// Taking over a Bridge holder's waiting claim revokes it with a fenced stop
+	// first (12.7 R1). That revocation is kept; this session's attachment is
+	// undone, so a retry once the stop is confirmed attaches and claims again.
+	if claim.status == "stop_pending" {
+		if gone, detached, derr := agent.detach_external_instance(&g.agents, principal, instance_id, out.external.revision, domain.EXTERNAL_DETACH_CLIENT); !detached do return {}, mcp_external_error(derr)
+		else do domain.agent_instance_destroy(&gone.instance)
+		return {}, MCP_WORK_TAKEOVER_PENDING
+	}
 	if claim.status != "granted" || claim.role != domain.LEASE_KIND_WORK do return {}, "request_failed"
 	// The caller starts from the task as it is now. A later edit is not
 	// acknowledged for it: work.finish refuses until the caller has read it.
