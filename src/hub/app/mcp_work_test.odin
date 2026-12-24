@@ -399,13 +399,52 @@ mcp_work_pending_test :: proc(w: ^Work_Test) {
 	testing.expect_value(t, work_text(done, "task_state"), "in_review")
 	rows = pending_row(pending_records(w, only), task);if !testing.expect_value(t, len(rows), 1) do return
 	testing.expect_value(t, work_text(rows[0], "status"), "in_review")
-	_, posted, rerr := tv2.user_review(&g.task_engine, {user_id = w.view.owner, kind = .Session}, task.task_id, {verdict = "request_changes", summary = "vault:v2:changes"})
+	_, posted, rerr := tv2.user_review(&g.task_engine, {user_id = w.view.owner, kind = .Session}, task.task_id, {verdict = "request_changes", summary = "Add the missing tests"})
 	testing.expectf(t, posted, "review: %v", rerr)
 	rows = pending_row(pending_records(w, only), task);if !testing.expect_value(t, len(rows), 1) do return
 	testing.expect_value(t, work_text(rows[0], "status"), "changes_requested")
+	// The same fetch that shows the brief says what the review asked for (R5).
+	detail := work_call(w, "tasks.get", json.Object{"chain_id" = json.String(string(chain.chain_id)), "task_id" = json.String(string(task.task_id))})
+	if items, _ := detail["tasks"].(json.Array); testing.expect_value(t, len(items), 1) {
+		got, _ := items[0].(json.Object)
+		testing.expect_value(t, work_text(got, "changes_requested_summary"), "Add the missing tests")
+		testing.expect_value(t, work_text(got, "changes_requested_by"), "user")
+		attempt, _ := got["changes_requested_attempt_no"].(json.Integer);testing.expect_value(t, i64(attempt), 1)
+	}
 	testing.expect_value(t, work_text(rows[0], "holder_agent_instance_id"), instance_id)
 	testing.expect_value(t, work_text(rows[0], "holder_label"), "Pending session")
 	testing.expect_value(t, len(pending_records(w, json.Object{"agent_instance_id" = json.String(instance_id), "unclaimed_only" = json.Boolean(true)})), 0)
+	// Once the rework is submitted, the old request no longer shows.
+	again := work_take_args("pending_rework", task);again["label"] = json.String("Pending session")
+	if work_call(w, "work.start", again) == nil do return
+	resubmitted := work_call(w, "work.finish", work_finish_args("pending_rework_done", string(task.task_id), "done"))
+	testing.expect_value(t, work_text(resubmitted, "task_state"), "in_review")
+	detail = work_call(w, "tasks.get", json.Object{"chain_id" = json.String(string(chain.chain_id)), "task_id" = json.String(string(task.task_id))})
+	if items, _ := detail["tasks"].(json.Array); testing.expect_value(t, len(items), 1) {
+		got, _ := items[0].(json.Object)
+		for key in ([]string{"changes_requested_summary", "changes_requested_by", "changes_requested_attempt_no"}) {
+			_, stale := got[key];testing.expectf(t, !stale, "a resubmitted task shows no old %s", key)
+		}
+	}
+	// A review posted while the task is held waits for the release; only then
+	// is the rework open and the request shown.
+	held, hok, herr := tv2.task_hold(&g.task_engine, work_task(w, string(task.task_id)), tv2.actor_from_auth(principal), "checking")
+	testing.expectf(t, hok, "hold: %v", herr);_ = held
+	_, posted, rerr = tv2.user_review(&g.task_engine, {user_id = w.view.owner, kind = .Session}, task.task_id, {verdict = "request_changes", summary = "While held"})
+	testing.expectf(t, posted, "held review: %v", rerr)
+	pending_detail :: proc(w: ^Work_Test, chain: domain.Task_Chain, task: domain.Task) -> json.Object {
+		detail := work_call(w, "tasks.get", json.Object{"chain_id" = json.String(string(chain.chain_id)), "task_id" = json.String(string(task.task_id))})
+		items, _ := detail["tasks"].(json.Array);if len(items) != 1 do return nil
+		got, _ := items[0].(json.Object);return got
+	}
+	early_row := pending_detail(w, chain, task);if !testing.expect(t, early_row != nil) do return
+	_, early := early_row["changes_requested_summary"];testing.expect(t, !early, "nothing shows before the gate acts")
+	_, rok, relerr := tv2.task_release(&g.task_engine, work_task(w, string(task.task_id)), tv2.actor_from_auth(principal))
+	testing.expectf(t, rok, "release: %v", relerr)
+	shown := pending_detail(w, chain, task);if !testing.expect(t, shown != nil) do return
+	testing.expect_value(t, work_text(shown, "changes_requested_summary"), "While held")
+	testing.expect_value(t, work_text(shown, "changes_requested_by"), "user")
+	shown_attempt, _ := shown["changes_requested_attempt_no"].(json.Integer);testing.expect_value(t, i64(shown_attempt), 2)
 
 	// Paging: two pages of one, in a stable order.
 	page := json.Object{"chain_id" = json.String(string(chain.chain_id)), "limit" = json.Integer(1)}
