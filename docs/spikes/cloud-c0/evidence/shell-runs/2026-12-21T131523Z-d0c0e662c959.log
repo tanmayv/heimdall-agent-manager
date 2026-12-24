@@ -1,5 +1,0 @@
-# run run_18ef88801525dbe1_d0c0e662c959
-# start 2026-12-21T13:15:23Z status exited exit 0 ms 62538
-$ ./deploy-image.sh ../image-bridge 2>&1 | tail -1
-
-IMAGE=registry.cloudflare.com/<account-id>/ham-c0-spike-remotebridge:7ae2d217

@@ -1,4 +1,4 @@
-// Browser OIDC sign-in helpers (docs/plans/oidc-only-auth.md, phase 4).
+// Browser OIDC sign-in helpers (docs/auth-oidc.md).
 //
 // RUN: node --test tests/ui_oidc_session_test.ts
 

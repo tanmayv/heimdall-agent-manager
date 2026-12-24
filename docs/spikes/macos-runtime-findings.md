@@ -6,7 +6,7 @@ Task MR0 of the approved macOS runtime plan (Mac bridge manages boxes in the Pod
 - **VM:** Fedora CoreOS 45.20261030.3.1, aarch64, SELinux **Enforcing**. The VM is at 192.168.127.2; gvproxy is the gateway.
 - **Image:** `localhost/ham-sandbox@sha256:5784c438da98de6eb7de3352e48548da308dc7d6ccafb9d2057aa191a4cad993` (local tag `m15r1`: 0.5.161, Claude Code 2.1.352). Every check below uses the **digest** form. MR2 rebuilds the image from `feat`.
 - **Scripts:** `scripts/sandbox/macos-spike/`. `evidence.sh` re-runs checks 0–6a. `cold.sh` gives the 6b timings.
-- **Full raw transcript:** `docs/spikes/macos-runtime-evidence.txt`. The excerpts below are copied from it, with paths shortened.
+- **Full raw transcript:** `docs/spikes/macos-runtime-evidence.txt`, since removed from the tree (`git show 0b3302289:docs/spikes/macos-runtime-evidence.txt`). The excerpts below are copied from it, with paths shortened.
 
 ## Result: GO for MR1–MR3, with these design rules for MR2
 

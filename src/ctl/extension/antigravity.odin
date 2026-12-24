@@ -67,8 +67,8 @@ antigravity_hook_from_name :: proc(name: string) -> Antigravity_Hook {
 // antigravity_tool_canonical) are the tools agy may
 // run in permission_mode "ask" without a relay. A name is listed only when it
 // is a read-only native agy tool named in the repo's Antigravity sources (the
-// captures in src/ctl/extension/testdata/antigravity and the tool list in
-// docs/plans/antigravity-provider-extension.md, REQ-EXT-AGY-4); there is no
+// captures in src/ctl/extension/testdata/antigravity and the REQ-EXT-AGY-4 tool
+// list of the original extension plan); there is no
 // real capture of agy's full ask-mode tool set yet. Sources for each entry:
 //   - view_file: testdata/antigravity/pre_tool_use.json, post_tool_use.json,
 //     session_background_subagent.jsonl; plan doc tool list.
@@ -397,7 +397,7 @@ antigravity_map_hook :: proc(raw, ts: string, permission_timeout_ms := 0, permis
 }
 
 // ANTIGRAVITY_NATIVE_TOOL_ALIASES are the other spellings of native agy tools
-// (REQ-EXT-AGY-4 tool list in docs/plans/antigravity-provider-extension.md)
+// (REQ-EXT-AGY-4 tool list)
 // that the adapter has always accepted: the pre-R6 adapter matched exactly
 // these. There is no generic camelCase fold, so a third-party (MCP) tool keeps
 // its exact name and one called viewFile never matches view_file.

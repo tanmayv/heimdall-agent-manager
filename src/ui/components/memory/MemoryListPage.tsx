@@ -7,8 +7,9 @@
  * than filters) the list, and keyset infinite scroll. A card opens the memory's
  * own page.
  *
- * Spec: `docs/ui-rebuild/memory.md` revision 3 + Amendment 1 — §1 tabs, §2 filters,
- * §3 search, §6 actions, §10 states, §11 URL. Section numbers below refer to it.
+ * Spec: the retired Memory UI plan, revision 3 + Amendment 1 (`docs/ui-rebuild/memory.md`
+ * in git history at 0b3302289) — §1 tabs, §2 filters, §3 search, §6 actions, §10 states,
+ * §11 URL. Section numbers below refer to it.
  */
 import React from 'react';
 import {

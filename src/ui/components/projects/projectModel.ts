@@ -7,7 +7,7 @@
  * product knowledge specific to projects, so it lives beside the pages and NOT in
  * `@ui`.
  *
- * Built on the Memory reference (`docs/ui-rebuild/memory.md`, Amendments 2-7). Only
+ * Built on the Memory reference (`memoryModel.ts`; retired plan Amendments 2-7). Only
  * what differs is commented; everything unremarked is the inherited convention.
  */
 import { useMemo } from 'react';

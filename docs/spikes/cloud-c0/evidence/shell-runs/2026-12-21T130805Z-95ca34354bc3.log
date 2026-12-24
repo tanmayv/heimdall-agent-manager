@@ -1,8 +1,0 @@
-# run run_18ef88801525dbe1_95ca34354bc3
-# start 2026-12-21T13:08:05Z status exited exit 0 ms 5498
-$ node c0-agent-probe2.tmp.mjs brg_18f346b72e3c2160 agt_345407dababd0 claude sonnet 2>&1 | tail -40
-
-POST /api/v1/bridges/brg_18f346b72e3c2160/providers/discover 200 {"data":{"bridge_id":"brg_18f346b72e3c2160","acp_runtime_supported":true,"providers":[{"provider":"antigravity","profile_id":"antigravity","profile_state":"ok","label_enc":"","accent":"","display_name":"Antigravity","icon_url":"/api/v1/providers/antigravity/icon","catalog_state":"active","state":"absent","binary_path":"","version_text":"","checked_at":null,"enabled":false,"models_source":"static_f
-GET /api/v1/bridges/brg_18f346b72e3c2160/provider-status 200 {"data":{"bridge_id":"brg_18f346b72e3c2160","acp_runtime_supported":true,"providers":[{"provider":"antigravity","profile_id":"antigravity","profile_state":"ok","label_enc":"","accent":"","display_name":"Antigravity","icon_url":"/api/v1/providers/antigravity/icon","catalog_state":"active","state":"absent","binary_path":"","version_text":"","checked_at":null,"enabled":false,"models_source":"static_f
-POST /api/v1/agent-instances 404 {"error":{"code":"not_found","message":"agent not found","class":"fatal","details":{}},"meta":{"request_id":"req_local"}}
-instance undefined

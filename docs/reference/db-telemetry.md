@@ -1,6 +1,5 @@
 # Hub DB latency and lock-contention telemetry (phase 1)
 
-Design and rationale: [`docs/plans/db-latency-telemetry.md`](../plans/db-latency-telemetry.md) (approved rev 3).
 Code: `src/hub/platform/dbtelemetry/`, `src/hub/repository/sqlite/db_telemetry.odin`, `tx.odin`, `conn.odin`, `transport/http/metrics_http.odin`.
 
 The telemetry measures how long DB work waits for application locks and for the SQLite connection mutex, how long it executes, and which call sites cost the most. It does this without putting SQL text, parameters or identifiers in any label.

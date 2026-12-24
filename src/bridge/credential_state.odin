@@ -2,7 +2,7 @@ package main
 
 // ===== Bridge credential owner (auth recovery after laptop sleep) =====
 //
-// Plan: docs/plans/bridge-auth-resume-recovery.md (R6a, D1-D10). One process-wide
+// Plan: bridge auth resume recovery (R6a, D1-D10). One process-wide
 // owner is responsible for every Hub-bound use of the access credential:
 //
 //   - EXPIRY-AWARE ACQUISITION (D2). Every WS dial and every authenticated HTTP call

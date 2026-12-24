@@ -18,7 +18,7 @@
 - When nothing can serve the job, the client gets `decryption_unavailable` **with a hint**.
 - **Unchanged:** result verification (`mcp_bridge_result`, `mcp_verify_reply`, `control_result_ok`, `control_sealed_ok`), the hosted path (`view.mode == "hosted"`; C8 stays deferred), the bridge side, the browser and other-device fallback with its full window, and the `cancelled` / 401 answers.
 - **Not in C7:**
-  - **the real MCP device read through a Cloudflare remote bridge.** This was recorded as part of C7's acceptance in `docs/spikes/cloud-c0/README.md:107,144` (C0 requirements rev 2). It now belongs to **C7.2**, which depends on C7b, C2.4 and C3.
+  - **the real MCP device read through a Cloudflare remote bridge.** This was recorded as part of C7's acceptance in `docs/spikes/cloud-c0/README.md:107,144` (since removed from the tree; see git history at `0b3302289`) (C0 requirements rev 2). It now belongs to **C7.2**, which depends on C7b, C2.4 and C3.
   - the bridge's unlock at boot (C3);
   - start-and-wait for task leases (C4, which reuses C7a).
 

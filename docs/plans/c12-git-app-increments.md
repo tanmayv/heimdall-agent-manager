@@ -14,7 +14,7 @@
 - **Unchanged:** local bridges keep host credentials. Non-GitHub repos on a remote bridge fail with a clear error.
 
 ### 1.1 Threat model (remote bridges)
-- **Today, agents on a remote bridge share the bridge's trust.** The C0 image runs the bridge and its agents as one user (`docs/spikes/cloud-c0/image-bridge/Dockerfile:15-16`), and agent worktrees share the bare clone as their git dir.
+- **Today, agents on a remote bridge share the bridge's trust.** The C0 image runs the bridge and its agents as one user (`docs/spikes/cloud-c0/image-bridge/Dockerfile:15-16`, since removed from the tree; see git history at `0b3302289`), and agent worktrees share the bare clone as their git dir.
   - A hostile or prompt-injected agent can therefore read the bridge's token file and call the hub as the bridge. It can also read `/proc/<pid>/environ` of a git child, or plant config in the shared clone.
   - **No helper design closes this.** The real limits are on the hub: what a bridge may mint at all, and for how long.
 - **What C12 guarantees:**

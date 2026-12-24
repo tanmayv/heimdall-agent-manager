@@ -1,6 +1,0 @@
-# run run_18ef88801525dbe1_3e3abdb8afea
-# start 2026-12-21T12:40:05Z status exited exit 0 ms 1713
-$ scripts/local-hub.sh start --name c0 --build none --bin-dir $HOME/.local/state/heimdall-local/bin/a4 --no-ui --hub-port 47181 --proxy-port 47180 --ui-port 47173 --oidc-port 47190 2>&1 | tail -25
-
-[local-hub] error: nats-server is required (use nix develop or HEIMDALL_E2E_NATS_BIN)
-[local-hub] error: private NATS did not start

@@ -2,7 +2,7 @@
 // (REQ-BUNDLE-5): mounts the production HtmlBundlePreview in Chromium, WebKit and Firefox
 // through playwright-core and clicks real links inside the sandboxed frame. WebKit is the
 // engine that matters: it never runs host-registered listeners in a script-disabled frame
-// (docs/investigations/html-bundle-navigation-diagnosis.md).
+// (docs/html-bundle-artifacts.md).
 //
 // RUN: node tests/e2e/html_bundle/engines.cjs [chromium,webkit,firefox]
 // Needs playwright-core and the three browsers. On NixOS they are found in /nix/store

@@ -1,4 +1,0 @@
-# run run_18ef88801525dbe1_9d7454cc44d5
-# start 2026-12-21T13:04:42Z status exited exit 20 ms 80
-$ ./bin/ham-ctl secure-form run --form $HOME/c0-form/form.json --script $HOME/c0-form/store-token.sh --timeout 1800 --execution-timeout 60
-
