@@ -924,8 +924,12 @@ nothing. Neither launches an agent.
   `stopped` and `failed` store the report as the attempt's handoff; a record is then cancelled, and
   an existing task is ready for its assigned agent again. The external instance is always detached.
 
-Work done only by external agents has no worktree, so its merge state is `none`. Refusals:
+If the task's goal or acceptance is edited while the agent works, `outcome: done` answers
+`conflict: requirements_changed` with the new revision, and succeeds once the call carries it as
+`requirements_revision`. `instances.detach_external` is refused while the instance holds a task.
+
+Work an external agent finished has no worktree, so its merge state is `none`. Refusals:
 `conflict: task_in_progress`, `task_in_review`, `task_draft`, `task_terminal`, `task_not_ready`,
-`external_already_attached`, `sandbox_required`, `work_not_held`. The title, goal, label, link and
+`external_already_attached`, `output_contract`, `sandbox_required`, `work_not_held`. The title, goal, label, link and
 report are sealed by the connected device or hosted keyring. A browser or bridge older than this
 release cannot seal them and answers `decryption_unavailable`.

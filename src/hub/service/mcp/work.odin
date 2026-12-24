@@ -22,6 +22,8 @@ WORK_FAILED :: "failed"
 Work_Arguments :: struct {
 	request_id, task_id, agent_id, kind, outcome: string,
 	user_review: bool,
+	// work.finish: the edited revision the caller has read; 0 when not sent.
+	requirements_revision: i64,
 	// fields: the plaintext to seal. work.start: label, conversation_url and,
 	// for a new record, title and goal. work.finish: summary (work_report).
 	fields: json.Object,
@@ -39,6 +41,7 @@ Work_Result :: struct {
 	task_state, chain_status, outcome, reported_by: string,
 	// new_record: work.start opened a chain for this work.
 	new_record: bool,
+	requirements_revision: i64,
 }
 
 // work_digest binds every argument, so a reused request_id with different
@@ -48,8 +51,9 @@ work_digest :: proc(tool: string, a: Work_Arguments) -> string {
 		v: int,
 		tool, task_id, agent_id, kind, outcome: string,
 		user_review: bool,
+		requirements_revision: i64,
 		title, goal, label, conversation_url, summary: string,
-	}{1, tool, a.task_id, a.agent_id, a.kind, a.outcome, a.user_review,
+	}{1, tool, a.task_id, a.agent_id, a.kind, a.outcome, a.user_review, a.requirements_revision,
 		resource_text(a.fields, "title"), resource_text(a.fields, "goal"), resource_text(a.fields, "label"),
 		resource_text(a.fields, "conversation_url"), resource_text(a.fields, "summary")}, allocator = context.temp_allocator)
 	return auth.sha256_hex(string(encoded))

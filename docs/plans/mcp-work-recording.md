@@ -59,11 +59,21 @@ the choices behind it:
   an external agent. New records skip user review unless `user_review` is true.
 - **The claim ends with the session.** Submit does not keep a waiting claim, because an outside
   session cannot be woken for rework. After a request for changes the task is ready, and a new
-  `work.start` with its `task_id` continues it.
-- **Two scopes.** Both tools need `mcp:claims` and `mcp:tasks:write`; an older grant gains no right.
+  `work.start` with its `task_id` continues it. For an existing task, Ninjy may start the assigned
+  agent first; then `work.start` is refused.
+- **Edits are not skipped.** `work.start` acknowledges the task as it is. If the user edits it later,
+  `work.finish` with `done` is refused until the caller names the new `requirements_revision`.
+- **Provenance, not shape.** Only a chain whose `work.start` receipt says it opened the record is closed
+  with it.
+- **Two scopes.** Both tools need `mcp:claims` and `mcp:tasks:write`; a grant signed for only one
+  gains nothing. An existing grant that already holds both can use them.
 
 Limits:
 
+- When a Ninjy agent worked first and an outside agent finishes the task, the earlier branch is not merged.
+- A task with an output contract cannot be started, because the report carries no structured output.
+- An external agent cannot be detached while it holds a task. For an abandoned session, the user cancels
+  the task, then can reopen it.
 - `request_id` is the only guard against duplicates. Two conversations that record the same work
   under different ids make two records: the conversation link is sealed, so the hub cannot compare it.
 - One connection can serve many conversations. The hub knows the connection, not the conversation, so

@@ -96,6 +96,7 @@ export function externalLastSeenText(lastSeenAt: string, now = Date.now()): stri
 /** The refusal a runtime action gets for an external agent, in words. */
 export function externalRefusalText(error: unknown): string {
   const text = String((error as any)?.code || (error as any)?.message || error || '');
+  if (/external_holds_task|still holds a task/i.test(`${text} ${(error as any)?.message || ''}`)) return 'This session still holds a task. Ask it to finish the task, or cancel the task, then detach it.';
   if (/external_runtime|external agent/i.test(text)) return 'This agent works outside Heimdall. It reads its messages when it next checks in; it cannot be started, stopped or typed to from here.';
   if (/external_detached/i.test(text)) return 'This external session was detached. Attach a new session to continue.';
   if (/revision_conflict/i.test(text)) return 'The link changed somewhere else. Reload it and try again.';

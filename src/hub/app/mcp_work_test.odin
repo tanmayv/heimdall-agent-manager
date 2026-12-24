@@ -8,6 +8,7 @@ import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
+import agent "odin_test:hub/service/agent"
 import mcp "odin_test:hub/service/mcp"
 import tc "odin_test:hub/service/taskchain"
 import tv2 "odin_test:hub/service/taskv2"
@@ -169,6 +170,7 @@ mcp_work_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Handler
 	testing.expect_value(t, work_text(failed, "chain_status"), "cancelled")
 
 	mcp_work_existing_task_test(&w)
+	mcp_work_edges_test(&w)
 }
 
 // An existing task of the user's: taken only while nobody works on it, given
@@ -212,4 +214,85 @@ mcp_work_existing_task_test :: proc(w: ^Work_Test) {
 	testing.expect_value(t, work_text(done, "chain_status"), "active")
 	testing.expect_value(t, tv2.task_merge_status(&g.task_engine, work_task(w, string(task.task_id))).state, "none")
 	testing.expect(t, strings.contains(work_refusal(w, "work.start", json.Object{"request_id" = json.String("nobody"), "kind" = json.String("mcp_client"), "label" = json.String("x"), "conversation_url" = json.String("https://chatgpt.com/"), "task_id" = json.String("task_nobody")}), "not_found"))
+}
+
+// A published task in a chain the user made: one task, its agent paused, no
+// coordinator, which is also the shape of a record.
+@(private = "file")
+work_user_task :: proc(w: ^Work_Test, brief := `{"goal":"vault:v2:goal","acceptance":["vault:v2:item"],"assignee":"agt_placement"}`) -> domain.Task {
+	g := w.g;now := mcp_task_test_now(nil);principal := mcp.control_auth(w.view.owner)
+	chain, ok, _ := tc.create_chain(&g.taskchains, principal, {title = "vault:v2:mine"});testing.expect(w.t, ok)
+	_ = iface.taskchain_ensure_fleet(&g.repos.taskchains, {task_chain_id = chain.chain_id, agent_id = "agt_placement", capacity = 1, paused = true, created_at = now, updated_at = now})
+	task, tok, terr := tc.create_task(&g.taskchains, principal, {chain_id = chain.chain_id, title = "vault:v2:only", brief_json = brief});testing.expectf(w.t, tok, "task: %v", terr)
+	_, pok, perr := tc.publish_chain(&g.taskchains, principal, chain.chain_id);testing.expectf(w.t, pok, "publish: %v", perr)
+	return task
+}
+@(private = "file")
+work_edit :: proc(w: ^Work_Test, task: domain.Task, goal: string) {
+	brief := strings.concatenate({`{"goal":"vault:v2:`, goal, `"}`}, context.temp_allocator)
+	_, ok, err := tc.update_task(&w.g.taskchains, mcp.control_auth(w.view.owner), task.task_id, {brief_json = brief})
+	testing.expectf(w.t, ok, "edit: %v", err)
+}
+@(private = "file")
+work_take_args :: proc(request_id: string, task: domain.Task) -> json.Object {
+	return json.Object{"request_id" = json.String(request_id), "kind" = json.String("mcp_client"), "label" = json.String("Session"), "conversation_url" = json.String("https://chatgpt.com/c/edge"), "task_id" = json.String(string(task.task_id))}
+}
+
+@(private = "file")
+mcp_work_edges_test :: proc(w: ^Work_Test) {
+	t := w.t;g := w.g;principal := mcp.control_auth(w.view.owner)
+
+	// Edited before the start: the start covers the edit. Edited while held:
+	// done is refused until the caller names the revision it read.
+	task := work_user_task(w)
+	work_edit(w, task, "before")
+	started := work_call(w, "work.start", work_take_args("edge_1", task));if started == nil do return
+	revision, _ := started["requirements_revision"].(json.Integer);testing.expect_value(t, i64(revision), 2)
+	work_edit(w, task, "during")
+	finish := work_finish_args("edge_1_done", string(task.task_id), "done")
+	refused := work_refusal(w, "work.finish", finish)
+	testing.expectf(t, strings.contains(refused, "requirements_changed") && strings.contains(refused, "requirements_revision 3"), "names the revision: %s", refused)
+	finish["requirements_revision"] = json.Integer(2)
+	testing.expect(t, strings.contains(work_refusal(w, "work.finish", finish), "requirements_changed"), "an old revision is refused")
+	testing.expect_value(t, work_task(w, string(task.task_id)).state, domain.Task_State.In_Progress)
+	// Detaching now would strand the claim.
+	ext, _, held := mcp_work_holder(g, w.view, task.task_id);testing.expect(t, held)
+	_, detached, derr := agent.detach_external_instance(&g.agents, principal, ext.agent_instance_id, ext.revision, domain.EXTERNAL_DETACH_USER)
+	testing.expect(t, !detached && derr.details_json == domain.EXTERNAL_ERR_HOLDS_TASK, "detach waits for the claim")
+	finish["requirements_revision"] = json.Integer(3)
+	done := work_call(w, "work.finish", finish)
+	testing.expect_value(t, work_text(done, "task_state"), "done")
+	// The chain only looks like a record: it is the user's and stays open.
+	testing.expect_value(t, work_text(done, "chain_status"), "active")
+
+	task = work_user_task(w)
+	started = work_call(w, "work.start", work_take_args("edge_2", task));if started == nil do return
+	stopped := work_call(w, "work.finish", work_finish_args("edge_2_stop", string(task.task_id), "failed"))
+	testing.expect_value(t, work_text(stopped, "task_state"), "ready")
+	testing.expect_value(t, work_text(stopped, "chain_status"), "active")
+
+	// Cancelled under the session, then reopened: the same connection starts again.
+	started = work_call(w, "work.start", work_take_args("edge_3", task));if started == nil do return
+	_, cancelled, cerr := tc.cancel_task(&g.taskchains, principal, task.task_id, "not now");testing.expectf(t, cancelled, "cancel: %v", cerr)
+	testing.expect(t, strings.contains(work_refusal(w, "work.finish", work_finish_args("edge_3_done", string(task.task_id), "done")), "work_not_held"))
+	_, reopened, oerr := tv2.task_reopen(&g.task_engine, work_task(w, string(task.task_id)), {kind = "user", id = w.view.owner});testing.expectf(t, reopened, "reopen: %v", oerr)
+	again := work_call(w, "work.start", work_take_args("edge_4", task));if again == nil do return
+	testing.expect(t, work_text(again, "agent_instance_id") != work_text(started, "agent_instance_id"))
+	old, _, _ := g.repos.external_agents.get(g.repos.external_agents.ctx, w.view.owner, work_text(started, "agent_instance_id"))
+	testing.expect_value(t, old.state, domain.EXTERNAL_STATE_DETACHED)
+	_ = work_call(w, "work.finish", work_finish_args("edge_4_stop", string(task.task_id), "stopped"))
+
+	// A bridge agent worked on it first; the outside agent finished it, so there
+	// is no branch to wait for.
+	task = work_user_task(w);now := mcp_task_test_now(nil)
+	_, dok, _ := iface.taskchain_save_directory(&g.repos.taskchains, {directory_id = "dir_mixed", chain_id = task.chain_id, owner_user_id = domain.User_ID(w.view.owner), path = "/srv/app", bridge_id = "brg_placement_a", vcs_kind = "git", created_at = now, updated_at = now});testing.expect(t, dok)
+	_, eok, _ := tv2.append_event(&g.repos.taskchains, &g.clock, work_task(w, string(task.task_id)), {kind = tv2.ACTOR_HUB}, tv2.EV_LEASE_GRANTED, `{"kind":"work","lease_id":"lse_old","instance_id":"inst_old","bridge_id":"brg_placement_a"}`);testing.expect(t, eok)
+	started = work_call(w, "work.start", work_take_args("edge_5", task));if started == nil do return
+	done = work_call(w, "work.finish", work_finish_args("edge_5_done", string(task.task_id), "done"))
+	testing.expect_value(t, work_text(done, "task_state"), "done")
+	testing.expect_value(t, tv2.task_merge_status(&g.task_engine, work_task(w, string(task.task_id))).state, "none")
+
+	// A structured result cannot come through work.finish: refused up front.
+	task = work_user_task(w, `{"goal":"vault:v2:goal","acceptance":["vault:v2:item"],"assignee":"agt_placement","output":{"schema":"inline","required_fields":["x"]}}`)
+	testing.expect(t, strings.contains(work_refusal(w, "work.start", work_take_args("edge_6", task)), "output_contract"))
 }

@@ -1,6 +1,7 @@
 package app
 
 import "core:encoding/json"
+import "core:fmt"
 import "core:strings"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
@@ -81,7 +82,7 @@ mcp_work_write :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, command:
 // mcp_work_error is a fixed code for an engine refusal, never its message.
 @(private = "file")
 mcp_work_error :: proc(err: domain.Domain_Error) -> string {
-	if err.details_json == domain.EXTERNAL_ERR_ALREADY_ATTACHED do return "conflict: external_already_attached: another session already works as this task's agent in this chain"
+	if err.details_json == domain.EXTERNAL_ERR_ALREADY_ATTACHED do return "conflict: external_already_attached: an external agent is already attached as this task's agent in this chain; detach it first if it is yours"
 	if err.details_json == domain.EXTERNAL_ERR_REF_INVALID do return "invalid_arguments"
 	for code in ([]string{"transfer_required", "sandbox_required", "prerequisite_unsatisfied"}) {
 		if mcp_error_has_code(err.details_json, code) do return strings.concatenate({"conflict: ", code}, context.temp_allocator)
@@ -132,6 +133,7 @@ mcp_work_start :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.A
 		chain_id = string(task.chain_id);agent_id = tv2.brief_assignee(task.brief_json)
 		if agent_id == "" do return {}, "conflict: assignee_required"
 	}
+	if !new_record do if code := mcp_work_clear_idle(g, principal, view, chain_id, agent_id);code != "" do return {}, code
 	out, attached, aerr := agent.attach_external_instance(&g.agents, principal, {
 		agent_id = agent_id, chain_id = chain_id, kind = a.kind, member_role = "worker",
 		label = mcp_work_text(command.sealed, "label"), conversation_url = mcp_work_text(command.sealed, "conversation_url"),
@@ -143,13 +145,47 @@ mcp_work_start :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.A
 	claim, claimed, lerr := tv2.lease_claim(&g.task_engine, mcp_work_instance_auth(view.owner, instance_id), {task_id = task.task_id})
 	if !claimed do return {}, mcp_work_error(lerr)
 	if claim.status != "granted" || claim.role != domain.LEASE_KIND_WORK do return {}, "request_failed"
-	return {task_id = string(task.task_id), chain_id = chain_id, agent_id = agent_id, agent_instance_id = instance_id, new_record = new_record}, ""
+	// The caller starts from the task as it is now. A later edit is not
+	// acknowledged for it: work.finish refuses until the caller has read it.
+	revision, code := mcp_work_acknowledge(g, view.owner, claim.task, claim.lease);if code != "" do return {}, code
+	return {task_id = string(task.task_id), chain_id = chain_id, agent_id = agent_id, agent_instance_id = instance_id, new_record = new_record, requirements_revision = revision}, ""
+}
+
+// Records that the holder works to the current goal and acceptance.
+@(private = "file")
+mcp_work_acknowledge :: proc(g: ^App_Graph, owner: string, task: domain.Task, lease: domain.Task_Lease) -> (i64, string) {
+	current, known, err := tv2.requirements_acknowledged(&g.task_engine, task, lease);if err.code != .None do return 0, "request_failed"
+	if known do return current, ""
+	if perr := tv2.requirements_present(&g.task_engine, task, lease);perr.code != .None do return 0, "request_failed"
+	if _, ok, herr := tv2.lease_heartbeat(&g.task_engine, mcp_work_instance_auth(owner, lease.holder_instance_id), {lease_id = lease.lease_id, acknowledge_requirements_revision = current});!ok do return 0, mcp_work_error(herr)
+	return current, ""
+}
+
+// An earlier work.start of this connection whose task was cancelled meanwhile
+// holds nothing but still occupies the agent's one attachment to the chain (X4).
+// An agent attached with instances.attach_external is left alone.
+@(private = "file")
+mcp_work_clear_idle :: proc(g: ^App_Graph, principal: contracts.Auth_Context, view: mcp.Access_View, chain_id, agent_id: string) -> string {
+	repo := g.agents.externals;if repo == nil do return "request_failed"
+	rows, err := repo.list_by_chain(repo.ctx, view.owner, chain_id);if err.code != .None do return "request_failed"
+	for row in rows {
+		if row.agent_id != agent_id || row.state != domain.EXTERNAL_STATE_ATTACHED || row.mcp_connection_id != view.grant do continue
+		if _, holds, _ := iface.taskchain_get_lease_by_holder(&g.repos.taskchains, row.agent_instance_id);holds do continue
+		ours, rerr := sqlite.mcp_work_receipt_attached(&g.db, view.owner, row.agent_instance_id);if rerr.code != .None do return "request_failed"
+		if !ours do continue
+		out, ok, derr := agent.detach_external_instance(&g.agents, principal, row.agent_instance_id, row.revision, domain.EXTERNAL_DETACH_CLIENT)
+		if !ok do return mcp_external_error(derr)
+		domain.agent_instance_destroy(&out.instance)
+	}
+	return ""
 }
 
 // Only a published, unblocked task nobody works on can be started.
 @(private = "file")
 mcp_work_startable :: proc(task: domain.Task) -> string {
 	if task.workflow_run_id != "" do return "conflict: workflow_task_managed"
+	// work.finish carries a report, not the structured output such a task needs.
+	if _, _, structured := tv2.brief_output_schema(task.brief_json);structured do return "conflict: output_contract: this task needs a structured result only a Ninjy agent can submit"
 	if task.publish_state != .Published do return "conflict: task_draft"
 	#partial switch task.state {
 	case .Ready: return ""
@@ -201,11 +237,13 @@ mcp_work_holder :: proc(g: ^App_Graph, view: mcp.Access_View, task_id: domain.Ta
 	return
 }
 
-// A chain work.start opened: no coordinator, one task, and that task's agent
-// paused. Only such a chain is closed together with its record.
+// A chain work.start opened (its receipt says so) that the user has not taken
+// over since: still no coordinator, one task, and that task's agent paused.
+// Only such a chain is closed together with its record.
 @(private = "file")
 mcp_work_record_chain :: proc(g: ^App_Graph, chain: domain.Task_Chain, task: domain.Task) -> bool {
 	if chain.coordinator_agent_instance_id != "" do return false
+	if opened, rerr := sqlite.mcp_work_receipt_opened_record(&g.db, string(chain.owner_user_id), string(task.task_id));!opened || rerr.code != .None do return false
 	tasks, terr := iface.taskchain_list_tasks_by_chain(&g.repos.taskchains, chain.chain_id, chain.owner_user_id)
 	if terr.code != .None || len(tasks) != 1 || tasks[0].task_id != task.task_id do return false
 	fleets, ferr := iface.taskchain_list_fleets_by_chain(&g.repos.taskchains, chain.chain_id, chain.owner_user_id)
@@ -227,8 +265,14 @@ mcp_work_finish :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.
 	self := mcp_work_instance_auth(view.owner, ext.agent_instance_id)
 	switch {
 	case a.outcome == mcp.WORK_DONE:
-		state, rerr := tv2.requirements_read(&g.repos.taskchains, task);if rerr.code != .None do return {}, "request_failed"
-		done, ok, serr := tv2.lease_submit(&g.task_engine, self, {lease_id = lease.lease_id, requirements_revision = state.revision, summary = summary, reported_by = tv2.SUBMIT_REPORTED_EXTERNAL, release_claim = true})
+		current, known, rerr := tv2.requirements_acknowledged(&g.task_engine, task, lease);if rerr.code != .None do return {}, "request_failed"
+		if !known {
+			// Edited while it worked. Naming the revision is the caller's word
+			// that it read the new goal and acceptance.
+			if a.requirements_revision != current do return {}, fmt.tprintf("conflict: requirements_changed: the task was edited after work.start; read it with tasks.get, finish what changed, then call work.finish with requirements_revision %d", current)
+			if _, code := mcp_work_acknowledge(g, view.owner, task, lease);code != "" do return {}, code
+		}
+		done, ok, serr := tv2.lease_submit(&g.task_engine, self, {lease_id = lease.lease_id, requirements_revision = current, summary = summary, reported_by = tv2.SUBMIT_REPORTED_EXTERNAL, release_claim = true})
 		if !ok do return {}, mcp_work_error(serr)
 		if record && done.task.state == .Done {
 			fresh, fok, _ := iface.taskchain_get_chain(&g.repos.taskchains, chain.chain_id)

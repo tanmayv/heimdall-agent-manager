@@ -10,7 +10,7 @@ import vault "odin_test:lib/vault"
 
 // work.start and work.finish (docs/plans/mcp-work-recording.md), scope mcp:claims.
 // work.start request_id, kind, label, conversation_url, and task_id or title and goal [agent_id, user_review].
-// work.finish request_id, task_id, outcome, summary [checked, not_checked, links].
+// work.finish request_id, task_id, outcome, summary [checked, not_checked, links, requirements_revision].
 // The plaintext is checked here, then sealed by the device or hosted keyring
 // before the Hub stores it; a reused request_id replays first.
 mcp_work_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_Arguments, bool) {
@@ -19,7 +19,7 @@ mcp_work_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_Argu
 	allowed, required: []string
 	_, existing := obj["task_id"]
 	if tool == "work.finish" {
-		allowed = []string{"request_id", "task_id", "outcome", "summary", "checked", "not_checked", "links"}
+		allowed = []string{"request_id", "task_id", "outcome", "summary", "checked", "not_checked", "links", "requirements_revision"}
 		required = []string{"request_id", "task_id", "outcome", "summary"}
 	} else {
 		allowed = []string{"request_id", "kind", "label", "conversation_url", "task_id", "title", "goal", "agent_id", "user_review"}
@@ -35,6 +35,10 @@ mcp_work_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_Argu
 		if key == "user_review" {
 			b, ok := v.(json.Boolean);if !ok do return mcp_bad_field(key)
 			a.user_review = bool(b);continue
+		}
+		if key == "requirements_revision" {
+			n, ok := v.(json.Integer);if !ok || n < 1 || n > 2147483647 do return mcp_bad_field(key)
+			a.requirements_revision = i64(n);continue
 		}
 		if key == "links" {
 			rows, ok := v.(json.Array);if !ok || len(rows) > mcp.WORK_LINKS_MAX do return mcp_bad_field(key)

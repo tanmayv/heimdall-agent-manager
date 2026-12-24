@@ -29,6 +29,9 @@ revoke_claim_in_uow :: proc(svc:^Service,u:^Uow,task:domain.Task,lease:domain.Ta
   if continuation do event_kind=EV_HANDOFF
   if _,released,rerr:=release_in_uow(svc,u,lease,actor,event_kind,json_end(&release),"handoff" if continuation else "replaced",false);!released do return false,rerr
  }
+ // An external agent has no process on any bridge: no stop could ever be
+ // confirmed, and the open fence would refuse the task's every later claim.
+ if domain.agent_instance_is_external(inst) do return true,{}
  command_id:=platform.generate_id(svc.ids,"cmd_ownership_stop_")
  p:=json_begin();json_str(&p,"lease_id",lease.lease_id);json_str(&p,"instance_id",inst.agent_instance_id);json_int(&p,"run_count",i64(inst.run_count));json_str(&p,"reason",reason);json_str(&p,"command_id",command_id);json_str(&p,"bridge_id",inst.bridge_id)
  // Runtime projections are not generation-tagged evidence of process death.

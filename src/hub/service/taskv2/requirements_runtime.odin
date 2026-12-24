@@ -94,6 +94,15 @@ requirements_ack_in_uow :: proc(svc: ^Service, task: domain.Task, lease: domain.
 	return {}
 }
 
+// requirements_acknowledged: this lease acknowledged the current revision, or
+// there was never a change to acknowledge.
+requirements_acknowledged :: proc(svc: ^Service, task: domain.Task, lease: domain.Task_Lease) -> (current: i64, ok: bool, err: domain.Domain_Error) {
+	events, eerr := iface.taskchain_list_events_by_task(svc.repo, task.task_id, task.owner_user_id)
+	if eerr.code != .None do return 0, false, eerr
+	current = requirements_state(events).revision
+	return current, current == 1 || requirements_lease_revision(events, lease.lease_id, EV_REQUIREMENTS_ACKNOWLEDGED) == current, {}
+}
+
 requirements_submit_guard :: proc(svc: ^Service, task: domain.Task, lease: domain.Task_Lease, revision: i64) -> domain.Domain_Error {
 	events, err := iface.taskchain_list_events_by_task(svc.repo, task.task_id, task.owner_user_id)
 	if err.code != .None do return err

@@ -21,6 +21,7 @@ mcp_external_error :: proc(err: domain.Domain_Error) -> string {
 	switch err.details_json {
 	case domain.EXTERNAL_ERR_ALREADY_ATTACHED: return "conflict: external_already_attached"
 	case domain.EXTERNAL_ERR_DETACHED: return "conflict: external_detached"
+	case domain.EXTERNAL_ERR_HOLDS_TASK: return "conflict: external_holds_task: close the task with work.finish, which detaches this agent"
 	case domain.EXTERNAL_ERR_REVISION: return "revision_conflict"
 	case domain.EXTERNAL_ERR_REF_INVALID: return "invalid_arguments"
 	}

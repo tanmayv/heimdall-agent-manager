@@ -550,7 +550,7 @@ git_directory_ids_at :: proc(dirs: []domain.Task_Chain_Directory, before_ms: i64
 record_merge_snapshot :: proc(svc: ^Service, task: domain.Task) -> domain.Domain_Error {
 	if svc == nil || svc.repo == nil || !PER_LEASE_WORKTREES_ENABLED do return domain.Domain_Error{}
 	if task_is_attention_recommendation(task) do return append_merge_snapshot(svc, task, nil, false)
-	external, xerr := task_ran_only_externally(svc, task)
+	external, xerr := task_finished_externally(svc, task)
 	if xerr.code != .None do return xerr
 	if external do return append_merge_snapshot(svc, task, nil, false)
 	// A repo task always has a merge to do, whatever the chain directories.
@@ -563,21 +563,23 @@ record_merge_snapshot :: proc(svc: ^Service, task: domain.Task) -> domain.Domain
 	return append_merge_snapshot(svc, task, dirs[:], false)
 }
 
-// task_ran_only_externally: every work lease was an external agent's. Such work
-// has no worktree and no bridge, so there is no task branch to merge; without
-// this the merge would stay pending and block its dependents forever.
-task_ran_only_externally :: proc(svc: ^Service, task: domain.Task) -> (bool, domain.Domain_Error) {
+// task_finished_externally: the last work lease was an external agent's. Its
+// work has no worktree and no bridge, so there is no task branch to merge;
+// without this the merge would stay pending and block its dependents forever.
+// A branch an earlier bridge attempt left behind is not merged: the reported
+// result is the outside agent's, wherever it put it.
+task_finished_externally :: proc(svc: ^Service, task: domain.Task) -> (bool, domain.Domain_Error) {
 	evs, err := iface.taskchain_list_events_by_task(svc.repo, task.task_id, task.owner_user_id)
 	if err.code != .None do return false, err
-	ran := false
-	for e in evs {
+	#reverse for e in evs {
 		if e.kind != EV_LEASE_GRANTED || jsonx.extract_string(e.payload_json, "kind", domain.LEASE_KIND_WORK, true, context.temp_allocator) != domain.LEASE_KIND_WORK do continue
 		if jsonx.extract_string(e.payload_json, "bridge_id", "", true, context.temp_allocator) != "" do return false, {}
 		inst, found, _ := iface.agent_get_instance(svc.agents, jsonx.extract_string(e.payload_json, "instance_id", "", true, context.temp_allocator))
-		if !found || !domain.agent_instance_is_external(inst) do return false, {}
-		ran = true
+		if !found do return false, {}
+		defer domain.agent_instance_destroy(&inst)
+		return domain.agent_instance_is_external(inst), {}
 	}
-	return ran, {}
+	return false, {}
 }
 
 append_merge_snapshot :: proc(svc: ^Service, task: domain.Task, dirs: []string, backfilled: bool) -> domain.Domain_Error {

@@ -29,6 +29,7 @@ EXTERNAL_ERR_RUNTIME          :: `{"code":"external_runtime"}`
 EXTERNAL_ERR_REF_INVALID      :: `{"code":"external_ref_invalid"}`
 EXTERNAL_ERR_ALREADY_ATTACHED :: `{"code":"external_already_attached"}`
 EXTERNAL_ERR_DETACHED         :: `{"code":"external_detached"}`
+EXTERNAL_ERR_HOLDS_TASK       :: `{"code":"external_holds_task"}`
 EXTERNAL_ERR_REVISION         :: `{"code":"revision_conflict"}`
 
 // Agent_Instance_External is the side record of an external instance.

@@ -57,6 +57,7 @@ test('sealed label and link open with the keyring; locked or unsafe links are no
 
 test('refusals and check-ins read as sentences', () => {
   assert.match(externalRefusalText({ code: 'external_runtime' }), /outside Heimdall/);
+  assert.match(externalRefusalText({ code: 'conflict', message: 'this external agent still holds a task; the agent finishes it' }), /cancel the task, then detach/);
   assert.match(externalRefusalText({ message: 'revision_conflict' }), /changed/);
   assert.equal(externalRefusalText({ message: 'boom' }), '');
   const now = Date.parse('2026-12-19T12:00:00Z');
