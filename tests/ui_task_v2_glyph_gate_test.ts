@@ -15,7 +15,7 @@ import path from 'node:path';
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 
 export const GATE_FILES = [
-  'src/ui/components/tasks/TicketBoardView.tsx',
+  'src/ui/components/tasks/TicketBoard.tsx',
   'src/ui/components/tasks/TaskSummaryBar.tsx',
   'src/ui/components/tasks/TaskCard.tsx',
   'src/ui/components/tasks/TaskDetails.tsx',

@@ -6,7 +6,7 @@ package push_crypto_test
 //
 // The in-package @(test) procs in src/hub/service/push/webpush_crypto_test.odin
 // cover the same vector plus VAPID/base64url; this dir mirrors the repo's
-// runnable-binary test convention (like tests/task_store_repository_test) so
+// runnable-binary test convention (like tests/push_repo_test) so
 // `nix build .#ham-push-crypto-test` runs it in CI.
 
 import "core:crypto/ecdh"

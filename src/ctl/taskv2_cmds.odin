@@ -14,9 +14,8 @@ package main
 //   agent.task.fetch     {task_id, ref}   ref = "#<event_id>" | "facet:<task>:<attempt>:<kind>" | recall citation id | ...
 //
 // Configured verification commands were removed (REQ-TV2-1): workers choose and
-// report their own checks, and an independent reviewer judges them. For one
-// release `ham-ctl verify` is an inert stub, and the old brief flags
-// (--verify/--auto-submit/--require-independent-verify) and submit flags
+// report their own checks, and an independent reviewer judges them. The old
+// brief flags (--verify/--auto-submit/--require-independent-verify) and submit flags
 // (--verify/--skip-verify/--skip-verify-reason/--auto) are accepted, dropped and
 // reported on stderr; nothing is sent or executed.
 //
@@ -1125,26 +1124,6 @@ ctl_lease_peek_parse :: proc(response: string) -> (Ctl_Lease_Peek, bool) {
 	return out, out.task_id != ""
 }
 
-// ---- verify (removed; one-release stub) -------------------------------------------
-
-// ctl_verify_removed_json is the M3 stub's whole output. Pure.
-ctl_verify_removed_json :: proc() -> string {
-	return json_object(
-		json_kv_raw("ok", "true"),
-		json_kv("verify", "removed"),
-		json_kv("message", "Verification commands were removed; choose and report your own checks"),
-	)
-}
-
-// ctl_v2_verify is the inert `ham-ctl verify` kept for one release so old
-// instructions do not fail: it runs nothing, records nothing, never submits,
-// and exits 0.
-ctl_v2_verify :: proc(endpoint, token: string, tokens, args: []string) {
-	_, _ = endpoint, token
-	if pos(tokens, 0) == "help" || has_flag(args, "--help") || has_flag(args, "-h") { print_help_verify(); return }
-	fmt.println(ctl_verify_removed_json())
-}
-
 // ---- help ------------------------------------------------------------------------
 
 print_help_review :: proc() {
@@ -1165,18 +1144,6 @@ print_help_review :: proc() {
 	fmt.println("  ham-ctl review post --verdict request_changes --findings-file findings.json")
 	fmt.println("  ham-ctl review post --verdict request_changes --summary \"the zero case still crashes\"")
 	fmt.println("  ham-ctl review post --task task_1 --verdict approve --on-behalf-of user")
-}
-
-print_help_verify :: proc() {
-	fmt.println("ham-ctl verify — removed")
-	fmt.println("")
-	fmt.println("Configured verification commands were removed. Choose the checks that fit your")
-	fmt.println("task, run them yourself (for example with `ham-ctl shell run`), and report the")
-	fmt.println("exact commands and outcomes in your `lease submit` summary; an independent")
-	fmt.println("reviewer judges correctness.")
-	fmt.println("")
-	fmt.println("For one release `ham-ctl verify` still exists as a stub: it prints")
-	fmt.println("{\"ok\":true,\"verify\":\"removed\",…}, runs nothing, never submits, and exits 0.")
 }
 
 // ---- workflow (M3b) --------------------------------------------------------------

@@ -111,7 +111,7 @@ agent_action_lease_heartbeat_handler :: proc(ctx: rawptr, req: Request) -> Respo
 
 // POST /api/v1/agent-actions/lease/submit  params: {lease_id?, summary, handoff?, output?, vcs?, artifacts?, user_ask?, plan?}
 // The removed verify params (verify, skip_verify, skip_verify_reason, auto) are
-// accepted and ignored for one release, with a verify_removed warning (M2).
+// accepted and silently ignored (M2).
 // E12 (REQ-2): submit/handoff/switch/block publish no task event here. The
 // engine already announces them after COMMIT: refold queues task/updated for
 // every projection change and each facet write queues task/facet_changed, so a
@@ -138,7 +138,7 @@ agent_action_lease_submit_handler :: proc(ctx: rawptr, req: Request) -> Response
 	if !sok do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "lease_submit", fmt.tprintf("submitted %s (%s)", res.task.task_id, res.outcome))
 	data, _ := json.marshal(make_simple_task_wire(res.task), JSON_MARSHAL_OPT, allocator = context.temp_allocator)
-	body := with_verify_removed_warnings(fmt.tprintf("{{\"outcome\":\"%s\",\"task\":%s,\"memory_citation_receipt\":%s}}", res.outcome, string(data), citation_receipt_json(res.citation_receipt)), submit_verify_removed_fields(params))
+	body := fmt.tprintf("{{\"outcome\":\"%s\",\"task\":%s,\"memory_citation_receipt\":%s}}", res.outcome, string(data), citation_receipt_json(res.citation_receipt))
 	return respond_success(body, req.request_id, auth_ctx_server_time(req), 200)
 }
 
@@ -801,7 +801,7 @@ agent_action_chain_propose_handler :: proc(ctx: rawptr, req: Request) -> Respons
 	prop_json := taskv2.chain_proposal_json(updated_chain)
 	if prop_json == "" do prop_json = "{}"
 	pub_state := "published" if updated_chain.publish_state == .Published else "draft"
-	body := with_verify_removed_warnings(fmt.tprintf("{{\"chain_id\":\"%s\",\"publish_state\":\"%s\",\"proposal\":%s,\"task_ids_by_key\":%s}}", updated_chain.chain_id, pub_state, prop_json, task_ids_by_key), task_specs_verify_removed_fields(tasks_json))
+	body := fmt.tprintf("{{\"chain_id\":\"%s\",\"publish_state\":\"%s\",\"proposal\":%s,\"task_ids_by_key\":%s}}", updated_chain.chain_id, pub_state, prop_json, task_ids_by_key)
 	return respond_success(body, req.request_id, auth_ctx_server_time(req), 200)
 }
 
@@ -1245,7 +1245,7 @@ agent_action_task_create_handler :: proc(ctx: rawptr, req: Request) -> Response 
 	publish_chain_event(h.event_bus, string(task.owner_user_id), string(task.chain_id), "updated")
 	b := strings.builder_make()
 	write_task_json(&b, task)
-	return respond_success(with_verify_removed_warnings(strings.to_string(b), brief_verify_removed_fields(params)), req.request_id, auth_ctx_server_time(req), 201)
+	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 201)
 }
 
 // agent_action_task_update_handler edits an already-created task: title,
@@ -1306,7 +1306,7 @@ agent_action_task_update_handler :: proc(ctx: rawptr, req: Request) -> Response 
 	publish_chain_event(h.event_bus, string(task.owner_user_id), string(task.chain_id), "updated")
 	b := strings.builder_make()
 	write_task_json(&b, task)
-	return respond_success(with_verify_removed_warnings(strings.to_string(b), brief_verify_removed_fields(params)), req.request_id, auth_ctx_server_time(req), 200)
+	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 200)
 }
 
 agent_action_task_depend_handler :: proc(ctx: rawptr, req: Request) -> Response {
@@ -2084,7 +2084,7 @@ agent_action_workflow_define_handler :: proc(ctx: rawptr, req: Request) -> Respo
 	strings.write_string(&b, `","spec":`)
 	strings.write_string(&b, def.body_json)
 	strings.write_byte(&b, '}')
-	return respond_success(with_verify_removed_warnings(strings.to_string(b), workflow_spec_verify_removed_fields(spec_json)), req.request_id, auth_ctx_server_time(req), 200)
+	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 200)
 }
 
 @(private = "file")
