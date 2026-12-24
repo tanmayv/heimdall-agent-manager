@@ -22,6 +22,9 @@ package http
 //                                     ciphertext only, the AAD bound to this owner and
 //                                     provider claude (C3.3's checks); audited
 //   DELETE /remote-bridge/provider-credential   audited
+//   GET    /remote-bridge/usage       C5.1: {month, hours, limit_hours, percent,
+//                                     active_leases, concurrency_cap, alerted} for the
+//                                     current UTC month (plan c5-idle-limits §3.1)
 //
 // The enrol ticket is a one-use bearer credential: it is returned once and never
 // logged; the envelope is never returned or logged.
@@ -93,6 +96,17 @@ Rb_Enable_Wire :: struct {
 Rb_Start_Wire :: struct {
 	status:  string,
 	failure: string,
+}
+
+@(private = "file")
+Rb_Usage_Wire :: struct {
+	month:           string,
+	hours:           f64,
+	limit_hours:     int,
+	percent:         int,
+	active_leases:   int,
+	concurrency_cap: int,
+	alerted:         bool,
 }
 
 @(private = "file")
@@ -261,4 +275,18 @@ remote_bridge_credential_delete_handler :: proc(ctx: rawptr, req: Request) -> Re
 	deleted, err := pc.delete_credential(h.credentials, owner, pc.PROVIDER_CLAUDE, strings.concatenate({"user:", string(owner)}, context.temp_allocator))
 	if err.code != .None do return respond_error(err, req.request_id)
 	return remote_bridge_json(struct {deleted: bool}{deleted}, req)
+}
+
+// remote_bridge_usage_handler: the signed-in owner's usage this UTC month. The owner
+// comes from the session only, so the answer is never another owner's.
+remote_bridge_usage_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Remote_Bridge_Handlers)(ctx)
+	owner, ok, resp := remote_bridge_owner(h, req)
+	if !ok do return resp
+	u, err := rb.usage_report(h.remote_bridges, owner)
+	if err.code != .None do return respond_error(err, req.request_id)
+	return remote_bridge_json(Rb_Usage_Wire{
+		month = u.month, hours = u.hours, limit_hours = u.limit_hours, percent = u.percent,
+		active_leases = u.active_leases, concurrency_cap = u.concurrency_cap, alerted = u.alerted,
+	}, req)
 }

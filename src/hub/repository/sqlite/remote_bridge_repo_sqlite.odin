@@ -26,11 +26,18 @@ new_remote_bridge_repository :: proc(impl: ^Remote_Bridge_Repo_SQLite, conn: ^Co
 		set_start = remote_bridge_set_start_sqlite,
 		set_enrol_marker = remote_bridge_set_enrol_marker_sqlite,
 		clear_enrol_marker = remote_bridge_clear_enrol_marker_sqlite,
+		run_open = remote_bridge_run_open_sqlite,
+		run_close = remote_bridge_run_close_sqlite,
+		open_run = remote_bridge_open_run_sqlite,
+		runs_overlapping = remote_bridge_runs_overlapping_sqlite,
+		settings_get = remote_bridge_settings_get_sqlite,
+		settings_put = remote_bridge_settings_put_sqlite,
+		active_leases = remote_bridge_active_leases_sqlite,
 	}
 }
 
 @(private = "file")
-REMOTE_BRIDGE_COLUMNS :: "owner_user_id, bridge_id, state, state_version, last_error, created_at, updated_at, start_id, boot_verifier, enrol_nonce, enrol_expires_at"
+REMOTE_BRIDGE_COLUMNS :: "owner_user_id, bridge_id, state, state_version, last_error, created_at, updated_at, start_id, boot_verifier, enrol_nonce, enrol_expires_at, last_busy_at, hold_reason, stop_requested_at, stop_failed_at"
 
 @(private = "file")
 rb_open :: proc(ctx: rawptr) -> (^Remote_Bridge_Repo_SQLite, bool) {
@@ -54,6 +61,8 @@ rb_row :: proc(stmt: sqlite3_stmt) -> (domain.Remote_Bridge, bool) {
 		created_at = column_text(stmt, 5), updated_at = column_text(stmt, 6),
 		start_id = column_text(stmt, 7), boot_verifier = column_text(stmt, 8),
 		enrol_nonce = column_text(stmt, 9), enrol_expires_at = column_text(stmt, 10),
+		last_busy_at = column_text(stmt, 11), hold_reason = column_text(stmt, 12),
+		stop_requested_at = column_text(stmt, 13), stop_failed_at = column_text(stmt, 14),
 	}, ok
 }
 
@@ -327,4 +336,152 @@ remote_bridge_clear_enrol_marker_sqlite :: proc(ctx: rawptr, owner: domain.User_
 	rc, changes := step_changes(impl.conn.db, stmt)
 	if rc != SQLITE_DONE do return false, domain.domain_error(.Internal_Error, "failed to clear the enrolment marker")
 	return changes == 1, {}
+}
+
+// C5.1 metering (migration remote_bridge_008). The unique partial index
+// remote_bridge_runs_one_open allows one open run per owner, so a second open is a
+// no-op (false, no error) and two racing opens cannot both insert.
+@(private = "file")
+REMOTE_BRIDGE_RUN_COLUMNS :: "run_id, owner_user_id, started_at, started_unix, COALESCE(ended_at, ''), COALESCE(ended_unix, 0), start_kind, end_kind"
+
+@(private = "file")
+rb_run_row :: proc(stmt: sqlite3_stmt) -> domain.Remote_Bridge_Run {
+	return domain.Remote_Bridge_Run{
+		run_id = sqlite3_column_int64(stmt, 0), owner_user_id = domain.User_ID(column_text(stmt, 1)),
+		started_at = column_text(stmt, 2), started_unix = sqlite3_column_int64(stmt, 3),
+		ended_at = column_text(stmt, 4), ended_unix = sqlite3_column_int64(stmt, 5),
+		start_kind = column_text(stmt, 6), end_kind = column_text(stmt, 7),
+	}
+}
+
+remote_bridge_run_open_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, at: string, at_unix: i64, kind: domain.Remote_Bridge_Run_Start_Kind) -> (bool, domain.Domain_Error) {
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return false, domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	if owner == "" || at == "" || at_unix <= 0 do return false, domain.domain_error(.Validation_Failed, "owner and start time are required")
+	stmt, p_ok := rb_prepare(impl, "INSERT INTO remote_bridge_runs (owner_user_id, started_at, started_unix, start_kind) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING;")
+	if !p_ok do return false, domain.domain_error(.Internal_Error, "failed to prepare the run open")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(owner))
+	bind_text(stmt, 2, at)
+	sqlite3_bind_int64(stmt, 3, at_unix)
+	bind_text(stmt, 4, domain.REMOTE_BRIDGE_RUN_START_KIND_IDS[kind])
+	rc, changes := step_changes(impl.conn.db, stmt)
+	if rc != SQLITE_DONE do return false, domain.domain_error(.Internal_Error, "failed to open the run")
+	return changes == 1, {}
+}
+
+// remote_bridge_run_close_sqlite closes the owner's open run at `at`, clamped to its
+// start (an end is never before the start).
+remote_bridge_run_close_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, at: string, at_unix: i64, kind: domain.Remote_Bridge_Run_End_Kind) -> (bool, domain.Domain_Error) {
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return false, domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	if owner == "" || at == "" || at_unix <= 0 do return false, domain.domain_error(.Validation_Failed, "owner and end time are required")
+	stmt, p_ok := rb_prepare(impl, "UPDATE remote_bridge_runs SET ended_at = CASE WHEN ?2 < started_unix THEN started_at ELSE ?1 END, ended_unix = MAX(?2, started_unix), end_kind = ?3 WHERE owner_user_id = ?4 AND ended_at IS NULL;")
+	if !p_ok do return false, domain.domain_error(.Internal_Error, "failed to prepare the run close")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, at)
+	sqlite3_bind_int64(stmt, 2, at_unix)
+	bind_text(stmt, 3, domain.REMOTE_BRIDGE_RUN_END_KIND_IDS[kind])
+	bind_text(stmt, 4, string(owner))
+	rc, changes := step_changes(impl.conn.db, stmt)
+	if rc != SQLITE_DONE do return false, domain.domain_error(.Internal_Error, "failed to close the run")
+	return changes == 1, {}
+}
+
+remote_bridge_open_run_sqlite :: proc(ctx: rawptr, owner: domain.User_ID) -> (domain.Remote_Bridge_Run, bool, domain.Domain_Error) {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return {}, false, domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	stmt, p_ok := rb_prepare(impl, "SELECT " + REMOTE_BRIDGE_RUN_COLUMNS + " FROM remote_bridge_runs WHERE owner_user_id = ? AND ended_at IS NULL;")
+	if !p_ok do return {}, false, domain.domain_error(.Internal_Error, "failed to prepare the open run read")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(owner))
+	rc := sqlite3_step(stmt)
+	if rc == SQLITE_DONE do return {}, false, {}
+	if rc != SQLITE_ROW do return {}, false, domain.domain_error(.Internal_Error, "failed to read the open run")
+	return rb_run_row(stmt), true, {}
+}
+
+// remote_bridge_runs_overlapping_sqlite: every run of owner overlapping
+// [from_unix, to_unix), oldest first, read through (owner_user_id, started_unix).
+remote_bridge_runs_overlapping_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, from_unix, to_unix: i64) -> ([]domain.Remote_Bridge_Run, domain.Domain_Error) {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return nil, domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	stmt, p_ok := rb_prepare(impl, "SELECT " + REMOTE_BRIDGE_RUN_COLUMNS + " FROM remote_bridge_runs WHERE owner_user_id = ?1 AND started_unix < ?3 AND (ended_unix IS NULL OR ended_unix > ?2) ORDER BY started_unix, run_id;")
+	if !p_ok do return nil, domain.domain_error(.Internal_Error, "failed to prepare the runs read")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(owner))
+	sqlite3_bind_int64(stmt, 2, from_unix)
+	sqlite3_bind_int64(stmt, 3, to_unix)
+	out := make([dynamic]domain.Remote_Bridge_Run)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return out[:], domain.domain_error(.Internal_Error, "failed to read the runs")
+		append(&out, rb_run_row(stmt))
+	}
+	return out[:], {}
+}
+
+remote_bridge_settings_get_sqlite :: proc(ctx: rawptr, owner: domain.User_ID) -> (domain.Remote_Bridge_Settings, bool, domain.Domain_Error) {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return {}, false, domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	stmt, p_ok := rb_prepare(impl, "SELECT idle_stop_minutes, monthly_hour_limit, concurrency_cap, alert_percent, alerted_month, updated_at FROM remote_bridge_settings WHERE owner_user_id = ?;")
+	if !p_ok do return {}, false, domain.domain_error(.Internal_Error, "failed to prepare the settings read")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(owner))
+	rc := sqlite3_step(stmt)
+	if rc == SQLITE_DONE do return {}, false, {}
+	if rc != SQLITE_ROW do return {}, false, domain.domain_error(.Internal_Error, "failed to read the settings")
+	return domain.Remote_Bridge_Settings{
+		idle_stop_minutes = int(sqlite3_column_int64(stmt, 0)), monthly_hour_limit = int(sqlite3_column_int64(stmt, 1)),
+		concurrency_cap = int(sqlite3_column_int64(stmt, 2)), alert_percent = int(sqlite3_column_int64(stmt, 3)),
+		alerted_month = column_text(stmt, 4), updated_at = column_text(stmt, 5),
+	}, true, {}
+}
+
+// remote_bridge_settings_put_sqlite stores the four limits; alerted_month is C5.3's
+// and is kept on update.
+remote_bridge_settings_put_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, s: domain.Remote_Bridge_Settings, now: string) -> domain.Domain_Error {
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	if owner == "" || now == "" do return domain.domain_error(.Validation_Failed, "owner and now are required")
+	stmt, p_ok := rb_prepare(impl, "INSERT INTO remote_bridge_settings (owner_user_id, idle_stop_minutes, monthly_hour_limit, concurrency_cap, alert_percent, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(owner_user_id) DO UPDATE SET idle_stop_minutes = excluded.idle_stop_minutes, monthly_hour_limit = excluded.monthly_hour_limit, concurrency_cap = excluded.concurrency_cap, alert_percent = excluded.alert_percent, updated_at = excluded.updated_at;")
+	if !p_ok do return domain.domain_error(.Internal_Error, "failed to prepare the settings write")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(owner))
+	sqlite3_bind_int64(stmt, 2, i64(s.idle_stop_minutes))
+	sqlite3_bind_int64(stmt, 3, i64(s.monthly_hour_limit))
+	sqlite3_bind_int64(stmt, 4, i64(s.concurrency_cap))
+	sqlite3_bind_int64(stmt, 5, i64(s.alert_percent))
+	bind_text(stmt, 6, now)
+	rc, _ := step_changes(impl.conn.db, stmt)
+	if rc != SQLITE_DONE do return domain.domain_error(.Internal_Error, "failed to store the settings")
+	return {}
+}
+
+remote_bridge_active_leases_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, bridge_id: string) -> (int, domain.Domain_Error) {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return 0, domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	if owner == "" || bridge_id == "" do return 0, {}
+	stmt, p_ok := rb_prepare(impl, "SELECT COUNT(*) FROM task_leases WHERE owner_user_id = ?1 AND bridge_id = ?2 AND phase = 'active' AND kind IN ('work', 'review');")
+	if !p_ok do return 0, domain.domain_error(.Internal_Error, "failed to prepare the active lease count")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(owner))
+	bind_text(stmt, 2, bridge_id)
+	if sqlite3_step(stmt) != SQLITE_ROW do return 0, domain.domain_error(.Internal_Error, "failed to count active leases")
+	return int(sqlite3_column_int64(stmt, 0)), {}
 }

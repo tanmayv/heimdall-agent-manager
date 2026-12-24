@@ -1661,6 +1661,7 @@ register_routes :: proc(graph: ^App_Graph) {
 		disable = remote_bridge_disable_seam, disable_ctx = graph,
 	}
 	http.router_add(&graph.router, "GET", "/api/v1/remote-bridge", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_status_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/remote-bridge/usage", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_usage_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/remote-bridge/enable", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_enable_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/remote-bridge/start", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_start_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/remote-bridge/wake", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_wake_handler)

@@ -1050,6 +1050,7 @@ MIGRATION_399_AGENT_PENDING_START :: #load("migrations/remote_bridge_006_agent_p
 MIGRATION_402_REMOTE_BRIDGE_ENROL_MARKER :: #load("migrations/remote_bridge_007_enrol_marker.sql", string)
 MIGRATION_CLOUD_BRIDGE_001_HOBBYIST :: #load("migrations/cloud_bridge_001_hobbyist.sql", string)
 MIGRATION_MCP_PLAN_001_HOBBYIST :: #load("migrations/mcp_plan_001_hobbyist.sql", string)
+MIGRATION_REMOTE_BRIDGE_008_RUNS_SETTINGS :: #load("migrations/remote_bridge_008_runs_settings.sql", string)
 
 MIGRATION_389_EXTENSION_VERSION_SYNC :: #load("migrations/389_extension_version_sync_0_5_162.sql", string)
 
@@ -1553,6 +1554,7 @@ migration_order :: [?]string {
 	"395_extension_version_sync_0_5_168.sql",
 	"external_agents_002_seats.sql",
 	"external_agents_003_fleet_runner.sql",
+	"remote_bridge_008_runs_settings.sql",
 }
 
 // Test hubs on the sandboxed-agents line applied these under their old numbered
@@ -2317,6 +2319,7 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "remote_bridge_007_enrol_marker.sql" do return strings.clone(MIGRATION_402_REMOTE_BRIDGE_ENROL_MARKER)
 	if name == "cloud_bridge_001_hobbyist.sql" do return strings.clone(MIGRATION_CLOUD_BRIDGE_001_HOBBYIST)
 	if name == "mcp_plan_001_hobbyist.sql" do return strings.clone(MIGRATION_MCP_PLAN_001_HOBBYIST)
+	if name == "remote_bridge_008_runs_settings.sql" do return strings.clone(MIGRATION_REMOTE_BRIDGE_008_RUNS_SETTINGS)
 	if name == "sandbox_001_execution_mode.sql" do return strings.clone(MIGRATION_389_EXECUTION_MODE)
 	if name == "387_extension_version_sync_0_5_160.sql" do return strings.clone(MIGRATION_387_EXTENSION_VERSION_SYNC)
 	if name == "386_extension_version_sync_0_5_159.sql" do return strings.clone(MIGRATION_386_EXTENSION_VERSION_SYNC)

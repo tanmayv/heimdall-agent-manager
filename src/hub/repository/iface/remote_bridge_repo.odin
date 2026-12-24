@@ -47,6 +47,26 @@ Remote_Bridge_Set_Enrol_Marker_Proc :: proc(ctx: rawptr, owner: domain.User_ID, 
 // false (no error) when it moved on or was already clear. No transition, no version bump.
 Remote_Bridge_Clear_Enrol_Marker_Proc :: proc(ctx: rawptr, owner: domain.User_ID, nonce: string) -> (bool, domain.Domain_Error)
 
+// C5.1 metering (migration remote_bridge_008). run_open inserts an open run unless the
+// owner already has one (false, no error: at most one open run per owner). run_close
+// closes the open run at `at`, never before its start (false when none is open).
+Remote_Bridge_Run_Open_Proc :: proc(ctx: rawptr, owner: domain.User_ID, at: string, at_unix: i64, kind: domain.Remote_Bridge_Run_Start_Kind) -> (bool, domain.Domain_Error)
+Remote_Bridge_Run_Close_Proc :: proc(ctx: rawptr, owner: domain.User_ID, at: string, at_unix: i64, kind: domain.Remote_Bridge_Run_End_Kind) -> (bool, domain.Domain_Error)
+Remote_Bridge_Open_Run_Proc :: proc(ctx: rawptr, owner: domain.User_ID) -> (domain.Remote_Bridge_Run, bool, domain.Domain_Error)
+// runs_overlapping returns every run of the owner that overlaps [from_unix, to_unix)
+// (an open run overlaps when it started before to_unix). A time-ranged read on the
+// runs table, so the answer never depends on paging through transitions.
+Remote_Bridge_Runs_Overlapping_Proc :: proc(ctx: rawptr, owner: domain.User_ID, from_unix, to_unix: i64) -> ([]domain.Remote_Bridge_Run, domain.Domain_Error)
+// settings_get answers the stored row (false: none stored, the caller uses defaults).
+Remote_Bridge_Settings_Get_Proc :: proc(ctx: rawptr, owner: domain.User_ID) -> (domain.Remote_Bridge_Settings, bool, domain.Domain_Error)
+// settings_put stores the owner's settings (insert or replace; validation is the
+// service's).
+Remote_Bridge_Settings_Put_Proc :: proc(ctx: rawptr, owner: domain.User_ID, settings: domain.Remote_Bridge_Settings, now: string) -> domain.Domain_Error
+
+// active_leases counts the owner's active work and review leases granted to bridge_id
+// (waiting claims excluded): the usage route's active_leases, C5.3's cap count.
+Remote_Bridge_Active_Leases_Proc :: proc(ctx: rawptr, owner: domain.User_ID, bridge_id: string) -> (int, domain.Domain_Error)
+
 Remote_Bridge_Repository :: struct {
 	ctx:              rawptr,
 	get:              Remote_Bridge_Get_Proc,
@@ -62,6 +82,13 @@ Remote_Bridge_Repository :: struct {
 	set_start:         Remote_Bridge_Set_Start_Proc,
 	set_enrol_marker:  Remote_Bridge_Set_Enrol_Marker_Proc,
 	clear_enrol_marker: Remote_Bridge_Clear_Enrol_Marker_Proc,
+	run_open:           Remote_Bridge_Run_Open_Proc,
+	run_close:          Remote_Bridge_Run_Close_Proc,
+	open_run:           Remote_Bridge_Open_Run_Proc,
+	runs_overlapping:   Remote_Bridge_Runs_Overlapping_Proc,
+	settings_get:       Remote_Bridge_Settings_Get_Proc,
+	settings_put:       Remote_Bridge_Settings_Put_Proc,
+	active_leases:      Remote_Bridge_Active_Leases_Proc,
 }
 
 remote_bridge_bridge_kind :: proc(repo: ^Remote_Bridge_Repository, bridge_id: string) -> (string, bool, domain.Domain_Error) {
@@ -132,4 +159,39 @@ remote_bridge_set_enrol_marker :: proc(repo: ^Remote_Bridge_Repository, owner: d
 remote_bridge_clear_enrol_marker :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID, nonce: string) -> (bool, domain.Domain_Error) {
 	if repo == nil || repo.clear_enrol_marker == nil do return false, remote_bridge_unconfigured()
 	return repo.clear_enrol_marker(repo.ctx, owner, nonce)
+}
+
+remote_bridge_run_open :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID, at: string, at_unix: i64, kind: domain.Remote_Bridge_Run_Start_Kind) -> (bool, domain.Domain_Error) {
+	if repo == nil || repo.run_open == nil do return false, remote_bridge_unconfigured()
+	return repo.run_open(repo.ctx, owner, at, at_unix, kind)
+}
+
+remote_bridge_run_close :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID, at: string, at_unix: i64, kind: domain.Remote_Bridge_Run_End_Kind) -> (bool, domain.Domain_Error) {
+	if repo == nil || repo.run_close == nil do return false, remote_bridge_unconfigured()
+	return repo.run_close(repo.ctx, owner, at, at_unix, kind)
+}
+
+remote_bridge_open_run :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID) -> (domain.Remote_Bridge_Run, bool, domain.Domain_Error) {
+	if repo == nil || repo.open_run == nil do return {}, false, remote_bridge_unconfigured()
+	return repo.open_run(repo.ctx, owner)
+}
+
+remote_bridge_runs_overlapping :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID, from_unix, to_unix: i64) -> ([]domain.Remote_Bridge_Run, domain.Domain_Error) {
+	if repo == nil || repo.runs_overlapping == nil do return nil, remote_bridge_unconfigured()
+	return repo.runs_overlapping(repo.ctx, owner, from_unix, to_unix)
+}
+
+remote_bridge_settings_get :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID) -> (domain.Remote_Bridge_Settings, bool, domain.Domain_Error) {
+	if repo == nil || repo.settings_get == nil do return {}, false, remote_bridge_unconfigured()
+	return repo.settings_get(repo.ctx, owner)
+}
+
+remote_bridge_settings_put :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID, settings: domain.Remote_Bridge_Settings, now: string) -> domain.Domain_Error {
+	if repo == nil || repo.settings_put == nil do return remote_bridge_unconfigured()
+	return repo.settings_put(repo.ctx, owner, settings, now)
+}
+
+remote_bridge_active_leases :: proc(repo: ^Remote_Bridge_Repository, owner: domain.User_ID, bridge_id: string) -> (int, domain.Domain_Error) {
+	if repo == nil || repo.active_leases == nil do return 0, remote_bridge_unconfigured()
+	return repo.active_leases(repo.ctx, owner, bridge_id)
 }
