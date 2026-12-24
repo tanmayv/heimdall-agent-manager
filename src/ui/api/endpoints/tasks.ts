@@ -291,6 +291,8 @@ function normalizeTaskComments(comment: any) {
     // (clickable) or, for user-authored comments, the owner user id.
     authorDisplayName: comment.author_display_name || '',
     authorUserId: comment.author_user_id || '',
+    // M1.9: 'sandbox' when a sandboxed agent wrote the comment (hub-stamped).
+    origin: comment.origin === 'sandbox' ? 'sandbox' : '',
     body: comment.body || '',
     resolved: Boolean(comment.resolved),
     createdUnixMs: Number(comment.created_unix_ms || 0),
@@ -416,6 +418,8 @@ export function normalizeTaskChainDetail(data: any) {
     status: data.status || 'active',
     kind: data.kind || 'team_work',
     coordinatorAgentInstanceId: data.coordinator_agent_instance_id || '',
+    // REQ-SBX-1: '' inherits the project's mode; 'host' | 'sandbox' explicit.
+    execution_mode: data.execution_mode === 'host' || data.execution_mode === 'sandbox' ? data.execution_mode : '',
     defaultReviewerRefs: data.default_reviewer_refs || [],
     // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
     members: (data.members || []).map((m: any) => ({

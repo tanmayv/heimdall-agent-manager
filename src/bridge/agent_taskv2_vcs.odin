@@ -254,6 +254,14 @@ bridge_taskv2_submit_repo :: proc(params, shared_path: string, allow_cwd := true
 // lease verb: next gets `vcs_base`, submit/handoff get `vcs`. Anything else, or
 // no repository, relays `params` unchanged (always an owned clone).
 bridge_taskv2_enrich_lease_params :: proc(method, params: string, rec: Bridge_Local_Agent_Token_Record) -> string {
+	// A sandboxed caller (its own channel) never makes the bridge run git in a
+	// path the box names: its checkout is the box clone, which the host must not
+	// open (spec §5.4 C1), so no VCS facts are gathered here. Host git that still
+	// runs on lease next/switch/claim (delivery_rewrite_lease_response, the pack
+	// worktree in bridge_taskv2_apply_lease_pack) uses only hub-supplied paths in
+	// the host's own repo and run dir (TASK.md the box reads read-only); M1.4
+	// replaces it with box-clone seeding and bundle ingest.
+	if bridge_sandbox_request_is_channel() do return strings.clone(params)
 	// A coordinator assigning another instance cannot describe that instance's
 	// checkout using its own cwd or VCS base.
 	if method == "agent.lease.claim" && !bridge_taskv2_claim_is_local(params, rec.agent_instance_id) do return strings.clone(params)
@@ -319,11 +327,26 @@ bridge_taskv2_enrich_lease_params :: proc(method, params: string, rec: Bridge_Lo
 // `pack`, materializes `<run_dir>/TASK.md`.
 bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []string, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch = bridge_hub_http_send) -> string {
 	if strings.trim_space(rec.instance_token) == "" do return bridge_local_response_error(request_id, "unavailable", "Bridge-held instance token is unavailable")
+	// Remote mode drain (C3.1 step 1): no new claim while stopping. Nothing is sent,
+	// so the caller can retry after the bridge restarts; submit and handoff still pass.
+	if bridge_remote_refuses_new_work() && (method == "agent.lease.next" || method == "agent.lease.claim" || method == "agent.lease.switch") {
+		return bridge_local_response_error(request_id, "remote_bridge_stopping", "Remote bridge is stopping; the request was not sent. Retry after it restarts.")
+	}
 	// The hub is down (no runtime session): nothing is sent, so the caller can
 	// safely retry. A relay failure after sending stays retryable_unavailable —
 	// the hub may have committed it (F2).
 	if !sync.atomic_load(&bridge_hub_runtime_up) do return bridge_local_response_error(request_id, "hub_unreachable", "Hub is unreachable; the request was not sent")
-	enriched := bridge_taskv2_enrich_lease_params(method, params, rec)
+	// A sandboxed caller's VCS facts come from its box clone, through a bundle
+	// the host checks strictly (sandbox_vcs.odin); a refusal is never relayed.
+	enriched: string
+	box_advance: Sandbox_Pending_Advance
+	if bridge_sandbox_request_is_channel() {
+		refused: string
+		enriched, refused, box_advance = bridge_sandbox_enrich_lease_params(method, params, rec.agent_instance_id)
+		if refused != "" do return bridge_local_response_error(request_id, "sandbox_vcs_refused", refused)
+	} else {
+		enriched = bridge_taskv2_enrich_lease_params(method, params, rec)
+	}
 	defer delete(enriched)
 	// REQ-SCHED-39: send the version of the pack TASK.md was written from, so
 	// an unchanged pack is neither rebuilt by the hub nor rewritten here.
@@ -342,9 +365,18 @@ bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []str
 	// A repo task's placement names no paths: resolve them on this machine
 	// before TASK.md, ham-ctl or the agent read the reply.
 	if method == "agent.lease.next" || method == "agent.lease.switch" || method == "agent.lease.claim" {
-		if rewritten, changed := delivery_rewrite_lease_response(WD_Git{run=wd_git_process}, delivery_home(), relay.body); changed {
+		// A box gets no host worktree and no delivery rewrite: its own clone is
+		// seeded and its Workdir is /work.
+		if !bridge_sandbox_request_is_channel() {
+			if rewritten, changed := delivery_rewrite_lease_response(WD_Git{run=wd_git_process}, delivery_home(), relay.body); changed {
+				delete(relay.body)
+				relay.body = strings.clone(rewritten)
+			}
+		} else {
+			boxed, why := bridge_sandbox_lease_pack_for_box(rec.agent_instance_id, relay.body)
+			if why != "" do return bridge_local_response_error(request_id, "sandbox_vcs_refused", why)
 			delete(relay.body)
-			relay.body = strings.clone(rewritten)
+			relay.body = strings.clone(boxed)
 		}
 	}
 	// Switch has already committed the handoff before this Bridge installs the
@@ -352,8 +384,18 @@ bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []str
 	bridge_report_memory_write_citations(method, eff, relay, instance_id = rec.agent_instance_id)
 	if strings.trim_space(relay.body) == "" do return bridge_local_response_data(request_id, "{}")
 	if method == "agent.lease.next" || method == "agent.lease.switch" || method == "agent.lease.withdraw" || (method == "agent.lease.claim" && bridge_taskv2_claim_is_local(params, rec.agent_instance_id)) {
-		if code, message := bridge_taskv2_apply_lease_pack(method, params, run_dir, sent_version, relay.body); code != "" {
+		if code, message := bridge_taskv2_apply_lease_pack(method, params, run_dir, sent_version, relay.body, skip_worktree = bridge_sandbox_request_is_channel()); code != "" {
 			return bridge_local_response_error(request_id, code, message)
+		}
+	}
+	if (method == "agent.lease.submit" || method == "agent.lease.handoff") && box_advance.head != "" {
+		// The hub accepted the box's submit: only now does the host task branch
+		// move to the ingested head (fast-forward, checked before the relay).
+		if ok, why := bridge_sandbox_after_submit(box_advance); !ok {
+			fmt.eprintln("bridge sandbox: accepted submit could not advance the host task branch:", why)
+			warned := bridge_taskv2_params_inject(relay.body, "warning", `"The host task branch could not be advanced to the submitted head; the merge will use the previous tip."`)
+			defer delete(warned)
+			return bridge_local_response_data(request_id, warned)
 		}
 	}
 	if method == "agent.lease.submit" {
@@ -1085,14 +1127,15 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 // Apply a successful relay reply. Keep the bootstrap file only for an ordinary
 // next read, never for explicit --refresh or an operation that changes the lease.
 bridge_taskv2_apply_lease_pack :: proc(method, params, run_dir, sent_version, response: string,
-	stamp_for: proc() -> string = prompt_recall_bootstrap_stamp) -> (code, message: string) {
+	stamp_for: proc() -> string = prompt_recall_bootstrap_stamp, skip_worktree := false) -> (code, message: string) {
 	if peek, _ := jsonx.extract_bool_literal(params, "peek", true); peek do return
 	ta := context.temp_allocator
 	data_obj, has_data := jsonx.extract_raw_object(response, "data", true, ta)
 	target := data_obj if has_data else response
 	version := jsonx.extract_string(target, "pack_version", "", true, ta)
 	if pack, ok := jsonx.extract_raw_object(target, "pack", true, ta); ok && strings.has_prefix(strings.trim_space(pack), "{") {
-		if !bridge_taskv2_ensure_pack_worktree(pack) {
+		// skip_worktree: a sandboxed caller works in its box clone (§5.4.1).
+		if !skip_worktree && !bridge_taskv2_ensure_pack_worktree(pack) {
 			return "task_worktree_unavailable", "Could not prepare or register the task worktree; retry lease next"
 		}
 		if strings.trim_space(run_dir) != "" {
@@ -1135,8 +1178,8 @@ bridge_taskv2_materialize_task_md :: proc(run_dir, pack_json: string, max_bytes:
 	// Drop the old version first: a crash between the two writes then costs one
 	// rebuild, never a stale TASK.md behind a matching version.
 	if os.exists(version_path) do _ = os.remove(version_path)
-	if !bridge_retry_atomic_write(path, transmute([]byte)md) do return false
-	if strings.trim_space(pack_version) != "" do _ = bridge_retry_atomic_write(version_path, transmute([]byte)strings.trim_space(pack_version))
+	if !bridge_run_dir_atomic_write(path, transmute([]byte)md) do return false
+	if strings.trim_space(pack_version) != "" do _ = bridge_run_dir_atomic_write(version_path, transmute([]byte)strings.trim_space(pack_version))
 	return true
 }
 
@@ -1152,7 +1195,7 @@ bridge_taskv2_keep_bootstrap_task_md :: proc(path, version_path, pack, version: 
 	if err != nil || !strings.has_prefix(string(raw), PROMPT_BOOTSTRAP_MARKER_PREFIX) do return false
 	marker := prompt_recall_pack_marker(pack, stamp)
 	if marker == "" || marker != string(raw) || stamp_for() != stamp do return false
-	if version != "" do _ = bridge_retry_atomic_write(version_path, transmute([]byte)version)
+	if version != "" do _ = bridge_run_dir_atomic_write(version_path, transmute([]byte)version)
 	return true
 }
 
@@ -1192,7 +1235,7 @@ bridge_taskv2_store_pack_version :: proc(run_dir, version: string) {
 		if os.exists(path) do _ = os.remove(path)
 		return
 	}
-	_ = bridge_retry_atomic_write(path, transmute([]byte)strings.trim_space(version))
+	_ = bridge_run_dir_atomic_write(path, transmute([]byte)strings.trim_space(version))
 }
 
 // bridge_taskv2_inject_pack_version adds the stored pack_version to a non-peek
@@ -1248,6 +1291,10 @@ bridge_taskv2_is_checkout_root :: proc(dir: string) -> bool {
 // bridge_taskv2_exclude_worktrees keeps `.heimdall/` out of the main checkout's
 // status (worktrees live inside the repository directory).
 bridge_taskv2_exclude_worktrees :: proc(repo: string) {
+	// Uid-separated remote mode (C3.4): the path comes from git run as box, so box
+	// picks it (a symlink to a bridge file would make the bridge append to its own
+	// file), and the bridge cannot write box's tree anyway. Nothing is written.
+	if bridge_remote_uid_active() do return
 	out, ok := vcs_run([]string{"git", "-C", repo, "rev-parse", "--git-path", "info/exclude"})
 	defer if len(out) > 0 do delete(out)
 	if !ok do return
@@ -1339,7 +1386,7 @@ bridge_taskv2_ensure_pack_worktree :: proc(pack_json: string) -> bool {
 	if workdir == "" && repo == "" {
 		// No repo and no folder: the scratch folder TASK.md names.
 		if scratch := delivery_scratch_path(delivery_home(), jsonx.extract_string(pack_json, "task_id", "", true, context.temp_allocator)); scratch != "" {
-			_ = bridge_make_directory_all(scratch)
+			_ = delivery_make_dirs(scratch)
 		}
 		return true
 	}

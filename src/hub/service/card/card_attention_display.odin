@@ -17,6 +17,25 @@ Attention_Plan_Ref :: struct {
 	kind: string,
 }
 
+// What allowing a sandbox the shared browser means (§5.12); the UI says the same
+// sentence: "Grants full control of the shared browser: it can open any page,
+// including local and private addresses, and use the browser's signed-in sessions."
+ATTENTION_BOUNDARY_BROWSER_RISK := [2]string{
+	"Grants full control of the shared browser: it can open any page,",
+	"including local and private addresses, and use the browser's signed-in sessions.",
+}
+
+// attention_boundary_resource: details.input.resource of a boundary_access item.
+@(private = "file")
+attention_boundary_resource :: proc(details_json: string) -> string {
+	value, err := json.parse_string(details_json, allocator = context.temp_allocator)
+	if err != .None do return ""
+	root, _ := value.(json.Object)
+	input, _ := root["input"].(json.Object)
+	resource, _ := input["resource"].(json.String)
+	return string(resource)
+}
+
 attention_display_line :: proc(text, fallback: string) -> string {
 	line := contracts.user_ask_fallback(text, "").headline
 	return fallback if line == "Task needs attention" else line
@@ -88,6 +107,7 @@ attention_attach_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: 
 		title = "Allow the agent's request"
 		if item.reason == ATTENTION_REASON_TERMINAL_PROMPT do title = "Open the agent terminal"
 		if item.reason == "startup" do title = "The agent needs help starting"
+		if item.reason == ATTENTION_REASON_BOUNDARY_ACCESS do title = "Sandbox access request"
 		body = c.title
 	}
 	item.ask = contracts.user_ask_fallback(title, body)
@@ -96,6 +116,27 @@ attention_attach_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: 
 		if item.reason == "startup" {
 			item.ask.options = slice.clone([]contracts.User_Ask_Option{{id = "open", label = "Open agent"}}, context.temp_allocator)
 			if item.ask.gist[0] == "Open the task for details." do item.ask.gist[0] = "Open its chat to see how to continue."
+		} else if item.reason == ATTENTION_REASON_BOUNDARY_ACCESS {
+			// The answer's scope rides on the option id; the UI resolves with
+			// {decision, scope}: allow_once|allow_chain|allow_project -> allow, deny -> deny (once).
+			// The shared browser is never offered for a whole project (§5.12).
+			if attention_boundary_resource(c.details_json) == "browser" {
+				item.ask.options = slice.clone([]contracts.User_Ask_Option{
+					{id = "allow_once", label = "Allow once"},
+					{id = "allow_chain", label = "Allow for this chain"},
+					{id = "deny", label = "Deny"},
+				}, context.temp_allocator)
+				// Always the risk, in two gist lines (each at most USER_ASK_GIST_LINE_MAX).
+				item.ask.gist = slice.clone(ATTENTION_BOUNDARY_BROWSER_RISK[:], context.temp_allocator)
+			} else {
+				item.ask.options = slice.clone([]contracts.User_Ask_Option{
+					{id = "allow_once", label = "Allow once"},
+					{id = "allow_chain", label = "Allow for this chain"},
+					{id = "allow_project", label = "Allow for this project"},
+					{id = "deny", label = "Deny"},
+				}, context.temp_allocator)
+				if item.ask.gist[0] == "Open the task for details." do item.ask.gist[0] = "A sandboxed agent asks to reach something outside its box."
+			}
 		} else if item.reason == ATTENTION_REASON_TERMINAL_PROMPT {
 			item.ask.options = slice.clone([]contracts.User_Ask_Option{{id = "open", label = "Open terminal"}}, context.temp_allocator)
 			if item.ask.gist[0] == "Open the task for details." do item.ask.gist[0] = "The agent is waiting for terminal input."
@@ -174,7 +215,7 @@ attention_task_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: ^A
 	fix, hub_fix := taskv2.fix_card_for(eng, task)
 	if c.provider == CARD_PROVIDER_TASK_PLACEMENT {
 		failures, ferr := taskv2.placement_failures(eng, task)
-		fix, hub_fix = taskv2.fix_card_placement(ferr.code == .None && taskv2.placement_offline(eng, failures)), true
+		fix, hub_fix = (taskv2.fix_card_placement_for(eng, failures) if ferr.code == .None else taskv2.fix_card_placement(false)), true
 	}
 	if item.type == "answer" && hub_fix do item.type = "fix"
 	raw, legacy_shots_facet := "", ""

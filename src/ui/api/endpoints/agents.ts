@@ -1,3 +1,4 @@
+import { normalizeLaunchMode, normalizeSandboxEvents, type LaunchMode, type SandboxEvent } from '../sandboxEvents';
 import { buildRuntimePayload, type CreateAgentInstanceArgs } from '../runtimePayload';
 import { runtimeTransportOr } from '../runtimeTransport';
 import * as daemonApi from '../daemonApi';
@@ -632,6 +633,19 @@ export const agentsApi = heimdallApi.injectEndpoints({
       },
       onQueryStarted: refreshLifecycleCaches,
     }),
+    // Sandbox audit timeline (docs/specs/sandboxed-agents.md §5.10). Details stay
+    // vault-sealed on the wire; the view decrypts them with the user's key.
+    // `limit: 1` serves callers that only need the launch mode (the chat pill).
+    listInstanceSandboxEvents: build.query<{ launchMode: LaunchMode | null; events: SandboxEvent[] }, { instanceId: string; limit?: number }>({
+      queryFn: async ({ instanceId, limit }) => {
+        try {
+          const qs = limit ? `?limit=${encodeURIComponent(String(limit))}` : '';
+          const data = await cookieJsonFetch(`/agent-instances/${encodeURIComponent(instanceId)}/sandbox-events${qs}`);
+          return { data: { launchMode: normalizeLaunchMode(data?.launch_mode), events: normalizeSandboxEvents(data?.events) } };
+        } catch (error: any) { return { error: customQueryError(error) as any }; }
+      },
+      providesTags: (_data, _error, { instanceId }) => [{ type: 'AgentInstances' as const, id: `${instanceId}:sandbox-events` }],
+    }),
     listInstanceReconfigurations: build.query<{ operations: InstanceReconfiguration[] }, { instanceId: string }>({
       queryFn: async ({ instanceId }) => {
         try {
@@ -874,6 +888,7 @@ export const {
   useRetryInstanceConfigurationMutation,
   useCancelInstanceConfigurationMutation,
   useListInstanceReconfigurationsQuery,
+  useListInstanceSandboxEventsQuery,
   useApplyInstanceConfigurationMutation,
   useListAgentIdentitiesQuery,
   useListAgentTemplatesQuery,

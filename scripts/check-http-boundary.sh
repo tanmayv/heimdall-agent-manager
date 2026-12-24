@@ -25,6 +25,7 @@ RELAY_ALLOWED=(
 	src/lib/httpc/
 	src/bridge/wrapper_endpoint.odin   # agent.rest.request / agent-actions relay
 	src/bridge/hub_runtime_client.odin # hub-relative update download target
+	src/bridge/sandbox_model.odin      # sandbox model endpoint: box request target to the fixed upstream
 )
 RAW_HTTP_ALLOWED=(
 	src/lib/ws/

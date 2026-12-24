@@ -181,3 +181,29 @@ test_directory_log_vector_links :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, prev, cstr(f.bc, "head_hash"))
 }
+// A remote bridge's proof carries the root-signed remote_bridge approval. The verifier
+// is told which kind it enrolled as, and the approval must name exactly that kind.
+@(test)
+test_bridge_chain_remote_bridge_kind_is_bound :: proc(t: ^testing.T) {
+	f := load_chain(t)
+	defer keyring_wipe(&f.kr)
+	remote_text := cstr(f.bc, "remote_proof_json")
+	remote_id := cstr(f.bc, "remote_bridge_identity_public_key")
+	parse :: proc(text: string) -> json.Value {
+		v, _ := json.parse_string(text, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
+		return v
+	}
+	_, ok := bridge_chain_verify(parse(remote_text), f.owner, remote_id, &f.kr, nil, .Remote_Bridge)
+	testing.expect_value(t, ok, Chain_Error.None)
+	// The same approval is refused by a bridge that enrolled as a local bridge…
+	_, as_local := bridge_chain_verify(parse(remote_text), f.owner, remote_id, &f.kr, nil)
+	testing.expect_value(t, as_local, Chain_Error.Not_This_Bridge)
+	// …a local bridge's approval is refused by a remote bridge…
+	_, as_remote := bridge_chain_verify(parse(f.text), f.owner, f.bridge, &f.kr, nil, .Remote_Bridge)
+	testing.expect_value(t, as_remote, Chain_Error.Not_This_Bridge)
+	// …another identity key is refused, and a non-bridge expected kind is malformed.
+	_, other := bridge_chain_verify(parse(remote_text), f.owner, f.bridge, &f.kr, nil, .Remote_Bridge)
+	testing.expect_value(t, other, Chain_Error.Not_This_Bridge)
+	_, browser := bridge_chain_verify(parse(remote_text), f.owner, remote_id, &f.kr, nil, .Browser)
+	testing.expect_value(t, browser, Chain_Error.Malformed)
+}

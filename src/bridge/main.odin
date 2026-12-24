@@ -59,6 +59,8 @@ Bridge_Config :: struct {
 	// tmux. Default false (tmux path) until DEL-1 flips it. Also overridable at
 	// runtime via HEIMDALL_BRIDGE_PTY_HOST for A/B testing.
 	pty_host_runtime: bool,
+	sandbox_model_oauth: bool, // [bridge].sandbox_model_oauth (sandbox_boundary.odin)
+	sandbox_runtime: string, // [bridge].sandbox_runtime: auto|apple|podman (sandbox_apple.odin)
 	// [bridge].model_pricing_refresh_enabled (default off): model_pricing.odin
 	// refreshes LiteLLM prices at most every 24 h.
 	model_pricing_refresh_enabled: bool,
@@ -75,6 +77,19 @@ main :: proc() {
 		_ = posix.signal(.SIGPIPE, auto_cast posix.SIG_IGN)
 		crashlog.install("ham-bridge")
 	}
+	// Remote mode PID 1 (C3.1): fork the bridge with a clean environment and the
+	// bootstrap values on fd 3. Nothing else of the bridge starts in this process.
+	if len(os.args) > 1 && os.args[1] == "remote-entry" {
+		os.exit(bridge_remote_entry_command(os.args))
+	}
+	// Remote mode's root uid helper (C3.4): started by remote-entry only.
+	if len(os.args) > 1 && os.args[1] == "uid-helper" {
+		os.exit(bridge_uid_helper_command(os.args))
+	}
+	// The agents' Claude home, written as box by the uid helper's claude_home op (C3.5).
+	if len(os.args) > 1 && os.args[1] == "claude-home" {
+		os.exit(bridge_claude_home_command(os.args))
+	}
 	bridge_strip_parent_session_env()
 	if !bridge_capture_keyring_env_override() {
 		fmt.eprintln("ERROR: could not remove HEIMDALL_VAULT_KEYRING from the environment; refusing to start so no child inherits it")
@@ -84,6 +99,32 @@ main :: proc() {
 	if ok, message := httpc.init(); !ok {
 		fmt.eprintln("ham-bridge:", message)
 		os.exit(1)
+	}
+	// Remote mode (C3.1): restore the saved state into $HOME before anything reads
+	// config (the first thing after the HTTP client exists). A missing, lost or
+	// undecryptable state is reported (C3.2) and ends this start.
+	switch bridge_remote_boot_load() {
+	case .Not_Remote:
+	case .Invalid:
+		os.exit(2)
+	case .Remote:
+		// The drain handler first: a stop from here on drains (and saves nothing until
+		// the state is restored) instead of killing the bridge.
+		bridge_remote_drain_install()
+		switch outcome := bridge_remote_restore_at_start(os.get_env("HOME", context.temp_allocator)); outcome {
+		case .Restored:
+			bridge_remote_wipe_pairing() // S is for a first boot only
+			// Agent uid separation (C3.4): on when remote-entry (root) started the helper.
+			// Only here: a first boot enrols and re-execs, and the re-executed bridge
+			// restores (the helper socket in its env is consumed by this call).
+			bridge_remote_uid_start()
+		case .First_Boot:
+			// C3.2: enrol with the browser's S, pin, seal the wrap key, save, then start
+			// again from the saved state (returns only on failure, without a report).
+			os.exit(bridge_remote_first_boot_main(os.args))
+		case .Report_And_Exit, .Exit:
+			os.exit(bridge_remote_boot_failed(outcome))
+		}
 	}
 	if bridge_wants_global_version(os.args) {
 		fmt.println("ham-bridge", contracts.APP_VERSION, "protocol", contracts.PROTOCOL_VERSION, "bridge", contracts.BRIDGE_LOOPBACK_CONTRACT_VERSION, "ws", contracts.BRIDGE_WS_FRAME_VERSION)
@@ -299,6 +340,9 @@ main :: proc() {
 		local_config := bridge_local_endpoint_config_default(bridge_config.local_endpoint_run_dir, bridge_config.local_endpoint_port)
 		fmt.println("bridge local endpoint", endpoint, "fallback", bridge_local_endpoint_env_value(local_config, false), "socket_mode", "0600")
 	}
+	// Boxes from a previous bridge run lost their channel with it: finish and
+	// remove them (sandbox_launcher.odin), off the start path.
+	bridge_sandbox_reap_orphans_async()
 	// Wake state must exist before the hub worker can run a launch, which
 	// records itself via bridge_task_wake_note_launched.
 	bridge_agent_wake_init()
@@ -315,6 +359,12 @@ main :: proc() {
 	// a credential whose replacement is already on disk or due. Renewal stays a no-op
 	// for a non-expiring legacy credential.
 	bridge_credential_refresh_start(bridge_config.credential_file)
+	bridge_remote_after_credential_start() // remote mode: refresh at once after a fallback restore
+	// Remote mode (C3.2): unlock from the standing wrap, hub half and state secret (no
+	// device online), against the pinned root; a failure is reported and ends the start.
+	bridge_remote_unlock_or_exit()
+	// Remote mode (C3.3): the Claude home's onboarding and trust, every boot (the blob never holds it).
+	bridge_remote_provider_home_bootstrap()
 	// The previous run's session tabs are refused to agents from the first proxied command on, until
 	// they are taken back (browser_session_ledger.odin): load the ledger before the proxy serves, and
 	// before the Hub runtime dials, whose first connect starts taking them back.
@@ -332,6 +382,7 @@ main :: proc() {
 
 print_usage :: proc() {
 	fmt.println("ham-bridge", contracts.APP_VERSION, "protocol", contracts.PROTOCOL_VERSION)
+	fmt.println("  ham-bridge remote-entry [args]   container entrypoint for a remote (cloud) bridge: runs the bridge with a clean environment")
 	fmt.println("usage: ham-bridge [--config <path>] [--bind-host 127.0.0.1] [--port 49323] [--daemon-url URL|--hub URL] [--daemon-id ID] [--bridge-token TOKEN|--bridge-token-file PATH] [--chunk-bytes N] [--local-endpoint-port PORT] [--local-run-dir DIR] [--no-local-proxy] [--agent-command CMD]")
 	fmt.println("bridge runtime: ham-wrapper bridge-runtime --bridge-endpoint unix:/run/heimdall/bridge.sock --agent-token hlat_... --agent-instance-id inst_... --provider codex --model gpt-6.1-sol --run-dir <dir> -- <agent-command>")
 	fmt.println("enroll: ham-bridge enroll --hub https://hub.example.com [--bridge-token-file PATH] [--headless] [--json-progress] [--approval-base-url URL] [--reuse-bridge BRIDGE_ID | --new-bridge] [--replace-other-account]")
@@ -649,6 +700,8 @@ bridge_config_from_args :: proc(args: []string) -> Bridge_Config {
 			cfg.fs_read_page_bytes = i64(loaded.config.bridge.fs_read_page_bytes)
 		}
 		cfg.pty_host_runtime = loaded.config.bridge.pty_host_runtime
+		cfg.sandbox_model_oauth = loaded.config.bridge.sandbox_model_oauth
+		cfg.sandbox_runtime = loaded.config.bridge.sandbox_runtime
 		cfg.browser_cdp_port = loaded.config.bridge.browser_cdp_port
 		cfg.browser_binary = loaded.config.bridge.browser_binary
 		cfg.browser_headed = loaded.config.bridge.browser_headless_configured && !loaded.config.bridge.browser_headless
@@ -698,6 +751,9 @@ bridge_config_from_args :: proc(args: []string) -> Bridge_Config {
 	// REQ-XM-4: default is enabled, so only the negative flag is wired here.
 	if has_flag(args, "--no-local-proxy") do cfg.local_proxy_enabled = false
 	cfg.local_endpoint_run_dir = option_value(args, "--local-run-dir", cfg.local_endpoint_run_dir)
+	// Uid-separated remote mode (C3.4): agent run dirs and bridge.sock live where box
+	// can read them (heimdall:box 2750), never under the bridge's 0700 home.
+	if bridge_remote_uid_active() do cfg.local_endpoint_run_dir = bridge_remote_uid_layout.agents_dir
 	cfg.data_dir = option_value(args, "--data-dir", cfg.data_dir)
 	// Expand a leading ~ in data_dir. The default (and typical config value) is
 	// "~/.local/share/heimdall", but nothing expanded it before, so a bridge whose

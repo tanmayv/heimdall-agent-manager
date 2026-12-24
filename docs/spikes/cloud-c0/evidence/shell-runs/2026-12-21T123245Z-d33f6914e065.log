@@ -1,0 +1,21 @@
+# run run_18ef88801525dbe1_d33f6914e065
+# start 2026-12-21T12:32:45Z status exited exit 0 ms 9894
+$ podman machine start >/dev/null 2>&1; time WRANGLER_DOCKER_BIN=podman npx wrangler deploy 2>&1 | tail -40
+
+
+ ⛅️ wrangler 4.176.1
+────────────────────
+
+Cloudflare collects anonymous telemetry about your usage of Wrangler. Learn more at https://github.com/cloudflare/workers-sdk/tree/main/packages/wrangler/telemetry.md
+Building image ham-c0-spike-remotebridge:wrangler-9128ab86-4c0a-4987-afd9-4ce98f8365cd
+Error: unknown flag: --provenance
+See 'podman build --help'
+
+✘ [ERROR] Docker build exited with code: 125
+
+
+🪵  Logs were written to "/Users/<user>/Library/Preferences/.wrangler/logs/wrangler-2026-12-21_12-32-55_450.log"
+
+real	0m0.639s
+user	0m0.444s
+sys	0m0.105s

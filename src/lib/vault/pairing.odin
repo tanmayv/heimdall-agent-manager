@@ -30,10 +30,14 @@ import os_random "odin_test:lib/os_random"
 //   key_mac  = HMAC(K_mac, "heimdall-pair-key/v1|<kind>|<payload>")
 //              browser payload: the canonical self-signed register statement
 //              bridge  payload: "<identity_pub>|<ecdh_pub>|<code_challenge>"
+//              remote_bridge payload: "<identity_pub>|<ecdh_pub>|<wrap_pub>|<code_challenge>"
+//              (a remote bridge's code is drawn by the approving browser and handed to the
+//              bridge through the cloud Worker, never the hub; key_mac also binds the
+//              persistent wrap key its standing keyring wrap is sealed to)
 //   pair_mac = HMAC(K_mac, "heimdall-pair-approve/v1|<approval statement>|<root_sign_pub>|<head_hash>")
 //              head_hash = log_entry_hash(approval statement) (the head the approval creates)
 //
-// <kind> is "browser" or "bridge". <user_id> is the account for a browser; a bridge
+// <kind> is "browser", "bridge" or "remote_bridge". <user_id> is the account for a browser; a bridge
 // does not know its account before approval, so it is "" there (a bridge binds the
 // hub origin through K and its PKCE challenge through the key_mac payload).
 // <hub_origin> is the canonical "scheme://host:port" of the hub API (explicit port,
@@ -85,8 +89,8 @@ Pair_Keys :: struct {
 
 // Pair_Context is the public input of the pairing stretch (see the header).
 Pair_Context :: struct {
-	kind:       string, // "browser" | "bridge"
-	user_id:    string, // browser: the account id; bridge: "" (unknown before approval)
+	kind:       string, // "browser" | "bridge" | "remote_bridge"
+	user_id:    string, // browser: the account id; (remote_)bridge: "" (unknown before approval)
 	hub_origin: string, // canonical "http(s)://host:port" (valid_pair_hub_origin)
 	pair_salt:  string, // PAIR_SALT_HEX_CHARS lowercase hex, random per request
 }
@@ -203,7 +207,7 @@ pair_stretch_salt :: proc(c: Pair_Context, allocator := context.allocator) -> (s
 	switch c.kind {
 	case "browser":
 		if c.user_id == "" || len(c.user_id) > 128 || !valid_id_value(c.user_id) do return "", false
-	case "bridge":
+	case "bridge", "remote_bridge":
 		if c.user_id != "" do return "", false
 	case:
 		return "", false
@@ -259,9 +263,20 @@ pair_bridge_payload :: proc(identity_pub_hex, ecdh_pub_hex, code_challenge: stri
 	return strings.concatenate({identity_pub_hex, "|", ecdh_pub_hex, "|", code_challenge}, allocator), true
 }
 
+// pair_remote_bridge_payload is a remote bridge's key_mac payload: identity key, this
+// enrollment's ECDH key, its PERSISTENT wrap key (the key its standing keyring wrap is
+// sealed to) and the PKCE challenge. Covering the wrap key is what stops a hub that
+// relays the registration from substituting a wrap key of its own: the approver checks
+// key_mac before it signs the approval or seals any wrap.
+pair_remote_bridge_payload :: proc(identity_pub_hex, ecdh_pub_hex, wrap_pub_hex, code_challenge: string, allocator := context.allocator) -> (string, bool) {
+	if !valid_p256_public_hex(identity_pub_hex) || !valid_p256_public_hex(ecdh_pub_hex) || !valid_p256_public_hex(wrap_pub_hex) do return "", false
+	if code_challenge == "" || len(code_challenge) > 128 || !valid_id_value(code_challenge) do return "", false
+	return strings.concatenate({identity_pub_hex, "|", ecdh_pub_hex, "|", wrap_pub_hex, "|", code_challenge}, allocator), true
+}
+
 // pair_key_mac_hex = HMAC(K_mac, "heimdall-pair-key/v1|<kind>|<payload>").
 pair_key_mac_hex :: proc(keys: ^Pair_Keys, kind, payload: string, allocator := context.allocator) -> (string, bool) {
-	if (kind != "browser" && kind != "bridge") || payload == "" do return "", false
+	if (kind != "browser" && kind != "bridge" && kind != "remote_bridge") || payload == "" do return "", false
 	msg := strings.concatenate({PAIR_KEY_PREFIX, kind, "|", payload}, context.temp_allocator)
 	return pair_hmac_hex(keys.mac_key[:], msg, allocator), true
 }

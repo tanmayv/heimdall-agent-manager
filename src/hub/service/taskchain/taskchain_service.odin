@@ -126,6 +126,10 @@ Update_Chain_Input :: struct {
 	has_max_parallel: bool,
 	review_reserve: int,
 	has_review_reserve: bool,
+	// execution_mode (REQ-SBX-1): "" inherits the project's, "host" or "sandbox".
+	// Only the user's own session may change it.
+	execution_mode: string,
+	has_execution_mode: bool,
 }
 
 // apply_chain_caps validates and applies a chain-cap change (REQ-SCHED-34,
@@ -629,6 +633,11 @@ update_chain_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 	if (input.has_max_parallel || input.has_review_reserve) && auth.kind == .Instance_Token && !is_chain_coordinator(service, chain, auth.agent_instance_id) {
 		return domain.Task_Chain{}, false, domain.domain_error(.Forbidden, "only chain coordinator can change the chain caps")
 	}
+	if input.has_execution_mode {
+		if !contracts.is_direct_user_auth(auth) do return domain.Task_Chain{}, false, domain.domain_error(.Forbidden, "only the user can change a chain's execution mode", `{"code":"user_only"}`)
+		if input.execution_mode != domain.EXECUTION_MODE_INHERIT && !domain.execution_mode_valid(input.execution_mode) do return domain.Task_Chain{}, false, domain.domain_error(.Validation_Failed, "execution_mode must be \"\", \"host\" or \"sandbox\"")
+		chain.execution_mode = input.execution_mode
+	}
 	caps_changed, caps_err := apply_chain_caps(&chain, input)
 	if caps_err.code != .None do return {}, false, caps_err
 	if input.title != "" do chain.title = input.title
@@ -836,6 +845,13 @@ change_chain_status_impl :: proc(service: ^Taskchain_Service, auth: contracts.Au
 // is already saved); the engine logs its own failures.
 // cancel_tasks also cancels them on archive (a closed draft keeps no open task).
 engine_chain_closed :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, chain: domain.Task_Chain, next: domain.Task_Chain_Status, cancel_tasks := false) {
+	// C4.2a: a closed (archived, cancelled, completed) chain launches nothing that was
+	// waiting for a remote bridge. The launcher's CAS also refuses a closed chain.
+	if service.agents != nil {
+		if _, perr := iface.agent_pending_start_clear_chain(service.agents, string(chain.chain_id)); perr.code != .None {
+			fmt.eprintfln("hub: chain %s closed: pending starts not cleared: %s", chain.chain_id, perr.message)
+		}
+	}
 	if service.engine == nil do return
 	_ = taskv2.chain_closed(service.engine, chain, engine_actor(auth), cancel_tasks || next == .Cancelled)
 }
@@ -1153,6 +1169,8 @@ create_task_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Conte
 		if _, serr := dr.set_task_repo(dr.ctx, string(chain.owner_user_id), string(saved_task.task_id), input.repo_id, strings.trim_prefix(input.dest_ref, "refs/heads/")); serr.code != .None {
 			return domain.Task{}, false, serr
 		}
+	} else {
+		create_task_default_repo(service, chain, saved_task.task_id)
 	}
 
 	for dep_id in input.depends_on {
@@ -1171,6 +1189,54 @@ create_task_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Conte
 		if fresh, fresh_ok, _ := iface.taskchain_get_task(service.repo, saved_task.task_id); fresh_ok do saved_task = fresh
 	}
 	return saved_task, true, domain.Domain_Error{}
+}
+
+// create_task_default_repo (C12.4; plan docs/plans/c12-git-app-increments.md row 4,
+// rule agreed with the reviewer): only the FIRST task of a new chain in a REPO-ONLY
+// project gets a default repo. All must hold, else the task is left as the trigger
+// (367_repo_clone_url.sql) left it:
+//   - no explicit repo (the caller's branch) and the trigger inherited nothing;
+//   - this task is the chain's only task (an older chain whose tasks have no repo keeps
+//     working that way);
+//   - the chain has no chain directory (a chain working in a Git directory keeps the
+//     directory's destination; dr_adopt_folder applies a folder's repo later);
+//   - the chain's project (its coordinator instance's project, as the brief names it)
+//     is repo-only: no default_path folder.
+// Then it attaches agent.project_primary_repo with dest_ref = that repo's default
+// branch, as the trigger copies both. A chain without a coordinator, a coordinator
+// without a project, or a project without repos leaves the task without one. Best
+// effort: a failure never fails the create, but it is logged (no secrets involved).
+@(private = "file")
+create_task_default_repo :: proc(service: ^Taskchain_Service, chain: domain.Task_Chain, task_id: domain.Task_ID) {
+	dr := service.delivery_records
+	if dr == nil || dr.task_repo == nil || dr.set_task_repo == nil do return
+	owner := string(chain.owner_user_id)
+	fail :: proc(task_id: domain.Task_ID, what: string, err: domain.Domain_Error) {
+		log.warnf("taskchain: default repo for task %s not applied: %s: %s", string(task_id), what, err.message)
+	}
+	if _, has, err := dr.task_repo(dr.ctx, owner, string(task_id)); err.code != .None || has {
+		if err.code != .None do fail(task_id, "task repo read", err)
+		return // inherited, or unreadable
+	}
+	tasks, terr := iface.taskchain_list_tasks_by_chain(service.repo, chain.chain_id, chain.owner_user_id)
+	if terr.code != .None {fail(task_id, "chain tasks read", terr); return}
+	if len(tasks) != 1 do return // not the first task of a new chain
+	dirs, derr := iface.taskchain_list_directories_by_chain(service.repo, chain.chain_id, chain.owner_user_id)
+	if derr.code != .None {fail(task_id, "chain directories read", derr); return}
+	if len(dirs) > 0 do return // the chain works in a directory
+	as := service.agent_service
+	if as == nil || as.projects == nil || service.agents == nil || chain.coordinator_agent_instance_id == "" do return
+	inst, found, ierr := iface.agent_get_instance(service.agents, chain.coordinator_agent_instance_id)
+	if ierr.code != .None {fail(task_id, "coordinator read", ierr); return}
+	if !found || inst.owner_user_id != chain.owner_user_id || string(inst.project_id) == "" do return
+	proj, pfound, perr := iface.project_get(as.projects, inst.project_id)
+	if perr.code != .None {fail(task_id, "project read", perr); return}
+	if !pfound || proj.owner_user_id != chain.owner_user_id do return
+	if strings.trim_space(proj.default_path) != "" do return // a folder project: not repo-only
+	repo, rfound, rerr := agent.project_primary_repo(as, chain.owner_user_id, proj)
+	if rerr.code != .None {fail(task_id, "primary repo read", rerr); return}
+	if !rfound do return
+	if _, serr := dr.set_task_repo(dr.ctx, owner, string(task_id), repo.repo_id, repo.default_branch); serr.code != .None do fail(task_id, "set task repo", serr)
 }
 
 // create_task_repo_check validates Create_Task_Input.repo_id/dest_ref before
@@ -1565,6 +1631,8 @@ comment_task_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 	now := platform.clock_now(service.clock)
 	comment := domain.Task_Comment{comment_id = platform.generate_id(service.ids, "cmt_"), task_id = task.task_id, chain_id = task.chain_id, owner_user_id = task.owner_user_id, author_agent_instance_id = auth.agent_instance_id, body = input.body, created_at = now, updated_at = now}
 	comment.delegated_client_id=input.delegated_client_id;comment.delegated_grant_id=input.delegated_grant_id
+	// M1.9: provenance comes from the hub's launch record for the author instance.
+	if auth.kind == .Instance_Token do comment.content_origin = iface.agent_instance_id_content_origin(service.agents, auth.agent_instance_id)
 	saved, ok2, err2 := save_comment(service, comment)
 	if !ok2 do return saved, nil, ok2, err2
 	if service.engine != nil {

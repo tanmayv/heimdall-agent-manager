@@ -197,6 +197,12 @@ begin_instance_reconfiguration :: proc(service: ^Agent_Service, auth: contracts.
 	defer domain.agent_instance_destroy(&inst)
 	if e := refuse_external(inst); e.code != .None do return {}, false, e
 	input := input
+	// REQ-SBX-1: an instance cannot move its sandboxed chain out of the sandbox.
+	// Changing the project of an instance whose chain resolves sandbox needs the
+	// user's own session (agents and AI connectors are refused).
+	if domain.Project_ID(input.project_id) != inst.project_id && !contracts.is_direct_user_auth(auth) && chain_resolves_sandbox(service, inst) {
+		return {}, false, domain.domain_error(.Forbidden, "only the user can change the project of an instance in a sandboxed chain", `{"code":"user_only"}`)
+	}
 	group_id, group_strategy, group_select, group_err := reconfiguration_destination_group(inst, input)
 	if group_err.code != .None do return {}, false, group_err
 	if strings.trim_space(input.idempotency_key) == "" || len(input.idempotency_key) > 128 || input.bridge_id == "" || (!group_select && (input.provider == "" || input.model == "")) do return {}, false, domain.domain_error(.Validation_Failed, "idempotency key, bridge, provider and model (or a provider group) are required")

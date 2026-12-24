@@ -1,0 +1,908 @@
+{
+ "state": {
+  "status": "stopped",
+  "lastChange": 1797858150067
+ },
+ "events": [
+  {
+   "t": 1797857512932,
+   "kind": "pin",
+   "detail": true
+  },
+  {
+   "t": 1797857514644,
+   "kind": "startRequested"
+  },
+  {
+   "t": 1797857514803,
+   "kind": "onStart"
+  },
+  {
+   "t": 1797857514803,
+   "kind": "startIssued"
+  },
+  {
+   "t": 1797857515139,
+   "kind": "beat",
+   "detail": {
+    "n": 1,
+    "uptime_s": 0,
+    "mem_avail_kb": 4161764
+   }
+  },
+  {
+   "t": 1797857530269,
+   "kind": "beat",
+   "detail": {
+    "n": 2,
+    "uptime_s": 16,
+    "mem_avail_kb": 4154104
+   }
+  },
+  {
+   "t": 1797857545402,
+   "kind": "beat",
+   "detail": {
+    "n": 3,
+    "uptime_s": 31,
+    "mem_avail_kb": 4153584
+   }
+  },
+  {
+   "t": 1797857560534,
+   "kind": "beat",
+   "detail": {
+    "n": 4,
+    "uptime_s": 46,
+    "mem_avail_kb": 4153584
+   }
+  },
+  {
+   "t": 1797857574673,
+   "kind": "activityExpired",
+   "detail": {
+    "pinned": true
+   }
+  },
+  {
+   "t": 1797857575653,
+   "kind": "beat",
+   "detail": {
+    "n": 5,
+    "uptime_s": 61,
+    "mem_avail_kb": 4153584
+   }
+  },
+  {
+   "t": 1797857590772,
+   "kind": "beat",
+   "detail": {
+    "n": 6,
+    "uptime_s": 76,
+    "mem_avail_kb": 4153588
+   }
+  },
+  {
+   "t": 1797857605915,
+   "kind": "beat",
+   "detail": {
+    "n": 7,
+    "uptime_s": 91,
+    "mem_avail_kb": 4153588
+   }
+  },
+  {
+   "t": 1797857614009,
+   "kind": "onError",
+   "detail": "Error: Runtime signalled the container to exit due to a new version rollout: 0"
+  },
+  {
+   "t": 1797857685253,
+   "kind": "pin",
+   "detail": true
+  },
+  {
+   "t": 1797857686555,
+   "kind": "startRequested"
+  },
+  {
+   "t": 1797857687385,
+   "kind": "onStart"
+  },
+  {
+   "t": 1797857687385,
+   "kind": "startIssued"
+  },
+  {
+   "t": 1797857687540,
+   "kind": "beat",
+   "detail": {
+    "ev": "boot",
+    "ms": 15,
+    "keyctl": "ok"
+   }
+  },
+  {
+   "t": 1797857690108,
+   "kind": "beat",
+   "detail": {
+    "ev": "enroll_prompt",
+    "line": "<pairing-code>",
+    "log": "bridge enroll: POST https://<quick-tunnel>.trycloudflare.com/api/v1/device/authorize (no token \u2014 host=cloudchamber user=box)\n\nEnroll this machine\n  On a device that already uses Ninjy, open:\n\n  http://127.0.0.1:47173/api/v1/device/add\n\n  and type this pairing code once:\n\n      <pairing-code>\n\n  The code is a secret: type it only on your own device. It expires shortly.\n  It is bound to the hub https://<quick-tunnel>.trycloudflare.com:443: approve on that hub's UI; the hub must list this\n  address as one of its pairing origins (its own API address, or --pairing-hub-origins).\n  (bridge identity fingerprint, shown on the approval page: f4f1 1165 be09 ada6)\n  This process retrieves its credential directly from the Hub using PKCE-protected polling.\n\nWaiting for approval (expires in 5m00s)\u2026\n"
+   }
+  },
+  {
+   "t": 1797857746581,
+   "kind": "activityExpired",
+   "detail": {
+    "pinned": true
+   }
+  },
+  {
+   "t": 1797857766577,
+   "kind": "destroyRequested"
+  },
+  {
+   "t": 1797857766640,
+   "kind": "onStop",
+   "detail": {
+    "exitCode": 137,
+    "reason": "exit"
+   }
+  },
+  {
+   "t": 1797857767222,
+   "kind": "pin",
+   "detail": true
+  },
+  {
+   "t": 1797857768266,
+   "kind": "startRequested"
+  },
+  {
+   "t": 1797857775247,
+   "kind": "onStart"
+  },
+  {
+   "t": 1797857775247,
+   "kind": "startIssued"
+  },
+  {
+   "t": 1797857776385,
+   "kind": "beat",
+   "detail": {
+    "ev": "boot",
+    "ms": 13,
+    "keyctl": "ok"
+   }
+  },
+  {
+   "t": 1797857778413,
+   "kind": "beat",
+   "detail": {
+    "ev": "enroll_prompt",
+    "line": "<pairing-code>",
+    "log": "bridge enroll: POST https://<quick-tunnel>.trycloudflare.com/api/v1/device/authorize (no token \u2014 host=cloudchamber user=box)\n\nEnroll this machine\n  On a device that already uses Ninjy, open:\n\n  http://127.0.0.1:47173/api/v1/device/add\n\n  and type this pairing code once:\n\n      <pairing-code>\n\n  The code is a secret: type it only on your own device. It expires shortly.\n  It is bound to the hub https://<quick-tunnel>.trycloudflare.com:443: approve on that hub's UI; the hub must list this\n  address as one of its pairing origins (its own API address, or --pairing-hub-origins).\n  (bridge identity fingerprint, shown on the approval page: 389a f6d2 f033 1f38)\n  This process retrieves its credential directly from the Hub using PKCE-protected polling.\n\nWaiting for approval (expires in 5m00s)\u2026\n"
+   }
+  },
+  {
+   "t": 1797857785120,
+   "kind": "beat",
+   "detail": {
+    "ev": "enroll_done",
+    "rc": 0,
+    "log": "de is a secret: type it only on your own device. It expires shortly.\n  It is bound to the hub https://<quick-tunnel>.trycloudflare.com:443: approve on that hub's UI; the hub must list this\n  address as one of its pairing origins (its own API address, or --pairing-hub-origins).\n  (bridge identity fingerprint, shown on the approval page: 389a f6d2 f033 1f38)\n  This process retrieves its credential directly from the Hub using PKCE-protected polling.\n\nWaiting for approval (expires in 5m00s)\u2026\n\nApproved: registering new bridge brg_18f34620b57582f8\nfailed to read bridge token file /home/box/rb/cred/bridge-token\n\nApproved. Unlock your vault in the browser to finish (waiting up to 5m).\n  This machine is enrolled only once its vault key is delivered; until then nothing is saved.\nbridge hub runtime ready\nvault: pinned account root dev_2cf17c62ce8b3af510f8f3efc7d307fe (fingerprint 2cf1 7c62 ce8b 3af5)\n\nbridge enroll SUCCESS: enrolled as bridge_id=brg_18f34620b57582f8 (vault unlocked)\n  approved by     paid\n  credential      /home/box/rb/cred/bridge-token (0600)\n  nothing secret was written to config.toml (audit F2)\n  account         fingerprint 2cf1 7c62 ce8b 3af5\n                  (verified with the pairing code; Settings \u2192 Devices shows the same value)\nRegistered new bridge brg_18f34620b57582f8\n  no registered bridge service was found for this enrollment; start the bridge with:\n    ham-bridge --config /home/box/rb/config.toml --bridge-token-file /home/box/rb/cred/bridge-token\n"
+   }
+  },
+  {
+   "t": 1797857785264,
+   "kind": "statePut",
+   "detail": {
+    "bytes": 3412
+   }
+  },
+  {
+   "t": 1797857785396,
+   "kind": "beat",
+   "detail": {
+    "ev": "state_saved",
+    "bytes": 3384,
+    "ms": 10121
+   }
+  },
+  {
+   "t": 1797857785587,
+   "kind": "beat",
+   "detail": {
+    "ev": "tick",
+    "ms": 10285,
+    "mem_avail_kb": 4080908,
+    "rss_total_kb": 27712,
+    "ready": 0
+   }
+  },
+  {
+   "t": 1797857800757,
+   "kind": "beat",
+   "detail": {
+    "ev": "bridge_ready",
+    "ms": 25461
+   }
+  },
+  {
+   "t": 1797857800902,
+   "kind": "beat",
+   "detail": {
+    "ev": "tick",
+    "ms": 25620,
+    "mem_avail_kb": 4052904,
+    "rss_total_kb": 36752,
+    "ready": 1
+   }
+  },
+  {
+   "t": 1797857816081,
+   "kind": "beat",
+   "detail": {
+    "ev": "tick",
+    "ms": 40767,
+    "mem_avail_kb": 4055604,
+    "rss_total_kb": 36924,
+    "ready": 1
+   }
+  },
+  {
+   "t": 1797857821835,
+   "kind": "stopRequested"
+  },
+  {
+   "t": 1797857821964,
+   "kind": "beat",
+   "detail": {
+    "ev": "sigterm",
+    "ms": 46689
+   }
+  },
+  {
+   "t": 1797857822188,
+   "kind": "statePut",
+   "detail": {
+    "bytes": 7027
+   }
+  },
+  {
+   "t": 1797857822323,
+   "kind": "beat",
+   "detail": {
+    "ev": "state_saved",
+    "bytes": 6999,
+    "ms": 47047
+   }
+  },
+  {
+   "t": 1797857822429,
+   "kind": "onStop",
+   "detail": {
+    "exitCode": 0,
+    "reason": "exit"
+   }
+  },
+  {
+   "t": 1797857895614,
+   "kind": "startRequested"
+  },
+  {
+   "t": 1797857895779,
+   "kind": "onStart"
+  },
+  {
+   "t": 1797857895779,
+   "kind": "startIssued"
+  },
+  {
+   "t": 1797857895898,
+   "kind": "beat",
+   "detail": {
+    "ev": "boot",
+    "ms": 14,
+    "keyctl": "ok"
+   }
+  },
+  {
+   "t": 1797857896176,
+   "kind": "beat",
+   "detail": {
+    "ev": "state_restored",
+    "ms": 368
+   }
+  },
+  {
+   "t": 1797857896421,
+   "kind": "beat",
+   "detail": {
+    "ev": "tick",
+    "ms": 572,
+    "mem_avail_kb": 4138584,
+    "rss_total_kb": 22996,
+    "ready": 0
+   }
+  },
+  {
+   "t": 1797857911579,
+   "kind": "beat",
+   "detail": {
+    "ev": "bridge_ready",
+    "ms": 15751
+   }
+  },
+  {
+   "t": 1797857911732,
+   "kind": "beat",
+   "detail": {
+    "ev": "tick",
+    "ms": 15924,
+    "mem_avail_kb": 4125792,
+    "rss_total_kb": 33832,
+    "ready": 1
+   }
+  },
+  {
+   "t": 1797857913617,
+   "kind": "stopRequested"
+  },
+  {
+   "t": 1797857913758,
+   "kind": "beat",
+   "detail": {
+    "ev": "sigterm",
+    "ms": 17936
+   }
+  },
+  {
+   "t": 1797857913906,
+   "kind": "statePut",
+   "detail": {
+    "bytes": 7021
+   }
+  },
+  {
+   "t": 1797857914049,
+   "kind": "beat",
+   "detail": {
+    "ev": "state_saved",
+    "bytes": 6993,
+    "ms": 18237
+   }
+  },
+  {
+   "t": 1797857914133,
+   "kind": "onStop",
+   "detail": {
+    "exitCode": 0,
+    "reason": "exit"
+   }
+  },
+  {
+   "t": 1797857918324,
+   "kind": "startRequested"
+  },
+  {
+   "t": 1797857919831,
+   "kind": "onStart"
+  },
+  {
+   "t": 1797857919831,
+   "kind": "startIssued"
+  },
+  {
+   "t": 1797857921033,
+   "kind": "beat",
+   "detail": {
+    "ev": "boot",
+    "ms": 15,
+    "keyctl": "ok"
+   }
+  },
+  {
+   "t": 1797857921351,
+   "kind": "beat",
+   "detail": {
+    "ev": "state_restored",
+    "ms": 1479
+   }
+  },
+  {
+   "t": 1797857921615,
+   "kind": "beat",
+   "detail": {
+    "ev": "tick",
+    "ms": 1702,
+    "mem_avail_kb": 4139616,
+    "rss_total_kb": 23376,
+    "ready": 0
+   }
+  },
+  {
+   "t": 1797857936759,
+   "kind": "beat",
+   "detail": {
+    "ev": "bridge_ready",
+    "ms": 16894
+   }
+  },
+  {
+   "t": 1797857936896,
+   "kind": "beat",
+   "detail": {
+    "ev": "tick",
+    "ms": 17037,
+    "mem_avail_kb": 4125524,
+    "rss_total_kb": 33740,
+    "ready": 1
+   }
+  },
+  {
+   "t": 1797857938948,
+   "kind": "stopRequested"
+  },
+  {
+   "t": 1797857939083,
+   "kind": "beat",
+   "detail": {
+    "ev": "sigterm",
+    "ms": 19217
+   }
+  },
+  {
+   "t": 1797857939235,
+   "kind": "statePut",
+   "detail": {
+    "bytes": 7024
+   }
+  },
+  {
+   "t": 1797857939384,
+   "kind": "beat",
+   "detail": {
+    "ev": "state_saved",
+    "bytes": 6996,
+    "ms": 19515
+   }
+  },
+  {
+   "t": 1797857939460,
+   "kind": "onStop",
+   "detail": {
+    "exitCode": 0,
+    "reason": "exit"
+   }
+  },
+  {
+   "t": 1797857943780,
+   "kind": "startRequested"
+  },
+  {
+   "t": 1797857944586,
+   "kind": "onStart"
+  },
+  {
+   "t": 1797857944586,
+   "kind": "startIssued"
+  },
+  {
+   "t": 1797857946739,
+   "kind": "beat",
+   "detail": {
+    "ev": "boot",
+    "ms": 12,
+    "keyctl": "ok"
+   }
+  },
+  {
+   "t": 1797857947010,
+   "kind": "beat",
+   "detail": {
+    "ev": "state_restored",
+    "ms": 2392
+   }
+  },
+  {
+   "t": 1797857947246,
+   "kind": "beat",
+   "detail": {
+    "ev": "tick",
+    "ms": 2594,
+    "mem_avail_kb": 4138780,
+    "rss_total_kb": 23848,
+    "ready": 0
+   }
+  },
+  {
+   "t": 1797857962387,
+   "kind": "beat",
+   "detail": {
+    "ev": "bridge_ready",
+    "ms": 17772
+   }
+  },
+  {
+   "t": 1797857962528,
+   "kind": "beat",
+   "detail": {
+    "ev": "tick",
+    "ms": 17918,
+    "mem_avail_kb": 4125528,
+    "rss_total_kb": 34092,
+    "ready": 1
+   }
+  },
+  {
+   "t": 1797857965112,
+   "kind": "stopRequested"
+  },
+  {
+   "t": 1797857965243,
+   "kind": "beat",
+   "detail": {
+    "ev": "sigterm",
+    "ms": 20624
+   }
+  },
+  {
+   "t": 1797857965477,
+   "kind": "statePut",
+   "detail": {
+    "bytes": 7032
+   }
+  },
+  {
+   "t": 1797857965615,
+   "kind": "beat",
+   "detail": {
+    "ev": "state_saved",
+    "bytes": 7004,
+    "ms": 21000
+   }
+  },
+  {
+   "t": 1797857965698,
+   "kind": "onStop",
+   "detail": {
+    "exitCode": 0,
+    "reason": "exit"
+   }
+  },
+  {
+   "t": 1797857971476,
+   "kind": "startRequested"
+  },
+  {
+   "t": 1797857971635,
+   "kind": "onStart"
+  },
+  {
+   "t": 1797857971635,
+   "kind": "startIssued"
+  },
+  {
+   "t": 1797857972797,
+   "kind": "beat",
+   "detail": {
+    "ev": "boot",
+    "ms": 13,
+    "keyctl": "ok"
+   }
+  },
+  {
+   "t": 1797857973115,
+   "kind": "beat",
+   "detail": {
+    "ev": "state_restored",
+    "ms": 1455
+   }
+  },
+  {
+   "t": 1797857973351,
+   "kind": "beat",
+   "detail": {
+    "ev": "tick",
+    "ms": 1654,
+    "mem_avail_kb": 4138116,
+    "rss_total_kb": 23352,
+    "ready": 0
+   }
+  },
+  {
+   "t": 1797857988491,
+   "kind": "beat",
+   "detail": {
+    "ev": "bridge_ready",
+    "ms": 16825
+   }
+  },
+  {
+   "t": 1797857988629,
+   "kind": "beat",
+   "detail": {
+    "ev": "tick",
+    "ms": 16967,
+    "mem_avail_kb": 4125532,
+    "rss_total_kb": 33760,
+    "ready": 1
+   }
+  },
+  {
+   "t": 1797857991607,
+   "kind": "stopRequested"
+  },
+  {
+   "t": 1797857991713,
+   "kind": "beat",
+   "detail": {
+    "ev": "sigterm",
+    "ms": 20054
+   }
+  },
+  {
+   "t": 1797857991852,
+   "kind": "statePut",
+   "detail": {
+    "bytes": 7026
+   }
+  },
+  {
+   "t": 1797857992030,
+   "kind": "beat",
+   "detail": {
+    "ev": "state_saved",
+    "bytes": 6998,
+    "ms": 20328
+   }
+  },
+  {
+   "t": 1797857994178,
+   "kind": "onError",
+   "detail": "Error: Runtime signalled the container to exit due to a new version rollout: 0"
+  },
+  {
+   "t": 1797858056510,
+   "kind": "startRequested"
+  },
+  {
+   "t": 1797858057333,
+   "kind": "onStart"
+  },
+  {
+   "t": 1797858057333,
+   "kind": "startIssued"
+  },
+  {
+   "t": 1797858057474,
+   "kind": "beat",
+   "detail": {
+    "ev": "boot",
+    "ms": 13,
+    "keyctl": "ok"
+   }
+  },
+  {
+   "t": 1797858057774,
+   "kind": "beat",
+   "detail": {
+    "ev": "state_restored",
+    "ms": 407
+   }
+  },
+  {
+   "t": 1797858057979,
+   "kind": "beat",
+   "detail": {
+    "ev": "tick",
+    "ms": 602,
+    "mem_avail_kb": 4139640,
+    "rss_total_kb": 22756,
+    "ready": 0
+   }
+  },
+  {
+   "t": 1797858073284,
+   "kind": "beat",
+   "detail": {
+    "ev": "bridge_ready",
+    "ms": 15753,
+    "vault": []
+   }
+  },
+  {
+   "t": 1797858073442,
+   "kind": "beat",
+   "detail": {
+    "ev": "tick",
+    "ms": 16061,
+    "mem_avail_kb": 4072072,
+    "rss_total_kb": 33640,
+    "ready": 1
+   }
+  },
+  {
+   "t": 1797858077089,
+   "kind": "stopRequested"
+  },
+  {
+   "t": 1797858077221,
+   "kind": "beat",
+   "detail": {
+    "ev": "sigterm",
+    "ms": 19852
+   }
+  },
+  {
+   "t": 1797858077520,
+   "kind": "statePut",
+   "detail": {
+    "bytes": 6910
+   }
+  },
+  {
+   "t": 1797858077712,
+   "kind": "beat",
+   "detail": {
+    "ev": "state_saved",
+    "bytes": 6882,
+    "ms": 20336
+   }
+  },
+  {
+   "t": 1797858077802,
+   "kind": "onStop",
+   "detail": {
+    "exitCode": 0,
+    "reason": "exit"
+   }
+  },
+  {
+   "t": 1797858082378,
+   "kind": "startRequested"
+  },
+  {
+   "t": 1797858083189,
+   "kind": "onStart"
+  },
+  {
+   "t": 1797858083189,
+   "kind": "startIssued"
+  },
+  {
+   "t": 1797858084372,
+   "kind": "beat",
+   "detail": {
+    "ev": "boot",
+    "ms": 14,
+    "keyctl": "ok"
+   }
+  },
+  {
+   "t": 1797858084741,
+   "kind": "beat",
+   "detail": {
+    "ev": "state_restored",
+    "ms": 1498
+   }
+  },
+  {
+   "t": 1797858084959,
+   "kind": "beat",
+   "detail": {
+    "ev": "tick",
+    "ms": 1728,
+    "mem_avail_kb": 4135704,
+    "rss_total_kb": 23676,
+    "ready": 0
+   }
+  },
+  {
+   "t": 1797858100298,
+   "kind": "beat",
+   "detail": {
+    "ev": "bridge_ready",
+    "ms": 16879,
+    "vault": []
+   }
+  },
+  {
+   "t": 1797858100461,
+   "kind": "beat",
+   "detail": {
+    "ev": "tick",
+    "ms": 17219,
+    "mem_avail_kb": 4072304,
+    "rss_total_kb": 33800,
+    "ready": 1
+   }
+  },
+  {
+   "t": 1797858115622,
+   "kind": "beat",
+   "detail": {
+    "ev": "tick",
+    "ms": 32388,
+    "mem_avail_kb": 4072308,
+    "rss_total_kb": 33992,
+    "ready": 1
+   }
+  },
+  {
+   "t": 1797858130780,
+   "kind": "beat",
+   "detail": {
+    "ev": "tick",
+    "ms": 47559,
+    "mem_avail_kb": 4072308,
+    "rss_total_kb": 33712,
+    "ready": 1
+   }
+  },
+  {
+   "t": 1797858142403,
+   "kind": "activityExpired",
+   "detail": {
+    "pinned": true
+   }
+  },
+  {
+   "t": 1797858145943,
+   "kind": "beat",
+   "detail": {
+    "ev": "vault_late",
+    "vault": []
+   }
+  },
+  {
+   "t": 1797858146082,
+   "kind": "beat",
+   "detail": {
+    "ev": "tick",
+    "ms": 62865,
+    "mem_avail_kb": 4072308,
+    "rss_total_kb": 33904,
+    "ready": 1
+   }
+  },
+  {
+   "t": 1797858149518,
+   "kind": "stopRequested"
+  },
+  {
+   "t": 1797858149643,
+   "kind": "beat",
+   "detail": {
+    "ev": "sigterm",
+    "ms": 66428
+   }
+  },
+  {
+   "t": 1797858149804,
+   "kind": "statePut",
+   "detail": {
+    "bytes": 6917
+   }
+  },
+  {
+   "t": 1797858149941,
+   "kind": "beat",
+   "detail": {
+    "ev": "state_saved",
+    "bytes": 6889,
+    "ms": 66725
+   }
+  },
+  {
+   "t": 1797858150067,
+   "kind": "onStop",
+   "detail": {
+    "exitCode": 0,
+    "reason": "exit"
+   }
+  }
+ ]
+}

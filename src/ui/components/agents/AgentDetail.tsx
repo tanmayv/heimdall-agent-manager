@@ -50,6 +50,7 @@ import {
 import { useListProjectsQuery } from '../../api/endpoints/projects';
 import { useFetchTaskChainSummaryQuery } from '../../api/endpoints/tasks';
 import { VaultText } from '../vault/VaultText';
+import { SandboxTimeline } from './SandboxTimeline';
 import PaginatedMemoriesSection from '../shared/PaginatedMemoriesSection';
 import { AgentSkillsSection } from '../skills/AgentSkillsSection';
 import { buildRouteHash } from '../../utils/appLocation';
@@ -673,6 +674,12 @@ export function LiveInstanceDetailPane({
     </Card>
   );
 
+  const sandboxTimelineCard = (
+    <Card title="Sandbox timeline" helper="Box lifecycle and boundary events (network, refused actions, limits)." debugId="live-instance-sandbox-card">
+      <SandboxTimeline instanceId={instanceId} />
+    </Card>
+  );
+
   const runtimeDetailsCard = (
     <Card title="Runtime Details" helper="Live status, task assignment, and runtime metadata." debugId="live-instance-details-card">
       <div className="flex flex-col gap-2.5">
@@ -836,12 +843,12 @@ export function LiveInstanceDetailPane({
           {wide ? (
             <div className="flex min-w-0 items-start gap-3">
               <div className="flex min-w-0 flex-1 flex-col gap-3">{contextLinksCard}</div>
-              <div className="flex min-w-0 flex-1 flex-col gap-3">{runtimeDetailsCard}</div>
+              <div className="flex min-w-0 flex-1 flex-col gap-3">{runtimeDetailsCard}{sandboxTimelineCard}</div>
             </div>
           ) : (
             <>
               {contextLinksCard}
-              {runtimeDetailsCard}
+              {runtimeDetailsCard}{sandboxTimelineCard}
             </>
           )}
         </div>

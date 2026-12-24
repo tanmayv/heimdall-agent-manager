@@ -75,5 +75,8 @@ bridge_admit_hello :: proc(h: ^Bridge_Handlers, admitted: domain.Bridge, token, 
 		domain.bridge_destroy(&bridge)
 		return {}, {}, false, err
 	}
+	// Remote-bridge lifecycle (C1.3), after the commit: sleeping|starting|draining ->
+	// connected. Liveness and lifecycle follow the same admitted hello.
+	bridge_remote_lifecycle_sync(h, admitted.bridge_id, .Hello)
 	return hello, bridge, true, {}
 }

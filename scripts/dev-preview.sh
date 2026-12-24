@@ -60,7 +60,9 @@ URL_STATE="$REPO/.dev-preview-url"
 log() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 die() { printf '\033[31merror: %s\033[0m\n' "$*" >&2; exit 1; }
 
-json() { python3 -c 'import json,sys,re; raw=sys.stdin.read(); m=re.search(r"(\{.*\})", raw, re.DOTALL); d=json.loads(m.group(1)) if m else {}; exec(sys.argv[1])' "$1"; }
+# ham-ctl shell start/show answer {"data":{"session":...}} or, from older hubs,
+# {"data":{"data":{"session":...}}}; the readers below use the nested form.
+json() { python3 -c 'import json,sys,re; raw=sys.stdin.read(); m=re.search(r"(\{.*\})", raw, re.DOTALL); d=json.loads(m.group(1)) if m else {}; i=d.get("data"); d["data"]={"data":i} if isinstance(i,dict) and "session" in i else i if i is not None else {}; exec(sys.argv[1])' "$1"; }
 
 command -v python3 >/dev/null || die "python3 is required (used to read ham-ctl JSON)"
 command -v "$HAM_CTL" >/dev/null || die "ham-ctl not found at $HAM_CTL"

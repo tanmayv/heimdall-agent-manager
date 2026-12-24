@@ -14,6 +14,17 @@ REASON_PLAN_DISABLED :: "plan_disabled"
 REASON_OFFLINE :: "offline"
 REASON_NO_LIVE_CONNECTION :: "no_live_connection"
 REASON_MISSING_FEATURE :: "missing_feature"
+// Remote bridges (C1.4 names, shared with taskv2's placement reasons; C4.1).
+REASON_REMOTE_DISABLED :: "remote_bridge_disabled"
+REASON_REMOTE_REENROLL :: "remote_needs_reenroll"
+REASON_REMOTE_DRAINING :: "remote_bridge_draining"
+REASON_REMOTE_UNREADABLE :: "remote_state_unreadable"
+// C6.1: a remote (cloud) bridge runs Claude only; launchable refuses anything else.
+REASON_REMOTE_CLAUDE_ONLY :: "remote_claude_only"
+REMOTE_PROVIDER :: "claude"
+// Not a refusal: bridge_eligible answers (true, REASON_WAITS_FOR_START) for an offline
+// remote bridge with an active record when the caller passed allow_remote_waiting.
+REASON_WAITS_FOR_START :: "waits_for_start"
 
 bridge_has_feature :: proc(b: domain.Bridge, name: string) -> bool {
 	features := jsonx.extract_string_array(b.capabilities_json, "features")
@@ -36,10 +47,35 @@ bridge_eligible :: proc(s: ^Service, b: domain.Bridge, req: Requirements) -> (bo
 		disabled = current.plan_disabled_at != ""
 	}
 	if disabled do return false, REASON_PLAN_DISABLED
+	// A remote bridge is judged by its lifecycle record first (C4.1, plan rev 3 §3.3).
+	if b.kind == "remote" && s.remote_bridges != nil {
+		rec, named, rerr := iface.remote_bridge_find_by_bridge(s.remote_bridges, b.bridge_id)
+		// Fail closed: an unreadable record must not let a disabled bridge through.
+		if rerr.code != .None do return false, REASON_REMOTE_UNREADABLE
+		if named {
+			#partial switch rec.state {
+			case .Disabled:       return false, REASON_REMOTE_DISABLED
+			case .Needs_Reenroll: return false, REASON_REMOTE_REENROLL
+			// Never eligible for a new launch, even while still connected.
+			case .Draining:       return false, REASON_REMOTE_DRAINING
+			}
+			live := b.status == .Online && project.bridge_is_connected(s.registry, b)
+			if req.allow_remote_waiting && !live {
+				// Features come from the capabilities its last connection recorded.
+				for feature in req.features do if !bridge_has_feature(b, feature) do return false, REASON_MISSING_FEATURE
+				return true, REASON_WAITS_FOR_START
+			}
+		}
+	}
 	if b.status != .Online do return false, REASON_OFFLINE
 	if !project.bridge_is_connected(s.registry, b) do return false, REASON_NO_LIVE_CONNECTION
 	for feature in req.features do if !bridge_has_feature(b, feature) do return false, REASON_MISSING_FEATURE
 	return true, ""
+}
+// bridge_live is placement's answer to "is this bridge connected now" for callers that
+// branch on it without judging eligibility (C4.2a: a remote bridge's pending start).
+bridge_live :: proc(s: ^Service, b: domain.Bridge) -> bool {
+	return project.bridge_is_connected(s.registry, b)
 }
 eligibility_error :: proc(s: ^Service, b: domain.Bridge, reason: string) -> domain.Domain_Error {
 	if reason == "" do return {}
@@ -89,6 +125,21 @@ agent_bridge_support_check :: proc(s: ^Service, agent_id, bridge_id: string) -> 
 	return {}
 }
 
+// remote_claude_only refuses a provider other than claude on a kind = remote bridge
+// (C6.1; plan §3.1 "Claude only"). Local bridges are unchanged. Without a bridge
+// repository (unit callers) there is nothing to judge.
+remote_claude_only :: proc(s: ^Service, bridge_id, provider: string) -> domain.Domain_Error {
+	if s == nil || s.bridges == nil || bridge_id == "" do return {}
+	b, found, err := iface.bridge_get_bridge(s.bridges, bridge_id)
+	defer domain.bridge_destroy(&b)
+	if err.code != .None && err.code != .Not_Found do return err
+	if !found || b.kind != "remote" || provider == REMOTE_PROVIDER do return {}
+	e := domain.domain_error(.Unprocessable_Entity, "only Claude runs on a cloud bridge")
+	e.details_json = detail_error(REASON_REMOTE_CLAUDE_ONLY).details_json
+	e.cause = REASON_REMOTE_CLAUDE_ONLY
+	return e
+}
+
 launchable :: proc(
 	s: ^Service,
 	agent_id, bridge_id, provider, model, profile: string,
@@ -98,6 +149,7 @@ launchable :: proc(
 ) {
 	if strings.trim_space(provider) == "" || strings.trim_space(model) == "" do return {}, domain.domain_error(.Unprocessable_Entity, "provider and model are required")
 	if s == nil || s.providers == nil || s.providers.repo == nil do return {}, domain.domain_error(.Internal_Error, "provider repository is not configured")
+	if e := remote_claude_only(s, bridge_id, provider); e.code != .None do return {}, e
 	if e := agent_bridge_support_check(s, agent_id, bridge_id); e.code != .None do return {}, e
 	if e := provider_service.validate_profile(s.providers.repo, bridge_id, provider, profile); e.code != .None do return {}, e
 	entry, found, entry_err := iface.provider_catalog_get(s.providers.repo, provider)

@@ -291,6 +291,12 @@ export function recallErrorMessage(code: string): string {
   switch (code) {
     case 'bridge_offline': return 'No bridge is online, so recall can\'t run.';
     case 'bridge_vault_locked': return 'Your bridge is online, but its vault is locked. Unlock it to recall.';
+    case 'bridge_waking_timeout': return 'Your cloud bridge is still waking up. Try again in a moment.';
+    // Holds on the cloud bridge (fixed copy, never the hub's text).
+    case 'cloud_bridge_stopped': return 'Your cloud bridge is stopped. Start it in Settings › Cloud bridge to recall.';
+    case 'cloud_bridge_limit_reached': return "You have used this month's cloud bridge hours, so recall can't wake it.";
+    case 'cloud_bridge_paused': return "Cloud bridges are paused on this hub, so recall can't wake yours.";
+    case 'cloud_bridge_plan_required': return "The cloud bridge is part of the Hobbyist plan, so recall can't wake it. Upgrade in Settings › Account.";
     case 'vault_locked': return 'Your vault is locked. Recall reads the index on your bridge, which opens only while the vault is unlocked.';
     case 'search_key_unavailable': return 'The search key is not ready on this device yet. Try again shortly.';
     case 'search_not_ready': return 'The recall index on your bridge is still building. Try again shortly.';

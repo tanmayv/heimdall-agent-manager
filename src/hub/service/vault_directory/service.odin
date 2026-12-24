@@ -372,9 +372,9 @@ verify_request :: proc(svc: ^Service, user_id: string, r: Signed_Request, need: 
 		if dev.status != .Approved do return {}, forbidden("signing device is not approved")
 		if !policy.can_approve do return {}, forbidden("signing device kind may not approve")
 	case .Self:
-		if dev.kind == "bridge" || !domain.vault_kind_valid(dev.kind) do return {}, forbidden("signing device kind may not use this endpoint")
+		if vault.device_kind_id_is_bridge(dev.kind) || !domain.vault_kind_valid(dev.kind) do return {}, forbidden("signing device kind may not use this endpoint")
 	case .Approved:
-		if dev.status != .Approved || dev.kind == "bridge" || !domain.vault_kind_valid(dev.kind) do return {}, forbidden("approved user device required")
+		if dev.status != .Approved || vault.device_kind_id_is_bridge(dev.kind) || !domain.vault_kind_valid(dev.kind) do return {}, forbidden("approved user device required")
 	}
 	msg := request_canonical(r.method, r.path, user_id, r.ts, r.nonce, r.body, context.temp_allocator)
 	if v2 {
@@ -635,9 +635,9 @@ register :: proc(svc: ^Service, user_id, statement, signature, pair_lookup, pair
 	if !vault.valid_decimal(st.issued_at_ms) do return {}, invalid("issued_at_ms is required")
 	dev, derr := subject_device_from_statement(&st, user_id)
 	if derr.code != .None do return {}, derr
-	// Bridges enroll through the device grant; a browser-style pending row for one would
-	// be an approval path that skips the grant's PKCE binding.
-	if dev.kind == "bridge" do return {}, invalid("bridges enroll with ham-bridge enroll")
+	// Bridges (local or remote) enroll through the device grant; a browser-style pending
+	// row for one would be an approval path that skips the grant's PKCE binding.
+	if vault.device_kind_id_is_bridge(dev.kind) do return {}, invalid("bridges enroll with ham-bridge enroll")
 	if st.issuer_device_id != dev.device_id do return {}, invalid("register statements are self-signed")
 	if !vault.verify(dev.sign_alg, dev.sign_public_key, transmute([]byte)statement, signature) do return {}, unauth("proof_signature does not verify")
 	if !vault.valid_pair_hex(pair_lookup) || !vault.valid_pair_hex(pair_key_mac) do return {}, invalid("pair_lookup and pair_key_mac must be 64 lowercase hex")
@@ -697,7 +697,7 @@ approve :: proc(svc: ^Service, in_: Approve_Input) -> (i64, domain.Domain_Error)
 	if !vault.valid_pair_hex(in_.pair_mac) do return 0, invalid("pair_mac must be 64 lowercase hex")
 	now := platform.clock_now(svc.clock)
 	if target.code_expires_at <= now do return 0, GENERIC_CODE_ERROR()
-	if target.kind == "bridge" || !domain.vault_kind_valid(target.kind) do return 0, invalid("this device kind is not approved here")
+	if vault.device_kind_id_is_bridge(target.kind) || !domain.vault_kind_valid(target.kind) do return 0, invalid("this device kind is not approved here")
 
 	slot := next_slot(dir)
 	st, serr := parse_signed_statement(in_.statement, in_.signature, "approve", in_.user_id, slot, in_.signer)
@@ -815,6 +815,40 @@ Bridge_Approval_Input :: struct {
 	statement:                  string,
 	signature:                  string,
 	bridge_identity_public_key: string,
+	// C11.3: the vault kind the grant enrols as ("" = "bridge") and, for a
+	// remote_bridge, the wrap key from the grant plus the approver's standing wrap.
+	device_kind:                string,
+	wrap_public_key:            string,
+	has_wrap:                   bool,
+	wrap:                       Wrap_Input,
+}
+
+@(private = "file")
+bridge_approval_kind :: proc(in_: Bridge_Approval_Input) -> string {
+	return "bridge" if in_.device_kind == "" else in_.device_kind
+}
+
+// bridge_approval_wrap_rows checks a REMOTE bridge's standing keyring wrap: sealed to
+// the subject device (whose ECDH key is the grant's wrap key), at the version the
+// approval creates and the current epoch, signed by the approver, and named by the
+// approval's wrap_sha256. A local bridge must carry no wrap at all. Used by both
+// check_bridge_approval (validate) and commit_bridge_approval (store).
+@(private = "file")
+bridge_approval_wrap_rows :: proc(svc: ^Service, in_: Bridge_Approval_Input, st: ^vault.Statement, subject: domain.Vault_Device, issuer: domain.Vault_Device, dir: domain.Vault_Directory) -> ([]domain.Vault_Wrap_Row, domain.Domain_Error) {
+	if !domain.vault_kind_policy(subject.kind).receives_wrap {
+		if in_.has_wrap || st.wrap_sha256 != "" do return nil, invalid("a local bridge receives no wrap")
+		return nil, {}
+	}
+	if !in_.has_wrap do return nil, invalid("a remote bridge approval must carry its standing keyring wrap")
+	row, werr := check_wrap(svc, in_.wrap, in_.user_id, subject, dir.version + 1, dir.current_epoch, issuer, platform.clock_now(svc.clock))
+	if werr.code != .None do return nil, werr
+	digest: [32]byte
+	w := in_.wrap.wrap
+	if !vault.wrap_sha256(&w, digest[:]) do return nil, invalid("wrap is malformed")
+	if st.wrap_sha256 == "" || st.wrap_sha256 != vault.hex_encode_lower(digest[:], context.temp_allocator) do return nil, invalid("vault_approval must name this wrap in wrap_sha256")
+	rows := make([]domain.Vault_Wrap_Row, 1, context.temp_allocator)
+	rows[0] = row
+	return rows, {}
 }
 
 // check_bridge_approval validates a bridge's vault approval WITHOUT writing: the
@@ -826,6 +860,9 @@ check_bridge_approval :: proc(svc: ^Service, in_: Bridge_Approval_Input) -> (dom
 	if !found do return {}, domain.domain_error(.Validation_Failed, "set up your vault on a browser before enrolling a bridge")
 	if in_.expected_version != dir.version do return {}, domain.vault_conflict_error(dir.version)
 	if in_.bridge_identity_public_key == "" do return {}, invalid("the bridge did not present an identity key; update ham-bridge and re-run enroll")
+	kind := bridge_approval_kind(in_)
+	if !vault.device_kind_id_is_bridge(kind) do return {}, invalid("unknown bridge device kind")
+	if kind == "remote_bridge" && in_.wrap_public_key == "" do return {}, invalid("a remote bridge grant carries no wrap key")
 	st0, ok := vault.statement_parse(in_.statement)
 	if !ok do return {}, invalid("vault_approval statement is not canonical")
 	devices, derr := iface.vault_list_devices(svc.repo, in_.user_id)
@@ -834,12 +871,16 @@ check_bridge_approval :: proc(svc: ^Service, in_: Bridge_Approval_Input) -> (dom
 	if !has || issuer.status != .Approved || !domain.vault_kind_policy(issuer.kind).can_approve do return {}, forbidden("vault_approval issuer is not an approved approver device")
 	st, serr := parse_signed_statement(in_.statement, in_.signature, "approve", in_.user_id, next_slot(dir), issuer)
 	if serr.code != .None do return {}, serr
-	if st.subject_kind != "bridge" || st.subject_sign_pub != in_.bridge_identity_public_key do return {}, invalid("vault_approval does not describe this bridge's identity key")
+	if st.subject_kind != kind || st.subject_sign_pub != in_.bridge_identity_public_key do return {}, invalid("vault_approval does not describe this bridge's identity key")
+	// A remote bridge's wrap key is the grant's, which the approver verified under
+	// pair_key_mac; an approval naming any other key (a hub substitution) is refused.
+	if kind == "remote_bridge" && st.subject_ecdh_pub != in_.wrap_public_key do return {}, invalid("vault_approval does not name this remote bridge's wrap key")
 	dev, sderr := subject_device_from_statement(&st, in_.user_id)
 	if sderr.code != .None do return {}, sderr
 	commit, cerr := current_epoch_commit(svc, in_.user_id, dir.current_epoch)
 	if cerr.code != .None do return {}, cerr
-	if st.epoch != i64_str(dir.current_epoch) || st.epoch_commit != commit || st.wrap_sha256 != "" do return {}, invalid("vault_approval must name the current epoch, its epoch_commit, and no wrap")
+	if st.epoch != i64_str(dir.current_epoch) || st.epoch_commit != commit do return {}, invalid("vault_approval must name the current epoch and its epoch_commit")
+	if _, werr := bridge_approval_wrap_rows(svc, in_, &st, dev, issuer, dir); werr.code != .None do return {}, werr
 	if _, exists := find_device(devices, dev.device_id); exists do return {}, domain.vault_reason_error(.Conflict, "device_exists", "this bridge identity is already in the directory")
 	now := platform.clock_now(svc.clock)
 	dev.status = .Approved
@@ -865,6 +906,21 @@ commit_bridge_approval :: proc(svc: ^Service, in_: Bridge_Approval_Input, dev: d
 	if !ok do return 0, invalid("vault_approval statement is not canonical")
 	d := dev
 	d.bridge_id = bridge_id
+	// Re-derive the remote bridge's wrap row against the same (version, epoch) the
+	// check used; the CAS below refuses if the directory moved since.
+	wraps: []domain.Vault_Wrap_Row
+	if domain.vault_kind_policy(d.kind).receives_wrap {
+		dir, found, derr := iface.vault_get_directory(svc.repo, in_.user_id)
+		if derr.code != .None do return 0, derr
+		if !found || dir.version != in_.expected_version do return 0, domain.vault_conflict_error(dir.version)
+		devs, lerr := iface.vault_list_devices(svc.repo, in_.user_id)
+		if lerr.code != .None do return 0, lerr
+		issuer, has := find_device(devs, d.approved_by_device_id)
+		if !has do return 0, forbidden("vault_approval issuer is not an approved approver device")
+		rows, werr := bridge_approval_wrap_rows(svc, in_, &st, d, issuer, dir)
+		if werr.code != .None do return 0, werr
+		wraps = rows
+	}
 	cm := domain.Vault_Directory_Commit{
 		user_id = in_.user_id, expected_version = in_.expected_version, now = platform.clock_now(svc.clock),
 		// The statement was checked against (version, head) by check_bridge_approval; the
@@ -872,6 +928,15 @@ commit_bridge_approval :: proc(svc: ^Service, in_: Bridge_Approval_Input, dev: d
 		expected_head_hash = st.prev_hash,
 		log_statement = in_.statement, log_signature = in_.signature, log_entry_hash = vault.log_entry_hash(in_.statement, context.temp_allocator),
 		insert_device = d,
+		wraps = wraps,
+	}
+	// C11.4: a remote bridge gets the hub's half of its split wrap key, written in the
+	// same commit as its approval (fail closed: no randomness, no enrolment).
+	if d.kind == "remote_bridge" {
+		half: [REMOTE_HALF_BYTES]byte
+		defer crypto.zero_explicit(&half, size_of(half))
+		if !os_random.fill(half[:], svc.random_source) do return 0, domain.domain_error(.Internal_Error, "no randomness for the remote bridge's hub half")
+		cm.insert_remote_half = domain.Vault_Remote_Half{user_id = in_.user_id, device_id = d.device_id, hub_half = vault.hex_encode_lower(half[:], context.temp_allocator), created_at = cm.now}
 	}
 	devices, err := iface.vault_list_devices(svc.repo, in_.user_id)
 	if err.code != .None do return 0, err
@@ -879,6 +944,85 @@ commit_bridge_approval :: proc(svc: ^Service, in_: Bridge_Approval_Input, dev: d
 	for other in devices do if bridge_identity_live(other, bridge_id) do live += 1
 	if live > 1 do return 0, domain.domain_error(.Conflict, "another enrollment onto this bridge is already pending; cancel it or wait for it to finish")
 	return iface.vault_commit(svc.repo, cm)
+}
+
+// ── Remote bridge unlock (C11.4) ────────────────────────────────────────────
+
+REMOTE_HALF_BYTES :: 32
+
+// Remote_Unlock is what an authenticated boot of a live remote bridge receives: its
+// current standing keyring wrap and the hub's half of its split wrap key.
+Remote_Unlock :: struct {
+	device_id:         string,
+	directory_version: i64,
+	current_epoch:     i64,
+	wrap:              domain.Vault_Wrap_Row,
+	hub_half:          string,
+}
+
+// release_remote_unlock hands bridge_id's live remote identity its wrap and hub half.
+// The caller has authenticated the bridge token (owner_user_id, bridge_id) and checked
+// the bridge row is usable. Refused unless exactly the newest live identity of
+// bridge_id is an approved, unretired, unrevoked remote_bridge with a wrap at the
+// directory's current epoch and a stored half. The audit row is written BEFORE the
+// half is returned; if it cannot be written, nothing is released.
+release_remote_unlock :: proc(svc: ^Service, owner_user_id, bridge_id: string) -> (Remote_Unlock, domain.Domain_Error) {
+	refused :: proc() -> domain.Domain_Error {
+		return domain.domain_error(.Forbidden, "this bridge has no standing vault wrap (only an approved, live remote bridge has one)")
+	}
+	if owner_user_id == "" || bridge_id == "" do return {}, refused()
+	dir, found, err := iface.vault_get_directory(svc.repo, owner_user_id)
+	if err.code != .None do return {}, err
+	if !found do return {}, refused()
+	devices, derr := iface.vault_list_devices(svc.repo, owner_user_id)
+	if derr.code != .None do return {}, derr
+	me: domain.Vault_Device
+	live := 0
+	for d in devices {
+		if !bridge_identity_live(d, bridge_id) || d.revoked_at != "" do continue
+		live += 1
+		me = d
+	}
+	// The bridge token names a bridge, not an identity. During a pending attach two
+	// identities are live on one bridge_id and the OLD device's token is still valid,
+	// so releasing "the newest" could hand the new identity's half to the old device.
+	// Fail closed until the attach commits (or rolls back) and one identity remains.
+	if live != 1 || me.kind != "remote_bridge" do return {}, refused()
+	w, has_wrap, werr := iface.vault_get_wrap(svc.repo, owner_user_id, me.device_id)
+	if werr.code != .None do return {}, werr
+	// A wrap behind the current epoch means a rotation skipped this device: refuse
+	// rather than hand out a stale key (the next rotation must cover it).
+	if !has_wrap || w.current_epoch != dir.current_epoch do return {}, refused()
+	half, has_half, herr := iface.vault_get_remote_half(svc.repo, owner_user_id, me.device_id)
+	if herr.code != .None do return {}, herr
+	if !has_half do return {}, refused()
+	if aerr := iface.vault_record_remote_release(svc.repo, domain.Vault_Remote_Release{
+		user_id = owner_user_id, device_id = me.device_id, bridge_id = bridge_id,
+		directory_version = dir.version, current_epoch = dir.current_epoch, released_at = platform.clock_now(svc.clock),
+	}); aerr.code != .None {
+		return {}, domain.domain_error(.Internal_Error, "the release could not be audited; nothing was released")
+	}
+	return Remote_Unlock{device_id = me.device_id, directory_version = dir.version, current_epoch = dir.current_epoch, wrap = w, hub_half = half.hub_half}, domain.Domain_Error{}
+}
+
+// has_current_recovery_wrap (REQ-CLD-13, C6.1): the signed directory lists an approved,
+// unrevoked `recovery` device whose keyring wrap is at the directory's CURRENT epoch.
+// A recovery key wrapped at an older epoch (a rotation that skipped it) does not count:
+// it could not open the current keyring. No directory: false.
+has_current_recovery_wrap :: proc(svc: ^Service, user_id: string) -> (bool, domain.Domain_Error) {
+	if svc == nil || user_id == "" do return false, {}
+	dir, found, err := iface.vault_get_directory(svc.repo, user_id)
+	if err.code != .None do return false, err
+	if !found do return false, {}
+	devices, derr := iface.vault_list_devices(svc.repo, user_id)
+	if derr.code != .None do return false, derr
+	for d in devices {
+		if d.kind != "recovery" || d.status != .Approved || d.revoked_at != "" do continue
+		w, has_wrap, werr := iface.vault_get_wrap(svc.repo, user_id, d.device_id)
+		if werr.code != .None do return false, werr
+		if has_wrap && w.current_epoch == dir.current_epoch do return true, {}
+	}
+	return false, {}
 }
 
 // bridge_identity_live reports whether d is a live (approved, not retired) directory
@@ -898,6 +1042,24 @@ bridge_identity_seq :: proc(d: domain.Vault_Device) -> i64 {
 	if !ok do return -1
 	v, v_ok := strconv.parse_i64(st.seq)
 	return v if v_ok else -1
+}
+
+// bridge_identity_kind returns the device kind ("bridge" or "remote_bridge") of the
+// newest live directory identity of bridge_id, or "" when it has none.
+bridge_identity_kind :: proc(svc: ^Service, user_id, bridge_id: string) -> (string, domain.Domain_Error) {
+	if user_id == "" || bridge_id == "" do return "", {}
+	devices, err := iface.vault_list_devices(svc.repo, user_id)
+	if err.code != .None do return "", err
+	kind := ""
+	best := i64(-2)
+	for d in devices {
+		if !bridge_identity_live(d, bridge_id) do continue
+		if seq := bridge_identity_seq(d); seq > best {
+			best = seq
+			kind = strings.clone(d.kind, context.temp_allocator)
+		}
+	}
+	return kind, {}
 }
 
 // Bridge_Retire_Scope selects which live identities of a bridge to hint retired.

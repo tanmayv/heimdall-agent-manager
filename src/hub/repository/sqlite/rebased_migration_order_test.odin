@@ -131,6 +131,10 @@ test_rebased_migration_numbers_after_102_are_unique :: proc(t: ^testing.T) {
 		if strings.has_prefix(name, "provider_groups_") do continue
 		if strings.has_prefix(name, "skills_") do continue
 		if strings.has_prefix(name, "task_token_usage_") do continue
+		if strings.has_prefix(name, "cloud_bridge_") do continue
+		if strings.has_prefix(name, "mcp_plan_") do continue
+		if strings.has_prefix(name, "sandbox_") do continue
+		if strings.has_prefix(name, "remote_bridge_") do continue
 		if name == "webhooks_003_signing_secret.sql" || name == "webhooks_002_dedupe_header.sql" || name == "webhooks_001.sql" || name == "actions_011_prompt_expiry.sql" || name == "actions_012_trigger_aggregate.sql" || name == "events_009_incremental_inbox.sql" || name == "actions_010_agent_automation_audit.sql" || name == "actions_007_filter_tree.sql" || name == "events_008_state_heads.sql" || name == "actions_009_batch_history.sql" || name == "actions_008_target_batches.sql" || name == "events_007_entity_versions.sql" || name == "actions_006_template_vars.sql" || name == "actions_001_reset.sql" || name == "actions_002_lookup_indexes.sql" || name == "actions_003_history_performance.sql" || name == "actions_004_bot_activity.sql" || name == "actions_005_settle.sql" || name == "agents_001_start_ref.sql" || name == "native_001_oidc_identities.sql" || name == "whatsapp_001_invite_only.sql" || name == "bots_web_001_channel.sql" || name == "bots_web_002_attachments.sql" || name == "bots_web_003_action_refs.sql" || name == "coordinator_idle_001_user_activity.sql" || name == "coordinator_idle_002_stop_reason.sql" do continue
 		if strings.has_prefix(name, "events_") {
 			if !testing.expectf(t, len(name) > 10, "%s has an events sequence", name) do continue

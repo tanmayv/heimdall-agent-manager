@@ -18,11 +18,19 @@ bridge_bootstrap_memory_hash :: proc(file_obj: string) -> string {
 	return bridge_provider_json_extract_string(file_obj, "hash", "")
 }
 
+// sandboxed: the run dir is mounted into a sandbox box, so global and
+// bridge-scoped memories (hosts, deploy details, this machine) are left out and
+// only agent, project and role memories are rendered (spec §5.4, C8). A legacy
+// whole-file MEMORY.md cannot be filtered and is replaced by the empty file.
 bridge_bootstrap_memory_content :: proc(file_obj, owned_blob: string, delivered: ^[dynamic]string = nil,
-	recall: ^Prompt_Recall = nil, allowed_memory: ^map[string]bool = nil) -> (string, bool) {
+	recall: ^Prompt_Recall = nil, allowed_memory: ^map[string]bool = nil, sandboxed := false) -> (string, bool) {
 	h := bridge_provider_json_extract_string(file_obj, "entries_hash", "")
 	defer delete(h)
 	if h == "" {
+		if sandboxed {
+			delete(owned_blob)
+			return strings.clone(BOOTSTRAP_MEMORY_EMPTY), true
+		}
 		// Legacy whole-file MEMORY.md: Hub-composed markdown, so with a vault it is
 		// shown only inside the unverified-Hub-text fence (F6).
 		if strings.trim_space(owned_blob) != "" && bridge_vault_configured() {
@@ -35,6 +43,7 @@ bridge_bootstrap_memory_content :: proc(file_obj, owned_blob: string, delivered:
 	defer delete(owned_blob)
 	blob: contracts.Bootstrap_Memory_Blob
 	if json.unmarshal_string(owned_blob, &blob, allocator = context.temp_allocator) != nil do return "", false
+	if sandboxed do blob.entries = bridge_bootstrap_memory_box_scoped(blob.entries)
 	vault_configured := bridge_vault_configured()
 	for &entry in blob.entries {
 		// F6: memories are always sealed by their author (UI, ctl, bridge). With a
@@ -63,6 +72,15 @@ bridge_bootstrap_memory_content :: proc(file_obj, owned_blob: string, delivered:
 }
 
 BOOTSTRAP_MEMORY_WITHHELD_TITLE :: "Withheld memory"
+
+// bridge_bootstrap_memory_box_scoped keeps the entries a sandboxed agent may see:
+// agent, project and role (template) scope. Global and bridge-only entries stay
+// on the host. Temp-allocated (the blob is).
+bridge_bootstrap_memory_box_scoped :: proc(entries: []contracts.Bootstrap_Memory_Entry) -> []contracts.Bootstrap_Memory_Entry {
+	kept := make([dynamic]contracts.Bootstrap_Memory_Entry, 0, len(entries), context.temp_allocator)
+	for e in entries do if e.agent || e.project || e.template do append(&kept, e)
+	return kept[:]
+}
 
 // An empty field carries nothing; anything else must be one sealed token.
 bridge_bootstrap_memory_field_sealed :: proc(s: string) -> bool {

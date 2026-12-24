@@ -118,7 +118,20 @@ bridge_retry_journal_save :: proc(j: ^Bridge_Retry_Journal, path: string) -> boo
     if !os.exists(marker) && !bridge_retry_atomic_write(marker, []byte{'1'}) do return false
     return true
 }
+// bridge_run_dir_atomic_write: the same durable write for a file the AGENT reads in its
+// run dir (TASK.md). Under uid separation the agent is box and reaches the run dir only
+// through its group, so an owner-only directory would lock it out of everything there
+// (E8: every command failed after the first lease). The directory keeps its mode and
+// the file gets group read. A local bridge writes exactly as before.
+bridge_run_dir_atomic_write :: proc(path: string, bytes: []byte) -> bool {
+    return bridge_atomic_write_mode(path, bytes, bridge_remote_uid_active())
+}
+// bridge_retry_atomic_write: a bridge-private file, in an owner-only directory.
 bridge_retry_atomic_write :: proc(path: string, bytes: []byte) -> bool {
+    return bridge_atomic_write_mode(path, bytes, false)
+}
+@(private = "file")
+bridge_atomic_write_mode :: proc(path: string, bytes: []byte, group_reads: bool) -> bool {
     slash := strings.last_index_any(path, "/\\")
     if slash <= 0 do return false
     dir := path[:slash]
@@ -127,11 +140,13 @@ bridge_retry_atomic_write :: proc(path: string, bytes: []byte) -> bool {
     // directory. Windows uses the ACL inherited from the user's profile;
     // POSIX directories still require owner-only mode before secrets are written.
     when ODIN_OS != .Windows {
-        if os.chmod(dir, {.Read_User, .Write_User, .Execute_User}) != nil do return false
+        if !group_reads && os.chmod(dir, {.Read_User, .Write_User, .Execute_User}) != nil do return false
     }
     tmp := strings.concatenate({path, ".tmp"}, context.temp_allocator)
     _ = os.remove(tmp)
-    f, open_err := os.open(tmp, {.Write, .Create, .Excl, .Trunc}, {.Read_User, .Write_User})
+    perms := os.Permissions{.Read_User, .Write_User}
+    if group_reads do perms += {.Read_Group}
+    f, open_err := os.open(tmp, {.Write, .Create, .Excl, .Trunc}, perms)
     if open_err != nil do return false
     n, write_err := os.write(f, bytes)
     sync_err := os.sync(f)

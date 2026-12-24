@@ -1035,6 +1035,20 @@ MIGRATION_386_EXTENSION_VERSION_SYNC :: #load("migrations/386_extension_version_
 MIGRATION_387_EXTENSION_VERSION_SYNC :: #load("migrations/387_extension_version_sync_0_5_160.sql", string)
 
 MIGRATION_388_EXTENSION_VERSION_SYNC :: #load("migrations/388_extension_version_sync_0_5_161.sql", string)
+MIGRATION_389_EXECUTION_MODE :: #load("migrations/sandbox_001_execution_mode.sql", string)
+MIGRATION_390_SANDBOX_EVENTS :: #load("migrations/sandbox_002_events.sql", string)
+MIGRATION_391_CONTENT_ORIGIN :: #load("migrations/sandbox_003_content_origin.sql", string)
+MIGRATION_392_SANDBOX_ACCESS_DECISIONS :: #load("migrations/sandbox_004_access_decisions.sql", string)
+MIGRATION_393_SANDBOX_EVENTS_UNAVAILABLE :: #load("migrations/sandbox_005_events_unavailable.sql", string)
+MIGRATION_394_VAULT_REMOTE_BRIDGE_UNLOCK :: #load("migrations/remote_bridge_001_vault_unlock.sql", string)
+MIGRATION_395_REMOTE_BRIDGES :: #load("migrations/remote_bridge_002_bridges.sql", string)
+MIGRATION_396_FORGE_GIT_TOKENS :: #load("migrations/remote_bridge_003_forge_git_tokens.sql", string)
+MIGRATION_397_REMOTE_BRIDGE_START_VERIFIER :: #load("migrations/remote_bridge_004_start_verifier.sql", string)
+MIGRATION_398_PROVIDER_CREDENTIALS :: #load("migrations/remote_bridge_005_provider_credentials.sql", string)
+MIGRATION_399_AGENT_PENDING_START :: #load("migrations/remote_bridge_006_agent_pending_start.sql", string)
+MIGRATION_402_REMOTE_BRIDGE_ENROL_MARKER :: #load("migrations/remote_bridge_007_enrol_marker.sql", string)
+MIGRATION_CLOUD_BRIDGE_001_HOBBYIST :: #load("migrations/cloud_bridge_001_hobbyist.sql", string)
+MIGRATION_MCP_PLAN_001_HOBBYIST :: #load("migrations/mcp_plan_001_hobbyist.sql", string)
 
 MIGRATION_389_EXTENSION_VERSION_SYNC :: #load("migrations/389_extension_version_sync_0_5_162.sql", string)
 
@@ -1054,6 +1068,8 @@ MIGRATION_392_EXTENSION_VERSION_SYNC :: #load("migrations/392_extension_version_
 MIGRATION_TASK_TOKEN_USAGE_001 :: #load("migrations/task_token_usage_001.sql", string)
 
 MIGRATION_393_EXTENSION_VERSION_SYNC :: #load("migrations/393_extension_version_sync_0_5_166.sql", string)
+
+MIGRATION_394_EXTENSION_VERSION_SYNC :: #load("migrations/394_extension_version_sync_0_5_167.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1513,7 +1529,48 @@ migration_order :: [?]string {
 	"392_extension_version_sync_0_5_165.sql",
 	"task_token_usage_001.sql",
 	"393_extension_version_sync_0_5_166.sql",
+	// The sandboxed-agents line (sandbox_, remote_bridge_, then the Hobbyist gates).
+	// It numbered these 389-402 while main's release bumps took 389+; renamed into
+	// namespaces at the merge (aliases: SANDBOXED_AGENTS_MIGRATION_ALIASES).
+	"sandbox_001_execution_mode.sql",
+	"sandbox_002_events.sql",
+	"sandbox_003_content_origin.sql",
+	"sandbox_004_access_decisions.sql",
+	"sandbox_005_events_unavailable.sql",
+	"remote_bridge_001_vault_unlock.sql",
+	"remote_bridge_002_bridges.sql",
+	"remote_bridge_003_forge_git_tokens.sql",
+	"remote_bridge_004_start_verifier.sql",
+	"remote_bridge_005_provider_credentials.sql",
+	"remote_bridge_006_agent_pending_start.sql",
+	"remote_bridge_007_enrol_marker.sql",
+	"cloud_bridge_001_hobbyist.sql",
+	"mcp_plan_001_hobbyist.sql",
+	"394_extension_version_sync_0_5_167.sql",
 	"external_agents_002_seats.sql",
+}
+
+// Test hubs on the sandboxed-agents line applied these under their old numbered
+// names; a database that has the old identity records the new one instead of
+// re-running DDL that already ran.
+SANDBOXED_AGENTS_MIGRATION_ALIASES := [?][2]string{
+	{"sandbox_001_execution_mode.sql", "389_execution_mode.sql"},
+	{"sandbox_002_events.sql", "390_sandbox_events.sql"},
+	{"sandbox_003_content_origin.sql", "391_content_origin.sql"},
+	{"sandbox_004_access_decisions.sql", "392_sandbox_access_decisions.sql"},
+	{"sandbox_005_events_unavailable.sql", "393_sandbox_events_unavailable.sql"},
+	{"remote_bridge_001_vault_unlock.sql", "394_vault_remote_bridge_unlock.sql"},
+	{"remote_bridge_002_bridges.sql", "395_remote_bridges.sql"},
+	{"remote_bridge_003_forge_git_tokens.sql", "396_forge_git_tokens.sql"},
+	{"remote_bridge_004_start_verifier.sql", "397_remote_bridge_start_verifier.sql"},
+	{"remote_bridge_005_provider_credentials.sql", "398_provider_credentials.sql"},
+	{"remote_bridge_006_agent_pending_start.sql", "399_agent_pending_start.sql"},
+	{"remote_bridge_007_enrol_marker.sql", "402_remote_bridge_enrol_marker.sql"},
+}
+
+sandboxed_agents_migration_alias :: proc(name: string) -> (string, bool) {
+	for pair in SANDBOXED_AGENTS_MIGRATION_ALIASES do if pair[0] == name do return pair[1], true
+	return "", false
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1538,6 +1595,10 @@ run_migrations :: proc(
 	defer owner_legacy_frozen_view_drop(conn)
 	for name in migration_order {
 		if stop_before != "" && name == stop_before do return true, domain.Domain_Error{}
+		if old, aliased := sandboxed_agents_migration_alias(name); aliased && migration_applied(conn, old) {
+			mark_migration_applied(conn, name)
+			continue
+		}
 		// The invitation generation column is the final DDL statement in this
 		// migration. Recover a restart after schema commit but before its ledger.
 		if name == "272_bot_channel_conversion_sources.sql" && table_column_exists(conn,"channel_pairings","activation_generation") {
@@ -2036,6 +2097,18 @@ run_migrations :: proc(
 			mark_migration_applied(conn, name)
 			continue
 		}
+		// The same shape for the cloud bridge's Hobbyist gate: the last column proves completion.
+		if name == "cloud_bridge_001_hobbyist.sql" &&
+		   table_column_exists(conn, "account_entitlements", "override_cloud_bridge_enabled") {
+			mark_migration_applied(conn, name)
+			continue
+		}
+		// And for MCP connections' Hobbyist gate.
+		if name == "mcp_plan_001_hobbyist.sql" &&
+		   table_column_exists(conn, "account_entitlements", "override_mcp_enabled") {
+			mark_migration_applied(conn, name)
+			continue
+		}
 		// A single ALTER; a database that already has the column needs nothing.
 		if name == "coordinator_idle_001_user_activity.sql" && table_column_exists(conn, "agent_instances", "user_activity_at") {
 			mark_migration_applied(conn, name)
@@ -2210,6 +2283,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "394_extension_version_sync_0_5_167.sql" do return strings.clone(MIGRATION_394_EXTENSION_VERSION_SYNC)
 	if name == "393_extension_version_sync_0_5_166.sql" do return strings.clone(MIGRATION_393_EXTENSION_VERSION_SYNC)
 	if name == "task_token_usage_001.sql" do return strings.clone(MIGRATION_TASK_TOKEN_USAGE_001)
 	if name == "392_extension_version_sync_0_5_165.sql" do return strings.clone(MIGRATION_392_EXTENSION_VERSION_SYNC)
@@ -2219,6 +2293,20 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "skills_002_usage.sql" do return strings.clone(MIGRATION_SKILLS_002_USAGE)
 	if name == "389_extension_version_sync_0_5_162.sql" do return strings.clone(MIGRATION_389_EXTENSION_VERSION_SYNC)
 	if name == "388_extension_version_sync_0_5_161.sql" do return strings.clone(MIGRATION_388_EXTENSION_VERSION_SYNC)
+	if name == "sandbox_003_content_origin.sql" do return strings.clone(MIGRATION_391_CONTENT_ORIGIN)
+	if name == "sandbox_002_events.sql" do return strings.clone(MIGRATION_390_SANDBOX_EVENTS)
+	if name == "sandbox_004_access_decisions.sql" do return strings.clone(MIGRATION_392_SANDBOX_ACCESS_DECISIONS)
+	if name == "sandbox_005_events_unavailable.sql" do return strings.clone(MIGRATION_393_SANDBOX_EVENTS_UNAVAILABLE)
+	if name == "remote_bridge_001_vault_unlock.sql" do return strings.clone(MIGRATION_394_VAULT_REMOTE_BRIDGE_UNLOCK)
+	if name == "remote_bridge_002_bridges.sql" do return strings.clone(MIGRATION_395_REMOTE_BRIDGES)
+	if name == "remote_bridge_003_forge_git_tokens.sql" do return strings.clone(MIGRATION_396_FORGE_GIT_TOKENS)
+	if name == "remote_bridge_004_start_verifier.sql" do return strings.clone(MIGRATION_397_REMOTE_BRIDGE_START_VERIFIER)
+	if name == "remote_bridge_005_provider_credentials.sql" do return strings.clone(MIGRATION_398_PROVIDER_CREDENTIALS)
+	if name == "remote_bridge_006_agent_pending_start.sql" do return strings.clone(MIGRATION_399_AGENT_PENDING_START)
+	if name == "remote_bridge_007_enrol_marker.sql" do return strings.clone(MIGRATION_402_REMOTE_BRIDGE_ENROL_MARKER)
+	if name == "cloud_bridge_001_hobbyist.sql" do return strings.clone(MIGRATION_CLOUD_BRIDGE_001_HOBBYIST)
+	if name == "mcp_plan_001_hobbyist.sql" do return strings.clone(MIGRATION_MCP_PLAN_001_HOBBYIST)
+	if name == "sandbox_001_execution_mode.sql" do return strings.clone(MIGRATION_389_EXECUTION_MODE)
 	if name == "387_extension_version_sync_0_5_160.sql" do return strings.clone(MIGRATION_387_EXTENSION_VERSION_SYNC)
 	if name == "386_extension_version_sync_0_5_159.sql" do return strings.clone(MIGRATION_386_EXTENSION_VERSION_SYNC)
 	if name == "385_extension_version_sync_0_5_158.sql" do return strings.clone(MIGRATION_385_EXTENSION_VERSION_SYNC)

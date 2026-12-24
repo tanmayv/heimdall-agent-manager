@@ -172,7 +172,105 @@ Provider_Descriptor :: struct {
 	// Patterns are grounded in real CLI output (probe task_18ef08fe06d561b4,
 	// 2026-12-07) or the catalog's existing startup blocked_patterns.
 	fault_rules:            Provider_Fault_Rules,
+	// Non-secret first-run config written into a sandbox box's tmpfs HOME before
+	// the CLI starts (docs/specs/sandboxed-agents.md §5.2, S1 check 4). Empty:
+	// nothing is seeded.
+	sandbox_seed:           Provider_Sandbox_Seed,
+	// How a sandboxed CLI reaches its model API through the bridge's injecting
+	// endpoint (docs/specs/sandboxed-agents.md §5.6). Empty upstream: the
+	// provider cannot run sandboxed (the launch is refused).
+	sandbox_model:          Provider_Sandbox_Model,
 }
+
+// Provider_Sandbox_Model is data, so the bridge never branches on a provider
+// name. The box gets base_url_env pointing at its loopback model endpoint and a
+// NON-SECRET placeholder credential; the bridge strips every box credential
+// header and injects the real one from the host launch environment.
+Provider_Sandbox_Model :: struct {
+	upstream:          string,   // fixed TLS upstream, e.g. "https://api.anthropic.com"
+	base_url_env:      string,   // box env naming the endpoint
+	paths:             []string, // exact request paths forwarded (query allowed)
+	strip_headers:     []string, // credential headers removed from every box request
+	// Formal path: an API key from the host env api_key_env, injected as
+	// api_key_header. The box holds box_api_key_env=SANDBOX_MODEL_PLACEHOLDER.
+	api_key_env:       string,
+	api_key_header:    string,
+	box_api_key_env:   string,
+	// User-approved, behind [bridge].sandbox_model_oauth (default on): the
+	// host's OAuth token replaces the box's placeholder of oauth_env as
+	// "Authorization: Bearer <token>". Taken from oauth_env in the host launch
+	// env, else from the provider's existing host login (host_login).
+	oauth_env:         string,
+	oauth_placeholder: string,
+	host_login:        Provider_Sandbox_Host_Login,
+	// Fixed NAME=value env every box gets, e.g. switches that stop the CLI's own
+	// background traffic (telemetry, update checks): in a box each such connection
+	// would raise a boundary_access card and use up the ask limits (§5.12).
+	box_env:           []string,
+}
+
+// Provider_Sandbox_Host_Login says where the provider CLI keeps its own login
+// on the host, so a sandbox can use it with no extra setup. The bridge only
+// READS it (fresh near expiry) and never refreshes or writes it: the host CLI
+// owns the refresh. Empty token_path: the provider has no usable host login.
+Provider_Sandbox_Host_Login :: struct {
+	// The CLI's config dir: config_dir_env from the launch env (a provider
+	// profile), else $HOME/config_dir_default.
+	config_dir_env:      string,
+	config_dir_default:  string,
+	// macOS: a generic-password Keychain item (account = $USER). When
+	// config_dir_env is set, the service gets "-" + the first
+	// keychain_dir_hash_len hex chars of sha256(config dir).
+	keychain_service:      string,
+	keychain_dir_hash_len: int,
+	// Elsewhere (or no Keychain item): a JSON file in the config dir.
+	file:                string,
+	// JSON object paths of the access token and its expiry (epoch ms).
+	token_path:          []string,
+	expiry_path:         []string,
+}
+
+// SANDBOX_MODEL_PLACEHOLDER is what a box holds instead of a credential.
+SANDBOX_MODEL_PLACEHOLDER :: "heimdall-sandbox-placeholder-not-a-secret"
+
+Provider_Sandbox_Seed :: struct {
+	path:    string, // HOME-relative file, e.g. ".claude.json" (sandbox_seed_path_valid)
+	content: string, // never a credential: the model endpoint injects auth
+	// Absolute box path of the CLI's highest-precedence (managed) JSON settings
+	// file. A project's tool profile `provider.settings` is mounted there
+	// READ-ONLY, so the agent cannot loosen it (spec §5.11). "": the provider
+	// takes no settings (a profile that sets them refuses the launch).
+	managed_settings: string,
+}
+
+// sandbox_managed_settings_path_valid: an absolute path of plain segments
+// (letters, digits, '.', '_', '-'), no '..', and nothing podman's -v syntax
+// would split on (':' or ',').
+sandbox_managed_settings_path_valid :: proc(path: string) -> bool {
+	if len(path) < 2 || len(path) > 128 || path[0] != '/' do return false
+	return sandbox_seed_path_valid(path[1:])
+}
+
+// sandbox_seed_path_valid: a plain HOME-relative file path (no leading '/', no
+// '..' segment, no shell or control characters), so the in-box start script can
+// write "$HOME/$path" safely.
+sandbox_seed_path_valid :: proc(path: string) -> bool {
+	if path == "" || len(path) > 128 || path[0] == '/' do return false
+	for c in path do if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '/') do return false
+	start := 0
+	for i := 0; i <= len(path); i += 1 {
+		if i == len(path) || path[i] == '/' {
+			seg := path[start:i]
+			if seg == "" || seg == "." || seg == ".." do return false
+			start = i + 1
+		}
+	}
+	return true
+}
+
+// Claude Code's non-secret seed (S1 check 4): without it the interactive CLI
+// blocks on onboarding or exits trying to reach api.anthropic.com directly.
+CLAUDE_SANDBOX_SEED :: `{"hasCompletedOnboarding":true,"theme":"dark","bypassPermissionsModeAccepted":true,"projects":{"/agent/run":{"hasTrustDialogAccepted":true},"/work":{"hasTrustDialogAccepted":true}}}`
 
 // Persistent backing storage (as in acp_provider.odin): descriptors returned by
 // lookup keep pointing at these immutable nested arrays.
@@ -197,6 +295,28 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		config_file = "settings.json", history_dir = "projects",
 		profile_launch_args = true, profile_custom_models = true,
 		extension = .Claude_Plugin, extension_dir = "claude-code", extension_marketplace = "heimdall",
+		// Managed settings outrank user and project settings and cannot be
+		// overridden from inside the box (Claude Code settings precedence).
+		sandbox_seed = {path = ".claude.json", content = CLAUDE_SANDBOX_SEED, managed_settings = "/etc/claude-code/managed-settings.json"},
+		sandbox_model = {
+			upstream = "https://api.anthropic.com", base_url_env = "ANTHROPIC_BASE_URL",
+			// S1 check 1: every call the CLI made was POST /v1/messages.
+			paths = {"/v1/messages", "/v1/messages/count_tokens"},
+			strip_headers = {"authorization", "x-api-key"},
+			api_key_env = "ANTHROPIC_API_KEY", api_key_header = "x-api-key", box_api_key_env = "ANTHROPIC_AUTH_TOKEN",
+			oauth_env = "CLAUDE_CODE_OAUTH_TOKEN", oauth_placeholder = "sk-ant-oat01-PLACEHOLDER-not-a-secret",
+			// No telemetry, error reporting, update checks or other non-model
+			// calls to api.anthropic.com: the box reaches the model only here.
+			box_env = {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"},
+			// Claude Code 2.1.x: Keychain "Claude Code-credentials" (per config
+			// dir: "-<sha256[:8]>"), else <config dir>/.credentials.json.
+			host_login = {
+				config_dir_env = "CLAUDE_CONFIG_DIR", config_dir_default = ".claude",
+				keychain_service = "Claude Code-credentials", keychain_dir_hash_len = 8,
+				file = ".credentials.json",
+				token_path = {"claudeAiOauth", "accessToken"}, expiry_path = {"claudeAiOauth", "expiresAt"},
+			},
+		},
 		model_probe = .Claude_Control,
 		usage_input_excludes_cache = true,
 		usage_meta_model_key = "_claude/model",

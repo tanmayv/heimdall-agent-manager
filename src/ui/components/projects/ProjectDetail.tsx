@@ -26,6 +26,7 @@
  * each path is its own endpoint and only exists once the project does.
  */
 import { ProjectReposCard } from '../delivery/ProjectRepos';
+import { SandboxAccessDecisions } from './SandboxAccessDecisions';
 import React from 'react';
 import {
   ActionButton,
@@ -533,6 +534,9 @@ export function ProjectDetailBody({
       </Card>
 
       <LinkedResources record={record} />
+      <Card title="Sandbox access" helper="Answers remembered for sandboxed agents' requests to reach hosts, services or the browser." debugId="project-view-sandbox-access-card">
+        <SandboxAccessDecisions projectId={record.projectId} />
+      </Card>
     </>
   );
 

@@ -45,7 +45,12 @@ MCP_Control_Handlers :: struct {
 	inbox_send:mcp.External_Inbox_Send_Proc,
 	// Optional approved enrolled-bridge transport. It receives no client token.
 	bridge_ctx:rawptr,
-	bridge_transform:proc(ctx:rawptr,job:vault.Control_Job)->(string,bool),
+	// result, ok, and a fixed hint phrase (C7b) shown after the device fallback fails.
+	bridge_transform:proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,string),
+	// Optional wake probe (P-cloud4 M0): ready = a bridge is eligible for job now;
+	// waiting = the owner's cloud bridge is starting or connected-but-not-eligible, so
+	// the device job keeps waiting; hint = its current fixed phrase. No side effect.
+	bridge_wait:proc(ctx:rawptr,job:vault.Control_Job)->(ready:bool,waiting:bool,hint:string),
 }
 // 64KiB agent instructions may expand sixfold when JSON-escaped; typed tool
 // field limits remain stricter than this bounded transport envelope.
@@ -287,6 +292,12 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		return mcp_rpc_error(id,-32602,args.refusal if nok && args.refusal!="" else "unknown_tool")
 	}
 	if !mcp.scope_allows_tool(view.scope,string(name)) do return mcp_tool_result(id,"scope_missing",true)
+	// Hobbyist gate: a free owner's calls are refused as a tool error naming the
+	// plan (not a 401, which would send the client into a sign-in loop).
+	if perr:=mcp.plan_gate(h.delegation.service,string(view.owner));perr.code!=.None {
+		if perr.code==.Plan_Limit_Reached do return mcp_tool_result(id,mcp.PLAN_REQUIRED_TOOL_TEXT,true)
+		return mcp_tool_result(id,"request_failed",true)
+	}
 	args.include_configuration=mcp.scope_allows_tool(view.scope,"chains.configure")
 	encoded_id,_:=json.marshal(id,allocator=context.temp_allocator)
 	handle,admitted:=mcp.request_begin(&h.requests,key,string(encoded_id))
@@ -445,7 +456,7 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		created,code:=h.create(h.create_ctx,raw,view,args,title,description)
 		if code=="invalid_token" do return mcp_unauthorized(h)
 		if code!="" && created.chain_id=="" do return mcp_tool_error(id,string(name),code)
-		encoded,_:=json.marshal(struct {chain_id,title,description,status,publish_state,project_id,coordinator_agent_id,coordinator_agent_instance_id,error:string}{created.chain_id,args.title,args.description,created.status,created.publish_state,args.project_id,args.coordinator_agent_id,created.instance_id,code},allocator=context.temp_allocator)
+		encoded,_:=json.marshal(struct {chain_id,title,description,status,publish_state,project_id,coordinator_agent_id,coordinator_agent_instance_id,error:string,pending_start:string `json:"pending_start,omitempty"`}{created.chain_id,args.title,args.description,created.status,created.publish_state,args.project_id,args.coordinator_agent_id,created.instance_id,code,created.pending_start},allocator=context.temp_allocator)
 		defer if len(encoded)>0 do crypto.zero_explicit(raw_data(encoded),len(encoded))
 		return mcp_tool_result(id,string(encoded),code!="")
 	}

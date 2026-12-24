@@ -34,6 +34,11 @@ Service :: struct {
 	question_content:    ^iface.Content_Repository,
 	agents:              ^iface.Agent_Repository,
 	bridges:             ^iface.Bridge_Repository,
+	// Remote-bridge lifecycle records (C1.4); nil = no remote bridges (unit fixtures).
+	remote_bridges:      ^iface.Remote_Bridge_Repository,
+	// Box audit events (sandbox_events); nil = no sandbox-aware recovery
+	// (recovery_sandbox.odin), e.g. unit fixtures.
+	sandbox_events:      ^iface.Sandbox_Event_Repository,
 	clock:               ^platform.Clock,
 	ids:                 ^platform.ID_Generator,
 	// uow_factory may be nil (unit tests over fake repos): mutations then run
@@ -788,7 +793,7 @@ effect_tasks_changed :: proc(u: ^Uow, chain_id: domain.Task_Chain_ID, owner: dom
 // its view. `tasks`/`deps` are the chain snapshot used for deps_done; pass nil
 // to have them loaded.
 record_event :: proc(svc: ^Service, u: ^Uow, task: domain.Task, actor: Actor, kind: string, payload_json: string, tasks: []domain.Task = nil, deps: []domain.Task_Dependency = nil, submission_bridge := "", submission_vcs := "") -> (domain.Task, Task_View, bool, domain.Domain_Error) {
-	event, appended, append_err := append_event(svc.repo,svc.clock,task,actor,kind,payload_json)
+	event, appended, append_err := append_event(svc.repo,svc.clock,task,actor,kind,payload_json,actor_content_origin(svc,actor))
 	if !appended do return task,Task_View{},false,append_err
 	if kind==EV_SUBMITTED && submission_bridge!="" {
 		if derr := delivery_record_submit(svc,u,task,submission_bridge,submission_vcs); derr.code != .None do return task,Task_View{},false,derr
@@ -1078,7 +1083,7 @@ chain_published :: proc(svc: ^Service, chain: domain.Task_Chain, actor: Actor) -
 	if rok {
 		for t in tasks {
 			if !event_exists(svc, t, EV_PUBLISHED) {
-				if _, aok, aerr := append_event(svc.repo, svc.clock, t, actor, EV_PUBLISHED, "{}"); !aok {
+				if _, aok, aerr := append_event(svc.repo, svc.clock, t, actor, EV_PUBLISHED, "{}", actor_content_origin(svc, actor)); !aok {
 					rok = false
 					rerr = aerr
 					break
@@ -1188,7 +1193,7 @@ task_comment :: proc(svc: ^Service, task: domain.Task, actor: Actor, comment_id:
 	if !ok do return err
 	payload := json_begin()
 	json_str(&payload, "comment_id", comment_id)
-	_, aok, aerr := append_event(svc.repo, svc.clock, task, actor, EV_COMMENT, json_end(&payload))
+	_, aok, aerr := append_event(svc.repo, svc.clock, task, actor, EV_COMMENT, json_end(&payload), actor_content_origin(svc, actor))
 	_, cerr := end_uow(svc, &u, aok)
 	if !aok do return aerr
 	return cerr

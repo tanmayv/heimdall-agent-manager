@@ -29,6 +29,8 @@ bridge_agent_env_is_bridge_secret :: proc(name: string) -> bool {
 	prefixed := false
 	for p in AGENT_ENV_SECRET_PREFIXES do if strings.has_prefix(upper, p) do prefixed = true
 	if !prefixed do return false
+	// Remote mode bootstrap values (C3.1): never in an agent's environment.
+	if remote_boot_is_bootstrap_name(name) do return true
 	for w in AGENT_ENV_SECRET_WORDS do if strings.contains(upper, w) do return true
 	return strings.has_suffix(upper, "_KEY")
 }

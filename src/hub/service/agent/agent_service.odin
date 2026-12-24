@@ -15,6 +15,7 @@ import domain "odin_test:hub/domain"
 import libvcs "odin_test:lib/vcs"
 import iface "odin_test:hub/repository/iface"
 import placement "odin_test:hub/service/placement"
+import remote_bridge_service "odin_test:hub/service/remote_bridge"
 import provider_service "odin_test:hub/service/provider"
 import providergroup "odin_test:hub/service/providergroup"
 import fleet_settings "odin_test:hub/service/fleet_settings"
@@ -27,6 +28,17 @@ import jsonx "odin_test:lib/jsonx"
 
 Agent_Service :: struct {
 	entitlements: domain.Entitlement_Lookup,
+	// The remote-bridge lifecycle (C4.1): placement reads it for kind=remote bridges
+	// and choose_bridge. nil: every bridge stays on the live-connection rule.
+	remote_bridges: ^remote_bridge_service.Service,
+	// The Worker client a pending start kicks (C4.2a, pending_start.odin). nil: the
+	// hub has no Worker, so a start on a sleeping remote bridge is refused.
+	remote_worker: ^remote_bridge_service.Worker_Client,
+	// Asks a live, unreported remote connection for its catalogue again once its last
+	// request is past the report bound (C4.2a; wired to the bridge handlers). nil: no
+	// re-request (a reconnect asks anew).
+	catalogue_request: proc(ctx: rawptr, bridge_id: string) -> bool,
+	catalogue_request_ctx: rawptr,
 	// A project with no folder launches in a checkout of its primary repo.
 	delivery_repos: ^iface.Delivery_Records_Repository,
 	// External instances (external_agents.odin); nil refuses attach.
@@ -37,6 +49,9 @@ Agent_Service :: struct {
 	force_resets: [dynamic]string,
 	// Unit fixture only: runs between a confirmed reset and the new start.
 	fixture_before_force_start: proc(service: ^Agent_Service),
+	// Unit fixture only: runs after the launcher took a pending start and before it
+	// launches it (C4.2a; tests re-enter the launcher here to prove the CAS).
+	fixture_pending_launch: proc(service: ^Agent_Service, instance_id: string),
 	liveness_cache: Agent_Liveness_Cache,
 	// Bridge roster-loss hints waiting for their probe (roster_loss_hint.odin).
 	roster_loss_hints: Roster_Loss_Hints,
@@ -74,6 +89,12 @@ Agent_Service :: struct {
 	event_bus: ^events.User_Event_Bus,
 	// blockers: in-memory agent blockers fed by bridge snapshots (agent_blockers.odin).
 	blockers: Agent_Blocker_Store,
+	// sandbox_access: remembered boundary_access decisions (agent_sandbox_access.odin);
+	// nil refuses the remember/lookup/list/revoke routes.
+	sandbox_access: ^iface.Sandbox_Access_Repository,
+	// sandbox_events: the audit repository; a user revocation writes one
+	// boundary_access/revoked row through it (nil skips that row).
+	sandbox_events: ^iface.Sandbox_Event_Repository,
 	tool_live: Tool_Live_Store,
 	// provider_groups resolves every launch through Provider Groups and owns
 	// the cooldowns failover consults (provider_failover.odin). nil keeps the
@@ -413,11 +434,14 @@ reserve_runtime_launch :: proc(service: ^Agent_Service, inst: domain.Agent_Insta
 	return generation, admitted, err
 }
 
-create_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, input: Create_Instance_Input) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
+// pending_out (C4.2a): set to PENDING_START_REMOTE when the launch waits for a remote
+// bridge to start and report (the route answers 202).
+create_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, input: Create_Instance_Input, pending_out: ^string = nil) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
  inst, created, err := create_instance_stopped(service, auth, input)
  if !created do return {}, false, err
  defer domain.agent_instance_destroy(&inst)
- return start_instance(service, auth, inst.agent_instance_id, .Instance_Create)
+ started, _, ok, start_err := start(service, auth, inst.agent_instance_id, {if_live=.Refuse, reason=.Instance_Create, pending_out=pending_out})
+ return started, ok, start_err
 }
 
 // prepare_instance validates and creates a stopped instance, conversation and
@@ -434,12 +458,32 @@ prepare_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	if bridge_id == "" && auth.bridge_id != "" {
 		bridge_id = auth.bridge_id
 	}
-	if bridge_id == "" do return domain.Agent_Instance{}, 0, false, domain.domain_error(.Validation_Failed, "bridge_id is required; choose the bridge to run this agent on")
+	// A request a user made: their browser session or OIDC token, or an MCP call
+	// through their grant. Hub-internal launches (.Internal_User without an MCP grant:
+	// the matcher's JIT launch, the bots supervisor, automations) are NOT user callers:
+	// they keep the live-connection rule and never use choose_bridge (plan rev 3 §3.3).
+	user_caller := contracts.is_user_auth(auth) && (auth.kind != .Internal_User || auth.mcp_grant_id != "")
+	ps:=agent_placement(service)
+	if bridge_id == "" {
+		// C4.1: nothing names a bridge. A user (UI, MCP) gets choose_bridge: an own
+		// bridge first, the remote bridge otherwise, or a refusal with its card.
+		if !user_caller do return domain.Agent_Instance{}, 0, false, domain.domain_error(.Validation_Failed, "bridge_id is required; choose the bridge to run this agent on")
+		choice, cerr := placement.choose_bridge(&ps, string(owner), agent.agent_id, input.provider, input.model)
+		if cerr.code != .None do return {}, 0, false, cerr
+		if !placement.choice_ok(choice) do return {}, 0, false, placement.choice_error(choice)
+		bridge_id = choice.bridge_id
+	}
 	bridge, bridge_ok, bridge_err := iface.bridge_get_bridge(service.bridges, bridge_id)
 	if !bridge_ok do return domain.Agent_Instance{}, 0, false, bridge_err
 	if bridge.owner_user_id != owner || bridge.owner_user_id != agent.owner_user_id do return domain.Agent_Instance{}, 0, false, domain.domain_error(.Not_Found, "bridge not found")
-	ps:=agent_placement(service)
- if eligible,reason:=placement.bridge_eligible(&ps,bridge,{owner=string(owner)}); !eligible do return {},0,false,agent_placement_error(&ps,bridge,reason,"bridge is offline")
+	// A user may create an instance on a sleeping remote bridge (it is started when the
+	// instance starts, 4.2a); bridge and instance tokens keep the live-connection rule.
+ if eligible,reason:=placement.bridge_eligible(&ps,bridge,{owner=string(owner),allow_remote_waiting=user_caller}); !eligible {
+		// A draining remote bridge takes no new launch, but a user's instance may be
+		// created on it: its start becomes a pending start that the restart after the
+		// drain launches (C4.2a, plan rev 3 §3.3).
+		if !(user_caller && reason == placement.REASON_REMOTE_DRAINING) do return {},0,false,agent_placement_error(&ps,bridge,reason,"bridge is offline")
+	}
 	// A new managed instance takes the Fleet default (launch_runtime.odin).
 	if input.fleet_scope == "chain" {
 		runtime, e := new_instance_runtime(service, owner, input.chain_id, bridge.bridge_id, agent.agent_id, {input.provider, input.provider_profile, input.model, input.provider_group_id, input.provider_group_strategy})
@@ -937,8 +981,10 @@ stop_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, ins
 	if idle, err := reconfiguration_require_idle(service, instance_id); !idle do return {}, false, err
 	inst, ok, err := get_instance(service, auth, instance_id)
 	if !ok do return domain.Agent_Instance{}, false, err
-	if !project_service.bridge_runtime_registry_has_live(service.bridge_runtime_registry, inst.bridge_id) do return domain.Agent_Instance{}, false, domain.domain_error(.Bridge_Offline, "bridge is offline")
 	reason := input.reason; if reason == "" do reason = STOP_USER_REQUESTED
+	// C4.2a: a stop while the start is pending clears it; there is no process.
+	if stopped, handled, perr := stop_pending_start(service, inst, reason); handled do return stopped, perr.code == .None, perr
+	if !project_service.bridge_runtime_registry_has_live(service.bridge_runtime_registry, inst.bridge_id) do return domain.Agent_Instance{}, false, domain.domain_error(.Bridge_Offline, "bridge is offline")
 	// F4: a user stop sticks. Persist it first (the matcher reads stopped_by),
 	// then let the engine release the lease and re-plan, then send the stop.
 	if stop_reason_is_user(reason) && inst.stopped_by != STOPPED_BY_USER {
@@ -1042,10 +1088,12 @@ stop_instance_confirmed :: proc(service: ^Agent_Service, auth: contracts.Auth_Co
 	inst, ok, err := get_instance(service, auth, instance_id)
 	if !ok do return {}, false, err
 	defer domain.agent_instance_destroy(&inst)
-	dbt.timed_unlock(&service.reconfiguration_mutex, .Reconfig, lock_tok)
-	held = false
 	reason := input.reason
 	if reason == "" do reason = STOP_USER_REQUESTED
+	// C4.2a: a stop while the start is pending clears it; there is no process.
+	if stopped, handled, perr := stop_pending_start(service, inst, reason); handled do return stopped, perr.code == .None, perr
+	dbt.timed_unlock(&service.reconfiguration_mutex, .Reconfig, lock_tok)
+	held = false
 	fact := agent_liveness(service, inst, force_probe = true)
 	op := "" // generate_id results are temp-allocated; never delete them
 	switch fact.state {
@@ -1978,7 +2026,19 @@ validate_provider_model_intersection :: proc(service: ^Agent_Service, bridge_id,
 agent_placement :: proc(service: ^Agent_Service) -> placement.Service {
  ps:=new(provider_service.Provider_Service,context.temp_allocator)
  ps^={repo=service.providers,bridges=service.bridges}
- return placement.Service{bridges=service.bridges,agents=service.agents,providers=ps,registry=service.bridge_runtime_registry,entitlements=service.entitlements}
+ out := placement.Service{bridges=service.bridges,agents=service.agents,providers=ps,registry=service.bridge_runtime_registry,entitlements=service.entitlements}
+ if service.remote_bridges != nil {
+  out.remote_bridges = service.remote_bridges.repo
+  out.admission, out.admission_ctx = remote_admission, service.remote_bridges
+ }
+ return out
+}
+
+// remote_admission adapts remote_bridge.admission to placement's seam (C4.1).
+remote_admission :: proc(ctx: rawptr, owner: string) -> (bool, string) {
+	a, err := remote_bridge_service.admission((^remote_bridge_service.Service)(ctx), domain.User_ID(owner))
+	if err.code != .None do return false, "" // fail closed: an unknown refusal
+	return a.ok, a.reason
 }
 
 
@@ -2136,6 +2196,12 @@ launch_command_json_full :: proc(service: ^Agent_Service, command_id: string, in
 	strings.write_string(&b, "\",\"run_count\":"); strings.write_string(&b, fmt.tprintf("%d", inst.run_count))
 	// REQ-EXT-PERM-2: "ask" makes the bridge launch without the catalog yolo flags.
 	strings.write_string(&b, ",\"permission_mode\":\""); write_service_json_string(&b, permission_mode)
+	// REQ-SBX-1/2: "sandbox" makes the bridge launch through its sandbox launcher
+	// or fail closed; it never falls back to the host.
+	// Omitted for host launches so existing (and old-bridge) launch bytes stay unchanged.
+	if mode := instance_execution_mode(service, inst); mode != domain.EXECUTION_MODE_HOST {
+		strings.write_string(&b, "\",\"execution_mode\":\""); write_service_json_string(&b, mode)
+	}
 	token := instance_assertion_token(inst); defer delete(token)
 	strings.write_string(&b, "\",\"instance_token\":\""); write_service_json_string(&b, token)
 	strings.write_string(&b, "\",\"bootstrap_url\":\"/api/v1/bridge/agent-instances/"); write_service_json_string(&b, inst.agent_instance_id)
@@ -2198,6 +2264,9 @@ Wake_Agent_Run_Entry :: struct {
 	// REQ-EXT-PERM-2: the durable agent's permission mode ("yolo" | "ask");
 	// omitted when empty so the bridge keeps the yolo launch.
 	permission_mode:   string,
+	// REQ-SBX-2: "sandbox" makes the bridge refuse unless it can sandbox; omitted
+	// when empty or "host".
+	execution_mode:    string,
 	// T8: "nudge" when the instance is already running on the same
 	// provider/model: the bridge keeps the child (same run_count), refreshes
 	// TASK.md and types a `lease next` nudge instead of killing and
@@ -2270,6 +2339,9 @@ wake_agent_command_json :: proc(command_id, chain_id: string, run: []Wake_Agent_
 		}
 		if entry.permission_mode != "" {
 			strings.write_string(&b, ",\"permission_mode\":\""); write_service_json_string(&b, entry.permission_mode); strings.write_string(&b, "\"")
+		}
+		if entry.execution_mode != "" && entry.execution_mode != domain.EXECUTION_MODE_HOST {
+			strings.write_string(&b, ",\"execution_mode\":\""); write_service_json_string(&b, entry.execution_mode); strings.write_string(&b, "\"")
 		}
 		strings.write_string(&b, ",\"run_count\":"); strings.write_string(&b, fmt.tprintf("%d", entry.run_count))
 		if entry.deliver != "" {

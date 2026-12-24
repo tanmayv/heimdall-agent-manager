@@ -102,6 +102,10 @@ reaper_loop :: proc(graph: ^App_Graph) {
 		// REQ-CONN-4: a restart or crash skipped the disconnect path of every bridge
 		// that was connected; heal the ones that have not come back.
 		reaper_heal_stale_bridges(graph)
+		// C1.3: remote-bridge records out of step with liveness (also every sweep).
+		reaper_reconcile_remote_bridges(graph)
+		reaper_keepalive_remote_bridges(graph)
+		reaper_sweep_pending_starts(graph)
 		// Attention cards: full check at startup, then on the sweep cadence below.
 		attention_reconcile_maybe(graph)
 		// REQ-EA-3: once at startup, before the first interval, so an enrollment that
@@ -116,6 +120,9 @@ reaper_loop :: proc(graph: ^App_Graph) {
 		time.sleep(time.Duration(interval) * time.Second)
 		reaper_with_scratch(graph, proc(graph: ^App_Graph) {
 			reaper_sweep_once(graph)
+			reaper_reconcile_remote_bridges(graph)
+			reaper_keepalive_remote_bridges(graph)
+			reaper_sweep_pending_starts(graph)
 			http.voice_calls_reap(&graph.voice_handlers)
 			attention_reconcile_maybe(graph)
 		})

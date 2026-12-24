@@ -17,6 +17,7 @@ FIX_OPTION_RETRY  :: "retry"  // answers the block: the hub tries again
 FIX_OPTION_START  :: "start"  // the card's agent.start operation
 FIX_OPTION_OPEN   :: "open"   // the client opens the ticket
 FIX_OPTION_CANCEL :: "cancel" // the client asks, then cancels the ticket
+FIX_OPTION_ENABLE_REMOTE :: "enable_remote_bridge" // the client opens Settings at the cloud bridge (C4.4 wires it)
 
 Fix_Card :: struct {
 	sentence: string,
@@ -161,6 +162,22 @@ fix_card_placement :: proc(offline: bool) -> Fix_Card {
 	return {"Its machine is offline." if offline else "It cannot start on its machine.", "", fix_options({})}
 }
 
+// fix_card_placement_for: the card sentence for these failures. A remote bridge that
+// must be set up again or is turned off says so (C1.4; the wording of its action is
+// C6's); otherwise the offline / cannot-start sentence.
+fix_card_placement_for :: proc(svc: ^Service, failures: []Placement_Failure) -> Fix_Card {
+	for f in failures {
+		if f.reason == REASON_REMOTE_REENROLL do return {"Its cloud bridge must be set up again.", "", fix_options({})}
+		if f.reason == REASON_REMOTE_DISABLED do return {"Its cloud bridge is turned off.", "", fix_options({})}
+		if f.reason == REASON_NO_BRIDGE_ENABLE_REMOTE do return {"No bridge can run this.", "", fix_options({id = FIX_OPTION_ENABLE_REMOTE, label = "Enable remote bridge"})}
+		if f.reason == REASON_REMOTE_LIMIT_REACHED do return {"Its cloud bridge has reached its usage limit.", "", fix_options({})}
+		if f.reason == REASON_REMOTE_PAUSED do return {"Cloud bridges are paused on this hub.", "", fix_options({})}
+		if f.reason == REASON_REMOTE_USER_STOP do return {"You stopped its cloud bridge.", "", fix_options({})}
+		if f.reason == REASON_REMOTE_PLAN_REQUIRED do return {"Its cloud bridge is part of the Hobbyist plan. Upgrade in Settings › Account to use it.", "", fix_options({})}
+	}
+	return fix_card_placement(placement_offline(svc, failures))
+}
+
 // fix_option_answer is the answer recorded when the user picks a hub option of
 // this block; "" = the option does not answer it.
 fix_option_answer :: proc(svc: ^Service, task: domain.Task, option_id: string) -> string {
@@ -211,6 +228,10 @@ escalation_sentence :: proc(reason, cause: string) -> string {
 	case "no_coordinator": return fmt.tprintf("The chain has no coordinator to recover it, and %s.", what)
 	case "coordinator_holds_ticket": return fmt.tprintf("The coordinator cannot recover its own ticket: %s.", what)
 	case "coordinator_down": return fmt.tprintf("The coordinator is not running, and %s.", what)
+	// Sandboxed agents (recovery_sandbox.odin).
+	case "sandbox_launch_refused": return "Its sandbox launch was refused (credential, policy or mounts on the bridge); retrying will not help until that is fixed."
+	case "sandbox_repeated_oom": return "Its sandbox was killed for using too much memory twice in 30 minutes."
+	case "sandbox_restarts_spent": return "Its sandboxed agent kept stopping: 3 automatic restarts in 30 minutes did not help."
 	}
 	return fmt.tprintf("It could not be recovered: %s.", what)
 }

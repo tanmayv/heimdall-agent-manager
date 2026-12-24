@@ -415,3 +415,36 @@ test_guard_no_solo_or_role_identifiers_in_src :: proc(t: ^testing.T) {
 	verbs, _ := os.read_entire_file_from_path(verbs_path, context.temp_allocator)
 	testing.expect(t, !strings.contains(string(verbs), `agent_id != "coordinator"`) && !strings.contains(string(verbs), `agent_id == "coordinator"`), "no literal \"coordinator\" agent-id comparison")
 }
+
+// The coordinator's bridge drops mid-task (a cloud bridge going to sleep) and comes back:
+// its claim is kept waiting, the task is ready again, and its next pull resumes the same
+// task, not another one assigned to it.
+@(test)
+test_coordinator_resumes_its_waiting_claim_after_its_bridge_returns :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "coord_resume")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	chain := coordinator_chain(t, fx, "chain_coord_resume")
+	_ = publish_coordinator_task(t, fx, chain, "task_1", priority = .P2)
+	auth := inst_auth("inst_coord")
+	first, pulled, _ := lease_next(&fx.svc, auth, Lease_Next_Input{})
+	if !testing.expect(t, pulled && first.status == "granted", "first grant") do return
+	_ = publish_coordinator_task(t, fx, chain, "task_2", priority = .P0)
+	lease := first.lease
+	lease.phase = domain.LEASE_PHASE_WAITING
+	_, _, _ = iface.taskchain_save_lease(&fx.repo, lease)
+	task := get_task(fx, "task_1")
+	task.state = .Ready
+	_, _, _ = iface.taskchain_save_task(&fx.repo, task)
+
+	res, nok, nerr := lease_next(&fx.svc, auth, Lease_Next_Input{})
+	if !testing.expect(t, nok, fmt.tprintf("lease next: %s", nerr.message)) do return
+	testing.expect_value(t, res.status, "granted")
+	testing.expect_value(t, string(res.task.task_id), "task_1")
+	held, has := lease_of(fx, "inst_coord")
+	testing.expect(t, has && held.task_id == "task_1" && held.phase != domain.LEASE_PHASE_WAITING, "the claim is active again")
+	testing.expect_value(t, get_task(fx, "task_1").state, domain.Task_State.In_Progress)
+	testing.expect_value(t, get_task(fx, "task_2").state, domain.Task_State.Ready)
+	again, aok, _ := lease_next(&fx.svc, auth, Lease_Next_Input{})
+	testing.expect(t, aok && again.status == "current" && again.task.task_id == "task_1", "a live claim still ends the pull")
+}

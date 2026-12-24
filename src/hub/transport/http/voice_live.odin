@@ -522,7 +522,10 @@ voice_call_relay :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, call: voice.C
 		}
 		if !voice_live_json(socket, status) do return
 		if status.phase == "waking" {
-			wake_thread = thread.create_and_start_with_data(&job, voice_live_start)
+			{
+				context.allocator = runtime.heap_allocator() // the Thread record; joined before this request ends
+				wake_thread = thread.create_and_start_with_data(&job, voice_live_start)
+			}
 			if wake_thread == nil {
 				status.phase, status.error = "failed", "launch_unavailable"
 				if !voice_live_json(socket, status) do return

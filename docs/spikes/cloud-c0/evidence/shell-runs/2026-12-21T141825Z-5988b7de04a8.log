@@ -1,0 +1,11 @@
+# run run_18ef88801525dbe1_5988b7de04a8
+# start 2026-12-21T14:18:25Z status exited exit 0
+$ npx -y wrangler@4.176.1 logout 2>&1 | tail -3; ls -la $HOME/Library/Preferences/.wrangler/config/ 2>&1; npx -y wrangler@4.176.1 whoami 2>&1 | grep -i -E "not authenticated|logged in" | head -2
+
+ ⛅️ wrangler 4.176.1
+────────────────────
+Successfully logged out.
+total 0
+drwxr-xr-x@ 2 <user>  staff   64 Dec 21 19:48 .
+drwxr-xr-x@ 5 <user>  staff  160 Dec 21 17:03 ..
+You are not authenticated. Please run `wrangler login`.

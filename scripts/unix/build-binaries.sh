@@ -66,6 +66,13 @@ odin_component() {
 	local name=$1 src=$2 defs flags
 	defs=(-define:HAM_CURL_VERSION="$(pin "$root/nix/libcurl-pin.json" 'd["curl"]["version"]')" -define:HAM_CURL_STATIC=true)
 	[[ -n ${HAM_APP_VERSION:-} ]] && defs+=(-define:HAM_APP_VERSION="$HAM_APP_VERSION")
+	# Sandboxed agents (docs/specs/sandboxed-agents.md §5.9): the release's pinned
+	# ham-sandbox image (repo:ver@sha256:...), recorded by .github/workflows/sandbox-image.yml.
+	# The bridge only launches this digest; it refuses anything not digest-pinned.
+	if [[ -n ${HAM_SANDBOX_IMAGE:-} && $name == ham-bridge ]]; then
+		[[ $HAM_SANDBOX_IMAGE =~ ^[a-z0-9./_-]+(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]] || { echo "build-binaries: HAM_SANDBOX_IMAGE must be repo[:tag]@sha256:<64 hex>" >&2; exit 1; }
+		defs+=(-define:HAM_SANDBOX_IMAGE="$HAM_SANDBOX_IMAGE")
+	fi
 	# Local development only (scripts/local-dev.sh): vault keys in 0600 files, not the
 	# OS keystore (src/bridge/keystore_file.odin). Release workflows never set it.
 	[[ ${HAM_KEYSTORE_FILE:-} == 1 && $name == ham-bridge ]] && defs+=(-define:HAM_KEYSTORE_FILE=true)

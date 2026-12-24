@@ -56,6 +56,8 @@ grant_clone_strings :: proc(g: Grant, heap: runtime.Allocator) -> Grant {
 	c.bridge_identity_public_key = strings.clone(g.bridge_identity_public_key, heap)
 	c.bridge_identity_fingerprint = strings.clone(g.bridge_identity_fingerprint, heap)
 	c.pair_key_mac = strings.clone(g.pair_key_mac, heap)
+	c.bridge_device_kind = strings.clone(g.bridge_device_kind, heap)
+	c.bridge_wrap_public_key = strings.clone(g.bridge_wrap_public_key, heap)
 	c.pair_salt = strings.clone(g.pair_salt, heap)
 	c.pair_hub_origin = strings.clone(g.pair_hub_origin, heap)
 	c.previous_bridge_id = strings.clone(g.previous_bridge_id, heap)
@@ -87,6 +89,8 @@ grant_free_strings :: proc(g: Grant, heap: runtime.Allocator) {
 	delete(g.bridge_identity_public_key, heap)
 	delete(g.bridge_identity_fingerprint, heap)
 	delete(g.pair_key_mac, heap)
+	delete(g.bridge_device_kind, heap)
+	delete(g.bridge_wrap_public_key, heap)
 	delete(g.pair_salt, heap)
 	delete(g.pair_hub_origin, heap)
 	delete(g.previous_bridge_id, heap)
@@ -187,6 +191,13 @@ Grant :: struct {
 	pair_key_mac:                string,
 	pair_salt:                   string,
 	pair_hub_origin:             string,
+	// C11.3 remote bridges: the vault device kind this bridge enrols as ("bridge" or
+	// "remote_bridge"; host-asserted, fixed at authorize) and, for a remote bridge,
+	// its PERSISTENT wrap public key -- the key its standing keyring wrap is sealed
+	// to. pair_key_mac covers it (vault.pair_remote_bridge_payload), so the approver
+	// detects a substituted key; the hub only checks its shape.
+	bridge_device_kind:          string,
+	bridge_wrap_public_key:      string,
 	// REQ-BE-2: the bridge id the machine says it was enrolled as before. An
 	// UNTRUSTED, host-asserted hint: it authorizes nothing. It is shown to the
 	// approver only after verify_handler re-checks that the approver owns that bridge
@@ -219,6 +230,10 @@ Authorize_Input :: struct {
 	pair_key_mac:               string,
 	pair_salt:                  string,
 	pair_hub_origin:            string,
+	// C11.3: "" or "bridge" for a local bridge, "remote_bridge" for a hosted one, which
+	// must also send bridge_wrap_public_key.
+	bridge_device_kind:         string,
+	bridge_wrap_public_key:     string,
 	// Bridge grants only, optional: an untrusted hint (see Grant.previous_bridge_id).
 	previous_bridge_id:         string,
 }
@@ -407,6 +422,8 @@ create_grant :: proc(store: ^Grant_Store, input: Authorize_Input, request_ip: st
 		pair_salt = input.pair_salt,
 		pair_hub_origin = input.pair_hub_origin,
 		previous_bridge_id = input.previous_bridge_id,
+		bridge_device_kind = bridge_device_kind_of(input),
+		bridge_wrap_public_key = input.bridge_wrap_public_key,
 	}
 	if input.bridge_identity_public_key != "" {
 		// Validated by validate_bridge_authorize_input before we get here.

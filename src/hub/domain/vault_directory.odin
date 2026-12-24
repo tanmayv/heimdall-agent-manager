@@ -124,6 +124,26 @@ Vault_Wrap_Row :: struct {
 	updated_at:        string,
 }
 
+// Vault_Remote_Half is the hub's half of a remote bridge's split wrap key (C11.4,
+// migration 394): 64 lowercase hex. Released only to that identity's authenticated
+// boot; never part of any other row, response or log line.
+Vault_Remote_Half :: struct {
+	user_id:    string,
+	device_id:  string,
+	hub_half:   string,
+	created_at: string,
+}
+
+// Vault_Remote_Release is the audit row written for every release of a hub half.
+Vault_Remote_Release :: struct {
+	user_id:           string,
+	device_id:         string,
+	bridge_id:         string,
+	directory_version: i64,
+	current_epoch:     i64,
+	released_at:       string,
+}
+
 // Vault_Reset is a scheduled owner reset of the whole directory (see
 // service/vault_directory schedule_reset): at due_at the directory, its devices,
 // epochs and wraps are deleted and the owner's bridges lose their credentials.
@@ -161,6 +181,9 @@ Vault_Directory_Commit :: struct {
 
 	// Insert an already-approved device (bridge path: approved together with its grant).
 	insert_device: Maybe(Vault_Device),
+	// C11.4: the hub's half of a remote bridge's split wrap key, stored with the
+	// remote bridge's insert_device in the same transaction.
+	insert_remote_half: Maybe(Vault_Remote_Half),
 
 	// An attach approving a new identity for a bridge_id marks the previous approved
 	// identity of that bridge_id retired (a HINT: retired_at only, still approved in

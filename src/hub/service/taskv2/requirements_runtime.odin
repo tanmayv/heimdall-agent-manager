@@ -71,7 +71,7 @@ requirements_present_events :: proc(svc: ^Service, task: domain.Task, lease: dom
 	p := json_begin()
 	json_str(&p, "lease_id", lease.lease_id)
 	json_int(&p, "revision", revision)
-	_, ok, aerr := append_event(svc.repo, svc.clock, task, {kind = ACTOR_AGENT, id = lease.holder_instance_id}, EV_REQUIREMENTS_PRESENTED, json_end(&p))
+	_, ok, aerr := append_event(svc.repo, svc.clock, task, {kind = ACTOR_AGENT, id = lease.holder_instance_id}, EV_REQUIREMENTS_PRESENTED, json_end(&p), actor_content_origin(svc, {kind = ACTOR_AGENT, id = lease.holder_instance_id}))
 	if !ok do return false, aerr
 	return true, {}
 }
@@ -89,7 +89,7 @@ requirements_ack_in_uow :: proc(svc: ^Service, task: domain.Task, lease: domain.
 	p := json_begin()
 	json_str(&p, "lease_id", lease.lease_id)
 	json_int(&p, "revision", current)
-	_, ok, aerr := append_event(svc.repo, svc.clock, task, {kind = ACTOR_AGENT, id = lease.holder_instance_id}, EV_REQUIREMENTS_ACKNOWLEDGED, json_end(&p))
+	_, ok, aerr := append_event(svc.repo, svc.clock, task, {kind = ACTOR_AGENT, id = lease.holder_instance_id}, EV_REQUIREMENTS_ACKNOWLEDGED, json_end(&p), actor_content_origin(svc, {kind = ACTOR_AGENT, id = lease.holder_instance_id}))
 	if !ok do return aerr
 	return {}
 }

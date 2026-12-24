@@ -1,5 +1,7 @@
 package http
 
+import "base:runtime"
+
 import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
@@ -48,9 +50,11 @@ forge_installation_token :: proc(h: ^Forge_Handlers, installation_id: i64) -> (s
 	if !ok || token == "" do return "", false
 	sync.mutex_lock(&h.tokens.mutex)
 	defer sync.mutex_unlock(&h.tokens.mutex)
-	if h.tokens.tokens == nil do h.tokens.tokens = make(map[i64]Forge_Token)
-	if old, had := h.tokens.tokens[installation_id]; had do delete(old.token)
-	h.tokens.tokens[installation_id] = {token = strings.clone(token), expires_ms = expires}
+	// Heap-owned: the cache outlives the request arena this runs on (C12.2 review).
+	heap := runtime.heap_allocator()
+	if h.tokens.tokens == nil do h.tokens.tokens = make(map[i64]Forge_Token, 4, heap)
+	if old, had := h.tokens.tokens[installation_id]; had do delete(old.token, heap)
+	h.tokens.tokens[installation_id] = {token = strings.clone(token, heap), expires_ms = expires}
 	return token, true
 }
 

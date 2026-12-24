@@ -55,6 +55,9 @@ new_vault_directory_repository :: proc(impl: ^Vault_Directory_Repo_SQLite, conn:
 		list_log             = vault_list_log_sqlite,
 		mark_retired         = vault_mark_retired_sqlite,
 		get_wrap             = vault_get_wrap_sqlite,
+		get_remote_half      = vault_get_remote_half_sqlite,
+		record_remote_release = vault_record_remote_release_sqlite,
+		list_remote_releases = vault_list_remote_releases_sqlite,
 		find_pending_by_lookup = vault_find_pending_by_lookup_sqlite,
 		register_pending     = vault_register_pending_sqlite,
 		touch_last_seen      = vault_touch_last_seen_sqlite,
@@ -330,7 +333,88 @@ vault_mark_retired_sqlite :: proc(ctx: rawptr, user_id, device_id, bridge_id, no
 	bind_text(stmt, 4, bridge_id)
 	rc, changes := step_changes(conn.db, stmt)
 	if rc != SQLITE_DONE do return false, repo_err("the retirement hint failed")
+	// C11.4: a retired identity is never unlocked again; drop its hub half. Also on a
+	// retry that finds the row already retired (changes == 0), so a delete that failed
+	// once is finished by the next attempt.
+	if !delete_retired_remote_half_on(conn, user_id, device_id) do return changes == 1, repo_err("the retired identity's hub half was not deleted")
 	return changes == 1, domain.Domain_Error{}
+}
+
+// delete_retired_remote_half_on removes device_id's hub half if that identity is
+// retired (no-op otherwise, and for devices without one).
+@(private = "file")
+delete_retired_remote_half_on :: proc(conn: ^Conn, user_id, device_id: string) -> bool {
+	stmt, ok := prepare(conn, "DELETE FROM vault_remote_bridge_halves WHERE user_id = ? AND device_id = ? AND EXISTS (SELECT 1 FROM vault_devices d WHERE d.user_id = ? AND d.device_id = ? AND d.retired_at IS NOT NULL);")
+	if !ok do return false
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, user_id)
+	bind_text(stmt, 2, device_id)
+	bind_text(stmt, 3, user_id)
+	bind_text(stmt, 4, device_id)
+	return sqlite3_step(stmt) == SQLITE_DONE
+}
+
+// delete_remote_half_on removes a remote bridge's hub half (no-op for other devices).
+@(private = "file")
+delete_remote_half_on :: proc(conn: ^Conn, user_id, device_id: string) -> bool {
+	stmt, ok := prepare(conn, "DELETE FROM vault_remote_bridge_halves WHERE user_id = ? AND device_id = ?;")
+	if !ok do return false
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, user_id)
+	bind_text(stmt, 2, device_id)
+	return sqlite3_step(stmt) == SQLITE_DONE
+}
+
+vault_get_remote_half_sqlite :: proc(ctx: rawptr, user_id, device_id: string) -> (domain.Vault_Remote_Half, bool, domain.Domain_Error) {
+	impl := (^Vault_Directory_Repo_SQLite)(ctx)
+	stmt, ok := prepare(impl.conn, "SELECT user_id, device_id, hub_half, created_at FROM vault_remote_bridge_halves WHERE user_id = ? AND device_id = ?;")
+	if !ok do return {}, false, repo_err("failed to prepare the hub half read")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, user_id)
+	bind_text(stmt, 2, device_id)
+	rc := sqlite3_step(stmt)
+	if rc == SQLITE_DONE do return {}, false, domain.Domain_Error{}
+	if rc != SQLITE_ROW do return {}, false, repo_err("failed to read the hub half")
+	return domain.Vault_Remote_Half{user_id = column_text(stmt, 0), device_id = column_text(stmt, 1), hub_half = column_text(stmt, 2), created_at = column_text(stmt, 3)}, true, domain.Domain_Error{}
+}
+
+vault_record_remote_release_sqlite :: proc(ctx: rawptr, r: domain.Vault_Remote_Release) -> domain.Domain_Error {
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+
+	impl := (^Vault_Directory_Repo_SQLite)(ctx)
+	lock_tok := dbt.timed_lock(&impl.mutex, .Vault)
+	defer dbt.timed_unlock(&impl.mutex, .Vault, lock_tok)
+	conn := write_conn(impl)
+	stmt, ok := prepare(conn, "INSERT INTO vault_remote_bridge_releases (user_id, device_id, bridge_id, directory_version, current_epoch, released_at) VALUES (?, ?, ?, ?, ?, ?);")
+	if !ok do return repo_err("failed to prepare the release audit")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, r.user_id)
+	bind_text(stmt, 2, r.device_id)
+	bind_text(stmt, 3, r.bridge_id)
+	sqlite3_bind_int64(stmt, 4, r.directory_version)
+	sqlite3_bind_int64(stmt, 5, r.current_epoch)
+	bind_text(stmt, 6, r.released_at)
+	if sqlite3_step(stmt) != SQLITE_DONE do return repo_err("failed to write the release audit")
+	return domain.Domain_Error{}
+}
+
+vault_list_remote_releases_sqlite :: proc(ctx: rawptr, user_id, device_id: string) -> ([]domain.Vault_Remote_Release, domain.Domain_Error) {
+	impl := (^Vault_Directory_Repo_SQLite)(ctx)
+	stmt, ok := prepare(impl.conn, "SELECT user_id, device_id, bridge_id, directory_version, current_epoch, released_at FROM vault_remote_bridge_releases WHERE user_id = ? AND device_id = ? ORDER BY id;")
+	if !ok do return nil, repo_err("failed to prepare the release audit read")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, user_id)
+	bind_text(stmt, 2, device_id)
+	out := make([dynamic]domain.Vault_Remote_Release, 0, 4, context.temp_allocator)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return nil, repo_err("failed to read the release audit")
+		append(&out, domain.Vault_Remote_Release{user_id = column_text(stmt, 0), device_id = column_text(stmt, 1), bridge_id = column_text(stmt, 2),
+			directory_version = sqlite3_column_int64(stmt, 3), current_epoch = sqlite3_column_int64(stmt, 4), released_at = column_text(stmt, 5)})
+	}
+	return out[:], domain.Domain_Error{}
 }
 
 vault_get_wrap_sqlite :: proc(ctx: rawptr, user_id, device_id: string) -> (domain.Vault_Wrap_Row, bool, domain.Domain_Error) {
@@ -691,6 +775,18 @@ vault_commit_sqlite :: proc(ctx: rawptr, cm: domain.Vault_Directory_Commit) -> (
 		if d.user_id != cm.user_id || d.status != .Approved do return 0, domain.domain_error(.Validation_Failed, "an inserted device must be approved and belong to the directory owner")
 		if !insert_device_on(conn, d) do return 0, domain.vault_reason_error(.Conflict, "device_exists", "this device key is already registered")
 	}
+	if h, has := cm.insert_remote_half.?; has {
+		d, has_dev := cm.insert_device.?
+		if !has_dev || d.kind != "remote_bridge" || h.user_id != cm.user_id || h.device_id != d.device_id do return 0, domain.domain_error(.Validation_Failed, "a hub half belongs to the remote bridge inserted in the same commit")
+		stmt, ok := prepare(conn, "INSERT INTO vault_remote_bridge_halves (user_id, device_id, hub_half, created_at) VALUES (?, ?, ?, ?);")
+		if !ok do return 0, repo_err("failed to prepare the hub half")
+		defer sqlite3_finalize(stmt)
+		bind_text(stmt, 1, h.user_id)
+		bind_text(stmt, 2, h.device_id)
+		bind_text(stmt, 3, h.hub_half)
+		bind_text(stmt, 4, h.created_at)
+		if sqlite3_step(stmt) != SQLITE_DONE do return 0, repo_err("failed to write the hub half")
+	}
 	if cm.revoke_device_id != "" {
 		stmt, ok := prepare(conn, "UPDATE vault_devices SET status = 'revoked', revocation_statement = ?, revocation_signature = ?, revoked_by_device_id = ?, revoked_at = ? WHERE device_id = ? AND user_id = ? AND status = 'approved';")
 		if !ok do return 0, repo_err("failed to prepare the revocation")
@@ -704,6 +800,8 @@ vault_commit_sqlite :: proc(ctx: rawptr, cm: domain.Vault_Directory_Commit) -> (
 		rc, changes := step_changes(conn.db, stmt)
 		if rc != SQLITE_DONE do return 0, repo_err("the revocation failed")
 		if changes != 1 do return conflict(conn, cm.user_id)
+		// C11.4: a revoked remote bridge's hub half goes with it, in the same commit.
+		if !delete_remote_half_on(conn, cm.user_id, cm.revoke_device_id) do return 0, repo_err("the revoked device's hub half was not deleted")
 	}
 	if cm.new_epoch > 0 {
 		if !insert_epoch_on(conn, cm.user_id, cm.new_epoch, cm.log_statement, cm.log_signature, cm.now) do return conflict(conn, cm.user_id)
@@ -823,7 +921,10 @@ vault_list_due_resets_sqlite :: proc(ctx: rawptr, now: string) -> ([]string, dom
 	return out[:], domain.Domain_Error{}
 }
 
-VAULT_RESET_DELETES :: [6]string{
+// The release audit (vault_remote_bridge_releases) deliberately survives a reset:
+// it is the record someone investigating a compromise needs most.
+VAULT_RESET_DELETES :: [7]string{
+	"DELETE FROM vault_remote_bridge_halves WHERE user_id = ?;",
 	"DELETE FROM vault_log WHERE user_id = ?;",
 	"DELETE FROM vault_wrapped_keyrings WHERE user_id = ?;",
 	"DELETE FROM vault_epochs WHERE user_id = ?;",

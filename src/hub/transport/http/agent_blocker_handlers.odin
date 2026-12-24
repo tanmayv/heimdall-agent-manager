@@ -7,7 +7,8 @@ import jsonx "odin_test:lib/jsonx"
 // Agent blocker routes (REQ-EXT-BLK-3), user auth, owner-checked. The list is
 // in memory only (agent_service/agent_blockers.odin).
 //   GET  /api/v1/agent-instances/*/blockers
-//   POST /api/v1/agent-instances/*/blockers/*/resolve {decision: allow|deny, message?}
+//   POST /api/v1/agent-instances/*/blockers/*/resolve {decision: allow|deny, message?, sealed_op?, scope?}
+//        scope (once|chain|project) only for kind boundary_access (§5.12).
 
 // GET /api/v1/agent-instances/*/blockers
 agent_instance_blockers_handler :: proc(ctx: rawptr, req: Request) -> Response {
@@ -32,7 +33,8 @@ agent_instance_blocker_resolve_handler :: proc(ctx: rawptr, req: Request) -> Res
 	decision := jsonx.extract_string(req.body, "decision", top_level_only = true)
 	message := jsonx.extract_string(req.body, "message", top_level_only = true)
 	sealed_op := jsonx.extract_string(req.body, "sealed_op", top_level_only = true)
-	body, resolved, err := agent_service.resolve_instance_blocker(h.agents, auth_ctx, instance_id, blocker_id, decision, message, sealed_op)
+	scope := jsonx.extract_string(req.body, "scope", top_level_only = true)
+	body, resolved, err := agent_service.resolve_instance_blocker(h.agents, auth_ctx, instance_id, blocker_id, decision, message, sealed_op, scope)
 	if !resolved do return respond_error(err, req.request_id)
 	return respond_success(body, req.request_id, auth_ctx_server_time(req))
 }

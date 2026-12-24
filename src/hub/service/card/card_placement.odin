@@ -119,7 +119,7 @@ build_placement_card :: proc(s: ^Card_Service, task: domain.Task, failures: []ta
 	}, allocator = context.temp_allocator)
 	return domain.Card{
 		owner_user_id = task.owner_user_id, title = task.title,
-		rationale = taskv2.fix_card_placement(taskv2.placement_offline(s.taskchains.engine, failures)).sentence,
+		rationale = taskv2.fix_card_placement_for(s.taskchains.engine, failures).sentence,
 		scope = domain.CARD_SCOPE_TASK, provider = CARD_PROVIDER_TASK_PLACEMENT,
 		kind = domain.CARD_KIND_TASK, confidence = 1,
 		operations_json = "[]", source_refs_json = "[]",

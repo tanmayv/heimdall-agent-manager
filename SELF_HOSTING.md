@@ -319,6 +319,11 @@ installation can see (read-only, kept in memory for under an hour), and the New
 project page offers them instead of asking for URLs. Without it, repositories
 are added by URL. Uninstalling the app on GitHub removes every user's link to it.
 
+**Cloud bridges** push and fetch through this App, with short-lived tokens for one
+repository at a time. That needs the App's **Contents** permission raised to **Read and
+write**, and the private key set. See [docs/remote-bridge-git.md](docs/remote-bridge-git.md)
+for the change, what it lets the hub do, and the errors.
+
 A project no longer needs a folder: one that lives in its repositories launches
 chats in a checkout of its primary repository on each machine (the machine's own
 linked checkout, or a worktree of a managed clone made on first use).

@@ -7,6 +7,8 @@ interface ImportMetaEnv {
   readonly VITE_POSTHOG_HOST?: string;
   /** App version sent as the `app_version` super-property; defaults to package.json. */
   readonly VITE_APP_VERSION?: string;
+  /** The cloud bridge service (Cloudflare Worker) origin the browser enrols with; never from the hub (src/ui/utils/remoteWorkerOrigin.ts). */
+  readonly VITE_REMOTE_WORKER_ORIGIN?: string;
 }
 
 interface OdinApiRequestOptions {

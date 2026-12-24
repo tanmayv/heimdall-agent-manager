@@ -26,6 +26,8 @@ export type ChatMessage = {
   questionAnswer?: { answer_message_id: string; answered_at: string } | null;
   /** ACP user rows only (docs/acp-send-now.md); absent for PTY, agent and legacy rows. */
   acpDelivery?: AcpDelivery | null;
+  /** 'sandbox' when a sandboxed agent wrote it (hub-stamped); '' otherwise. */
+  origin?: '' | 'sandbox';
 };
 
 export function messageOptionsEligible(message: {

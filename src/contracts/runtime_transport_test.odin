@@ -18,7 +18,8 @@ runtime_transport_capabilities_declare_send_now :: proc(t: ^testing.T) {
 }
 
 // The per-behaviour capabilities that replaced transport compares in shared
-// Hub and Bridge code (G9). Pinned per transport: ACP has every one, PTY none,
+// Hub and Bridge code (G9). Pinned per transport: ACP has every one but
+// sandbox_launch, PTY only sandbox_launch (M1.2: sandbox launches are PTY only),
 // and an unknown or unrecorded transport none, so it keeps the legacy (PTY)
 // path at each site.
 @(test)
@@ -30,7 +31,7 @@ runtime_transport_capabilities_pin_each_behaviour :: proc(t: ^testing.T) {
 		streams_assistant_segments = true, skips_extension_hooks = true, supports_live_voice = true,
 	}
 	testing.expect_value(t, acp, acp_expected)
-	testing.expect_value(t, runtime_transport_capabilities("pty"), Runtime_Transport_Capabilities{send_now = .Notice})
+	testing.expect_value(t, runtime_transport_capabilities("pty"), Runtime_Transport_Capabilities{send_now = .Notice, sandbox_launch = true})
 	testing.expect_value(t, runtime_transport_capabilities(""), Runtime_Transport_Capabilities{})
 	testing.expect_value(t, runtime_transport_capabilities("tmux"), Runtime_Transport_Capabilities{})
 	// Absent legacy values are PTY.

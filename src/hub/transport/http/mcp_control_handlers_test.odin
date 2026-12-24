@@ -244,7 +244,12 @@ test_mcp_control_rpc_grammar_and_device_reply_binding :: proc(t:^testing.T) {
 }
 
 MCP_Device_Test :: struct {keyring:vault.Vault_Keyring,device_id:string,calls:int,revoke:^mcp.Delegation_Service,tamper:bool}
-mcp_device_test_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool) {
+// The bridge_transform seam returns a hint too (C7b); these fakes give none.
+mcp_device_test_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,string) {
+	r,ok:=mcp_device_test_transform_inner(ctx,job)
+	return r,ok,""
+}
+mcp_device_test_transform_inner :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool) {
 	op:=(^MCP_Device_Test)(ctx);op.calls+=1
 	if !vault.control_job_verify(job,"usr_mcp_worker_fixture","https://hub.example/api/v1/mcp",op.device_id,&op.keyring,1793430000000) do return "",false
 	result,ok:=vault.control_job_transform(job,&op.keyring)
@@ -450,4 +455,173 @@ test_mcp_events_wait_replays_disconnected_catalog :: proc(t: ^testing.T) {
 mcp_catalog_tracked_request :: proc(t:^testing.T,h:^MCP_Control_Handlers,token,body:string)->Response {
 	headers:=[]contracts.HTTP_Header{{"Authorization",mcp_join("Bearer ",token)},{"Content-Type","application/json"}}
 	return tracked_catalog_handler_request(t,mcp_control_handler,h,{method="POST",path=MCP_PATH,body=body,headers=headers})
+}
+
+// C7b: a bridge hint is shown only after the device fallback also failed; it never
+// replaces the 401 answer; with no hint the bare decryption_unavailable is unchanged.
+MCP_Hint_Test :: struct {revoke:^mcp.Delegation_Service,calls:int}
+mcp_hint_test_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,string) {
+	p:=(^MCP_Hint_Test)(ctx);p.calls+=1
+	if p.revoke!=nil do _=mcp.delegation_revoke(p.revoke,job.owner,job.grant)
+	return "",false,"your cloud bridge is starting; retry in about 30 seconds"
+}
+@(test)
+test_mcp_control_bridge_hint_after_the_device_fallback_and_401_unchanged :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	f:=mcp_control_fixture(t,true);defer mcp_control_close(f)
+	p:=MCP_Hint_Test{}
+	f.h.bridge_ctx=&p;f.h.bridge_transform=mcp_hint_test_transform
+	body:=`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"chains.get","arguments":{"chain_id":"chain_fixture"}}}`
+	started:=time.tick_now()
+	resp:=mcp_control_request(&f.h,f.token,body)
+	testing.expectf(t,p.calls==1 && strings.contains(resp.body,"decryption_unavailable: your cloud bridge is starting; retry in about 30 seconds"),"hinted: %s",resp.body)
+	testing.expect(t,time.tick_since(started)>=3*time.Second,"after the full device window, not instead of it")
+	testing.expect(t,!strings.contains(resp.body,"pairing"))
+	// The 401 path wins over a pending hint.
+	p.revoke=&f.service
+	revoked:=mcp_control_request(&f.h,f.token,body)
+	testing.expect(t,revoked.status==401 && !strings.contains(revoked.body,"cloud bridge"),revoked.body)
+}
+
+// A device (browser) answer that arrives inside the window wins over a pending bridge
+// hint; a cancel with a hint pending still answers "cancelled" (plan §3.3).
+MCP_Hint_Race :: struct {op:MCP_Device_Test,h:^MCP_Control_Handlers,cancel_key:string,cancel:bool,calls:int}
+mcp_hint_race_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,string) {
+	p:=(^MCP_Hint_Race)(ctx);p.calls+=1
+	if p.cancel {
+		mcp.request_cancel(&p.h.requests,p.cancel_key,"1")
+	} else {
+		// Play the browser: take the job as another device and complete it with the
+		// real transform result, as a verified worker reply would.
+		result,ok:=mcp_device_test_transform_inner(&p.op,job)
+		if ok {
+			_,took:=mcp.worker_take(&p.h.workers,job.owner,"dev_browser_fixture",job.deadline_ms-1)
+			if took do _=mcp.worker_complete(&p.h.workers,job.owner,"dev_browser_fixture",{request_id=job.request_id,generation=job.generation,deadline_ms=job.deadline_ms,result=result},job.deadline_ms-1)
+		}
+	}
+	return "",false,"your cloud bridge is starting; retry in about 30 seconds"
+}
+@(test)
+test_mcp_control_device_answer_wins_over_a_hint_and_cancelled_is_unchanged :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	f:=mcp_control_fixture(t,true);defer mcp_control_close(f)
+	v:struct {keyring_hex,bridge_device_id:string}
+	testing.expect(t,json.unmarshal_string(#load("../../../../tests/fixtures/mcp_worker_v1.json",string),&v,.JSON,context.temp_allocator)==nil)
+	bytes:=make([]byte,len(v.keyring_hex)/2,context.temp_allocator);testing.expect(t,vault.hex_decode_into(bytes,v.keyring_hex))
+	kr,ok:=vault.keyring_parse(bytes,f.state.vector.request.owner);testing.expect(t,ok);defer vault.keyring_wipe(&kr)
+	p:=MCP_Hint_Race{op={keyring=kr,device_id=v.bridge_device_id},h=&f.h,cancel_key=auth.sha256_hex(f.token)}
+	f.h.bridge_ctx=&p;f.h.bridge_transform=mcp_hint_race_transform
+	body:=`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"chains.get","arguments":{"chain_id":"chain_fixture"}}}`
+	served:=mcp_control_request(&f.h,f.token,body)
+	testing.expectf(t,p.calls==1 && strings.contains(served.body,"worker secret title") && !strings.contains(served.body,"decryption_unavailable"),"device answer wins: %s",served.body)
+	p.cancel=true
+	cancelled:=mcp_control_request(&f.h,f.token,body)
+	testing.expectf(t,strings.contains(cancelled.body,"cancelled") && !strings.contains(cancelled.body,"cloud bridge"),"cancelled unchanged: %s",cancelled.body)
+}
+
+// P-cloud4 M0 (REQ-CLD-20): a device job waits for a waking cloud bridge and, once
+// the probe says it is eligible, sends it a FRESH job (new request id, generation and
+// digest; the signed deadline bound is unchanged). Tests that shorten the wake wait
+// hold this lock.
+mcp_wake_test_mu: sync.Mutex
+MCP_Wake_Test :: struct {
+	op:MCP_Device_Test,
+	h:^MCP_Control_Handlers,
+	calls,probes,ready_after:int,
+	waiting:bool, // what the probe answers while not ready
+	probe_hint:string,
+	browser:bool, // play the browser on the first job instead
+	first_id,fresh_id:string,
+}
+mcp_wake_test_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,string) {
+	p:=(^MCP_Wake_Test)(ctx);p.calls+=1
+	if p.calls==1 {
+		p.first_id=strings.clone(job.request_id,context.temp_allocator)
+		return "",false,"your cloud bridge is starting; retry in a few seconds"
+	}
+	p.fresh_id=strings.clone(job.request_id,context.temp_allocator)
+	r,ok:=mcp_device_test_transform_inner(&p.op,job)
+	return r,ok,""
+}
+mcp_wake_test_wait :: proc(ctx:rawptr,job:vault.Control_Job)->(bool,bool,string) {
+	p:=(^MCP_Wake_Test)(ctx);p.probes+=1
+	if p.browser && p.probes==1 {
+		result,ok:=mcp_device_test_transform_inner(&p.op,job)
+		if ok {
+			_,took:=mcp.worker_take(&p.h.workers,job.owner,"dev_browser_fixture",job.deadline_ms-1)
+			if took do _=mcp.worker_complete(&p.h.workers,job.owner,"dev_browser_fixture",{request_id=job.request_id,generation=job.generation,deadline_ms=job.deadline_ms,result=result},job.deadline_ms-1)
+		}
+	}
+	if p.ready_after>0 && p.probes>=p.ready_after do return true,false,""
+	return false,p.waiting,p.probe_hint
+}
+mcp_wake_fixture :: proc(t:^testing.T,f:^MCP_Control_Fixture,p:^MCP_Wake_Test)->vault.Vault_Keyring {
+	v:struct {keyring_hex,bridge_device_id:string}
+	testing.expect(t,json.unmarshal_string(#load("../../../../tests/fixtures/mcp_worker_v1.json",string),&v,.JSON,context.temp_allocator)==nil)
+	bytes:=make([]byte,len(v.keyring_hex)/2,context.temp_allocator);testing.expect(t,vault.hex_decode_into(bytes,v.keyring_hex))
+	kr,ok:=vault.keyring_parse(bytes,f.state.vector.request.owner);testing.expect(t,ok)
+	p.op={keyring=kr,device_id=v.bridge_device_id};p.h=&f.h
+	f.h.bridge_ctx=p;f.h.bridge_transform=mcp_wake_test_transform;f.h.bridge_wait=mcp_wake_test_wait
+	return kr
+}
+MCP_WAKE_BODY :: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"chains.get","arguments":{"chain_id":"chain_fixture"}}}`
+
+@(test)
+test_m0_waking_bridge_is_sent_a_fresh_job_once_eligible :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	f:=mcp_control_fixture(t,true);defer mcp_control_close(f)
+	p:=MCP_Wake_Test{ready_after=8,waiting=true,probe_hint="your cloud bridge is starting; retry in a few seconds"}
+	kr:=mcp_wake_fixture(t,f,&p);defer vault.keyring_wipe(&kr)
+	started:=time.tick_now()
+	resp:=mcp_control_request(&f.h,f.token,MCP_WAKE_BODY)
+	elapsed:=time.tick_since(started)
+	testing.expectf(t,strings.contains(resp.body,"worker secret title") && !strings.contains(resp.body,"decryption_unavailable"),"served after the wake: %s",resp.body)
+	testing.expect_value(t,p.calls,2)
+	testing.expect(t,p.first_id!="" && p.fresh_id!="" && p.first_id!=p.fresh_id,"a fresh request id, not the first job")
+	// Served means the fresh job passed control_job_verify: a valid new digest and a
+	// deadline inside (now, now+CONTROL_JOB_DEADLINE_MAX_MS].
+	// It waited past the browser's 4 s window for the bridge (8 probes, 250 ms apart).
+	testing.expect(t,elapsed>=1500*time.Millisecond && elapsed<MCP_WAKE_WAIT,"waited for the wake, inside the bound")
+	for slot in f.h.workers.slots do testing.expect(t,!slot.active && slot.job=="" && slot.result=="")
+}
+
+@(test)
+test_m0_not_eligible_by_the_bound_gives_the_retryable_starting_hint :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	sync.mutex_lock(&mcp_wake_test_mu);defer sync.mutex_unlock(&mcp_wake_test_mu)
+	mcp_wake_wait=6*time.Second;defer mcp_wake_wait=MCP_WAKE_WAIT
+	f:=mcp_control_fixture(t,true);defer mcp_control_close(f)
+	p:=MCP_Wake_Test{waiting=true,probe_hint="your cloud bridge is starting; retry in a few seconds"}
+	kr:=mcp_wake_fixture(t,f,&p);defer vault.keyring_wipe(&kr)
+	started:=time.tick_now()
+	resp:=mcp_control_request(&f.h,f.token,MCP_WAKE_BODY)
+	elapsed:=time.tick_since(started)
+	testing.expectf(t,strings.contains(resp.body,"decryption_unavailable: your cloud bridge is starting; retry in a few seconds"),"retryable: %s",resp.body)
+	testing.expect(t,elapsed>=6*time.Second && elapsed<9*time.Second,"waited until the bound, past the 4 s browser window")
+	testing.expect(t,p.calls==1 && p.probes>4,"probed while waiting, no fresh job")
+}
+
+@(test)
+test_m0_a_hold_or_failed_start_stops_waiting_with_its_phrase :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	f:=mcp_control_fixture(t,true);defer mcp_control_close(f)
+	p:=MCP_Wake_Test{waiting=false,probe_hint="your cloud bridge cannot take new work right now"}
+	kr:=mcp_wake_fixture(t,f,&p);defer vault.keyring_wipe(&kr)
+	started:=time.tick_now()
+	resp:=mcp_control_request(&f.h,f.token,MCP_WAKE_BODY)
+	elapsed:=time.tick_since(started)
+	testing.expectf(t,strings.contains(resp.body,"decryption_unavailable: your cloud bridge cannot take new work right now"),"hold phrase: %s",resp.body)
+	testing.expect(t,p.probes==1 && p.calls==1,"one probe, then no more waiting")
+	testing.expect(t,elapsed>=3*time.Second && elapsed<6*time.Second,"the browser keeps its full window, no longer")
+}
+
+@(test)
+test_m0_browser_answer_wins_while_the_bridge_wakes :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	f:=mcp_control_fixture(t,true);defer mcp_control_close(f)
+	p:=MCP_Wake_Test{waiting=true,browser=true,probe_hint="your cloud bridge is starting; retry in a few seconds"}
+	kr:=mcp_wake_fixture(t,f,&p);defer vault.keyring_wipe(&kr)
+	resp:=mcp_control_request(&f.h,f.token,MCP_WAKE_BODY)
+	testing.expectf(t,strings.contains(resp.body,"worker secret title"),"browser answer: %s",resp.body)
+	testing.expect(t,p.calls==1,"no fresh bridge job after the browser answered")
 }

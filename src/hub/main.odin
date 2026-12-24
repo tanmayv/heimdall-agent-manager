@@ -192,6 +192,7 @@ parse_args :: proc(config: ^app.Hub_Config, strict: bool) {
 	apply_action_filter_env(config)
 	apply_telegram_env(config)
 	apply_whatsapp_env(config)
+	apply_remote_worker_env(config)
 	apply_paddle_env(config)
 	apply_github_env(config)
 	apply_coordinator_idle_env(config)
@@ -353,6 +354,8 @@ parse_arg_list :: proc(config: ^app.Hub_Config, args: []string, strict: bool) ->
 			config.public_app_origin = strings.clone(args[i + 1]); i += 1
 		} else if arg == "--metrics-addr" && i + 1 < len(args) {
 			config.metrics_addr = strings.clone(args[i + 1]); i += 1
+		} else if arg == "--remote-worker-url" && i + 1 < len(args) {
+			config.remote_worker_url = strings.clone(args[i + 1]); i += 1
 		} else if arg == "--log-push-url" && i + 1 < len(args) {
 			config.log_push_url = strings.clone(args[i + 1]); i += 1
 		} else if arg == "--grafana-url" && i + 1 < len(args) {
@@ -584,6 +587,28 @@ apply_coordinator_idle_env :: proc(config: ^app.Hub_Config) {
 		parsed, ok := app.parse_idle_seconds(v)
 		if !ok { fmt.eprintln(name, "must be a nonnegative integer (0 disables)"); os.exit(2) }
 		targets[i]^ = parsed
+	}
+}
+
+// apply_remote_worker_env reads the remote-bridge Worker settings (C1.2) and the
+// enrol-ticket signing key (C6.1). The URL may be overridden by --remote-worker-url;
+// the keys come only from the environment or a file, and are never logged.
+apply_remote_worker_env :: proc(config: ^app.Hub_Config) {
+	if v := os.get_env_alloc("HEIMDALL_REMOTE_WORKER_URL", context.allocator); v != "" do config.remote_worker_url = v
+	if key := os.get_env_alloc("HEIMDALL_REMOTE_WORKER_KEY", context.allocator); key != "" {
+		config.remote_worker_key = key
+	} else if path := os.get_env_alloc("HEIMDALL_REMOTE_WORKER_KEY_FILE", context.temp_allocator); path != "" {
+		config.remote_worker_key = read_key_file(path)
+	}
+	// The enrol-ticket signing key (C6.1): a file only, never an inline value. A set
+	// but unreadable file is a configuration error; the key's form is checked when
+	// the graph is built (a malformed key refuses the start).
+	if path := os.get_env_alloc("HEIMDALL_REMOTE_TICKET_KEY_FILE", context.temp_allocator); path != "" {
+		config.remote_ticket_key = read_key_file(path)
+		if config.remote_ticket_key == "" {
+			fmt.eprintln("HEIMDALL_REMOTE_TICKET_KEY_FILE is set but could not be read (or is empty)")
+			os.exit(2)
+		}
 	}
 }
 

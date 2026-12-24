@@ -31,6 +31,7 @@ Start_Reason :: enum u8 {
 	Reconfiguration,      // a provider/profile/model change relaunches a live agent (instance reconfigure, Fleet Apply)
 	Event_Wake,           // the event inbox wakes an exited agent for a pending event
 	Provider_Failover,    // an auth/quota fault moves the agent to its Provider Group's next entry (REQ-DET-5)
+	Remote_Pending_Start, // a remote bridge reported its catalogue: launch the start the owner asked for (C4.2a)
 }
 
 START_REASON_WIRE := [Start_Reason]string {
@@ -49,6 +50,7 @@ START_REASON_WIRE := [Start_Reason]string {
 	.Reconfiguration      = "reconfiguration",
 	.Event_Wake           = "event_wake",
 	.Provider_Failover    = "provider_failover",
+	.Remote_Pending_Start = "remote_pending_start",
 }
 
 start_reason_wire :: proc(r: Start_Reason) -> string { return START_REASON_WIRE[r] }

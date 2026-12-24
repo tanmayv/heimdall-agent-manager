@@ -246,7 +246,9 @@ test_placement_unresolved_and_ineligible_bridge_clear_on_task_edit :: proc(t: ^t
 	seed_agent(fx, "agt_w")
 	seed_fleet(fx, chain, "agt_w")
 	task := publish_task(t, fx, chain, "task_place_eligibility")
-	testing.expect(t, strings.contains(placement_body(fx, string(task.task_id)), `"reason":"placement_missing"`), "no fallback placement")
+	// Nothing resolves and the owner has no bridge at all: choose_bridge's refusal
+	// (C4.1) replaces placement_missing.
+	testing.expect(t, strings.contains(placement_body(fx, string(task.task_id)), `"reason":"no_bridge_enable_remote"`), "no bridge: the Enable card")
 	seed_bridge(fx, "br_1")
 	testing.expect(t, exec_ok(t, fx, "UPDATE bridges SET plan_disabled_at = '2026-01-01T00:00:00Z' WHERE bridge_id = 'br_1';"), "fixture disables bridge through plan-owned column")
 	task = get_task(fx, string(task.task_id))
@@ -370,4 +372,32 @@ test_placement_names_stale_pinned_instance_runtime :: proc(t: ^testing.T) {
 	inst.model = "claude-opus-5-5"
 	inst, _, _ = iface.agent_save_instance(&fx.agents, inst)
 	testing.expect_value(t, instance_runtime_problem(&fx.svc, inst), "")
+}
+
+// C6.1 remote_claude_only (review round 1): Fleet settings validation carries the bridge
+// repository, so a non-Claude fleet row for a remote bridge is refused at validation
+// (not only later at launch); local bridges and Claude rows are unchanged.
+@(test)
+test_fleet_settings_refuse_non_claude_on_a_remote_bridge :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "fleet_remote_claude")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	_ = seed_live_chain(t, fx, "chain_fleet_remote_claude") // seeds bridge br_1 of u1
+	_, _ = iface.bridge_provider_status_upsert(&log.providers, domain.Bridge_Provider_Status{bridge_id = "br_1", provider = "codex", state = "present"})
+	_, _ = iface.bridge_provider_setting_upsert(&log.providers, domain.Bridge_Provider_Setting{bridge_id = "br_1", provider = "codex", enabled = true})
+	entry, known, _ := iface.provider_catalog_get(&log.providers, "codex")
+	if !testing.expect(t, known, "codex in the catalog") do return
+	defer domain.provider_catalog_entry_destroy(entry)
+	codex_model := ""
+	for m in entry.models do if m.state == "active" {codex_model = m.model_id; break}
+	s := agent.fleet_service(&log.service)
+	codex := domain.Fleet_Settings_Draft{default_runtime = {"codex", "codex", codex_model, "", ""}}
+	claude := domain.Fleet_Settings_Draft{default_runtime = {"claude", "claude", "claude-sonnet-5-5", "", ""}}
+	testing.expect_value(t, fleet_settings.validate(&s, "u1", "br_1", codex).code, domain.Error_Code.None)
+	testing.expect(t, sqlite.exec(&fx.conn, "UPDATE bridges SET kind = 'remote' WHERE bridge_id = 'br_1';"))
+	refused := fleet_settings.validate(&s, "u1", "br_1", codex)
+	testing.expect_value(t, refused.code, domain.Error_Code.Unprocessable_Entity)
+	testing.expect(t, strings.contains(refused.details_json, "fleet_selection_unavailable") && strings.contains(refused.message, "Claude"), refused.message)
+	allowed := fleet_settings.validate(&s, "u1", "br_1", claude)
+	testing.expectf(t, allowed.code == .None, "claude on the remote bridge: %v %s %s", allowed.code, allowed.message, allowed.details_json)
 }

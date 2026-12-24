@@ -253,6 +253,9 @@ test_model_discovery_coalesces_queued_overlap_only :: proc(t: ^testing.T) {
 @(test)
 test_model_discovery_worker_snapshot_ownership :: proc(t: ^testing.T) {
 	when ODIN_OS == .Windows do return
+	// The uid-separation tests flip the process-wide remote gate under this lock; the
+	// worker reads that gate, so it must not run while one of them holds it.
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
 	path, dir := model_test_fixture(t, "printf 'model-high\\tModel (High)\\n'\n")
 	if path == "" do return
 	defer { os.remove(path); os.remove(dir); delete(path); delete(dir) }
@@ -396,4 +399,28 @@ test_model_discovery_probe_command_per_kind :: proc(t: ^testing.T) {
 		defer model_test_destroy(&models)
 		testing.expect_value(t, state, "unsupported")
 	}
+}
+
+// C3.5b: with agent uid separation on (remote mode), model discovery starts no process
+// as the bridge: the probe is reported unsupported and the fixture CLI never runs.
+@(test)
+test_model_discovery_runs_no_process_under_uid_separation :: proc(t: ^testing.T) {
+	when ODIN_OS == .Windows do return
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	path, dir := model_test_fixture(t, "touch \"$(dirname \"$0\")/ran\"\nprintf 'model-high\\tModel (High)\\n'\n")
+	if path == "" do return
+	marker := strings.concatenate({dir, "/ran"}, context.temp_allocator)
+	defer { os.remove(marker); os.remove(path); os.remove(dir); delete(path); delete(dir) }
+	bridge_remote_uid_set_for_test(remote_uid_layout_default(), true)
+	defer bridge_remote_uid_set_for_test({}, false)
+	job := Bridge_Model_Job{provider = "antigravity", path = path, version = "test", working_dir = dir,
+		deadline_ns = time.to_unix_nanoseconds(time.now()) + i64(2*time.Second),
+		previous = bridge_models_clone({provider = "antigravity"}, runtime.default_allocator())}
+	worker := thread.create(bridge_models_refresh_worker)
+	worker.data = rawptr(&job)
+	thread.start(worker); thread.join(worker); thread.destroy(worker)
+	defer bridge_models_destroy(&job.result, runtime.default_allocator())
+	testing.expect_value(t, job.result.models_state, "unsupported")
+	testing.expect(t, !os.exists(marker), "the provider CLI was not started")
+	testing.expect_value(t, len(job.result.models), 0)
 }

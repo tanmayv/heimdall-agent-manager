@@ -2,6 +2,7 @@ package http
 
 import "core:crypto"
 import "core:encoding/json"
+import "core:strings"
 import "core:time"
 import domain "odin_test:hub/domain"
 import auth "odin_test:hub/service/auth"
@@ -98,8 +99,10 @@ mcp_device_transform :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View,op:^mc
 	job.payload=string(encoded);job.digest=vault.control_job_digest(job)
 	if !mcp.worker_begin(&h.workers,job) do return {error="decryption_unavailable"}
 	defer mcp.worker_end(&h.workers,job.request_id,job.generation)
+	hint:=""
 	if h.bridge_transform!=nil && !mcp.request_cancelled(&h.requests,handle) {
-		result,ok:=h.bridge_transform(h.bridge_ctx,job)
+		result,ok,bridge_hint:=h.bridge_transform(h.bridge_ctx,job)
+		hint=bridge_hint
 		if ok {
 			device,registration:=mcp.worker_receiver(&h.workers,job.request_id,job.generation)
 			if registration!="" && !mcp.worker_registered(&h.registrations,view.owner,device,registration,now) {if result!="" do crypto.zero_explicit(raw_data(result),len(result));return {error="decryption_unavailable"}}
@@ -110,19 +113,84 @@ mcp_device_transform :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View,op:^mc
 	// Only a bounded hint is broadcast. The approved device fetches the bound job
 	// using its normal session/OIDC + approved-device request proof.
 	events.publish_mcp_worker_hint(h.bus,view.owner)
+	// Wake (P-cloud4 M0, REQ-CLD-20): when the cloud bridge is starting (or connected
+	// but not yet eligible), wait for it until MCP_WAKE_WAIT into the request. The job
+	// above stays open to the browser for its own window; once the bridge is eligible a
+	// FRESH job (new request id, generation, deadline and digest) goes to it, because a
+	// signed deadline is never widened (CONTROL_JOB_DEADLINE_MAX_MS) and the first job
+	// expires long before a cold start ends. The 30 s request cap is unchanged.
+	waiting:=hint!="" && h.bridge_wait!=nil
+	next_probe:=time.tick_now()
 	for {
 		if mcp.request_cancelled(&h.requests,handle) do return {error="cancelled"}
 		now,clock_ok=auth.now_unix_ms(h.delegation.auth)
-		if !clock_ok || now>=job.deadline_ms || time.tick_since(device_started)>=time.Duration(window)*time.Millisecond || time.tick_since(started)>=29*time.Second do return {error="decryption_unavailable"}
-		result,ok:=mcp.worker_result(&h.workers,job.request_id,job.generation)
-		if ok {
-			device,registration:=mcp.worker_receiver(&h.workers,job.request_id,job.generation)
-			if registration!="" && !mcp.worker_registered(&h.registrations,view.owner,device,registration,now) {if result!="" do crypto.zero_explicit(raw_data(result),len(result));return {error="decryption_unavailable"}}
-			return {response=result}
+		if !clock_ok do return {error="decryption_unavailable"}
+		browser_open:=now<job.deadline_ms && time.tick_since(device_started)<time.Duration(window)*time.Millisecond
+		if waiting && time.tick_since(started)>=mcp_wake_wait do waiting=false
+		if (!browser_open && !waiting) || time.tick_since(started)>=29*time.Second {
+			// The cloud bridge's hint (C7b), only once the device fallback also failed.
+			if hint!="" do return {error=strings.concatenate({"decryption_unavailable: ",hint},context.temp_allocator)}
+			return {error="decryption_unavailable"}
+		}
+		if browser_open {
+			result,ok:=mcp.worker_result(&h.workers,job.request_id,job.generation)
+			if ok {
+				device,registration:=mcp.worker_receiver(&h.workers,job.request_id,job.generation)
+				if registration!="" && !mcp.worker_registered(&h.registrations,view.owner,device,registration,now) {if result!="" do crypto.zero_explicit(raw_data(result),len(result));return {error="decryption_unavailable"}}
+				return {response=result}
+			}
+		}
+		if waiting && time.tick_since(next_probe)>=0 {
+			next_probe=time.tick_add(time.tick_now(),MCP_WAKE_PROBE)
+			ready,keep,probe_hint:=h.bridge_wait(h.bridge_ctx,job)
+			if probe_hint!="" do hint=probe_hint
+			if ready {
+				if resp,done:=mcp_device_fresh_bridge_job(h,view,op,job,&hint,started);done do return resp
+			} else if !keep {
+				waiting=false // start failed, refused (a hold) or turned off: stop waiting
+			}
 		}
 		time.sleep(20*time.Millisecond)
 	}
 }
+// How long a device job waits for a waking cloud bridge (REQ-CLD-20), and how often
+// it asks whether the bridge is eligible yet. A fresh job sent at the bound still
+// has its dispatch wait (1.5 s) inside the 29 s cap. A variable only so tests can
+// shorten it; production never changes it.
+MCP_WAKE_WAIT :: 24*time.Second
+#assert(MCP_WAKE_WAIT<29*time.Second)
+mcp_wake_wait:=MCP_WAKE_WAIT
+MCP_WAKE_PROBE :: 250*time.Millisecond
+
+// mcp_device_fresh_bridge_job copies first (same payload, grant, consent and directory
+// snapshot) under a new request id and generation, a fresh device window and a new
+// digest, and offers it to the bridge seam. done=true only for an answer (verified as
+// in the first attempt); a miss leaves the caller waiting.
+@(private="file")
+mcp_device_fresh_bridge_job :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View,op:^mcp.Control_Transform,first:vault.Control_Job,hint:^string,started:time.Tick)->(mcp.Delegation_Result,bool) {
+	now,clock_ok:=auth.now_unix_ms(h.delegation.auth)
+	if !clock_ok do return {},false
+	fresh:=first
+	fresh.request_id,_=auth.random_token();fresh.generation,_=auth.random_token()
+	if fresh.request_id=="" || fresh.generation=="" do return {},false
+	window:=i64(4000)
+	if mcp_device_job_is_bundle(op,fresh.operation) {
+		left:=i64((24*time.Second-time.tick_since(started))/time.Millisecond)
+		window=max(i64(4000),min(vault.control_job_deadline_max_ms(fresh.operation,fresh.tool)-1000,left))
+	}
+	fresh.deadline_ms=min(now+window,view.expires_ms)
+	if fresh.deadline_ms<=now do return {},false
+	fresh.digest="";fresh.digest=vault.control_job_digest(fresh)
+	if !mcp.worker_begin(&h.workers,fresh) do return {},false
+	defer mcp.worker_end(&h.workers,fresh.request_id,fresh.generation)
+	result,ok,bridge_hint:=h.bridge_transform(h.bridge_ctx,fresh)
+	if bridge_hint!="" do hint^=bridge_hint
+	if !ok do return {},false
+	device,registration:=mcp.worker_receiver(&h.workers,fresh.request_id,fresh.generation)
+	if registration!="" && !mcp.worker_registered(&h.registrations,view.owner,device,registration,now) {if result!="" do crypto.zero_explicit(raw_data(result),len(result));return {error="decryption_unavailable"},true}
+	return {response=result},true
+}
+
 mcp_worker_handler :: proc(ctx:rawptr,req:Request)->Response {
 	h:=(^MCP_Control_Handlers)(ctx)
 	principal,device,ok,resp:=mcp_delegation_user(h.delegation,req,true)

@@ -138,7 +138,7 @@ bridge_get_by_column :: proc(ctx: rawptr, column, value: string) -> (domain.Brid
 
 	impl := (^Bridge_Repo_SQLite)(ctx)
 	stmt: sqlite3_stmt = nil
-	query := fmt.tprintf("SELECT bridge_id, owner_user_id, label, label_is_user_customized, machine_hostname, machine_os, machine_arch, capabilities_json, hub_url, status, bridge_token_hash, created_at, updated_at, last_seen_at, revoked_at, version, commit_sha, build_timestamp, update_status, update_message, update_progress, update_error, vault_status, enrollment_pending_until, plan_disabled_at FROM bridges WHERE %s = ?;", column)
+	query := fmt.tprintf("SELECT bridge_id, owner_user_id, label, label_is_user_customized, machine_hostname, machine_os, machine_arch, capabilities_json, hub_url, status, bridge_token_hash, created_at, updated_at, last_seen_at, revoked_at, version, commit_sha, build_timestamp, update_status, update_message, update_progress, update_error, vault_status, enrollment_pending_until, plan_disabled_at, kind FROM bridges WHERE %s = ?;", column)
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK do return domain.Bridge{}, false, domain.domain_error(.Internal_Error, "failed to prepare bridge lookup")
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, value)
@@ -160,7 +160,7 @@ bridge_get_by_column :: proc(ctx: rawptr, column, value: string) -> (domain.Brid
 bridge_list_by_owner_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID) -> ([]domain.Bridge, domain.Domain_Error) {
 	impl := (^Bridge_Repo_SQLite)(ctx)
 	stmt: sqlite3_stmt = nil
-	query := "SELECT bridge_id, owner_user_id, label, label_is_user_customized, machine_hostname, machine_os, machine_arch, capabilities_json, hub_url, status, bridge_token_hash, created_at, updated_at, last_seen_at, revoked_at, version, commit_sha, build_timestamp, update_status, update_message, update_progress, update_error, vault_status, enrollment_pending_until, plan_disabled_at FROM bridges WHERE owner_user_id = ? AND enrollment_pending_until = '' ORDER BY updated_at DESC;"
+	query := "SELECT bridge_id, owner_user_id, label, label_is_user_customized, machine_hostname, machine_os, machine_arch, capabilities_json, hub_url, status, bridge_token_hash, created_at, updated_at, last_seen_at, revoked_at, version, commit_sha, build_timestamp, update_status, update_message, update_progress, update_error, vault_status, enrollment_pending_until, plan_disabled_at, kind FROM bridges WHERE owner_user_id = ? AND enrollment_pending_until = '' ORDER BY updated_at DESC;"
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK do return nil, domain.domain_error(.Internal_Error, "failed to prepare bridge list")
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, string(owner_user_id))
@@ -175,7 +175,7 @@ bridge_list_by_owner_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID) 
 bridge_list_pending_sqlite :: proc(ctx: rawptr) -> ([]domain.Bridge, domain.Domain_Error) {
 	impl := (^Bridge_Repo_SQLite)(ctx)
 	stmt: sqlite3_stmt = nil
-	query := "SELECT bridge_id, owner_user_id, label, label_is_user_customized, machine_hostname, machine_os, machine_arch, capabilities_json, hub_url, status, bridge_token_hash, created_at, updated_at, last_seen_at, revoked_at, version, commit_sha, build_timestamp, update_status, update_message, update_progress, update_error, vault_status, enrollment_pending_until, plan_disabled_at FROM bridges WHERE enrollment_pending_until != '';"
+	query := "SELECT bridge_id, owner_user_id, label, label_is_user_customized, machine_hostname, machine_os, machine_arch, capabilities_json, hub_url, status, bridge_token_hash, created_at, updated_at, last_seen_at, revoked_at, version, commit_sha, build_timestamp, update_status, update_message, update_progress, update_error, vault_status, enrollment_pending_until, plan_disabled_at, kind FROM bridges WHERE enrollment_pending_until != '';"
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK do return nil, domain.domain_error(.Internal_Error, "failed to prepare pending bridge list")
 	defer sqlite3_finalize(stmt)
 	out := make([dynamic]domain.Bridge)
@@ -261,6 +261,8 @@ bridge_from_stmt :: proc(stmt: sqlite3_stmt) -> domain.Bridge {
 		vault_status = column_text(stmt, 22),
 		enrollment_pending_until = column_text(stmt, 23),
 		plan_disabled_at = column_text(stmt, 24),
+		// bridges.kind (migration 395): "local" or "remote" (C4.1).
+		kind = column_text(stmt, 25),
 	}
 }
 

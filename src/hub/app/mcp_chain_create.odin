@@ -48,7 +48,9 @@ mcp_create_chain :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,args:mcp.Con
 	// Native coordinator naming: prepare_instance mints "<agent name> #<n>" for the
 	// instance and conversation, like POST /task-chains. The chain keeps the caller
 	// title. A sealed agent name yields "<token> #<n>"; MCP readers open embedded tokens.
-	inst,prepared,perr:=agent.create_instance_stopped(&g.agents,principal,{
+	// The connected user's request through their grant (C4.1's user_caller): a named
+	// remote bridge that sleeps is accepted, and its start waits for it (C4.2a).
+	inst,prepared,perr:=agent.create_instance_stopped(&g.agents,mcp.delegated_auth(view.owner,view.grant),{
 		fleet_scope="chain",
 		agent_id=args.coordinator_agent_id,bridge_id=args.bridge_id,project_id=domain.Project_ID(args.project_id),chain_id=string(chain.chain_id),
 		provider=provider,provider_profile=args.provider_profile,model=model,
@@ -76,9 +78,12 @@ mcp_create_chain :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,args:mcp.Con
 	if !valid || !mcp.access_same(view,fresh) {
 		return result,"coordinator_launch_not_dispatched"
 	}
-	if _,_,sent,_:=agent.start(&g.agents,principal,inst.agent_instance_id,{if_live=.Refuse,reason=.Chain_Create});!sent {
+	pending:=""
+	if _,_,sent,_:=agent.start(&g.agents,principal,inst.agent_instance_id,{if_live=.Refuse,reason=.Chain_Create,pending_out=&pending});!sent {
 		return result,"coordinator_launch_unconfirmed"
 	}
+	// C4.2a: the coordinator waits for the remote bridge to start and report.
+	result.pending_start=pending
 	return result,""
 }
 

@@ -65,6 +65,12 @@ bridge_local_endpoint_start_unix :: proc(config: Bridge_Local_Endpoint_Config) -
 	// Replaces a stale socket file; 0600 owner-only local Bridge socket on Unix.
 	fd, ok := local_socket.listen(path, 16)
 	if !ok do return false
+	// Uid-separated remote mode (C3.4): agents (box) run ham-ctl, so the socket is 0660
+	// in heimdall:box's agents dir; who is calling is still decided per process.
+	if bridge_remote_uid_active() && !bridge_remote_uid_share_socket(path) {
+		local_socket.close(fd)
+		return false
+	}
 	if !bridge_os_socket_close_on_exec(i64(fd)) {
 		local_socket.close(fd)
 		return false
@@ -219,6 +225,18 @@ bridge_local_endpoint_unix_client_thread :: proc(client: local_socket.Socket) {
 			line := strings.trim_space(raw_line)
 			if line == "" do continue
 			if inst, sub_ok := bridge_local_subscribe_instance(line, &caller); sub_ok { registered_instance = inst; bridge_wrapper_push_register_unix(inst, client) }
+			// A sandbox wrapper turns this connection into its instance's channel
+			// (sandbox_launcher.odin); the channel owns the socket from here on. A
+			// failed attach closes the connection: it is never served as an
+			// ordinary, unprofiled bridge.sock client.
+			switch bridge_sandbox_try_attach(line, &caller, client) {
+			case .Not_Attach:
+			case .Attached:
+				proxy_owned = true
+				return
+			case .Refused, .Granted:
+				return
+			}
 			bridge_local_request_peer, bridge_local_request_peer_set = client, true
 			resp := bridge_local_endpoint_handle_jsonl_line(line, &caller)
 			bridge_local_request_peer_set = false
@@ -328,6 +346,17 @@ bridge_local_endpoint_handle_jsonl_line :: proc(line: string, caller: ^Caller_Co
 	defer if params_owned do delete(params)
 	if !params_owned do params = "{}"
 	if bridge_local_spoofable_params(params) do return bridge_local_response_error(request_id, "forbidden", "local callers cannot spoof owner, sender, instance, or Hub credentials")
+	// A sandboxed instance's channel passes the deny-by-default capability profile
+	// before any routing (docs/specs/sandboxed-agents.md §5.3).
+	if caller != nil && caller.transport == .Channel {
+		admitted, refused, why := bridge_sandbox_channel_admit(caller, method, params)
+		if refused do return bridge_local_response_error(request_id, "capability_refused", why)
+		if admitted != params {
+			if params_owned do delete(params)
+			params_owned = false
+			params = admitted
+		}
+	}
 	// The supervisor's agent gate: its own control token, never an agent token.
 	if strings.has_prefix(method, "supervisor.") do return bridge_supervisor_control_handle(request_id, method, token)
 	// The desktop app's browser relay: its own control token (browser_desktop.odin).

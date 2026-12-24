@@ -33,7 +33,7 @@ EV_RECOVERY_RESOLVED  :: "recovery_resolved"  // {recovery_task_id, cause} — r
 EV_RECOVERY_ESCALATED :: "recovery_escalated" // {cause, reason, in_review, recovery_task_id?, previous_block?} — parked on the user; no recovery task is open
 // Audit-only kinds (no fold effect):
 EV_CREATED           :: "created"
-EV_RECOVERY_RESTARTED :: "recovery_restarted" // {agent_id, target} — the one automatic restart before a recovery task
+EV_RECOVERY_RESTARTED :: "recovery_restarted" // {agent_id, target[, sandbox_cause, sandbox_restart, sandbox_restarts_max]} — an automatic restart before a recovery task
 EV_UPDATED           :: "updated"            // {fields:[…]}
 EV_DEP_ADDED         :: "dep_added"          // {depends_on}
 EV_DEP_REMOVED       :: "dep_removed"        // {depends_on}
@@ -99,10 +99,20 @@ actor_from_auth :: proc(auth: contracts.Auth_Context) -> Actor {
 
 hub_actor :: proc() -> Actor { return Actor{kind = ACTOR_HUB} }
 
+// actor_content_origin (M1.9): an event an agent writes (submit, handoff, block,
+// review, ...) is stamped "sandbox" when that instance's current generation was
+// launched sandboxed; every other actor is host.
+actor_content_origin :: proc(svc: ^Service, actor: Actor) -> string {
+	if svc == nil || actor.kind != ACTOR_AGENT || actor.id == "" do return domain.CONTENT_ORIGIN_HOST
+	return iface.agent_instance_id_content_origin(svc.agents, actor.id)
+}
+
 // append_event writes one event for `task` (within the caller's unit of work)
 // and returns it with its event_id. The payload must already be a JSON object
 // (use the json_* helpers below); it is stored verbatim.
-append_event :: proc(repo: ^iface.Taskchain_Repository, clock: ^platform.Clock, task: domain.Task, actor: Actor, kind: string, payload_json: string) -> (domain.Task_Event, bool, domain.Domain_Error) {
+// origin stamps the row's provenance (M1.9; domain.CONTENT_ORIGIN_*); record_event
+// derives it from the acting instance's launch mode.
+append_event :: proc(repo: ^iface.Taskchain_Repository, clock: ^platform.Clock, task: domain.Task, actor: Actor, kind: string, payload_json: string, origin := domain.CONTENT_ORIGIN_HOST) -> (domain.Task_Event, bool, domain.Domain_Error) {
 	ev := domain.Task_Event{
 		task_id = task.task_id,
 		chain_id = task.chain_id,
@@ -112,6 +122,7 @@ append_event :: proc(repo: ^iface.Taskchain_Repository, clock: ^platform.Clock, 
 		actor_id = actor.id,
 		kind = kind,
 		payload_json = payload_json if strings.trim_space(payload_json) != "" else "{}",
+		content_origin = origin,
 	}
 	saved, ok, err := iface.taskchain_append_event(repo, ev)
 	if ok {

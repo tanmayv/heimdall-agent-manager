@@ -18,10 +18,14 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
+import "core:time"
+import platform "odin_test:hub/platform"
+import rb "odin_test:hub/service/remote_bridge"
 import contracts "odin_test:contracts"
 import app "odin_test:hub/app"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
+import vault "odin_test:lib/vault"
 import api_http "odin_test:hub/transport/http"
 import bridge_service "odin_test:hub/service/bridge"
 
@@ -57,14 +61,29 @@ Attach_Enrollment :: struct {
 // attach_enroll authorizes a bridge grant (optionally carrying a previous_bridge_id
 // hint), resolves it on /device/verify as the approver, approves it (optionally onto
 // target_bridge_id) and, if approved, polls its credential. Nothing is committed.
-attach_enroll :: proc(graph: ^app.App_Graph, headers: []contracts.HTTP_Header, label: string, target_bridge_id := "", previous_bridge_id := "", root_seed: u16 = VT_ROOT_SEED) -> (out: Attach_Enrollment, ok: bool) {
+// A remote enrolment first gives the account a current recovery key and records an
+// Enable ceremony marker, as Enable does (C6.1: the approval commit requires both),
+// unless recovery = false / marker = false.
+attach_enroll :: proc(graph: ^app.App_Graph, headers: []contracts.HTTP_Header, label: string, target_bridge_id := "", previous_bridge_id := "", root_seed: u16 = VT_ROOT_SEED, remote := false, recovery := true, marker := true) -> (out: Attach_Enrollment, ok: bool) {
 	user_id, version, vault_ok := vt_ensure_vault(graph, headers, root_seed)
 	if !vault_ok do return out, false
-	br, approval := vt_bridge_approval(graph, user_id, version, root_seed)
+	if remote && recovery {
+		version, vault_ok = vt_ensure_recovery(graph, user_id, root_seed)
+		if !vault_ok do return out, false
+	}
+	if remote && marker do attach_enrol_marker(graph, user_id)
+	br: Vt_Dev
+	approval: string
+	if remote {
+		br, approval = vt_remote_bridge_approval(graph, user_id, version, root_seed)
+	} else {
+		br, approval = vt_bridge_approval(graph, user_id, version, root_seed)
+	}
 	out.identity_id = br.id
 	pair_lookup := vt_lookup(br.sign_pub)
 	hint := ""
 	if previous_bridge_id != "" do hint = strings.concatenate({`,"previous_bridge_id":"`, previous_bridge_id, `"`}, context.temp_allocator)
+	if remote do hint = strings.concatenate({hint, `,"bridge_device_kind":"remote_bridge","bridge_wrap_public_key":"`, br.ecdh_pub, `"`}, context.temp_allocator)
 	authorize_body := strings.concatenate({
 		`{"client":"ham-bridge","device_label":"`, label,
 		`","os":"linux","os_user":"tester","bridge_public_key":"`, DEVICE_TEST_PUBLIC_KEY,
@@ -105,6 +124,17 @@ attach_enroll :: proc(graph: ^app.App_Graph, headers: []contracts.HTTP_Header, l
 	out.access_token = device_test_json_string(issued.body, "access_token")
 	out.refresh_token = device_test_json_string(issued.body, "refresh_token")
 	return out, out.bridge_id != "" && out.access_token != ""
+}
+
+// attach_enrol_marker records an unexpired Enable marker on the account's record (what
+// POST /api/v1/remote-bridge/enable does after its checks) when it is disabled or
+// needs_reenroll; an active record is left alone.
+attach_enrol_marker :: proc(graph: ^app.App_Graph, user_id: string) {
+	rec, err := rb.get(&graph.remote_bridges, domain.User_ID(user_id))
+	if err.code != .None do return
+	ms, _ := platform.rfc3339_to_unix_ms(platform.clock_now(&graph.clock))
+	exp := platform.format_rfc3339_utc(time.unix(ms / 1000 + 540, 0))
+	_, _ = iface.remote_bridge_set_enrol_marker(&graph.remote_bridge_repo, domain.User_ID(user_id), "test_marker_nonce_00000000000001", exp, rec.state_version)
 }
 
 // attach_commit commits the bridge's pending enrollment through the PRODUCTION commit
@@ -267,4 +297,112 @@ test_device_attach_refuses_foreign_revoked_and_hides_unusable_hints :: proc(t: ^
 	hinted_pending, _ := attach_enroll(&graph, alice[:], "pending-box", previous_bridge_id = pending_box.bridge_id)
 	testing.expect(t, strings.contains(hinted_pending.verify_body, `"previous_bridge_id":""`), hinted_pending.verify_body)
 	testing.expect(t, !strings.contains(hinted_pending.verify_body, fmt.tprintf(`"bridge_id":"%s"`, pending_box.bridge_id)), hinted_pending.verify_body)
+}
+
+// C11.4: GET /api/v1/bridge/self/vault-wrap answers only a remote bridge. A local
+// bridge's own token is refused (it holds no standing wrap or hub half), and the
+// route needs a bridge bearer token at all.
+@(test)
+test_bridge_vault_unlock_refuses_local_bridge :: proc(t: ^testing.T) {
+	// Response bodies are allocated per request; this test does not free them.
+	context.allocator = context.temp_allocator
+	graph: app.App_Graph
+	db_path, built := attach_test_graph(t, &graph, "vault-unlock")
+	defer _ = os.remove(db_path)
+	if !built do return
+	defer app.shutdown_graph(&graph)
+	alice := hub_test_user_headers(&graph, "alice")
+	box, box_ok := attach_enroll(&graph, alice[:], "alice-box")
+	testing.expect(t, box_ok && box.approve_status == 200, box.approve_body)
+	if !box_ok do return
+	testing.expect(t, attach_commit(&graph, box.bridge_id), "enrollment commits")
+	hdr := [?]contracts.HTTP_Header{{name = "Authorization", value = strings.concatenate({"Bearer ", box.access_token}, context.temp_allocator)}}
+	local := api_http.router_dispatch(&graph.router, api_http.Request{method = "GET", path = "/api/v1/bridge/self/vault-wrap", headers = hdr[:], request_id = "req_unlock_local", remote_addr = "127.0.0.1"})
+	testing.expectf(t, local.status == 403, "a local bridge gets 403, got %d %s", local.status, local.body)
+	testing.expect(t, !strings.contains(local.body, "hub_half"), "no half in a refusal")
+	anon := api_http.router_dispatch(&graph.router, api_http.Request{method = "GET", path = "/api/v1/bridge/self/vault-wrap", request_id = "req_unlock_anon", remote_addr = "127.0.0.1"})
+	testing.expectf(t, anon.status == 401, "no bearer token gets 401, got %d", anon.status)
+	// A user session is not a bridge credential.
+	user := api_http.router_dispatch(&graph.router, api_http.Request{method = "GET", path = "/api/v1/bridge/self/vault-wrap", headers = alice[:], request_id = "req_unlock_user", remote_addr = "127.0.0.1"})
+	testing.expectf(t, user.status == 401 || user.status == 403, "a user session gets 401/403, got %d", user.status)
+}
+
+// C11.4 over HTTP: a remote bridge enrolled through the device grant fetches its
+// current-epoch wrap and the hub half with its own token (one audit row per call);
+// the half appears in no other response about this device or bridge; a pending
+// attach and a plan suspension refuse release without auditing; a revoke deletes it.
+@(test)
+test_bridge_vault_unlock_remote_bridge_http :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	graph: app.App_Graph
+	db_path, built := attach_test_graph(t, &graph, "vault-unlock-remote")
+	defer _ = os.remove(db_path)
+	if !built do return
+	defer app.shutdown_graph(&graph)
+	alice := hub_test_user_headers(&graph, "alice")
+	user_id := vt_user_id(&graph, alice[:])
+	box, box_ok := attach_enroll(&graph, alice[:], "cloud-box", remote = true)
+	testing.expect(t, box_ok && box.approve_status == 200, box.approve_body)
+	if !box_ok do return
+	testing.expect(t, attach_commit(&graph, box.bridge_id), "remote enrollment commits")
+	row, row_ok := attach_vault_row(&graph, user_id, box.identity_id)
+	testing.expect(t, row_ok && row.kind == "remote_bridge", "the directory holds a remote_bridge identity")
+
+	unlock :: proc(graph: ^app.App_Graph, token, id: string) -> api_http.Response {
+		hdr := [?]contracts.HTTP_Header{{name = "Authorization", value = strings.concatenate({"Bearer ", token}, context.temp_allocator)}}
+		return api_http.router_dispatch(&graph.router, api_http.Request{method = "GET", path = "/api/v1/bridge/self/vault-wrap", headers = hdr[:], request_id = id, remote_addr = "127.0.0.1"})
+	}
+	releases :: proc(graph: ^app.App_Graph, user_id, device_id: string) -> int {
+		rows, _ := iface.vault_list_remote_releases(&graph.vault_directory_repo, user_id, device_id)
+		return len(rows)
+	}
+	first := unlock(&graph, box.access_token, "req_unlock_1")
+	testing.expectf(t, first.status == 200, "remote bridge unlock: %d %s", first.status, first.body)
+	half := device_test_json_string(first.body, "hub_half")
+	testing.expect(t, len(half) == 64 && vault.is_lower_hex(half), "a 64-hex hub half")
+	testing.expect(t, device_test_json_string(first.body, "device_id") == box.identity_id, "released to this identity")
+	testing.expect(t, strings.contains(first.body, `"current_epoch":1`) && strings.contains(first.body, box.identity_id), "current-epoch wrap for this device")
+	_ = unlock(&graph, box.access_token, "req_unlock_2")
+	testing.expect_value(t, releases(&graph, user_id, box.identity_id), 2)
+
+	// The half is in no other response describing this device or bridge.
+	others := [?]api_http.Response{
+		api_http.router_dispatch(&graph.router, api_http.Request{method = "GET", path = "/api/v1/vault/directory", headers = alice[:], request_id = "req_dir", remote_addr = "127.0.0.1"}),
+		api_http.router_dispatch(&graph.router, api_http.Request{method = "GET", path = "/api/v1/bridges", headers = alice[:], request_id = "req_bridges", remote_addr = "127.0.0.1"}),
+		api_http.router_dispatch(&graph.router, api_http.Request{method = "GET", path = strings.concatenate({"/api/v1/bridges/", box.bridge_id}, context.temp_allocator), headers = alice[:], request_id = "req_bridge", remote_addr = "127.0.0.1"}),
+	}
+	for r, i in others {
+		testing.expectf(t, r.status == 200, "other response %d: %d", i, r.status)
+		testing.expectf(t, !strings.contains(r.body, half), "the hub half leaked into response %d", i)
+	}
+	testing.expect(t, strings.contains(others[0].body, box.identity_id), "the directory response does describe the device")
+	testing.expect(t, !strings.contains(box.verify_body, half) && !strings.contains(box.approve_body, half), "nor the grant verify/approve responses")
+
+	// Plan suspension: refused, nothing audited, half kept; lifting it restores release.
+	testing.expect_value(t, bridge_service.reconcile_plan_limits(&graph.bridges, user_id, 0).code, domain.Error_Code.None)
+	suspended := unlock(&graph, box.access_token, "req_unlock_suspended")
+	testing.expectf(t, suspended.status >= 400 && !strings.contains(suspended.body, half), "a plan-disabled bridge is refused: %d", suspended.status)
+	testing.expect_value(t, releases(&graph, user_id, box.identity_id), 2)
+	testing.expect_value(t, bridge_service.reconcile_plan_limits(&graph.bridges, user_id, 10).code, domain.Error_Code.None)
+	testing.expect_value(t, unlock(&graph, box.access_token, "req_unlock_resumed").status, 200)
+	testing.expect_value(t, releases(&graph, user_id, box.identity_id), 3)
+
+	// A pending attach of a new remote identity onto this bridge: the OLD token is refused
+	// (it cannot be told apart from the new identity's) and nothing is audited.
+	next, next_ok := attach_enroll(&graph, alice[:], "cloud-box-2", target_bridge_id = box.bridge_id, remote = true)
+	testing.expect(t, next_ok && next.approve_status == 200, next.approve_body)
+	during := unlock(&graph, box.access_token, "req_unlock_attach")
+	testing.expectf(t, during.status == 403 && !strings.contains(during.body, "hub_half"), "old token during a pending attach: %d %s", during.status, during.body)
+	testing.expect_value(t, releases(&graph, user_id, box.identity_id), 3)
+	testing.expect_value(t, releases(&graph, user_id, next.identity_id), 0)
+
+	// The attach commits; the new identity is released; a revoke deletes its half.
+	testing.expect(t, attach_commit(&graph, next.bridge_id), "attach commits")
+	testing.expect_value(t, unlock(&graph, next.access_token, "req_unlock_new").status, 200)
+	hdr := [?]contracts.HTTP_Header{{name = "Authorization", value = strings.concatenate({"Bearer ", next.access_token}, context.temp_allocator)}}
+	revoked := api_http.router_dispatch(&graph.router, api_http.Request{method = "POST", path = "/api/v1/bridge/self/revoke", headers = hdr[:], request_id = "req_revoke", remote_addr = "127.0.0.1"})
+	testing.expectf(t, revoked.status == 200, "self revoke: %d %s", revoked.status, revoked.body)
+	_, has_half, _ := iface.vault_get_remote_half(&graph.vault_directory_repo, user_id, next.identity_id)
+	testing.expect(t, !has_half, "a revoked bridge's hub half is deleted")
+	testing.expect(t, unlock(&graph, next.access_token, "req_unlock_revoked").status >= 400, "a revoked bridge gets nothing")
 }

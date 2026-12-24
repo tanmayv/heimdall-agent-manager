@@ -24,6 +24,7 @@ import local_socket "odin_test:lib/local_socket"
 import agent_runtime "odin_test:lib/agent_runtime"
 import contracts "odin_test:contracts"
 import "base:runtime"
+import "core:crypto"
 import crypto_hash "core:crypto/hash"
 import "core:encoding/hex"
 import "core:fmt"
@@ -250,6 +251,19 @@ bridge_pty_host_ensure_daemon :: proc() -> (string, bool) {
 	breaker_key := strings.concatenate({"pty-host:", socket})
 	defer delete(breaker_key)
 	if !bridge_dependency_breaker_allow(breaker_key) do return "", false
+
+	// Uid-separated remote mode (C3.4): ham-pty-host runs as box, started by the uid
+	// helper; the bridge holds no process handle for it and only connects.
+	if bridge_remote_uid_active() {
+		up := bridge_remote_uid_pty_ensure(socket)
+		if up && !pty_host_daemon_started {
+			sync.atomic_add(&pty_host_daemon_epoch, 1)
+			sync.atomic_add(&pty_host_daemon_generation, 1)
+		}
+		pty_host_daemon_started = pty_host_daemon_started || up
+		bridge_dependency_breaker_record(breaker_key, up)
+		return (socket if up else ""), up
+	}
 
 	// Already up on this bridge's own socket (this process started it, or a prior
 	// instance of THIS bridge left it running across a restart)?
@@ -518,6 +532,21 @@ bridge_pty_host_build_spawn_for_profile :: proc(instance_id, run_dir: string, pr
 	cloned_argv := make([]string, len(agent_argv))
 	for a, i in agent_argv { cloned_argv[i] = strings.clone(a) }
 	delete(agent_argv)
+	// REQ-SBX-2: a registered sandbox launch runs the provider CLI inside a box
+	// through the host wrapper; pty-host still owns the terminal.
+	wrapped, sandbox := bridge_sandbox_spawn_argv(instance_id, cloned_argv, env)
+	switch sandbox {
+	case .Host:
+	case .Wrapped:
+		for a in cloned_argv do delete(a)
+		delete(cloned_argv)
+		cloned_argv = wrapped
+	case .Refused:
+		// Fail closed: a sandbox launch never falls back to running on the host.
+		for a in cloned_argv do delete(a)
+		delete(cloned_argv)
+		return {}, false
+	}
 
 	detect_json := bridge_runtime_startup_detection_arg(profile.startup_detection, profile.name)
 	// The optional environment key fences StartupInput and StartupLaunch; existing
@@ -527,8 +556,13 @@ bridge_pty_host_build_spawn_for_profile :: proc(instance_id, run_dir: string, pr
 	copy(spawn_env[:], env_pairs)
 	delete(env_pairs)
 	append(&spawn_env, [2]string{strings.clone("HEIMDALL_STARTUP_KEY"), bridge_local_hash_token(agent_token)})
+	// C3.3 remote mode: the owner's sealed Claude credential, refetched for THIS launch
+	// (If-None-Match) and set in this agent's env only. No-op on a local bridge.
+	// The other Claude credential variable is dropped from the pairs and from what
+	// ham-pty-host inherits.
+	cred_other := bridge_remote_provider_credential_into_spawn(&spawn_env, profile.name)
 	// The agent never inherits this bridge's own secrets or [bridge].agent_env_deny.
-	removals := bridge_agent_env_removals(bridge_agent_env_inherited(), spawn_env[:], bridge_config.agent_env_deny)
+	removals := bridge_agent_env_removals(bridge_agent_env_inherited(), spawn_env[:], bridge_remote_credential_deny(bridge_config.agent_env_deny, cred_other))
 	append(&spawn_env, ..removals)
 	delete(removals)
 	req := Pty_Host_Spawn_Request{
@@ -551,12 +585,13 @@ bridge_pty_host_build_spawn_for_profile :: proc(instance_id, run_dir: string, pr
 }
 
 // bridge_pty_host_env_pairs converts BR-1's "KEY=VALUE" env slice into the
-// (key,value) pairs the Spawn codec wants. Entries without '=' are skipped.
+// (key,value) pairs the Spawn codec wants. Entries without '=' are skipped. In
+// uid-separated remote mode HOME/USER/LOGNAME are box's (remote_uid_agent_env_pair).
 bridge_pty_host_env_pairs :: proc(env: []string) -> [][2]string {
 	out := make([dynamic][2]string)
 	for e in env {
 		if eq := strings.index_byte(e, '='); eq > 0 {
-			append(&out, [2]string{strings.clone(e[:eq]), strings.clone(e[eq + 1:])})
+			append(&out, [2]string{strings.clone(e[:eq]), strings.clone(remote_uid_agent_env_pair(e[:eq], e[eq + 1:]))})
 		}
 	}
 	return out[:]
@@ -567,7 +602,11 @@ bridge_pty_host_spawn_request_delete :: proc(req: Pty_Host_Spawn_Request) {
 	for a in req.argv do delete(a)
 	if req.argv != nil do delete(req.argv)
 	if req.cwd != "" do delete(req.cwd)
-	for kv in req.env { delete(kv[0]); delete(kv[1]) }
+	// Values are wiped before they are freed: a launch env can carry a credential (C3.3).
+	for kv in req.env {
+		if len(kv[1]) > 0 do crypto.zero_explicit(raw_data(kv[1]), len(kv[1]))
+		delete(kv[0]); delete(kv[1])
+	}
 	if req.env != nil do delete(req.env)
 	if req.detect != "" do delete(req.detect)
 	if req.display_name != "" do delete(req.display_name)
@@ -1090,6 +1129,8 @@ bridge_agent_publish_exit_bound :: proc(instance: string, pid, code: i32, run_co
 	if bridge_agent_launch_exit_reported(instance, launch_key) do return false
 	fmt.println("bridge pty-host: child exited", instance, "pid", pid, "code", code)
 	bridge_runtime_child_exited(instance)
+	// A sandbox launch's child is the wrapper: report how its box ended (§5.10).
+	bridge_sandbox_on_box_exit(instance)
 	// bridge_log relay: an agent that dies within BLOG_EARLY_EXIT_WINDOW of its
 	// launch (the launch record still has the tick) is almost always a provider
 	// CLI problem — not logged in, bad model flag, missing binary — and is the

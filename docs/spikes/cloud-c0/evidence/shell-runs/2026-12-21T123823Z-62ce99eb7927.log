@@ -1,0 +1,9 @@
+# run run_18ef88801525dbe1_62ce99eb7927
+# start 2026-12-21T12:38:23Z status exited exit 0 ms 60378
+$ ./deploy-image.sh ../image-beat
+
+
+Deployed ham-c0-spike triggers (2.15 sec)
+  https://ham-c0-spike.<user>.workers.dev
+Current Version ID: <version-id>
+IMAGE=registry.cloudflare.com/<account-id>/ham-c0-spike-remotebridge:99fe91fc

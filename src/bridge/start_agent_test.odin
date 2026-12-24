@@ -157,6 +157,8 @@ start_bridge_failure :: proc(t:^testing.T,h:^Start_Bridge_Test) {
 		start_bridge_expect_json(t,h.frames[0],"class","recoverable")
 		start_bridge_expect_json(t,h.frames[0],"code","internal_error")
 		start_bridge_expect_json(t,h.frames[0],"cause","agent_launch_failed")
+		// E8-F3: the failed result says why (the hub shows it on the instance).
+		start_bridge_expect_json(t,h.frames[0],"message","denied by fixture")
 	}
 }
 start_bridge_old_launch :: proc(t:^testing.T,h:^Start_Bridge_Test) {

@@ -1,0 +1,3 @@
+*.tar.gz
+config.toml
+bridge-config.mjs

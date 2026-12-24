@@ -288,6 +288,10 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 	// the keyring, which must not stall the hub reader.
 	case "permission_decision":
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Agent, queued = true, requires_id = true, timeout_ms = 5000, cost_units = 1}, true
+	// Spec §5.12: resets the open streams of a revoked sandbox access decision;
+	// cheap and idempotent, inline like other control frames (no command id).
+	case "sandbox_access_revoked":
+		return Bridge_Command_Spec{priority = .Control, queued = false, timeout_ms = 1000, cost_units = 1}, true
 	case "provider_catalog":
 		return Bridge_Command_Spec{priority = .Control, key_kind = .Provider_Discovery, queued = false, timeout_ms = 5000, cost_units = 2}, true
 	case "lsp_send":

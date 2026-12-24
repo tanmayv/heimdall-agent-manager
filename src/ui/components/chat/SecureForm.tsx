@@ -8,7 +8,7 @@ import type { store } from '../../store/store';
 import { selectActiveTheme } from '../../store/themeSlice';
 import { EXPECTED_USER_HEADER, getExpectedUserGeneration } from '../../utils/expectedUser';
 import { getKeyringSession, keyringGeneration, subscribeKeyringSession } from '../../utils/vaultKeyringSession';
-import { kindPolicy, signatureObjectText, SIGN_ALG_ECDSA_P256_SHA256 } from '../../utils/vaultStatements';
+import { isBridgeKind, kindPolicy, signatureObjectText, SIGN_ALG_ECDSA_P256_SHA256 } from '../../utils/vaultStatements';
 import { missingSecureFormChoices, sealSecureForm, secureFormChanged, secureFormId, verifySecureForm, type FormSigner, type FormStatus, type FormView, type VerifiedForm } from '../../utils/secureFormCrypto';
 import darkLogo from '../../../../assets/brand/logos/ninjy-icon-dark-gold.png';
 import lightLogo from '../../../../assets/brand/logos/ninjy-icon-light-gold.png';
@@ -94,7 +94,7 @@ async function verifyViews(views: FormView[], owner: string, conversation: strin
       const { registration, status } = view;
       const { bridge: bridgeId, instance, conversation: signedConversation } = registration.request;
       if (placement && (instance !== placement.instance || bridgeId !== placement.bridge)) throw new Error(blocked);
-      const candidates = [...chain.trusted.values()].filter((d) => d.kind === 'bridge' && d.row.bridge_id === bridgeId
+      const candidates = [...chain.trusted.values()].filter((d) => isBridgeKind(d.kind) && d.row.bridge_id === bridgeId
         && d.sign_alg === SIGN_ALG_ECDSA_P256_SHA256 && !chain.retiredHints.includes(d.device_id));
       const verified = await Promise.any(candidates.map((device) => verifySecureForm(registration,
         { owner, conversation: conversation ?? signedConversation, bridge: bridgeId }, device.sign_public_key)));

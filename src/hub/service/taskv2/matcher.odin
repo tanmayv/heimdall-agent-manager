@@ -8,6 +8,7 @@ import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
 import agent "odin_test:hub/service/agent"
+import placement_service "odin_test:hub/service/placement"
 import jsonx "odin_test:lib/jsonx"
 import fleet_settings "odin_test:hub/service/fleet_settings"
 
@@ -277,6 +278,9 @@ Match_Context :: struct {
 	held:      map[string]bool,
 	coordinator: domain.Agent_Instance,
 	has_coordinator: bool,
+	// Execution mode resolved once per match pass (REQ-SBX-1; cost rules REQ-SCHED-38/40).
+	sandbox_resolved: bool,
+	sandboxed:        bool,
 	now_ms:    i64,
 }
 
@@ -361,8 +365,23 @@ resolve_placement :: proc(ctx: ^Match_Context, task: domain.Task, fleet: domain.
 	if bridge_id == "" do bridge_id = strings.trim_space(fleet.bridge_id)
 	if bridge_id == "" && len(ctx.dirs) > 0 do bridge_id = ctx.dirs[0].bridge_id
 	if bridge_id == "" && ctx.has_coordinator do bridge_id = ctx.coordinator.bridge_id
-	if bridge_id == "" do return Placement{}, false
+	if bridge_id == "" do return choose_placement(ctx, fleet)
 	return placement_on_bridge(ctx, fleet, bridge_id), true
+}
+
+// choose_placement: nothing names a bridge (no pin, fleet row, directory or
+// coordinator), so choose_bridge picks one (C4 plan rev 3 §3.2): an own live bridge
+// that can run the agent, else the remote bridge, else a refusal whose reason replaces
+// placement_missing. A resolved placement never comes here, so a chain tied to an
+// offline local bridge waits for it. No side effects (it never starts a bridge).
+@(private = "file")
+choose_placement :: proc(ctx: ^Match_Context, fleet: domain.Task_Chain_Fleet) -> (Placement, bool) {
+	if ctx.service == nil || ctx.service.agent_service == nil do return Placement{}, false
+	ps := agent.agent_placement(ctx.service.agent_service)
+	choice, err := placement_service.choose_bridge(&ps, string(ctx.chain.owner_user_id), fleet.agent_id, "", "")
+	if err.code != .None do return Placement{}, false
+	if !placement_service.choice_ok(choice) do return Placement{choose_reason = choice.reason, choose_message = choice.message}, false
+	return placement_on_bridge(ctx, fleet, choice.bridge_id), true
 }
 
 // placement_on_bridge: the fleet row's runtime selection and the chain
@@ -405,7 +424,8 @@ grant_work :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.Tas
 	// A task for the coordinator's agent is served only by the coordinator,
 	// which pulls it with `lease next` (REQ-SCHED-13). It is never woken; an
 	// unavailable process gets the Start agent card.
-	if ctx.has_coordinator && assignee == ctx.coordinator.agent_id {
+	sandboxed := ctx_sandboxed(svc, ctx)
+	if ctx.has_coordinator && assignee == ctx.coordinator.agent_id && !sandboxed {
 		if trigger != .Timer do arm_workspace_mapping(svc, ctx, task, coordinator_placement(ctx), ctx.coordinator.agent_id)
 		if failure := coordinator_unavailable(svc, u, ctx); failure.reason != "" {
 			block_ready_agent_in_uow(svc, u, task, ctx.coordinator.agent_id, coordinator_placement(ctx), failure)
@@ -413,6 +433,7 @@ grant_work :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.Tas
 		return
 	}
 	fleet, has_row := fleet_row_for_agent(ctx.fleets[:], assignee)
+	if !has_row && sandboxed do fleet, has_row = sandbox_soloist_fleet(ctx, assignee)
 	if !has_row || fleet.paused do return
 	evs, _ := task_fold_events(svc, task)
 	view := fold_task(evs, fold_input_for_task(task, true))
@@ -424,7 +445,7 @@ grant_work :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.Tas
 	if pok && trigger != .Timer do arm_workspace_mapping(svc, ctx, task, base, fleet.agent_id)
 	pick := pick_instance(svc, u, ctx, task, fleet, base, pok, placement_restriction(task, fleet, true), domain.LEASE_KIND_WORK, prefer)
 	if !pick.found {
-		if pick.why.reason != "" do block_ready_agent_in_uow(svc, u, task, fleet.agent_id, pick.placement, pick.why)
+		if pick.why.reason != "" do block_ready_agent_in_uow(svc, u, task, fleet.agent_id, pick.placement, pick.why, cause = sandbox_cause(pick.why))
 		return
 	}
 	// The chain cap queues the grant silently; a slot frees by an event that
@@ -485,13 +506,14 @@ grant_reviews :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 		if !agent_review_owed(reviews, task, agent_id) do continue
 		if review_lease_live_for(ctx, svc, task.task_id, agent_id) do continue
 		// The coordinator pulls a review it owes (REQ-SCHED-13).
-		if ctx.has_coordinator && agent_id == ctx.coordinator.agent_id {
+		if ctx.has_coordinator && agent_id == ctx.coordinator.agent_id && !ctx_sandboxed(svc, ctx) {
 			if unavailable := coordinator_unavailable(svc, u, ctx); unavailable.reason != "" {
 				failure, failed_agent, failed_placement = unavailable, agent_id, coordinator_placement(ctx)
 			}
 			continue
 		}
 		fleet, has_row := fleet_row_for_agent(ctx.fleets[:], agent_id)
+		if !has_row && ctx_sandboxed(svc, ctx) do fleet, has_row = sandbox_soloist_fleet(ctx, agent_id)
 		if !has_row || fleet.paused do continue
 		base, pok := resolve_placement(ctx, task, fleet, false)
 		pick := pick_instance(svc, u, ctx, task, fleet, base, pok, placement_restriction(task, fleet, false), domain.LEASE_KIND_REVIEW, "")
@@ -529,7 +551,7 @@ grant_reviews :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 	// While another review lease runs, its release rematches and decides then.
 	if failure.reason == "" do return
 	for l in ctx.leases do if l.task_id == task.task_id && l.kind == domain.LEASE_KIND_REVIEW do return
-	block_ready_agent_in_uow(svc, u, task, failed_agent, failed_placement, failure)
+	block_ready_agent_in_uow(svc, u, task, failed_agent, failed_placement, failure, cause = sandbox_cause(failure))
 }
 
 // review_lease_live_for: an instance of `agent_id` already holds an active
@@ -598,7 +620,12 @@ Pick :: struct {
 // coordinator, never woken or JIT-copied (REQ-SCHED-13).
 @(private = "file")
 pick_instance :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.Task, fleet: domain.Task_Chain_Fleet, base: Placement, base_ok: bool, restrict, kind, prefer: string) -> Pick {
-	if ctx.has_coordinator && fleet.agent_id == ctx.coordinator.agent_id do return {placement = base}
+	// In a sandbox chain the coordinator (or soloist) instance only coordinates:
+	// its agent's items go to a separate, sandboxed instance of the same agent
+	// (reuse_scan already skips the coordinator instance), spec §2.
+	coordinator_pulls := ctx.has_coordinator && fleet.agent_id == ctx.coordinator.agent_id
+	if coordinator_pulls && ctx_sandboxed(svc, ctx) do coordinator_pulls = false
+	if coordinator_pulls do return {placement = base}
 	// A waiting claim is a reservation for this exact instance, including rework.
 	for claim in ctx.leases {
 		if claim.task_id != task.task_id || claim.phase != domain.LEASE_PHASE_WAITING || claim.kind != kind do continue
@@ -620,6 +647,7 @@ pick_instance :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 				if problem := instance_runtime_failure(svc, inst); problem.reason != "" do return {placement = placement, why = problem}
 			}
 			if kind == domain.LEASE_KIND_WORK && placement.directory_id != "" && directory_has_work_lease_ctx(ctx, placement.directory_id) do return {placement = placement}
+			if why := sandbox_placement_failure(svc, ctx, placement); why.reason != "" do return {placement = placement, why = why}
 			return {inst = inst, placement = placement, found = true, counted = instance_slot_counted(svc, ctx, u, inst)}
 		}
 	}
@@ -630,7 +658,10 @@ pick_instance :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 	// Recheck this task just after the earliest actual retry deadline.
 	if scan.retry_due_ms > 0 do timers_arm(svc, .Rematch, string(task.task_id), scan.retry_due_ms + 1000, domain.task_state_string(task.state))
 	choose :: proc(svc: ^Service, ctx: ^Match_Context, u: ^Uow, fleet: domain.Task_Chain_Fleet, inst: domain.Agent_Instance) -> Pick {
-		return {inst = inst, placement = placement_on_bridge(ctx, fleet, inst.bridge_id), found = true, counted = instance_slot_counted(svc, ctx, u, inst)}
+		placement := placement_on_bridge(ctx, fleet, inst.bridge_id)
+		// A reused instance on a bridge that cannot sandbox blocks visibly too (REQ-SBX-2).
+		if why := sandbox_placement_failure(svc, ctx, placement); why.reason != "" do return {placement = placement, why = why}
+		return {inst = inst, placement = placement, found = true, counted = instance_slot_counted(svc, ctx, u, inst)}
 	}
 	// Capacity bounds every pick that starts a process: a stopped previous
 	// holder or warm instance is re-bootstrapped by the wake, so it may only be
@@ -654,6 +685,7 @@ pick_instance :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 	// checked before an unusable instance's card (as before reuse).
 	if !base_ok do return {placement = base}
 	if reason, _ := placement_problem(svc, ctx, base, true, fleet.agent_id); reason != "" do return {placement = base}
+	if why := sandbox_placement_failure(svc, ctx, base); why.reason != "" do return {placement = base, why = why}
 	if scan.failure.reason != "" {
 		// A stale pinned instance blocks with its own runtime, not the placement's.
 		if scan.have_stale && scan.failure.reason == scan.stale_problem {
@@ -743,7 +775,10 @@ grant_inline_for_instance :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_Cha
 	ctx, ok, _ := load_match_context(svc, chain, with_tasks = false)
 	if !ok do return {}, {}, false, refusal
 	defer destroy_match_context(&ctx)
-	if ctx.held[inst.agent_instance_id] do return {}, {}, false, refusal
+	// A live claim ends the pull. A waiting one does not: lease_next re-activates it once
+	// its task is ready again (the bridge dropped and came back), and grant_in_uow refuses
+	// any other task while it is held.
+	for l in ctx.leases do if l.holder_instance_id == inst.agent_instance_id && l.phase != domain.LEASE_PHASE_WAITING do return {}, {}, false, refusal
 	fleet, has_fleet := puller_fleet_row(&ctx, inst, is_coordinator(svc, chain, inst.agent_instance_id))
 	if !has_fleet do return {}, {}, false, refusal
 	actor := Actor{kind = ACTOR_AGENT, id = inst.agent_instance_id}
@@ -969,6 +1004,11 @@ dispatch_blockers :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.
 	}
 	placement, pok := resolve_placement(&ctx, task, fleet, true)
 	if !pok {
+		// choose_bridge's refusal (C4.1) when it gave one, so this agrees with the card.
+		if placement.choose_message != "" {
+			append(&out, fmt.tprintf("%s: %s (%s; no task pin, fleet bridge, chain directory or coordinator bridge)", fleet.agent_id, placement.choose_message, placement.choose_reason))
+			return out[:]
+		}
 		append(&out, fmt.tprintf("%s: no bridge placement can be resolved (no task pin, fleet bridge, chain directory or coordinator bridge)", fleet.agent_id))
 		return out[:]
 	}

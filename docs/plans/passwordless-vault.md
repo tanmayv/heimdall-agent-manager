@@ -493,6 +493,7 @@ Acceptance: script exits 0 on Windows; output lists each step PASS/FAIL. Add it 
 | Nonce reuse | Random 96-bit nonces. PTY salt is fresh per worker and per epoch, and seq never resets under a salt. Each epoch has its own key. |
 | CAS races | Single-transaction versioned UPDATE; 409 leads to re-verify and retry. |
 | Randomness failure | WebCrypto throws. Odin uses `lib/os_random` and `crypto.rand_bytes`; any failure aborts sealing and key generation. |
+| Remote (cloud) bridge unlocks with no device online | Opt-in. Standing wrap only for kind `remote_bridge`, sealed to a wrap key the approver verified under key_mac; the wrap private key is split between the bridge's cloud state and a hub half released only to its live identity and audited. Residual: whoever runs code in the cloud account can unlock until revoked. See `docs/remote-bridge-vault.md`. |
 | Compromised UI origin | Out of scope and stated as residual. The hub serves the JS, as already noted at `BridgeEnrollmentApprovalPage.tsx:36-41`. |
 
 ## 4. Verification commands (Windows)

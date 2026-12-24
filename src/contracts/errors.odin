@@ -58,6 +58,7 @@ Error_Code :: enum {
 	ACP_Installing,
 	Account_Mismatch,
 	Version_Conflict,
+	Capability_Refused,
 }
 
 Error_Code_Info :: struct {
@@ -97,6 +98,9 @@ ERROR_CODE_TABLE :: [Error_Code]Error_Code_Info{
 	// {"current_version":N} so the client can rebase and retry.
 	.Version_Conflict     = {"version_conflict",     .recoverable, 409},
 	.Vault_Locked         = {"vault_locked",         .recoverable, 423}, // RFC 4918 Locked: retry after unseal
+	// Sandboxed agents (M1.9): the caller's sandbox does not allow this action
+	// (e.g. touching another task chain). Retrying cannot succeed.
+	.Capability_Refused   = {"capability_refused",   .fatal,       403},
 }
 
 error_code_string :: proc(code: Error_Code) -> string {

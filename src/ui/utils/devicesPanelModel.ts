@@ -2,7 +2,7 @@
 // Pure: built only from a VERIFIED chain, so labels and approvers are the signed ones.
 
 import { fingerprintFor } from './deviceIdentity.ts';
-import { kindPolicy } from './vaultStatements.ts';
+import { isBridgeKind, kindPolicy } from './vaultStatements.ts';
 import { remainingApprovers, type DirectoryDevice, type VerifiedChain } from './vaultDirectoryVerify.ts';
 
 export type DeviceRowStatus = 'approved' | 'pending' | 'revoked' | 'untrusted';
@@ -100,5 +100,5 @@ export async function buildDeviceRows(chain: VerifiedChain, currentDeviceId: str
 /** Settings → Devices sections: bridges apart from browsers/recovery keys, revoked rows hidden. */
 export function splitDeviceRows(rows: readonly DeviceRow[]): { bridges: DeviceRow[]; devices: DeviceRow[] } {
   const live = rows.filter((r) => r.status !== 'revoked');
-  return { bridges: live.filter((r) => r.kind === 'bridge'), devices: live.filter((r) => r.kind !== 'bridge') };
+  return { bridges: live.filter((r) => isBridgeKind(r.kind)), devices: live.filter((r) => !isBridgeKind(r.kind)) };
 }

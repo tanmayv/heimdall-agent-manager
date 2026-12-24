@@ -199,7 +199,7 @@ lease_handoff :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Handof
 		json_str(&p, "lease_id", claim.lease_id); json_str(&p, "kind", claim.kind)
 		summary := strings.trim_space(input.summary)
 		json_str(&p, "summary", summary)
-		_, saved, event_err := append_event(svc.repo, svc.clock, task, Actor{kind = ACTOR_AGENT, id = inst.agent_instance_id}, EV_CLAIM_RELEASED, json_end(&p))
+		_, saved, event_err := append_event(svc.repo, svc.clock, task, Actor{kind = ACTOR_AGENT, id = inst.agent_instance_id}, EV_CLAIM_RELEASED, json_end(&p), actor_content_origin(svc, Actor{kind = ACTOR_AGENT, id = inst.agent_instance_id}))
 		if saved {
 			mark_instance_idle(svc, &u, inst.agent_instance_id, platform.clock_now(svc.clock))
 			effect_publish_task(&u, task, EV_CLAIM_RELEASED)
@@ -1152,7 +1152,7 @@ approve_and_publish_chain_in_uow :: proc(svc: ^Service, u: ^Uow, chain_in: domai
 			t_copy = saved_t
 		}
 		if !event_exists(svc, t_copy, EV_PUBLISHED) {
-			if _, pok_ev, perr_ev := append_event(svc.repo, svc.clock, t_copy, actor, EV_PUBLISHED, "{}"); !pok_ev {
+			if _, pok_ev, perr_ev := append_event(svc.repo, svc.clock, t_copy, actor, EV_PUBLISHED, "{}", actor_content_origin(svc, actor)); !pok_ev {
 				return {}, nil, false, perr_ev
 			}
 		}
@@ -1195,10 +1195,10 @@ approve_and_publish_chain_in_uow :: proc(svc: ^Service, u: ^Uow, chain_in: domai
 		if !tok do return {}, nil, false, terr
 		cp := json_begin()
 		json_raw(&cp, "brief", saved_t.brief_json)
-		if _, cok_ev, cerr_ev := append_event(svc.repo, svc.clock, saved_t, actor, EV_CREATED, json_end(&cp)); !cok_ev {
+		if _, cok_ev, cerr_ev := append_event(svc.repo, svc.clock, saved_t, actor, EV_CREATED, json_end(&cp), actor_content_origin(svc, actor)); !cok_ev {
 			return {}, nil, false, cerr_ev
 		}
-		if _, pok_ev, perr_ev := append_event(svc.repo, svc.clock, saved_t, actor, EV_PUBLISHED, "{}"); !pok_ev {
+		if _, pok_ev, perr_ev := append_event(svc.repo, svc.clock, saved_t, actor, EV_PUBLISHED, "{}", actor_content_origin(svc, actor)); !pok_ev {
 			return {}, nil, false, perr_ev
 		}
 		append(&created, saved_t)
@@ -1218,7 +1218,7 @@ approve_and_publish_chain_in_uow :: proc(svc: ^Service, u: ^Uow, chain_in: domai
 
 			dp := json_begin()
 			json_str(&dp, "depends_on", string(dep_id))
-			if _, eok, eerr := append_event(svc.repo, svc.clock, created[idx], actor, EV_DEP_ADDED, json_end(&dp)); !eok {
+			if _, eok, eerr := append_event(svc.repo, svc.clock, created[idx], actor, EV_DEP_ADDED, json_end(&dp), actor_content_origin(svc, actor)); !eok {
 				return {}, nil, false, eerr
 			}
 		}

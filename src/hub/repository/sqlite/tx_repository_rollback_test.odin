@@ -50,7 +50,7 @@ test_project_write_survives_other_thread_rollback :: proc(t: ^testing.T) {
     conn, opened, _ := open(":memory:")
     if !testing.expect(t, opened) do return
     defer close(&conn)
-    testing.expect(t, exec(&conn, "CREATE TABLE projects(project_id TEXT PRIMARY KEY, owner_user_id TEXT, name TEXT, slug TEXT, description TEXT, repo_url TEXT, vcs_kind TEXT, default_path TEXT, state TEXT, created_at TEXT, updated_at TEXT);"))
+    testing.expect(t, exec(&conn, "CREATE TABLE projects(project_id TEXT PRIMARY KEY, owner_user_id TEXT, name TEXT, slug TEXT, description TEXT, repo_url TEXT, vcs_kind TEXT, default_path TEXT, state TEXT, created_at TEXT, updated_at TEXT, execution_mode TEXT NOT NULL DEFAULT 'host');"))
     expect_repository_write_survives_rollback(t, &conn, proc(c: ^Conn) -> bool {
         impl: Project_Repo_SQLite
         repo := new_project_repository(&impl, c)

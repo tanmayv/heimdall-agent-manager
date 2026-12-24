@@ -2,6 +2,8 @@ package app
 
 
 import apps_service "odin_test:hub/service/apps"
+import remote_bridge_service "odin_test:hub/service/remote_bridge"
+import provider_credential_service "odin_test:hub/service/provider_credential"
 import webhooks "odin_test:hub/service/webhooks"
 
 import "core:fmt"
@@ -13,6 +15,7 @@ import eventinbox "odin_test:hub/service/eventinbox"
 import eventrelay "odin_test:hub/service/eventrelay"
 import delivery "odin_test:hub/service/delivery"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -27,6 +30,7 @@ import agent_service "odin_test:hub/service/agent"
 import fleet_application "odin_test:hub/service/fleet_application"
 import bridge_service "odin_test:hub/service/bridge"
 import bridge_log_service "odin_test:hub/service/bridge_log"
+import sandbox_events_service "odin_test:hub/service/sandbox_events"
 import bridge_runtime_service "odin_test:hub/service/bridge_runtime"
 import shell_session_svc "odin_test:hub/service/shell_session"
 import content_service "odin_test:hub/service/content"
@@ -146,6 +150,22 @@ App_Graph :: struct {
 	// joined in shutdown_graph).
 	bridge_logs: bridge_log_service.Service,
 	bridge_log_push: bridge_log_service.Push_Client,
+	// Sandbox audit events (§5.10): repository + one writer thread.
+	sqlite_sandbox_events: sqlite.Sandbox_Event_Repo_SQLite,
+	sandbox_event_repo: iface.Sandbox_Event_Repository,
+	sqlite_sandbox_access: sqlite.Sandbox_Access_Repo_SQLite,
+	sandbox_access_repo: iface.Sandbox_Access_Repository,
+	// C1: the per-user remote (cloud) bridge lifecycle.
+	sqlite_remote_bridge: sqlite.Remote_Bridge_Repo_SQLite,
+	remote_bridge_repo: iface.Remote_Bridge_Repository,
+	remote_bridges: remote_bridge_service.Service,
+	// C3.3: the owner's sealed provider credential (migration 398; ciphertext only).
+	sqlite_provider_credential: sqlite.Provider_Credential_Repo_SQLite,
+	provider_credential_repo: iface.Provider_Credential_Repository,
+	provider_credentials: provider_credential_service.Service,
+	// Disabled (with a reason naming the settings) unless the Worker URL and key are set.
+	remote_worker: remote_bridge_service.Worker_Client,
+	sandbox_events: sandbox_events_service.Service,
 	sqlite_uow_factory: sqlite.SQLite_Unit_Of_Work_Factory,
 	repos: iface.Repositories,
 	uow_factory: iface.Unit_Of_Work_Factory,
@@ -188,6 +208,14 @@ App_Graph :: struct {
 	taskchain_handlers: http.Taskchain_Handlers,
 	delivery_records_handlers: http.Delivery_Records_Handlers,
 	forge_handlers: http.Forge_Handlers,
+	// C12.2: POST /api/v1/bridge/git-token (cloud bridges' repo-scoped GitHub tokens).
+	bridge_git_token_handlers: http.Bridge_Git_Token_Handlers,
+	// C3.3: GET/PUT /api/v1/bridge/self/provider-credential.
+	bridge_provider_credential_handlers: http.Bridge_Provider_Credential_Handlers,
+	remote_bridge_report_handlers: http.Remote_Bridge_Report_Handlers,
+	// C6.1: /api/v1/remote-bridge (owner session) and the enrol-ticket signer.
+	remote_bridge_handlers: http.Remote_Bridge_Handlers,
+	remote_ticket_signer: remote_bridge_service.Ticket_Signer,
 	task_prose_handlers: http.Task_Prose_Handlers,
 	search_handlers: http.Search_Handlers,
 	skills_handlers: http.Skills_Handlers,
@@ -339,6 +367,9 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		terminal_retention = time.Duration(config.runtime_terminal_retention_seconds) * time.Second,
 	}
 	if oidc_ok, oidc_err := validate_oidc_config(config); !oidc_ok do return false, oidc_err
+	// C6.1: the enrol-ticket signer, before anything is opened: a malformed key refuses
+	// the start (the message names the setting, never the key).
+	if ok, msg := remote_bridge_service.ticket_signer_init(&graph.remote_ticket_signer, config.remote_ticket_key, config.remote_worker_url); !ok do return false, msg
 	if config.mcp_oauth_spike || config.mcp_oauth_key_file != "" {
 		if config.mcp_oauth_spike && config.mcp_oauth_key_file != "" do return false, "choose synthetic MCP probe or delegated OAuth, not both"
 		// Reuse the strict HTTPS origin parser, without imposing a distinct host.
@@ -372,6 +403,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		shell_session_svc.shell_metrics_detach_service(&graph.shell_session_service)
 		if collectors_attached do db_collectors_detach()
 		bridge_log_service.service_free(&graph.bridge_logs)
+		sandbox_events_service.service_free(&graph.sandbox_events)
 		free_graph_db_services(graph)
 		close_graph_sqlite(graph)
 	}
@@ -497,6 +529,19 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.lsp_server_config_repo = sqlite.new_lsp_server_config_repository(&graph.sqlite_lsp_server_configs, &graph.db)
 	graph.bridge_log_repo = sqlite.new_bridge_log_repository(&graph.sqlite_bridge_logs, &graph.db)
 	graph.bridge_logs = bridge_log_service.new_service(&graph.bridge_log_repo)
+	graph.sandbox_event_repo = sqlite.new_sandbox_event_repository(&graph.sqlite_sandbox_events, &graph.db)
+	graph.sandbox_access_repo = sqlite.new_sandbox_access_repository(&graph.sqlite_sandbox_access, &graph.db)
+	graph.remote_bridge_repo = sqlite.new_remote_bridge_repository(&graph.sqlite_remote_bridge, &graph.db)
+	graph.remote_bridges = remote_bridge_service.new_service(&graph.remote_bridge_repo, &graph.clock, &graph.event_bus)
+	graph.provider_credential_repo = sqlite.new_provider_credential_repository(&graph.sqlite_provider_credential, &graph.db)
+	graph.provider_credentials = provider_credential_service.new_service(&graph.provider_credential_repo, &graph.clock)
+	remote_bridge_service.with_live_check(&graph.remote_bridges, remote_bridge_live, graph)
+	remote_bridge_service.with_on_changed(&graph.remote_bridges, remote_bridge_placement_changed, graph)
+	// Hobbyist gate: admission refuses an owner whose plan lacks the cloud bridge.
+	graph.remote_bridges.entitlements = billing_service.entitlement_lookup(&graph.billing)
+	graph.remote_worker = remote_bridge_service.new_worker_client(config.remote_worker_url, config.remote_worker_key)
+	// The agent repository lets the writer drop events for instances not placed on the reporting bridge.
+	graph.sandbox_events = sandbox_events_service.new_service(&graph.sandbox_event_repo, &graph.repos.agents)
 	if strings.trim_space(config.log_push_url) != "" {
 		graph.bridge_log_push = bridge_log_service.new_push_client(config.log_push_url)
 		bridge_log_service.install_push(&graph.bridge_logs, &graph.bridge_log_push)
@@ -534,6 +579,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	// behaviour — the bridge stays connected and fully operational until it next
 	// reconnects, which with proactive refresh may be never.
 	bridge_service.with_connection_closer(&graph.bridges, bridge_runtime_service.new_bridge_connection_closer(&graph.bridge_runtime_registry))
+	bridge_service.with_family_revoked_hook(&graph.bridges, bridge_service.Bridge_Family_Revoked_Hook{ctx = graph, notify = remote_bridge_family_revoked})
 	graph.bridges.entitlements = billing_service.entitlement_lookup(&graph.billing)
 	graph.billing.plan_change_ctx = graph
 	graph.billing.on_entitlements = reconcile_bridge_entitlements
@@ -550,11 +596,16 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		graph.bridge_update_catalog.release_get = bridge_service.bridge_catalog_http_get
 	}
 	graph.agents = agent_service.new_agent_service_with_runtime(&graph.repos.agents, &graph.repos.bridges, &graph.repos.projects, &graph.repos.content, &graph.repos.taskchains, bridge_command_sink, &graph.bridge_runtime_registry, &graph.clock, &graph.ids)
+	graph.agents.remote_bridges = &graph.remote_bridges // C4.1 (initialised above)
+	graph.agents.remote_worker = &graph.remote_worker   // C4.2a pending starts
+	graph.agents.catalogue_request, graph.agents.catalogue_request_ctx = remote_bridge_catalogue_request, &graph.bridge_handlers
 	graph.agents.delivery_repos = &graph.repos.delivery_records
 	graph.agents.externals = &graph.repos.external_agents
 	graph.agents.event_bus = &graph.event_bus
 	graph.agents.entitlements = billing_service.entitlement_lookup(&graph.billing)
 	graph.agents.providers = &graph.provider_repo
+	graph.agents.sandbox_access = &graph.sandbox_access_repo
+	graph.agents.sandbox_events = &graph.sandbox_event_repo
 	graph.projects = project_service.new_project_service_with_command_sink(&graph.repos.projects, &graph.repos.bridges, bridge_command_sink, &graph.clock, &graph.ids)
 	graph.content = content_service.new_content_service_with_runtime(&graph.repos.content, &graph.repos.agents, &graph.repos.bridges, &graph.repos.projects, &graph.repos.taskchains, bridge_command_sink, &graph.clock, &graph.ids)
 	graph.content.agent_configuration_service = &graph.agents
@@ -570,6 +621,8 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.repos.taskchains.catalog = graph.repos.event_outbox
 	graph.task_engine = taskv2.new_service(&graph.repos.taskchains, &graph.repos.agents, &graph.repos.bridges, &graph.clock, &graph.ids)
 	graph.task_engine.chain_lists = &graph.repos.chain_lists
+	graph.task_engine.remote_bridges = &graph.remote_bridge_repo
+	graph.task_engine.sandbox_events = &graph.sandbox_event_repo
 	graph.task_engine.delivery_records = &graph.repos.delivery_records
 	graph.task_engine.question_content = &graph.repos.content
 	graph.content.question_tasks = &graph.task_engine
@@ -771,8 +824,10 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		lsp_sessions = &graph.lsp_session_registry,
 		providers = &graph.providers,
 		bridge_logs = &graph.bridge_logs,
+		sandbox_events = &graph.sandbox_events,
 		task_engine = &graph.task_engine,
 		vault = &graph.vault_directory,
+		remote_bridges = &graph.remote_bridges,
 		experiments = &graph.experiment_repo,
 	}
 	graph.skill_usage_repo = sqlite.new_skill_usage_repository(&graph.sqlite_skill_usage, &graph.db)
@@ -781,7 +836,9 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.task_engine.vcs_show_file = http.bridge_vcs_show_file_callback
 	graph.task_engine.vcs_show_file_ctx = rawptr(&graph.bridge_handlers)
 	bridge_log_service.start(&graph.bridge_logs)
+	sandbox_events_service.start(&graph.sandbox_events)
 	graph.agent_handlers = http.Agent_Handlers{
+		sandbox_events = &graph.sandbox_event_repo,
 		agent_writes = &graph.agent_write_repo,
 		entitlements = billing_service.entitlement_lookup(&graph.billing),
 		launch_preferences = &graph.users,
@@ -893,6 +950,9 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.providers.bridges = &graph.repos.bridges
 	graph.bot_command_sink = bridge_command_sink
 	graph.placement=placement.new_service(&graph.repos.bridges,&graph.repos.agents,&graph.providers,&graph.bridge_runtime_registry,billing_service.entitlement_lookup(&graph.billing))
+	// C4.1: remote lifecycle records + admission (placement must not import remote_bridge).
+	graph.placement.remote_bridges = graph.remote_bridges.repo
+	graph.placement.admission, graph.placement.admission_ctx = agent_service.remote_admission, &graph.remote_bridges
  graph.placement_handlers={auth=&graph.auth,placement=&graph.placement}
 	graph.provider_group_repo = sqlite.new_provider_group_repository(&graph.sqlite_provider_groups, &graph.db)
 	graph.provider_groups = providergroup.new_service(&graph.provider_group_repo, &graph.placement, &graph.clock, &graph.ids)
@@ -997,6 +1057,8 @@ stop_graph_db_workers :: proc(graph: ^App_Graph) {
 }
 
 shutdown_graph :: proc(graph: ^App_Graph) {
+	remote_bridge_service.ticket_signer_destroy(&graph.remote_ticket_signer)
+	remote_bridge_service.enable_state_destroy(&graph.remote_bridges)
 	provider_service.acp_redetector_destroy(&graph.acp_redetector) // the handlers die with the graph
 	stop_graph_db_workers(graph)
 	delete(graph.actions.target_kinds,runtime.heap_allocator())
@@ -1013,6 +1075,7 @@ shutdown_graph :: proc(graph: ^App_Graph) {
 	db_collectors_detach()
 	// Join the bridge_log writer (final drain) while the DB is still open.
 	bridge_log_service.service_free(&graph.bridge_logs)
+	sandbox_events_service.service_free(&graph.sandbox_events)
 	appstream.relay_destroy(&graph.app_stream_relay)
 	bridge_runtime_service.runtime_command_cache_destroy(&graph.bridge_runtime_registry)
 	http.secure_form_routing_destroy(&graph.bridge_handlers.secure_forms)
@@ -1212,6 +1275,12 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "POST", "/api/v1/agent-instances/*/reconfigurations/cancel", rawptr(&graph.agent_handlers), http.cancel_instance_reconfiguration_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-instances/*/reconfigurations", rawptr(&graph.agent_handlers), http.create_instance_reconfiguration_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/reconfigurations", rawptr(&graph.agent_handlers), http.list_instance_reconfigurations_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/sandbox-events", rawptr(&graph.agent_handlers), http.list_instance_sandbox_events_handler)
+	// boundary_access remembered decisions (docs/specs/sandboxed-agents.md §5.12).
+	http.router_add(&graph.router, "GET", "/api/v1/sandbox-access/decisions", rawptr(&graph.agent_handlers), http.sandbox_access_decisions_list_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/sandbox-access/decisions/*/revoke", rawptr(&graph.agent_handlers), http.sandbox_access_decision_revoke_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/bridge/sandbox-access/lookup", rawptr(&graph.bridge_handlers), http.bridge_sandbox_access_lookup_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/bridge/sandbox-access/remember", rawptr(&graph.bridge_handlers), http.bridge_sandbox_access_remember_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/extension/events", rawptr(&graph.agent_handlers), http.agent_instance_extension_events_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/extension/subagents", rawptr(&graph.agent_handlers), http.agent_instance_extension_subagents_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/extension/files", rawptr(&graph.agent_handlers), http.agent_instance_extension_files_handler)
@@ -1254,6 +1323,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/bots/me/placement", rawptr(&graph.bot_handlers), http.bot_placement_handler)
 	http.router_add(&graph.router, "PUT", "/api/v1/bots/me/placement", rawptr(&graph.bot_handlers), http.bot_placement_handler)
 	http.router_add(&graph.router,"GET","/api/v1/placement/candidates",rawptr(&graph.placement_handlers),http.placement_candidates_handler)
+	http.router_add(&graph.router,"GET","/api/v1/placement/preview",rawptr(&graph.placement_handlers),http.placement_preview_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bots/me/placement/options", rawptr(&graph.bot_handlers), http.bot_placement_options_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bots/me/deliveries", rawptr(&graph.bot_handlers), http.bot_deliveries_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bots/me/channels/telegram/pairing", rawptr(&graph.bot_handlers), http.bot_pairing_handler)
@@ -1573,6 +1643,30 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "DELETE", "/api/v1/forge/github/installations/*", rawptr(&graph.forge_handlers), http.forge_github_unlink_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/forge/github/webhook", rawptr(&graph.forge_handlers), http.forge_github_webhook_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridge/self/revoke", rawptr(&graph.bridge_handlers), http.bridge_self_revoke_handler)
+	// C11.4: a remote bridge's standing wrap + hub half of its split wrap key (bridge token).
+	http.router_add(&graph.router, "GET", "/api/v1/bridge/self/vault-wrap", rawptr(&graph.bridge_handlers), http.bridge_vault_unlock_handler)
+	graph.bridge_git_token_handlers = http.Bridge_Git_Token_Handlers{bridges = &graph.bridge_handlers, forge = &graph.forge_handlers, rate_per_hour = remote_git_token_rate()}
+	http.router_add(&graph.router, "POST", "/api/v1/bridge/git-token", rawptr(&graph.bridge_git_token_handlers), http.bridge_git_token_handler)
+	// C3.3: the sealed Claude credential of the owner's cloud bridge (bridge token; remote bridge the active record names).
+	graph.bridge_provider_credential_handlers = http.Bridge_Provider_Credential_Handlers{bridges = &graph.bridge_handlers, credentials = &graph.provider_credentials}
+	http.router_add(&graph.router, "GET", "/api/v1/bridge/self/provider-credential", rawptr(&graph.bridge_provider_credential_handlers), http.bridge_provider_credential_get_handler)
+	http.router_add(&graph.router, "PUT", "/api/v1/bridge/self/provider-credential", rawptr(&graph.bridge_provider_credential_handlers), http.bridge_provider_credential_put_handler)
+	// C3.2: undecryptable-state report from a cloud container (unauthenticated; the boot token is checked).
+	graph.remote_bridge_report_handlers = http.Remote_Bridge_Report_Handlers{remote_bridges = &graph.remote_bridges, worker = &graph.remote_worker}
+	http.router_add(&graph.router, "POST", "/api/v1/remote-bridge/report", rawptr(&graph.remote_bridge_report_handlers), http.remote_bridge_report_handler)
+	// C6.1: Settings > Remote bridge (owner session, owner-bound).
+	graph.remote_bridge_handlers = http.Remote_Bridge_Handlers{
+		auth = &graph.auth, bridges = &graph.bridge_handlers, remote_bridges = &graph.remote_bridges, worker = &graph.remote_worker,
+		signer = &graph.remote_ticket_signer, vault = &graph.vault_directory, credentials = &graph.provider_credentials,
+		disable = remote_bridge_disable_seam, disable_ctx = graph,
+	}
+	http.router_add(&graph.router, "GET", "/api/v1/remote-bridge", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_status_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/remote-bridge/enable", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_enable_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/remote-bridge/start", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_start_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/remote-bridge/wake", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_wake_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/remote-bridge/disable", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_disable_handler)
+	http.router_add(&graph.router, "PUT", "/api/v1/remote-bridge/provider-credential", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_credential_put_handler)
+	http.router_add(&graph.router, "DELETE", "/api/v1/remote-bridge/provider-credential", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_credential_delete_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/update", rawptr(&graph.bridge_handlers), http.bridge_update_handler)
 	// Cross-bridge agent runs: stateless relay to the target bridge (agent_run_handlers.odin).
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/agent-runs", rawptr(&graph.bridge_handlers), http.agent_run_start_handler)
@@ -1726,6 +1820,10 @@ device_bridge_minter :: proc(graph_ptr: rawptr, req: device_auth_service.Bridge_
 		statement = req.vault_approval.statement,
 		signature = req.vault_approval.signature,
 		bridge_identity_public_key = req.bridge_identity_public_key,
+		device_kind = req.bridge_device_kind,
+		wrap_public_key = req.bridge_wrap_public_key,
+		has_wrap = req.vault_approval.has_wrap,
+		wrap = vault_directory_service.Wrap_Input{wrap = req.vault_approval.wrap, signature = req.vault_approval.wrap_signature},
 	}
 	vault_device, check_err := vault_directory_service.check_bridge_approval(&graph.vault_directory, approval_in)
 	if check_err.code != .None do return device_auth_service.Bridge_Mint_Result{error = check_err}, false
@@ -2061,6 +2159,16 @@ app_stream_send_binary :: proc(ctx: rawptr, bridge_id: string, frame: []byte) ->
 // (its Profile and Entry cooldowns are dropped).
 provider_group_discovery_healthy :: proc(ctx: rawptr, bridge_id, provider, profile: string) {
 	providergroup.health_clear_auth((^providergroup.Service)(ctx), bridge_id, provider, profile)
+}
+
+// remote_git_token_rate: HEIMDALL_REMOTE_GIT_TOKEN_RATE, git-token requests per cloud
+// bridge per hour (C12.2; default 60, refusals counted). Invalid or <= 0: the default.
+remote_git_token_rate :: proc() -> int {
+	raw := os.get_env("HEIMDALL_REMOTE_GIT_TOKEN_RATE", context.temp_allocator)
+	if raw == "" do return http.BRIDGE_GIT_TOKEN_RATE_DEFAULT
+	n, ok := strconv.parse_int(raw)
+	if !ok || n <= 0 || n > 100_000 do return http.BRIDGE_GIT_TOKEN_RATE_DEFAULT
+	return n
 }
 
 // skill_convert_archive_memory archives the converted memory through the content

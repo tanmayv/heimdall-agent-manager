@@ -59,7 +59,7 @@ start_legacy_run :: proc(entry: Start_Run_Entry) -> Wake_Agent_Run_Entry {
 		effective_transport=s(j,"effective_transport"), catalog_etag=s(j,"catalog_etag"), launch_epoch=s(j,"launch_epoch"),
 		agent_id=s(j,"agent_id"), agent_name=s(j,"agent_name"), chain_id=s(j,"chain_id"), chain_title=s(j,"chain_title"),
 		coordinator_id=s(j,"coordinator_agent_instance_id"), project_id=s(j,"project_id"), project_path=s(j,"project_path"),
-		lease_id=s(j,"lease_id"), pack_json=pack, permission_mode=s(j,"permission_mode"),
+		lease_id=s(j,"lease_id"), pack_json=pack, permission_mode=s(j,"permission_mode"), execution_mode=s(j,"execution_mode"),
 		run_count=jsonx.extract_int(j,"run_count",0), deliver="nudge" if entry.deliver == contracts.START_DELIVER_NUDGE else "",
 	}
 }

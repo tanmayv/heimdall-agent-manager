@@ -771,8 +771,12 @@ bridge_renewal_attempt :: proc(env: ^Bridge_Renewal_Env, now_ms: i64) -> (Bridge
 	finished := bridge_retry_finish(env.key, now_ms, success, err, base_ms = 5000, jitter_seed = env.jitter_seed)
 	if success do return bridge_renewal_finish_published(env), 0
 	if bridge_refresh_error_is_final(err) {
+		// Remote mode (C3.1): nothing is saved from here on, set BEFORE the re-enrol
+		// marker is written so no pending save can store the credential-less state.
+		bridge_remote_before_final_rejection()
 		bridge_refresh_apply_rejection(env.config_path, env.api_base, env.bridge_id, env.credential_file, env.refresh_path, env.request_path, err)
 		fmt.eprintfln("bridge credential refresh REJECTED by the Hub (invalid_grant); re-enrollment is required")
+		bridge_remote_on_final_rejection() // remote mode: exit once, save nothing (C3.1)
 		return .Final_Rejected, 0
 	}
 	if sync.atomic_load(&bridge_hub_traffic_stopped) do return .Stopped, 0
@@ -819,6 +823,9 @@ bridge_renewal_pause :: proc(env: ^Bridge_Renewal_Env, b: Bridge_Operation_Budge
 // bridge_refresh_after_publish: renew the live session in-band.
 bridge_refresh_after_publish :: proc() {
     bridge_credential_status_changed()
+    // Remote mode (C3.1): the new pair must reach the saved state now. After the
+    // publish, never inside commit_pair, so the crash-recovery order is unchanged.
+    bridge_remote_state_changed()
 }
 
 // bridge_credential_recover_at_start finishes a pending rotated pair BEFORE the first
@@ -826,7 +833,12 @@ bridge_refresh_after_publish :: proc() {
 // A failure leaves the pair pending for the worker (phase Pending_Commit).
 bridge_credential_recover_at_start :: proc(env: ^Bridge_Renewal_Env) -> bool {
 	if !os.exists(env.pending_path) do return true
+	// Remote mode (C3.1): the drain handler is already installed, so this attempt runs
+	// under the rotation lock like the worker's: the drain's snapshot follows it.
+	remote := bridge_remote_mode_active()
+	if remote do sync.mutex_lock(&bridge_remote_rotation_mu)
 	outcome, _ := bridge_renewal_attempt(env, bridge_runtime_now_ms())
+	if remote do sync.mutex_unlock(&bridge_remote_rotation_mu)
 	return outcome == .Published
 }
 
@@ -849,7 +861,18 @@ bridge_credential_renewal_loop :: proc(env: ^Bridge_Renewal_Env) {
 			bridge_credential_worker_wait(wait)
 			continue
 		}
+		// Remote mode (C3.1): each attempt runs under the rotation lock, and none starts
+		// once a drain began, so the drain's final snapshot follows any rotation.
+		remote := bridge_remote_mode_active()
+		if remote {
+			sync.mutex_lock(&bridge_remote_rotation_mu)
+			if bridge_remote_is_draining() {
+				sync.mutex_unlock(&bridge_remote_rotation_mu)
+				return
+			}
+		}
 		outcome, hold := bridge_renewal_attempt(env, bridge_runtime_now_ms())
+		if remote do sync.mutex_unlock(&bridge_remote_rotation_mu)
 		switch outcome {
 		case .Published:
 			continue

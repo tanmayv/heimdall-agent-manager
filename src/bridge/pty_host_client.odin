@@ -722,6 +722,8 @@ pty_host_reply_delete :: proc(r: Pty_Host_Reply) {
 // A bridge-specific directory already scopes the daemon; shared directories
 // retain an identity suffix so multiple bridges never share a daemon.
 pty_host_socket_path :: proc() -> string {
+	// Uid-separated remote mode (C3.4): box's ham-pty-host listens in the pty dir.
+	if bridge_remote_uid_active() do return strings.clone(remote_uid_pty_socket())
 	base := strings.trim_right(bridge_config.local_endpoint_run_dir, "/")
 	if base == "" do base = bridge_scratch_local_default(context.temp_allocator)
 	// A daemon serves exactly one bridge. Use the directory identity when

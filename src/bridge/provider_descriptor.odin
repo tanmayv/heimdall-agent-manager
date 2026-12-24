@@ -64,7 +64,7 @@ Bridge_Provider_CLI_Version :: struct {
 bridge_provider_cli_version :: proc(d: contracts.Provider_Descriptor, path: string, env: []string, timeout: time.Duration, allocator := context.allocator) -> (v: Bridge_Provider_CLI_Version) {
 	v.exit_code = -1
 	if path == "" do return
-	stdout, stderr, exit_code, ran, timed_out := bridge_process_run_capture_status_env({path, "--version"}, timeout, env)
+	stdout, stderr, exit_code, ran, timed_out := bridge_provider_cli_run({path, "--version"}, timeout, env)
 	defer { delete(stdout); delete(stderr) }
 	v.exit_code, v.timed_out = exit_code, timed_out
 	v.ok = ran && !timed_out && exit_code == 0

@@ -371,6 +371,13 @@ bridge_reenroll_pending :: proc(config_path, bridge_id: string) -> (m: bridgesvc
 bridge_reenroll_park :: proc(config_path: string, m: bridgesvc.Reenroll_Marker) -> ! {
 	fmt.eprintfln("ham-bridge: the hub no longer accepts bridge %s (%s). Waiting for re-enrollment: %s", m.bridge_id, m.reason, m.hint)
 	bridge_local_status_write(false)
+	// Remote mode (C3.1): never wait in the container. A refused credential (for
+	// example a spent refresh token after a fallback restore) revokes the family on
+	// the hub, which moves the remote bridge to needs_reenroll (C1.3); exit once.
+	if bridge_remote_mode_active() {
+		if bridge_remote_fallback_restore do fmt.eprintln("bridge remote mode: state_stale (fallback restore with a spent refresh token)")
+		os.exit(6)
+	}
 	dir := bridge_reenroll_state_dir(config_path)
 	for {
 		time.sleep(30 * time.Second)

@@ -1,0 +1,10 @@
+# run run_18ef88801525dbe1_84f9dd48654d
+# start 2026-12-21T12:32:36Z status exited exit 0 ms 5495
+$ npx wrangler whoami 2>&1 | grep -i -E "logged|account|containers"; npx wrangler containers list 2>&1 | tail -5
+
+👋 You are logged in with an OAuth Token, associated with the email <user>.
+│ Account Name                      │ Account ID                       │
+│ <user>'s Account │ <account-id> │
+- account (read)
+- containers (write)
+No containers found.

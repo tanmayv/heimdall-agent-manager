@@ -1,0 +1,7 @@
+node_modules/
+.wrangler/
+.wrangler-dry-run/
+# deploy.sh's generated config and log (removed on exit)
+.wrangler-deploy.*
+# Operator key files (README: keep them outside the repository)
+*.key

@@ -79,6 +79,9 @@ Runtime_Transport_Capabilities :: struct {
 	skips_extension_hooks: bool,
 	// The runtime can take part in an interactive live voice session.
 	supports_live_voice: bool,
+	// The runtime's launch can be wrapped by the sandbox launcher (the agent runs
+	// on a PTY the host wrapper inherits); docs/specs/sandboxed-agents.md §5.2.
+	sandbox_launch: bool,
 }
 
 @(private)
@@ -86,7 +89,7 @@ Runtime_Transport_Entry :: struct { transport: string, caps: Runtime_Transport_C
 
 @(private)
 runtime_transport_table := [?]Runtime_Transport_Entry{
-	{"pty", {send_now = .Notice}},
+	{"pty", {send_now = .Notice, sandbox_launch = true}},
 	{"acp", {
 		send_now = .Members, requires_recipe = true, explicit_launch_epoch = true, owns_activity = true,
 		session_ready_gate = true, protocol_startup = true, pipe_hosted = true, delivers_inputs = true,

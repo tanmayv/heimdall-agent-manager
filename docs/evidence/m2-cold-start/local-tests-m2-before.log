@@ -1,0 +1,29 @@
+image bundle: source=994b95568c0a5eef3625031a949d38e7e2237f8e
+recovery key: created dev_5f80f27c68dc8a4dee7eb56ad32d0184
+[local-run 21:19:30] hub up (owner tanmay), state server on :18391
+drew a pairing for http://host.containers.internal:18381 (~/.heimdall/worktrees/heimdall-docker-hub-acac54/task_18f3e7f3201e8fd5/scripts/remote-bridge/.run/pairing.json)
+enable: marker recorded, expires 2026-12-23T15:58:31Z
+approved and pinned brg_18f3ecbd309e4648
+[local-run 21:19:37] enrolment start: hello after 6751 ms (includes the approval)
+[local-run 21:19:38] stop: exit 0 after 399 ms
+PASS: podman stop drains, saves and exits 0 inside the deadline (enrolled start)
+[local-run 21:19:39] start: hello after 532 ms
+PASS: stop/start unlocks with no device online (start 1: 532 ms to hello, hub online/unlocked)
+models refresh: models 200 antigravity=not_checked claude=unsupported codex=not_checked copilot=not_checked kiro=not_checked opencode=not_checked pi=not_checked
+PASS: claude home has onboarding and trust after every boot (start 1: /home/box/.claude.json uid 1001; no /home/heimdall/.claude.json)
+[local-run 21:19:40] stop: exit 0 after 451 ms
+PASS: podman stop drains, saves and exits 0 inside the deadline (start 1: 451 ms, drained in 0.3 s)
+[local-run 21:19:40] start: hello after 545 ms
+PASS: stop/start unlocks with no device online (start 2: 545 ms to hello, hub online/unlocked)
+PASS: claude home has onboarding and trust after every boot (start 2: /home/box/.claude.json uid 1001; no /home/heimdall/.claude.json)
+[local-run 21:19:41] stop: exit 0 after 608 ms
+PASS: podman stop drains, saves and exits 0 inside the deadline (start 2: 608 ms, drained in 0.4 s)
+[local-run 21:19:42] start: hello after 557 ms
+PASS: stop/start unlocks with no device online (start 3: 557 ms to hello, hub online/unlocked)
+PASS: claude home has onboarding and trust after every boot (start 3: /home/box/.claude.json uid 1001; no /home/heimdall/.claude.json)
+[local-run 21:19:43] stop: exit 0 after 645 ms
+PASS: podman stop drains, saves and exits 0 inside the deadline (start 3: 645 ms, drained in 0.5 s)
+PASS: cold boot to hello in a local container: 532 545 557 ms (enrolment start incl. approval: 6751 ms)
+PASS: clone a test repo on the first lease (clone on first lease: 0.10 s)
+PASS: blob size recorded: PUT bytes in order: 4829 5828 5792 22781 22781 23124 23124 23124 23124 23124
+bundle source=994b95568c0a5eef3625031a949d38e7e2237f8e: passed 13, failed 0

@@ -382,7 +382,8 @@ export function CommandPalette({
   // a pause, runs one recall at a time (a superseded one is aborted and the bridge
   // told to skip it if still queued), reuses answers for a minute, and only asks
   // while the Recall tab is open.
-  type RecallState = { key: string; status: 'idle' | 'loading' | 'done' | 'error'; items: PaletteRecallItem[]; mode: string; warnings: string[]; bridgeId: string; error: string };
+  // waking: the palette woke the owner's cloud bridge and is waiting for it (RC3).
+  type RecallState = { key: string; status: 'idle' | 'loading' | 'done' | 'error'; items: PaletteRecallItem[]; mode: string; warnings: string[]; bridgeId: string; error: string; waking?: boolean };
   const [recall, setRecall] = useState<RecallState>({ key: '', status: 'idle', items: [], mode: '', warnings: [], bridgeId: '', error: '' });
   const recallKey = qTrim.length >= RECALL_MIN_CHARS && ownerId ? JSON.stringify([qTrim, recallScope, scopeChainId, ownerId]) : '';
   const recallVisible = category === 'recall';
@@ -391,7 +392,8 @@ export function CommandPalette({
     recallScheduler.current = createRecallScheduler<PaletteRecallResponse>({
       run: (key, signal) => {
         const [q, scopes, chainIds, owner] = JSON.parse(key) as string[];
-        return recallEncrypted(q, owner, { scopes: scopes || undefined, chainIds: chainIds || undefined, limit: RECALL_LIMIT, signal });
+        const onWaking = () => setRecall((prev) => prev.key === key && prev.status === 'loading' ? { ...prev, waking: true } : prev);
+        return recallEncrypted(q, owner, { scopes: scopes || undefined, chainIds: chainIds || undefined, limit: RECALL_LIMIT, signal, onWaking });
       },
     });
   }
@@ -841,7 +843,7 @@ export function CommandPalette({
                   ) : null}
                 </div>
                 {section.rows.length === 0 ? (
-                  <SectionStatus section={section} recallError={recall.key === recallKey ? recall.error : ''} query={qTrim} />
+                  <SectionStatus section={section} recallError={recall.key === recallKey ? recall.error : ''} recallWaking={recall.key === recallKey && recall.waking === true} query={qTrim} />
                 ) : section.rows.map((row) => {
                   const idx = flatIndex++;
                   return (
@@ -891,9 +893,9 @@ type PaletteSection = {
   more?: { count: number; category: PaletteCategory };
 };
 
-function SectionStatus({ section, recallError, query }: { section: PaletteSection; recallError: string; query: string }) {
+function SectionStatus({ section, recallError, recallWaking = false, query }: { section: PaletteSection; recallError: string; recallWaking?: boolean; query: string }) {
   let text = '';
-  if (section.status === 'loading') text = section.key === 'recall' ? 'Recalling on your bridge…' : 'Searching…';
+  if (section.status === 'loading') text = section.key === 'recall' ? (recallWaking ? 'Waking your cloud bridge…' : 'Recalling on your bridge…') : 'Searching…';
   else if (section.status === 'error') text = section.key === 'recall' ? recallErrorMessage(recallError) : 'Search is unavailable right now.';
   else if (section.status === 'idle' && section.key === 'recall') text = `Type at least ${RECALL_MIN_CHARS} characters to recall.`;
   else if (section.status === 'done') text = section.key === 'recall' ? `Nothing on your bridge matches “${query}”.` : `No matches for “${query}”.`;

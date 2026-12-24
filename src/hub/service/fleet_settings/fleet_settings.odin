@@ -89,7 +89,7 @@ resolve :: proc(s: ^Service, owner: domain.User_ID, bridge_id, agent_id: string,
 		if ce.code != .None do return {}, ce
 		defer domain.provider_catalog_destroy(catalog)
 		ps := provider.Provider_Service{repo = s.providers}
-		vs := placement.Service{agents = s.agents, providers = &ps}
+		vs := placement.Service{agents = s.agents, providers = &ps, bridges = s.bridges} // bridges: remote_claude_only (C6.1)
 		for &entry in catalog {
 			if entry.state != "active" || (r.provider != "" && r.provider != entry.provider) do continue
 			if e := provider.apply_effective_models(s.providers, bridge_id, &entry, r.provider_profile); e.code != .None do continue
@@ -144,7 +144,7 @@ validate :: proc(s: ^Service, owner: domain.User_ID, bridge_id: string, draft: d
 	if err.code != .None do return err
 	if !found || b.owner_user_id != owner do return domain.domain_error(.Not_Found, "bridge not found")
 	ps := provider.Provider_Service{repo = s.providers}
-	vs := placement.Service{agents = s.agents, providers = &ps}
+	vs := placement.Service{agents = s.agents, providers = &ps, bridges = s.bridges} // bridges: remote_claude_only (C6.1)
 	if e := validate_group_runtime(s, owner, bridge_id, "", draft.default_runtime, &vs); e.code != .None do return e
 	seen := make(map[string]bool, context.temp_allocator)
 	for o in draft.overrides {

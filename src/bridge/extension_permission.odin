@@ -24,6 +24,7 @@ package main
 //
 // IDENTITY: the instance is always the token-verified rec.agent_instance_id.
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
@@ -215,6 +216,7 @@ bridge_ext_permission_handle_decision_frame :: proc(text: string) -> bool {
 	request_id := bridge_local_extract_json_string(text, "request_id", "", context.temp_allocator)
 	if request_id == "" do return false
 	instance_id, decision, message: string
+	seal: Bridge_Permission_Seal
 	if params, _, why := bridge_sealed_op_from_frame(text, "permission_decision", request_id); params != nil {
 		if !bridge_sealed_has(params, "agent_instance_id", "decision") {
 			fmt.eprintfln("bridge permission_decision refused: %s", SEALED_MALFORMED)
@@ -223,6 +225,12 @@ bridge_ext_permission_handle_decision_frame :: proc(text: string) -> bool {
 		instance_id, _ = sealed_text(params, "agent_instance_id")
 		decision, _ = sealed_text(params, "decision")
 		message, _ = sealed_text(params, "message")
+		// boundary_access (spec §5.12): the device-sealed scope, resource and the
+		// target the user saw; checked against the request when it is decided.
+		seal.sealed = true
+		seal.scope, _ = sealed_text(params, "scope")
+		seal.target, _ = sealed_text(params, "target")
+		seal.resource, _ = sealed_text(params, "resource")
 	} else {
 		decision = bridge_local_extract_json_string(text, "decision", "", context.temp_allocator)
 		if strings.to_lower(strings.trim_space(decision), context.temp_allocator) != "deny" {
@@ -231,14 +239,16 @@ bridge_ext_permission_handle_decision_frame :: proc(text: string) -> bool {
 		}
 		instance_id = bridge_local_extract_json_string(text, "agent_instance_id", "", context.temp_allocator)
 		message = bridge_local_extract_json_string(text, "message", "", context.temp_allocator)
+		// An unsealed deny may still be remembered: deny is the safe direction.
+		seal.scope = bridge_local_extract_json_string(text, "scope", "", context.temp_allocator)
 	}
-	return bridge_ext_permission_decide(instance_id, request_id, decision, message)
+	return bridge_ext_permission_decide(instance_id, request_id, decision, message, seal)
 }
 
 // bridge_ext_permission_decide resolves a waiter with an authenticated decision.
-bridge_ext_permission_decide :: proc(instance_id, request_id, decision, message: string) -> bool {
+bridge_ext_permission_decide :: proc(instance_id, request_id, decision, message: string, seal := Bridge_Permission_Seal{}) -> bool {
 	d := strings.to_lower(strings.trim_space(decision), context.temp_allocator)
 	if instance_id == "" || request_id == "" do return false
 	if d != "allow" && d != "deny" do return false
-	return bridge_permission_resolve(instance_id, request_id, d, message)
+	return bridge_permission_resolve_checked(instance_id, request_id, d, message, seal)
 }

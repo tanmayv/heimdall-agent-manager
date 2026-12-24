@@ -45,6 +45,9 @@ bridge_provider_profiles_handler :: proc(ctx: rawptr, req: Request) -> Response 
 		}
 	}
 	if op == "" do return respond_error(domain.domain_error(.Validation_Failed, "invalid profile operation"), req.request_id)
+	if op == "upsert" && bridge.kind == "remote" {
+		if refusal := remote_profile_claude_only(h, bridge.bridge_id, id); refusal.code != .None do return respond_error(refusal, req.request_id)
+	}
 	// A profile operation carries only opaque ciphertext, never private config.
 	body: struct {
 		sealed: string,
@@ -114,6 +117,36 @@ bridge_provider_profiles_handler :: proc(ctx: rawptr, req: Request) -> Response 
 	}
 	if json.unmarshal_string(reply, &result, allocator = context.temp_allocator) != nil || result.type != "provider_profile_op_result" || result.command_id != request_id do return respond_error(domain.domain_error(.Internal_Error, "uncorrelated profile operation result"), req.request_id)
 	return respond_success(reply, req.request_id, auth_ctx_server_time(req))
+}
+
+// remote_profile_claude_only (C6.1; plan §3.1 "Claude only"): a remote (cloud) bridge
+// runs Claude only, so the profile relay writes only Claude profiles to it.
+// It decides by PROFILE ID ONLY: the body is sealed to the bridge, so the hub cannot
+// read the provider inside it. Allowed: an id the bridge last reported as a Claude
+// profile, or, for an id it never reported, exactly "claude" (the Claude default
+// profile). Anything else is refused, failing closed. Intended for C6.2: on a remote
+// bridge a NEW Claude profile can only be created under the id "claude".
+// This is not the enforcement point: a sealed body under an allowed id can still name
+// another provider, so the launch side must refuse it, and does: placement.launchable
+// refuses a non-Claude provider on a remote bridge (remote_claude_only; tests
+// placement.test_launchable_remote_claude_only and the fleet/provider-test cases in
+// taskv2.test_fleet_settings_refuse_non_claude_on_a_remote_bridge and
+// main.test_remote_bridge_profile_relay_claude_only_http). The bridge itself should
+// also refuse a non-Claude profile op on a cloud container (follow-up, bridge side).
+// Local bridges never reach this.
+@(private = "file")
+remote_profile_claude_only :: proc(h: ^Provider_Handlers, bridge_id, profile_id: string) -> domain.Domain_Error {
+	refusal :: proc() -> domain.Domain_Error {
+		e := domain.domain_error(.Unprocessable_Entity, "only Claude profiles can be written to a cloud bridge")
+		e.details_json = `{"code":"remote_claude_only"}`
+		e.cause = "remote_claude_only"
+		return e
+	}
+	profiles, err := provider_service.list_profiles(h.providers.repo, bridge_id)
+	if err.code != .None do return err
+	defer domain.bridge_provider_profiles_destroy(profiles)
+	for p in profiles do if p.profile_id == profile_id do return {} if p.provider == "claude" else refusal()
+	return {} if profile_id == "claude" else refusal()
 }
 
 bridge_provider_profiles_frame :: proc(

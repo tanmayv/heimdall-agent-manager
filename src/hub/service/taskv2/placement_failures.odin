@@ -29,15 +29,68 @@ Placement_Failure :: struct {
 	fingerprint:      string,
 }
 
+// Placement_Mode: .Dispatch (matcher, snapshot) waits on a sleeping remote bridge;
+// .Choose (a user choosing a bridge or agent in placement recovery) accepts it.
+Placement_Mode :: enum u8 { Dispatch, Choose }
+
+// Remote-bridge placement reasons (C1.4). Sleeping and draining WAIT (like an offline
+// machine); disabled and needs_reenroll need the user (card, never self-clearing).
+REASON_REMOTE_SLEEPING :: "remote_bridge_sleeping"
+REASON_REMOTE_DRAINING :: "remote_bridge_draining"
+REASON_REMOTE_DISABLED :: "remote_bridge_disabled"
+REASON_REMOTE_REENROLL :: "remote_needs_reenroll"
+
+placement_reason_waits :: proc(reason: string) -> bool {
+	return reason == "bridge_offline" || reason == REASON_REMOTE_SLEEPING || reason == REASON_REMOTE_DRAINING
+}
+
+// C4.1: choose_bridge's refusals that only the user can fix (enable the cloud
+// bridge; admission refusals: limit, pause, the owner's own stop).
+REASON_NO_BRIDGE_ENABLE_REMOTE :: "no_bridge_enable_remote"
+REASON_REMOTE_LIMIT_REACHED :: "remote_limit_reached"
+REASON_REMOTE_PAUSED :: "remote_paused"
+REASON_REMOTE_USER_STOP :: "remote_user_stop"
+REASON_REMOTE_PLAN_REQUIRED :: "remote_plan_required"
+
+placement_reason_remote_user :: proc(reason: string) -> bool {
+	switch reason {
+	case REASON_REMOTE_DISABLED, REASON_REMOTE_REENROLL, REASON_NO_BRIDGE_ENABLE_REMOTE,
+	     REASON_REMOTE_LIMIT_REACHED, REASON_REMOTE_PAUSED, REASON_REMOTE_USER_STOP, REASON_REMOTE_PLAN_REQUIRED:
+		return true
+	}
+	return false
+}
+
 // Match dispatch and diagnosis share this check. Queue checks belong BEFORE it.
-placement_problem :: proc(svc: ^Service, ctx: ^Match_Context, placement: Placement, resolved: bool, agent_id := "") -> (string, string) {
-	if !resolved do return "placement_missing", "no bridge placement can be resolved"
+placement_problem :: proc(svc: ^Service, ctx: ^Match_Context, placement: Placement, resolved: bool, agent_id := "", mode := Placement_Mode.Dispatch) -> (string, string) {
+	if !resolved {
+		if placement.choose_reason != "" do return placement.choose_reason, placement.choose_message
+		return "placement_missing", "no bridge placement can be resolved"
+	}
 	bridge, found, err := iface.bridge_get_bridge(svc.bridges, placement.bridge_id)
 	if err.code != .None || !found do return "bridge_missing", "placement bridge is missing"
 	if bridge.owner_user_id != ctx.chain.owner_user_id do return "bridge_ineligible", "placement bridge is not owned by the chain owner"
 	if bridge.revoked_at != "" || bridge.status == .Revoked || bridge.enrollment_pending_until != "" do return "bridge_ineligible", "placement bridge is not enrolled and active"
 	if bridge.plan_disabled_at != "" do return "bridge_ineligible", "placement bridge is disabled"
-	if bridge.status != .Online do return "bridge_offline", "placement bridge is offline"
+	// A remote bridge (its lifecycle record names it) is judged by its lifecycle, not
+	// only by liveness: sleeping/starting is placeable with its stored catalogue.
+	remote_sleeping := false
+	if svc.remote_bridges != nil {
+		rec, named, rerr := iface.remote_bridge_find_by_bridge(svc.remote_bridges, placement.bridge_id)
+		// Fail closed: an unreadable lifecycle must not let a disabled or
+		// needs-re-enrolment bridge be judged by its stored status alone.
+		if rerr.code != .None do return "bridge_ineligible", "the remote bridge state could not be read"
+		if named {
+			#partial switch rec.state {
+			case .Disabled:       return REASON_REMOTE_DISABLED, "the remote bridge is turned off"
+			case .Needs_Reenroll: return REASON_REMOTE_REENROLL, "the remote bridge must be set up again"
+			case .Draining:       return REASON_REMOTE_DRAINING, "the remote bridge is stopping"
+			case .Sleeping, .Starting:
+				remote_sleeping = bridge.status != .Online
+			}
+		}
+	}
+	if bridge.status != .Online && !remote_sleeping do return "bridge_offline", "placement bridge is offline"
 	if agent_id != "" {
 		if support, supported, _ := iface.agent_get_support(svc.agents, agent_id, placement.bridge_id); supported && (!support.enabled || support.owner_user_id != ctx.chain.owner_user_id) {
 			return "bridge_ineligible", "agent is disabled on the placement bridge"
@@ -56,6 +109,8 @@ placement_problem :: proc(svc: ^Service, ctx: ^Match_Context, placement: Placeme
 			return "provider_ineligible", perr.message
 		}
 	}
+	// Placeable, but asleep: dispatch waits (C4 will start it); a user's choice is fine.
+	if remote_sleeping && mode == .Dispatch do return REASON_REMOTE_SLEEPING, "the remote bridge is asleep; the task waits for it"
 	return "", ""
 }
 

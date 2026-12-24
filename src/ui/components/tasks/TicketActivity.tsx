@@ -9,6 +9,7 @@ import type { TaskNames } from './taskNames';
 import { TicketAgentAvatar } from './TicketAgentAvatar';
 import { diffAcceptance, formatAgo, type RequirementRevisionEntry } from './ticketModel';
 import { EditedText } from './RequirementsEditorModal';
+import { SandboxOriginBadge, isSandboxOrigin } from '../agents/SandboxOriginBadge';
 
 export type ActivityTab = 'all' | 'comments' | 'requirements' | 'handoffs' | 'raw';
 
@@ -197,7 +198,7 @@ const EventRow = React.memo(function EventRow({ event: e, chainId, taskId, names
       <TicketAgentAvatar name={actor} {...actorAvatar(String(e.actor_kind || ''), String(e.actor_id || ''))} />
       <span className="min-w-0 flex-1">
         <span className="block text-body-sm text-primary">
-          <span className="font-semibold">{actor}</span> <span className="text-muted">{text}</span>
+          <span className="font-semibold">{actor}</span>{isSandboxOrigin(e.origin) && <> <SandboxOriginBadge debugId={`task-timeline-event-sandbox-origin-${e.event_id ?? ''}`} /></>} <span className="text-muted">{text}</span>
         </span>
         {HANDOFF_KINDS.has(String(e.kind)) && attemptNo > 0 && <HandoffSummary chainId={chainId} taskId={taskId} attemptNo={attemptNo} />}
         <span className="block text-caption text-faint">{e.ts_ms ? formatAgo(e.ts_ms, now) : ''}</span>

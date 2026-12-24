@@ -27,6 +27,8 @@ export function planLimitMessage(details: PlanLimitDetails): string {
     case 'terminal_input_enabled': return 'Read-only · Upgrade to type, resize, or send signals.';
     case 'terminal_streaming_enabled': return 'Terminal streaming is not included in your plan.';
     case 'shells_enabled': return 'Interactive shells require an upgrade.';
+    case 'cloud_bridge_enabled': return 'The cloud bridge is part of the Hobbyist plan. Upgrade to run agents in the cloud.';
+    case 'mcp_enabled': return 'AI connections are part of the Hobbyist plan. Upgrade to connect Claude, ChatGPT or another AI client.';
     default: return 'You have reached a limit of your current plan.';
   }
 }

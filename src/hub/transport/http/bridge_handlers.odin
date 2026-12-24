@@ -26,10 +26,12 @@ import auth_service "odin_test:hub/service/auth"
 import agent_service "odin_test:hub/service/agent"
 import events "odin_test:hub/service/events"
 import vd "odin_test:hub/service/vault_directory"
+import rb "odin_test:hub/service/remote_bridge"
 import platform "odin_test:hub/platform"
 import bridge_service "odin_test:hub/service/bridge"
 import device_auth_service "odin_test:hub/service/device_auth"
 import bridge_log_service "odin_test:hub/service/bridge_log"
+import sandbox_events_service "odin_test:hub/service/sandbox_events"
 import bridge_runtime_service "odin_test:hub/service/bridge_runtime"
 import content_service "odin_test:hub/service/content"
 import project_service "odin_test:hub/service/project"
@@ -84,12 +86,19 @@ Bridge_Handlers :: struct {
 	// reads through it. nil in tests that do not wire it (entries are then
 	// validated and counted but not stored).
 	bridge_logs: ^bridge_log_service.Service,
+	sandbox_events: ^sandbox_events_service.Service,
 	// task_engine: Task System v2 — bridge hello re-sends unconfirmed grants,
 	// stops lease-less orphans and re-plans chains with held tasks; the bridge
 	// `busy` push is an implicit heartbeat. nil in tests that do not wire it.
 	task_engine: ^taskv2.Service,
 	// Passwordless vault: a rolled-back enrollment's directory entry is retired.
 	vault: ^vd.Service,
+	// Remote-bridge lifecycle (C1.3); nil in tests that do not need it.
+	remote_bridges: ^rb.Service,
+	// The connect catalogue request's retry (remote_bridge_connect.odin, C4.2a): nil
+	// runs it on a thread after 5 s; tests run it at once.
+	remote_discover_schedule: Remote_Discover_Schedule,
+	remote_discover_schedule_ctx: rawptr, // for the test seam
 	// REQ-WAKE-4: where an agent_wake_stuck report goes (the automation alert,
 	// F3). nil report: the frame is accepted and ignored.
 	wake_stuck: Wake_Stuck_Port,
@@ -149,7 +158,7 @@ list_bridges_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		if n > 0 do strings.write_byte(&b, ',')
 		in_progress := false
 		for p in pending do if p.bridge_id == bridge.bridge_id { in_progress = true; break }
-		write_bridge_json(&b, bridge, h.agents, h.bridges.catalog, in_progress)
+		write_bridge_json(&b, bridge, h.agents, h.bridges.catalog, in_progress, bridge_remote_state(h, bridge))
 		n += 1
 	}
 	for bridge in pending {
@@ -157,11 +166,21 @@ list_bridges_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		for enrolled in bridges do if enrolled.bridge_id == bridge.bridge_id { already_listed = true; break }
 		if already_listed do continue
 		if n > 0 do strings.write_byte(&b, ',')
-		write_bridge_json(&b, bridge, h.agents, h.bridges.catalog, true)
+		write_bridge_json(&b, bridge, h.agents, h.bridges.catalog, true, bridge_remote_state(h, bridge))
 		n += 1
 	}
 	strings.write_byte(&b, ']')
 	return respond_list(strings.to_string(b), contracts.API_Page{limit = contracts.API_DEFAULT_PAGE_LIMIT, has_more = false}, req.request_id, auth_ctx_server_time(req))
+}
+
+// bridge_remote_state is the lifecycle state of a remote bridge for GET /bridges
+// (C4.1), or "" for a local bridge, an unread record, or a record naming another bridge.
+@(private = "file")
+bridge_remote_state :: proc(h: ^Bridge_Handlers, br: domain.Bridge) -> string {
+	if br.kind != "remote" || h.remote_bridges == nil do return ""
+	rec, named, err := iface.remote_bridge_find_by_bridge(h.remote_bridges.repo, br.bridge_id)
+	if err.code != .None || !named do return ""
+	return domain.remote_bridge_state_string(rec.state)
 }
 
 bridge_detail_handler :: proc(ctx: rawptr, req: Request) -> Response {
@@ -184,7 +203,7 @@ bridge_detail_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	bridge, bridge_ok, err := bridge_service.get_bridge(h.bridges, auth_ctx, bridge_id)
 	if !bridge_ok do return respond_error(err, req.request_id)
 	b := strings.builder_make()
-	write_bridge_json(&b, bridge, h.agents, h.bridges.catalog)
+	write_bridge_json(&b, bridge, h.agents, h.bridges.catalog, remote_state = bridge_remote_state(h, bridge))
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req))
 }
 
@@ -208,7 +227,7 @@ rename_bridge_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if !patch_ok do return respond_error(err, req.request_id)
 	publish_bridge_changed(h.event_bus, bridge, "updated")
 	b := strings.builder_make()
-	write_bridge_json(&b, bridge, h.agents, h.bridges.catalog)
+	write_bridge_json(&b, bridge, h.agents, h.bridges.catalog, remote_state = bridge_remote_state(h, bridge))
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req))
 }
 
@@ -510,6 +529,10 @@ bridge_enroll_commit :: proc(h: ^Bridge_Handlers, bridge: domain.Bridge) -> (dom
 	hello, found := bridge_enroll_hello_get(bridge.bridge_id)
 	if !found do return domain.Domain_Error{code = .Conflict, cause = "enrollment_not_connected", message = "the enrolling bridge disconnected before its enrollment could be committed"}, false
 	defer bridge_enroll_hello_destroy(&hello)
+	if refusal := remote_enroll_commit_guard(h, bridge); refusal.code != .None {
+		fmt.eprintfln("hub: bridge %s remote enrollment commit refused: %s", bridge.bridge_id, refusal.cause)
+		return refusal, false
+	}
 	fingerprint, _ := device_auth_service.bridge_key_fingerprint_for(hello.public_key, context.temp_allocator)
 	committed, ok, err := bridge_service.commit_pending_enrollment(h.bridges, bridge_service.Pending_Commit_Input{
 		bridge_id = bridge.bridge_id,
@@ -537,8 +560,58 @@ bridge_enroll_commit :: proc(h: ^Bridge_Handlers, bridge: domain.Bridge) -> (dom
 		if rerr.code != .None do fmt.eprintfln("hub: bridge %s attach committed, but its previous vault directory identity was not retired: %s", committed.bridge_id, rerr.message)
 		if h.event_bus != nil do for id in retired do events.publish_resource_changed(h.event_bus, owner, VAULT_DEVICES_RESOURCE, id, "retired", "{}")
 	}
+	// A committed remote-bridge enrolment or attach (C1.3): bridges.kind = remote and
+	// the record -> sleeping naming this bridge. A failure cannot undo the commit; it
+	// is logged and the record stays where it was (placement keeps refusing it).
+	if h.vault != nil && h.remote_bridges != nil {
+		owner := string(committed.owner_user_id)
+		kind, kerr := vd.bridge_identity_kind(h.vault, owner, committed.bridge_id)
+		if kerr.code == .None && kind == "remote_bridge" {
+			if rerr := rb.on_enrolled(h.remote_bridges, committed.owner_user_id, committed.bridge_id); rerr.code != .None {
+				fmt.eprintfln("hub: remote bridge %s enrolled, but its lifecycle record was not updated: %s", committed.bridge_id, rerr.message)
+			} else {
+				bridge_seed_remote_catalog(h, committed.bridge_id)
+			}
+		}
+	}
 	publish_bridge_enrollment_changed(h, string(committed.owner_user_id), committed.bridge_id)
 	return domain.Domain_Error{}, true
+}
+
+// remote_enroll_commit_guard decides, BEFORE anything is committed, whether a REMOTE
+// bridge's enrolment or attach may commit (C6.1; plan §3.1). For any other bridge it
+// answers no refusal. A remote_bridge identity commits only when:
+//   - REQ-CLD-13: the owner's signed directory still lists an approved recovery device
+//     with a wrap at the current epoch (re-checked here, so a recovery device revoked
+//     after the ticket was minted fails the approval);
+//   - the record names no bridge yet, or names exactly this one (re-enable and Set up
+//     again are attaches to the record's bridge_id; a new bridge is refused);
+//   - a record that is not active holds an unexpired Enable marker (a ceremony the
+//     owner has not turned off; Disable clears the marker).
+// A refused commit is rolled back by the enrolment sweep, as any uncommitted one.
+remote_enroll_commit_guard :: proc(h: ^Bridge_Handlers, bridge: domain.Bridge) -> domain.Domain_Error {
+	if h.vault == nil || h.remote_bridges == nil do return {}
+	owner := string(bridge.owner_user_id)
+	kind, kerr := vd.bridge_identity_kind(h.vault, owner, bridge.bridge_id)
+	if kerr.code != .None do return kerr
+	if kind != "remote_bridge" do return {}
+	recovery, rerr := vd.has_current_recovery_wrap(h.vault, owner)
+	if rerr.code != .None do return rerr
+	if !recovery do return rb.enable_refusal(.Conflict, rb.ENABLE_RECOVERY_REQUIRED, "add a recovery key before approving a cloud bridge")
+	rec, found, gerr := iface.remote_bridge_get(h.remote_bridges.repo, bridge.owner_user_id)
+	if gerr.code != .None do return gerr
+	if found && rec.bridge_id != "" && rec.bridge_id != bridge.bridge_id {
+		return rb.enable_refusal(.Conflict, "remote_bridge_mismatch", "this account's cloud bridge is another bridge; set it up again on that bridge")
+	}
+	// A record that is not active enrols only inside an Enable ceremony: an unexpired
+	// marker (Disable clears it; it expires with the ticket). An active record naming
+	// this bridge is a retried commit and is left to on_enrolled.
+	if !found || !rb.is_active(rec.state) {
+		if !found || !rb.enrol_marker_live(h.remote_bridges, rec) {
+			return rb.enable_refusal(.Conflict, rb.ENABLE_ENROLMENT_NOT_CURRENT, "this cloud bridge setup was cancelled or has expired; start again")
+		}
+	}
+	return {}
 }
 
 // Hub-blind, single-target task-chain search relay. The Hub authorizes only the
@@ -1967,6 +2040,9 @@ bridge_ws_upgrade_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_Soc
 	// and service restart. The enroll-only socket returned long before this point.
 	bridge_publish_online_status(h, bridge)
 	if ext_err := bridge_extension_reconnected(h, bridge); ext_err.code != .None do fmt.eprintfln("extension reconnect failed bridge=%s: %s", bridge.bridge_id, ext_err.message)
+	// C4.2a: a remote bridge is asked for its catalogue report on every connect; its
+	// pending starts launch only once that report is applied (never at the hello).
+	_ = bridge_remote_connect_discover(h, bridge, hello.generation)
 	if telemetry_enabled {
 		cmd_id := fmt.tprintf("cmd_tel_%d", time.to_unix_nanoseconds(time.now()))
 		payload := bridge_set_telemetry_payload(cmd_id, true)
@@ -2096,6 +2172,40 @@ bridge_offline_publish :: proc(h: ^Bridge_Handlers, bridge_id: string, bridge: d
 	}
 }
 
+// REMOTE_BRIDGE_IMAGE_PROVIDERS: the provider catalogue baked into the remote-bridge
+// image (Claude only, P-cloud3). Seeded at remote enrolment so a sleeping bridge is
+// placeable before its first discovery; the first connect's discovery replaces it.
+REMOTE_BRIDGE_IMAGE_PROVIDERS :: [?]string{"claude"}
+
+// bridge_seed_remote_catalog records the image-pinned providers as present for a newly
+// enrolled remote bridge that has no discovery yet. Models come from the global
+// catalogue until a discovery snapshot exists. Never overwrites a discovery.
+bridge_seed_remote_catalog :: proc(h: ^Bridge_Handlers, bridge_id: string) {
+	if h.providers == nil || h.providers.repo == nil do return
+	existing, err := iface.bridge_provider_status_list(h.providers.repo, bridge_id)
+	defer delete(existing)
+	if err.code != .None || len(existing) > 0 do return
+	statuses := make([dynamic]domain.Bridge_Provider_Status, context.temp_allocator)
+	for p in REMOTE_BRIDGE_IMAGE_PROVIDERS do append(&statuses, domain.Bridge_Provider_Status{bridge_id = bridge_id, provider = p, state = "present"})
+	if derr := provider_service.apply_discovery_report(h.providers, bridge_id, statuses[:], report_health = false); derr.code != .None {
+		fmt.eprintfln("hub: remote bridge %s: image catalogue not seeded: %s", bridge_id, derr.message)
+	}
+}
+
+Remote_Lifecycle_Event :: enum { Hello, Disconnect }
+
+// bridge_remote_lifecycle_sync converges the remote-bridge record (if any names this
+// bridge) with the registry's current liveness. Call it AFTER the registry reflects
+// the event (hello admitted / connection marked offline). No-op for local bridges.
+bridge_remote_lifecycle_sync :: proc(h: ^Bridge_Handlers, bridge_id: string, event: Remote_Lifecycle_Event) {
+	if h == nil || h.remote_bridges == nil do return
+	err := rb.on_hello(h.remote_bridges, bridge_id) if event == .Hello else rb.on_disconnect(h.remote_bridges, bridge_id)
+	if err.code != .None do fmt.eprintfln("hub: remote bridge %s lifecycle sync failed: %s", bridge_id, err.message)
+	// C4.2a: a disconnect that ends a drain (draining -> sleeping, a quiet transition)
+	// is the restart after the drain for pending starts (shared rules §2).
+	if event == .Disconnect && h.agents != nil do agent_service.pending_start_restart_sleeping(h.agents)
+}
+
 bridge_ws_disconnect :: proc(
 	h: ^Bridge_Handlers,
 	bridge_id: string,
@@ -2127,6 +2237,9 @@ bridge_ws_disconnect :: proc(
 	if connected_at_ns > 0 do duration_ms = (time.now()._nsec - connected_at_ns) / 1_000_000
 	bridge_ws_log_disconnect(bridge_id, reason, connection_generation, duration_ms, still_current)
 	project_service.bridge_runtime_registry_mark_offline(h.bridge_runtime_registry, bridge_id, connection_generation)
+	// Remote-bridge lifecycle (C1.3): once the registry reflects this disconnect, the
+	// record converges with liveness (a newer live connection keeps it connected).
+	bridge_remote_lifecycle_sync(h, bridge_id, .Disconnect)
 	stream_bridge_disconnected(h, bridge_id, connection_generation)
 	browser_bridge_disconnected(h, bridge_id, connection_generation)
 	// The bridge ends its app streams with this connection; the other ends hear of it.
@@ -2734,6 +2847,9 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 	case "bridge_log":
 		// bridge_logs plan v2 §4.1: validate + count + hand off; never SQLite here.
 		_ = bridge_apply_log_frame(h.bridge_logs, bridge_id, text, connection)
+	case contracts.SANDBOX_EVENT_FRAME_TYPE:
+		// Sandbox audit (§5.10): validate + enqueue; never SQLite on this thread.
+		_ = bridge_apply_sandbox_event_frame(h.sandbox_events, bridge_id, text)
 	case "provider_extension_install_progress":
 		if ext_err := bridge_extension_frame(h, bridge_id, type, text); ext_err.code != .None do fmt.eprintln("extension progress:", ext_err.message)
 	case "bridge_update_progress":
@@ -2782,6 +2898,8 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 			if stop_err.code != .None do fmt.eprintln("ownership stop confirmation:", stop_err.message)
 		}
 		if type == "command_result" && h.agents != nil do agent_service.apply_reconfiguration_command_result(h.agents, bridge_id, command_id, text)
+		// E8-F3: a cloud bridge's failed launch leaves "launching" with its reason.
+		if type == "command_result" && current_connection && h.agents != nil do _ = agent_service.apply_remote_launch_command_result(h.agents, bridge_id, command_id, text)
 		if type == "command_result" && h.agents != nil {
 			restored: domain.Agent_Instance
 			if agent_service.apply_stop_command_result(h.agents, bridge_id, command_id, text, &restored) {
@@ -3417,7 +3535,7 @@ bridge_revoke_respond :: proc(h: ^Bridge_Handlers, auth_ctx: contracts.Auth_Cont
 	// A revoked bridge's error ring goes with it (plan §4.3).
 	if h.bridge_logs != nil do _, _ = bridge_log_service.purge_bridge(h.bridge_logs, bridge.bridge_id)
 	b := strings.builder_make()
-	write_bridge_json(&b, bridge, h.agents, h.bridges.catalog)
+	write_bridge_json(&b, bridge, h.agents, h.bridges.catalog, remote_state = bridge_remote_state(h, bridge))
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req))
 }
 
@@ -3584,8 +3702,14 @@ suffix_after :: proc(value, prefix: string) -> string {
 	return ""
 }
 
-write_bridge_json :: proc(b: ^strings.Builder, br: domain.Bridge, agents: ^agent_service.Agent_Service, catalog: ^bridge_service.Bridge_Update_Catalog = nil, enrollment_in_progress := false) {
+write_bridge_json :: proc(b: ^strings.Builder, br: domain.Bridge, agents: ^agent_service.Agent_Service, catalog: ^bridge_service.Bridge_Update_Catalog = nil, enrollment_in_progress := false, remote_state := "") {
 	strings.write_string(b, "{\"enrollment_in_progress\":"); strings.write_string(b, "true" if enrollment_in_progress || domain.bridge_is_pending(br) else "false")
+	// C4.1: kind ("local" | "remote") and, for a remote bridge, its lifecycle state
+	// (disabled | sleeping | starting | connected | draining | needs_reenroll; "" when
+	// the caller did not read it or no record names this bridge).
+	strings.write_string(b, ",\"kind\":\""); strings.write_string(b, "remote" if br.kind == "remote" else "local")
+	strings.write_string(b, "\",\"remote_state\":\""); write_handler_json_string(b, remote_state)
+	strings.write_string(b, "\"")
 	strings.write_string(b, ",\"bridge_id\":\""); write_handler_json_string(b, br.bridge_id)
 	strings.write_string(b, "\",\"label\":\""); write_handler_json_string(b, br.label)
 	strings.write_string(b, "\",\"label_is_user_customized\":"); strings.write_string(b, "true" if br.label_is_user_customized else "false")
@@ -3777,6 +3901,8 @@ bridge_ready_payload :: proc(bridge_id: string, generation: int, replaced: bool,
 	strings.write_string(&b, ",\"" + contracts.BRIDGE_READY_WAKE_STUCK_REPORT + "\":true")
 	// This hub accepts agent_run_event (agent_run_event_from_bridge).
 	strings.write_string(&b, ",\"" + contracts.BRIDGE_READY_AGENT_RUN_EVENTS + "\":true")
+	// This hub accepts sandbox_event (bridge_apply_sandbox_event_frame).
+	strings.write_string(&b, ",\"" + contracts.BRIDGE_READY_SANDBOX_EVENTS + "\":true")
 	strings.write_string(&b, "}}")
 	return strings.to_string(b)
 }

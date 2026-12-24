@@ -52,7 +52,7 @@ channel_vault_authority :: proc(s: ^Bots_Service, owner, bridge_id: string) -> (
 			buf: [vault.VAULT_ID_HEX_CHARS]byte
 			if valid do vault_id = strings.clone(vault.vault_id_hex(id, buf[:]), context.temp_allocator)
 		}
-		if d.device_id == device_id && d.bridge_id == bridge_id && d.kind == "bridge" && d.status == .Approved &&
+		if d.device_id == device_id && d.bridge_id == bridge_id && vault.device_kind_id_is_bridge(d.kind) && d.status == .Approved &&
 		   d.retired_at == "" && d.revoked_at == "" && d.sign_alg == identity.identity_sign_alg && d.sign_public_key == identity.identity_public_key {
 			approved = true
 		}

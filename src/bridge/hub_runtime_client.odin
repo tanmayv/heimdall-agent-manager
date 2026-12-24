@@ -700,6 +700,8 @@ bridge_hub_apply_ready_settings :: proc(text: string) {
 	sync.atomic_store(&bridge_hub_wake_stuck_report_supported, extract_json_bool(text, contracts.BRIDGE_READY_WAKE_STUCK_REPORT, false))
 	// Absent on hubs that predate agent_run_event (agent_run_events.odin): none is sent.
 	sync.atomic_store(&bridge_hub_agent_run_events_supported, extract_json_bool(text, contracts.BRIDGE_READY_AGENT_RUN_EVENTS, false))
+	// Absent on hubs that predate sandbox_event (sandbox_events.odin): none is sent.
+	sync.atomic_store(&bridge_hub_sandbox_events_supported, extract_json_bool(text, contracts.BRIDGE_READY_SANDBOX_EVENTS, false))
 }
 
 // Per-connection heartbeat negotiation (minimal heartbeat plan §4.4, T4). Both start
@@ -735,6 +737,7 @@ bridge_hub_reset_heartbeat_negotiation :: proc() {
 	sync.atomic_store(&bridge_hub_start_begin_supported, false)
 	sync.atomic_store(&bridge_hub_wake_stuck_report_supported, false)
 	sync.atomic_store(&bridge_hub_agent_run_events_supported, false)
+	sync.atomic_store(&bridge_hub_sandbox_events_supported, false)
 }
 
 // Bridge_Heartbeat_Shape selects which optional member groups a heartbeat carries.
@@ -924,6 +927,8 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		// bridge_log relay: at most one frame per iteration, only after
 		// bridge_ready (this loop), gated by the telemetry switch inside.
 		bridge_log_drain_outgoing(conn)
+		// Sandbox audit (§5.10): at most one frame per iteration, hub-gated.
+		bridge_sandbox_events_drain(conn)
 		// Flush any status transitions applied on background threads (e.g. a
 		// pty-host ChildExited) so "stopped"/"unreachable" reaches the hub now,
 		// not on the next heartbeat.
@@ -951,6 +956,7 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		// REQ-ACP-1: re-probe piped-spawn support off-thread when the daemon changed or
 		// a retry is due; bridge_acp_features_drain (above) re-advertises a change.
 		bridge_acp_runtime_probe_tick(now)
+		bridge_sandbox_detect() // REQ-SBX-2: retries a failed detection off-thread
 		bridge_memory_archive_tick(now)
 		bridge_skill_usage_tick(bridge_runtime_now_ms())
 		bridge_skill_sync_tick()
@@ -1244,6 +1250,7 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{"bridge_unseal", bridge_hub_cmd_bridge_unseal},
 	{"bridge_enrollment_result", bridge_hub_cmd_bridge_enrollment_result},
 	{"permission_decision", bridge_hub_cmd_permission_decision},
+	{"sandbox_access_revoked", bridge_hub_cmd_sandbox_access_revoked},
 }
 
 bridge_hub_command_handler :: proc(type: string) -> Bridge_Hub_Command_Handler {
@@ -1356,7 +1363,7 @@ bridge_hub_cmd_launch_agent :: proc(conn: ^ws.Connection, text: string) {
 		wrapped := bridge_start_wrap_launch(text)
 		defer delete(wrapped)
 		detail := ""
-		ok, launch_err := bridge_start_agent_apply_detail(conn, wrapped, bridge_command_worker_deadline_ns(conn), &detail)
+		ok, launch_err := bridge_start_agent_apply_detail(conn, wrapped, bridge_command_worker_deadline_ns(conn), &detail, send_status = false)
 		defer delete(detail)
 		instance_id := extract_json_string(text, "agent_instance_id", "")
 		defer delete(instance_id)
@@ -1878,6 +1885,12 @@ bridge_hub_cmd_bridge_unseal :: proc(conn: ^ws.Connection, text: string) {
 bridge_hub_cmd_bridge_enrollment_result :: proc(conn: ^ws.Connection, text: string) {
 		// REQ-EA-4: the hub's verdict on an atomic enrollment this process acked.
 		bridge_enroll_atomic_on_result(text)
+}
+
+// Spec §5.12: the user revoked a remembered boundary_access decision; open
+// streams granted for that target are reset.
+bridge_hub_cmd_sandbox_access_revoked :: proc(conn: ^ws.Connection, text: string) {
+	_ = bridge_sandbox_access_handle_revoked(text)
 }
 
 bridge_hub_cmd_permission_decision :: proc(conn: ^ws.Connection, text: string) {
@@ -2782,6 +2795,7 @@ bridge_hub_handle_wake_agent :: proc(conn: ^ws.Connection, text: string) {
 			// can write <run_dir>/TASK.md; the agent's first act is `lease next`.
 			lease_id := extract_json_string(entry, "lease_id", "")
 			permission_mode := extract_json_string(entry, "permission_mode", "")
+			execution_mode := extract_json_string(entry, "execution_mode", "")
 			run_count, _ := bridge_provider_json_extract_int(entry, "run_count")
 			pack_json, _ := bridge_provider_json_extract_object(entry, "pack")
 			defer delete(pack_json)
@@ -2791,7 +2805,7 @@ bridge_hub_handle_wake_agent :: proc(conn: ^ws.Connection, text: string) {
             if _, has := bridge_runtime_get_launch(instance_id); has {
                 syn_command_id = fmt.tprintf("wake_restart_%s_%d", instance_id, bridge_runtime_now_ms())
             } else { coordinator_display_name = "" }
-            launch := bridge_wake_launch_command_json(syn_command_id, instance_id, task_id, role, provider, model, agent_id, agent_name, chain_id, chain_title, coordinator_id, project_id, project_path, coordinator_display_name, lease_id, pack_json, permission_mode, run_count, provider_profile, effective_transport, catalog_etag, launch_epoch)
+            launch := bridge_wake_launch_command_json(syn_command_id, instance_id, task_id, role, provider, model, agent_id, agent_name, chain_id, chain_title, coordinator_id, project_id, project_path, coordinator_display_name, lease_id, pack_json, permission_mode, run_count, provider_profile, effective_transport, catalog_etag, launch_epoch, execution_mode = execution_mode)
             if count > 0 do strings.write_byte(&builder, ',')
             count += 1
             strings.write_string(&builder, "{\"deliver\":\"")
@@ -2853,9 +2867,16 @@ bridge_wake_nudge_live_child :: proc(instance_id, task_id, role, lease_id: strin
 	confirmed, _ := bridge_startup_confirm_spawned(socket, instance_id, run_count)
 	if !confirmed do return .Unavailable
 	if launch.run_dir == "" do fmt.eprintfln("agent_wake instance=%q source=bridge_wake_nudge_live_child reason=adopted_live_generation run_count=%d", instance_id, run_count)
-	pack_json := delivery_fill_pack_json(pack_json) // repo tasks: clone and worktree paths
+	// A sandboxed instance gets no host worktree; its TASK.md names /work.
+	boxed := bridge_sandbox_launch_active(instance_id)
+	pack_json := pack_json
+	if boxed {
+		pack_json, _ = bridge_sandbox_box_pack(pack_json)
+	} else {
+		pack_json = delivery_fill_pack_json(pack_json) // repo tasks: clone and worktree paths
+	}
 	if strings.has_prefix(strings.trim_space(pack_json), "{") {
-		if !bridge_taskv2_ensure_pack_worktree(pack_json) do return .Delivery_Failed
+		if !boxed && !bridge_taskv2_ensure_pack_worktree(pack_json) do return .Delivery_Failed
 		run_dir := launch.run_dir
 		default_dir := ""
 		if strings.trim_space(run_dir) == "" {
@@ -2904,7 +2925,7 @@ bridge_wake_report_failed_status :: proc(conn: ^ws.Connection, instance_id: stri
 // the agent-keyed template bootstrap path rather than the header-only fallback
 // (REQ-37). Free-text fields (agent_name, chain_title) are JSON-escaped. Fields are
 // emitted unconditionally (empty is harmless) so the descriptor is deterministic.
-bridge_wake_launch_command_json :: proc(command_id, instance_id, task_id, role, provider, model, agent_id, agent_name, chain_id, chain_title, coordinator_id, project_id, project_path: string, coordinator_display_name: string = "", lease_id: string = "", pack_json: string = "", permission_mode: string = "", run_count := 0,provider_profile:string = "", effective_transport: string = "pty", catalog_etag: string = "", launch_epoch: string = "", bot_idle_restart := false) -> string {
+bridge_wake_launch_command_json :: proc(command_id, instance_id, task_id, role, provider, model, agent_id, agent_name, chain_id, chain_title, coordinator_id, project_id, project_path: string, coordinator_display_name: string = "", lease_id: string = "", pack_json: string = "", permission_mode: string = "", run_count := 0,provider_profile:string = "", effective_transport: string = "pty", catalog_etag: string = "", launch_epoch: string = "", bot_idle_restart := false, execution_mode: string = "") -> string {
 	b := strings.builder_make()
 	write_field :: proc(b: ^strings.Builder, first: ^bool, key, val: string) {
 		if !first^ do strings.write_byte(b, ',')
@@ -2953,6 +2974,9 @@ bridge_wake_launch_command_json :: proc(command_id, instance_id, task_id, role, 
 	if permission_mode != "" {
 		write_field(&b, &first, "permission_mode", permission_mode)
 	}
+	if execution_mode != "" {
+		write_field(&b, &first, "execution_mode", execution_mode)
+	}
 	if strings.has_prefix(strings.trim_space(pack_json), "{") {
 		strings.write_string(&b, ",\"pack\":")
 		strings.write_string(&b, strings.trim_space(pack_json))
@@ -2974,6 +2998,9 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	previous_op := bridge_runtime_transition_op_id
 	bridge_runtime_transition_op_id = command_id
 	defer bridge_runtime_transition_op_id = previous_op
+	// Remote mode drain (C3.1 step 1): refused before anything is touched (tokens,
+	// run dir, checkout); retriable after the next start.
+	if bridge_remote_refuses_new_work() do return false, "remote bridge is stopping; retry after it restarts", bridge_error(.agent_launch_failed, .other, retry_after_ms = 30_000)
 	if !bridge_auto_update_launch_enter() do return false, "bridge is applying an update; retry after reconnect", bridge_error(.agent_launch_failed, .other, retry_after_ms = 30_000)
 	defer bridge_auto_update_launch_leave()
 	// Launch, wake and bot relaunch all come here: none may judge a child before the first hosted
@@ -2989,6 +3016,9 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	if strings.trim_space(instance_id) == "" do return false, "missing agent_instance_id", bridge_error(.agent_launch_failed, .unsupported)
 	// The id names the run dir that is wiped below; refuse anything but one plain name.
 	if !bridge_runtime_instance_id_safe(instance_id) do return false, "invalid agent_instance_id", bridge_error(.agent_launch_failed, .unsupported)
+	// REQ-SBX-2: a sandbox-mode launch runs only through a sandbox launcher and
+	// fails closed otherwise. It never falls back to a host launch.
+	if !bridge_sandbox_launch_admitted(command_json) do return false, "sandbox_unavailable: this bridge cannot run sandboxed agents", bridge_error(.agent_launch_failed, .unsupported)
 	lifecycle := bridge_agent_lifecycle_enter(instance_id)
 	defer bridge_agent_lifecycle_leave(lifecycle)
 	launch_epoch := extract_json_string(command_json, "launch_epoch", "")
@@ -3135,6 +3165,16 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	if invalidated > 0 do fmt.println("bridge launch: invalidated prior local tokens for instance", instance_id, "count", invalidated)
 	agent_issue := bridge_agent_token_issue(instance_id, instance_token, .Agent, run_count)
 	provider, model := bridge_runtime_provider_model(command_json)
+	// REQ-SBX-2: a sandbox launch registers its launch (the spawn wraps the argv and
+	// the wrapper's attach adopts the channel); PTY only, fail closed otherwise.
+	// A host-mode launch drops any earlier sandbox launch of the instance, so a
+	// stale registration can never wrap or attach this one.
+	if bridge_launch_is_sandbox(command_json) {
+		if !contracts.runtime_transport_capabilities(requested_transport).sandbox_launch do return false, "sandbox_unavailable: this runtime transport cannot be sandboxed", bridge_error(.agent_launch_failed, .unsupported)
+		if !bridge_sandbox_prepare_launch(instance_id, command_json, agent_issue.plaintext_token, run_dir, provider) do return false, "sandbox_unavailable: cannot prepare the sandbox launch", bridge_error(.agent_launch_failed, .unsupported)
+	} else {
+		bridge_sandbox_forget_launch(instance_id)
+	}
 	// Conditional, per-hash bootstrap (BRG-1..BRG-4): build the per-instance
 	// descriptor from the enriched launch payload, run one conditional manifest GET
 	// + per-hash blob fetches (only what is missing from disk), then ASSEMBLE +
@@ -3151,6 +3191,17 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 			return false, repo_detail, bridge_error(.agent_launch_failed, .unsupported)
 		}
 		descriptor.project_path = workdir
+	}
+	// The sandbox's routes out (egress allowlist, model limits) come from the
+	// HOST checkout's .ninjy/sandbox.json; an invalid file fails closed.
+	if bridge_launch_is_sandbox(command_json) {
+		if policy_ok, policy_reason := bridge_sandbox_load_project_policy(instance_id, descriptor.project_path); !policy_ok {
+			bridge_sandbox_forget_launch(instance_id)
+			return false, strings.concatenate({"sandbox_unavailable: ", policy_reason}, context.temp_allocator), bridge_error(.agent_launch_failed, .unsupported)
+		}
+		// M1.4: the box clone borrows this repo's objects (read-only) and exports
+		// work through its own /out dir.
+		bridge_sandbox_set_repo(instance_id, descriptor.project_path)
 	}
 	// Every launch that reaches this point starts the provider with an empty
 	// context; resumed sessions (ACP retry/reattach, confirmed duplicates)
@@ -3238,6 +3289,10 @@ bridge_launch_model_problem :: proc(pp: ^Provider_Profile, provider, model: stri
 // its launch record outlive a bridge restart, so the child is adopted, not lost. A provider test
 // (hosted = false) is a short probe the Hub reads from the daemon directly; it keeps the plain path.
 bridge_runtime_launch_agent_pty_host :: proc(command_id, instance_id, run_dir, endpoint, provider, model, agent_token, display_name: string, timeout_seconds: u64, project_path: string = "", permission_mode: string = "", provider_profile: string = "", hosted := true) -> (ok: bool, detail: string, err: Bridge_Error) {
+    // Remote mode drain (C3.1): no new agent once the container is stopping.
+    if bridge_remote_is_draining() {
+        return false, "remote bridge is stopping", bridge_error(.agent_launch_failed, .unsupported)
+    }
     // A previous ACP child may already be dead while its driver still owns
     // routing. Join that owner before changing transport or spawning a PTY.
     bridge_runtime_release(instance_id)
@@ -3380,10 +3435,11 @@ Bridge_Stop_Ops :: struct {
 	roster: proc(socket: string) -> Pty_Host_Reply,
 	close: proc(socket, id: string) -> bool,
 	force: Bridge_Force_Reset_Ops,
+	sandbox_stop: proc(instance_id: string), // reaps a sandboxed instance's box before close
 }
 
 bridge_stop_ops_default :: proc() -> Bridge_Stop_Ops {
-	return {roster = bridge_pty_liveness_roster_at, close = bridge_pty_host_close, force = BRIDGE_FORCE_RESET_OPS}
+	return {roster = bridge_pty_liveness_roster_at, close = bridge_pty_host_close, force = BRIDGE_FORCE_RESET_OPS, sandbox_stop = bridge_sandbox_on_stop}
 }
 
 bridge_runtime_stop_agent_process :: proc(instance_id: string, force: bool, bot_idle := false) -> bool {
@@ -3398,6 +3454,9 @@ bridge_runtime_stop_agent_process_with :: proc(instance_id: string, force: bool,
 	bridge_runtime_mark_stop_intent(instance_id)
 	bridge_runtime_set_status(instance_id, "stopping", "idle")
 	bridge_runtime_stop(instance_id)
+	// A sandboxed instance's box is stopped, recorded and removed first, while its
+	// wrapper still runs (pty-host's close kills the wrapper 750 ms after SIGTERM).
+	if ops.sandbox_stop != nil do ops.sandbox_stop(instance_id)
 	// Force always recovers the instance: kill whatever can be found, then
 	// clear every local marker and end stopped (see agent_force_reset.odin).
 	if force {
@@ -5250,6 +5309,10 @@ bridge_runtime_features :: proc() -> []string {
 	features := make([dynamic]string, allocator = context.temp_allocator)
 	append(&features, ..BRIDGE_RUNTIME_FEATURES[:])
 	if sync.atomic_load(&bridge_acp_runtime_supported) do append(&features, contracts.BRIDGE_FEATURE_ACP_RUNTIME)
+	// REQ-SBX-2: advertised only when the Podman launcher verified its runtime and
+	// image. Detection runs off this (hello) path; a later success re-advertises.
+	bridge_sandbox_detect()
+	if bridge_sandbox_can_launch() do append(&features, contracts.BRIDGE_FEATURE_SANDBOX_PODMAN)
 	return features[:]
 }
 
@@ -5827,6 +5890,10 @@ bridge_hub_handle_shell_start :: proc(conn: ^ws.Connection, text: string) {
 	cmd_wire: Bridge_Shell_Start_Command
 	if err := json.unmarshal(transmute([]byte)text, &cmd_wire, allocator = context.temp_allocator); err != nil {
 		send_error(conn, "", "", "invalid_payload", "invalid json")
+		return
+	}
+	if bridge_remote_refuses_new_work() {
+		send_error(conn, cmd_wire.session_id, cmd_wire.command_id, "remote_bridge_stopping", "remote bridge is stopping; retry after it restarts")
 		return
 	}
 
@@ -6574,6 +6641,10 @@ bridge_hub_handle_shell_restart :: proc(conn: ^ws.Connection, text: string) {
 		}
 	}
 
+	if bridge_remote_refuses_new_work() {
+		send_result(conn, session_id, command_id, false, 0, "remote_bridge_stopping")
+		return
+	}
 	if session_id == "" {
 		send_result(conn, session_id, command_id, false, 0)
 		return

@@ -62,6 +62,6 @@ task_cancel_in_uow :: proc(svc:^Service,u:^Uow,task_in:domain.Task,actor:Actor,i
  json_str(&audit,"request_id",input.request_id)
  json_str(&audit,"reason",input.reason)
  json_int(&audit,"expected_generation",input.expected_generation)
- if _,saved,serr:=append_event(svc.repo,svc.clock,fresh,actor,EV_TASK_CANCEL_REQUESTED,json_end(&audit));!saved do return {},false,serr
+ if _,saved,serr:=append_event(svc.repo,svc.clock,fresh,actor,EV_TASK_CANCEL_REQUESTED,json_end(&audit), actor_content_origin(svc, actor));!saved do return {},false,serr
  return Task_Cancel_Result{task=fresh,changed=true,cleanup_pending=ownership_cleanup_pending(svc,fresh)},true,{}
 }

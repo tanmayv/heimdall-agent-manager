@@ -116,7 +116,11 @@ Task_Chain_Search_Index :: struct {
 	db: Task_Chain_Search_SQLite,
 	indexed_revision: i64,
 	recall_revision: i64,
-	recall_ready: bool,
+	recall_ready: bool, // some feed page has committed
+	// A feed pass reached its last page (has_more=false) for this index. Reset
+	// with the index (vault lock, keyring change); the refresh worker's first-pass
+	// retry waits on it (RC1b).
+	recall_pass_complete: bool,
 	vector_fingerprint: string, // points at the compiled model registry
 	vector_revision: i64,
 	vector_pending: bool,

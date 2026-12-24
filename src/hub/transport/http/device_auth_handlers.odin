@@ -87,6 +87,10 @@ Authorize_Request :: struct {
 	pair_hub_origin:            string,
 	// REQ-BE-2: optional, untrusted hint naming the bridge this machine was before.
 	previous_bridge_id:         string,
+	// C11.3: "remote_bridge" for a hosted bridge (absent = "bridge"), which also sends
+	// the persistent wrap key its standing keyring wrap is sealed to.
+	bridge_device_kind:         string,
+	bridge_wrap_public_key:     string,
 }
 
 Device_Authorize_Wire :: struct {
@@ -126,6 +130,7 @@ device_authorize_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		pair_lookup = body.pair_lookup, pair_key_mac = body.pair_key_mac, pair_salt = body.pair_salt,
 		pair_hub_origin = body.pair_hub_origin,
 		previous_bridge_id = body.previous_bridge_id,
+		bridge_device_kind = body.bridge_device_kind, bridge_wrap_public_key = body.bridge_wrap_public_key,
 	}
 	xff := header_value(req.headers, "X-Forwarded-For")
 	result, ok, err := device_auth.authorize(handlers.service, input, req.remote_addr, xff)
@@ -240,6 +245,10 @@ Device_Verify_Grant_Wire :: struct {
 	// with (it re-checks both).
 	pair_salt:                   string,
 	pair_hub_origin:             string,
+	// C11.3: present only for a remote bridge: its vault kind and the wrap key the
+	// approver must find under pair_key_mac before it signs or seals anything.
+	bridge_device_kind:          string `json:"bridge_device_kind,omitempty"`,
+	bridge_wrap_public_key:      string `json:"bridge_wrap_public_key,omitempty"`,
 	is_bridge_enrollment:        bool,
 	hub_observed:                Device_Verify_Hub_Observed,
 	host_asserted:               Device_Verify_Host_Asserted,
@@ -384,6 +393,8 @@ device_verify_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		bridge_identity_fingerprint = info.bridge_identity_fingerprint,
 		pair_key_mac = info.pair_key_mac, code_challenge = info.code_challenge, pair_salt = info.pair_salt,
 		pair_hub_origin = info.pair_hub_origin,
+		bridge_device_kind = info.bridge_device_kind if info.bridge_device_kind == "remote_bridge" else "",
+		bridge_wrap_public_key = info.bridge_wrap_public_key,
 		is_bridge_enrollment = info.is_bridge_enrollment,
 		hub_observed = {
 			bridge_key_fingerprint = info.bridge_key_fingerprint,
@@ -474,6 +485,9 @@ Vault_Approval_Request :: struct {
 	expected_version: json.Value,
 	statement:        string,
 	signature:        json.Value,
+	// C11.3: a remote bridge's standing keyring wrap ({wrap..., signature}), as in
+	// POST /vault/devices/{id}/approve. Absent for a local bridge.
+	wrap:             json.Value,
 }
 
 @(private = "file")
@@ -520,6 +534,13 @@ device_approve_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if va, has := body.vault_approval.?; has {
 		input.vault_approval = device_auth.Vault_Approval{present = true, statement = va.statement, signature = vault_sig_text(va.signature)}
 		if n, n_ok := va.expected_version.(json.Integer); n_ok do input.vault_approval.expected_version = i64(n)
+		if va.wrap != nil {
+			w, wsig, w_ok := vault.wrap_from_value(va.wrap, context.temp_allocator)
+			if !w_ok do return respond_error(domain.domain_error(.Validation_Failed, "vault_approval.wrap is malformed"), req.request_id)
+			input.vault_approval.has_wrap = true
+			input.vault_approval.wrap = w
+			input.vault_approval.wrap_signature = wsig
+		}
 	}
 	approver_ip := device_auth.resolve_client_ip(
 		req.remote_addr, header_value(req.headers, "X-Forwarded-For"),

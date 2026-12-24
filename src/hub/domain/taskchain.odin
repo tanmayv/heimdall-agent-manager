@@ -147,6 +147,8 @@ Task_Chain :: struct {
 	// instances occupied, review_reserve of them never taken by work. 0 = unlimited.
 	max_parallel:                  int,
 	review_reserve:                int,
+	// execution_mode: "" (inherit the project's), "host" or "sandbox". User-set only.
+	execution_mode:                string,
 }
 
 // A revisioned invalidation entry for the encrypted Bridge search document feed.
@@ -217,6 +219,8 @@ Task_Comment :: struct {
 	body:                     string,
 	created_at:               string,
 	updated_at:               string,
+	// origin is CONTENT_ORIGIN_SANDBOX when a sandboxed instance wrote it, else "".
+	content_origin:           string,
 }
 
 Task_Comment_Page_Item :: struct {comment:Task_Comment,body_bytes:int}

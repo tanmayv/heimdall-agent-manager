@@ -37,7 +37,7 @@ const P256_HEX_RE = /^04[0-9a-f]{128}$/;
 const ID_VALUE_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const CODE_SYMBOL_RE = /^[A-Z2-7]$/;
 
-export type PairKind = 'browser' | 'bridge';
+export type PairKind = 'browser' | 'bridge' | 'remote_bridge';
 
 /** The public input of the pairing stretch. */
 export interface PairContext {
@@ -133,7 +133,7 @@ export function acceptedPairOrigins(own: string | null, listed: unknown): Set<st
 export function pairStretchSalt(ctx: PairContext): string {
   if (ctx.kind === 'browser') {
     if (!ID_VALUE_RE.test(ctx.userId)) throw new Error('Invalid pairing account');
-  } else if (ctx.kind !== 'bridge' || ctx.userId !== '') {
+  } else if ((ctx.kind !== 'bridge' && ctx.kind !== 'remote_bridge') || ctx.userId !== '') {
     throw new Error('Invalid pairing kind');
   }
   if (!isPairHubOrigin(ctx.hubOrigin) || !isPairSalt(ctx.pairSalt)) throw new Error('Invalid pairing context');
@@ -181,6 +181,17 @@ export function isPairHex(s: unknown): s is string {
 export function pairBridgePayload(identityPub: string, ecdhPub: string, codeChallenge: string): string {
   if (!P256_HEX_RE.test(identityPub) || !P256_HEX_RE.test(ecdhPub) || !ID_VALUE_RE.test(codeChallenge)) throw new Error('malformed bridge pairing payload');
   return `${identityPub}|${ecdhPub}|${codeChallenge}`;
+}
+
+/**
+ * A remote bridge's key_mac payload: identity key, this enrollment's ECDH key, its
+ * PERSISTENT wrap key (the key its standing keyring wrap is sealed to) and the PKCE
+ * challenge. Binding the wrap key stops a relaying hub from substituting its own.
+ * Twin of src/lib/vault/pairing.odin pair_remote_bridge_payload.
+ */
+export function pairRemoteBridgePayload(identityPub: string, ecdhPub: string, wrapPub: string, codeChallenge: string): string {
+  if (!P256_HEX_RE.test(identityPub) || !P256_HEX_RE.test(ecdhPub) || !P256_HEX_RE.test(wrapPub) || !ID_VALUE_RE.test(codeChallenge)) throw new Error('malformed remote bridge pairing payload');
+  return `${identityPub}|${ecdhPub}|${wrapPub}|${codeChallenge}`;
 }
 
 const keyMsg = (kind: PairKind, payload: string) => utf8.encode(`heimdall-pair-key/v1|${kind}|${payload}`);

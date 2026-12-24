@@ -16,6 +16,7 @@ import { McpConnections } from './McpConnections';
 import { GitHubConnection } from './GitHubConnection';
 import ExperimentalPanel from './ExperimentalPanel';
 import DevicesPanel from './DevicesPanel';
+import RemoteBridgePanel from './RemoteBridgePanel';
 import LspPanel from './LspPanel';
 import TemplatesPanel from './TemplatesPanel';
 import BotsPanel from './BotsPanel';
@@ -73,6 +74,12 @@ export const SETTINGS_CATEGORIES: SettingsCategory[] = [
     label: 'Provider groups',
     title: 'Provider groups',
     description: '',
+  },
+  {
+    id: 'cloud-bridge',
+    label: 'Cloud bridge',
+    title: 'Cloud bridge',
+    description: 'A bridge in the cloud that runs your agents while this computer is off.',
   },
   {
     id: 'devices',
@@ -275,11 +282,13 @@ export function SettingsModal({
       case 'telemetry':
         return <TelemetryPanel />;
       case 'integrations':
-        return <><GitHubConnection /><McpConnections /></>;
+        return <><GitHubConnection /><McpConnections user={currentUser} /></>;
       case 'voice':
         return <VoiceSettings dismissEditorRef={dismissVoiceEditor} />;
       case 'bridges':
         return <BridgesPanel onHeadingChange={setBridgeHeading} />;
+      case 'cloud-bridge':
+        return <RemoteBridgePanel ownerUserId={currentUser?.user_id || ''} />;
       case 'provider-groups':
         return <ProviderGroupsPanel />;
       case 'updates':

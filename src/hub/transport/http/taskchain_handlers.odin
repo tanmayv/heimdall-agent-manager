@@ -154,6 +154,7 @@ Task_Chain_Wire :: struct {
 	pinned_at:                     string     `json:"pinned_at"`,
 	max_parallel:                  int        `json:"max_parallel"`,
 	review_reserve:                int        `json:"review_reserve"`,
+	execution_mode:                string     `json:"execution_mode"`,
 	knowledge_check: Maybe(contracts.Knowledge_Check) `json:"knowledge_check,omitempty"`,
 }
 
@@ -356,6 +357,8 @@ Task_Comment_Wire :: struct {
 	author_user_id:           string `json:"author_user_id"`,
 	body:                     string `json:"body"`,
 	created_at:               string `json:"created_at"`,
+	// origin: "sandbox" when a sandboxed agent wrote it, else "" (M1.9).
+	origin:                   string `json:"origin"`,
 }
 
 Task_Comment_Response_Wire :: struct {
@@ -367,6 +370,7 @@ Task_Comment_Response_Wire :: struct {
 	author_user_id:           string   `json:"author_user_id"`,
 	body:                     string   `json:"body"`,
 	created_at:               string   `json:"created_at"`,
+	origin:                   string   `json:"origin"`,
 	notified:                 []string `json:"notified"`,
 }
 
@@ -395,6 +399,7 @@ Task_Chain_Detail_Response_Wire :: struct {
 	pinned_at:                     string                      `json:"pinned_at"`,
 	max_parallel:                  int                         `json:"max_parallel"`,
 	review_reserve:                int                         `json:"review_reserve"`,
+	execution_mode:                string                      `json:"execution_mode"`,
 	members:                       []Task_Chain_Member_Wire    `json:"members"`,
 	tasks:                         Maybe([]Task_Detail_Wire)   `json:"tasks,omitempty"`,
 	directories:                   []Task_Chain_Directory_Wire `json:"directories"`,
@@ -422,6 +427,7 @@ make_chain_wire :: proc(c: domain.Task_Chain) -> Task_Chain_Wire {
 		pinned_at                     = c.pinned_at,
 		max_parallel                  = c.max_parallel,
 		review_reserve                = c.review_reserve,
+		execution_mode                = c.execution_mode,
 	}
 }
 
@@ -708,6 +714,7 @@ make_task_comment_wire :: proc(c: domain.Task_Comment, author_display_name: stri
 		author_user_id           = string(c.owner_user_id),
 		body                     = c.body,
 		created_at               = c.created_at,
+		origin                   = c.content_origin,
 	}
 }
 
@@ -725,6 +732,7 @@ make_task_comment_response_wire :: proc(c: domain.Task_Comment, author_display_n
 		author_user_id           = string(c.owner_user_id),
 		body                     = c.body,
 		created_at               = c.created_at,
+		origin                   = c.content_origin,
 		notified                 = notified_slice,
 	}
 }
@@ -829,6 +837,7 @@ make_chain_detail_response_wire :: proc(
 		pinned_at                     = chain.pinned_at,
 		max_parallel                  = chain.max_parallel,
 		review_reserve                = chain.review_reserve,
+		execution_mode                = chain.execution_mode,
 		members                       = members_wire,
 		tasks                         = tasks_wire,
 		directories                   = dirs_wire,
@@ -1522,6 +1531,11 @@ create_task_chain_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	chain = updated
 	publish_chain_changed(h, string(chain.owner_user_id), string(chain.chain_id), "created")
 	b := strings.builder_make(); write_chain_json(&b, chain)
+	// C4.2a: the coordinator waits for the remote bridge to start and report: 202.
+	if ticket.pending_start != "" {
+		write_pending_start_member(&b, ticket.pending_start)
+		return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 202)
+	}
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 201)
 }
 
@@ -1564,6 +1578,8 @@ create_chain_with_prepared_coordinator :: proc(h: ^Taskchain_Handlers, auth_ctx:
 
 // Common command negotiation preserves launch_agent for older bridges.
 taskchain_send_prepared_coordinator :: proc(h: ^Taskchain_Handlers, ticket: ^agent_service.Start_Ticket) -> domain.Domain_Error {
+	// C4.2a: a pending start sends nothing; it kicks the remote bridge (post-commit).
+	if ticket.pending_start != "" do return agent_service.start_send(h.agents, ticket)
 	body := agent_service.start_launch_json(h.agents, ticket^)
 	defer delete(body)
 	entry := agent_service.Start_Run_Entry{bridge_id=ticket.instance.bridge_id, deliver=contracts.START_DELIVER_LAUNCH, launch_json=body}
@@ -1612,6 +1628,8 @@ patch_task_chain_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		has_max_parallel = has_max_parallel,
 		review_reserve = review_reserve,
 		has_review_reserve = has_review_reserve,
+		execution_mode = json_string(req.body, "execution_mode"),
+		has_execution_mode = json_key_present(req.body, "execution_mode"),
 	})
 	if !updated do return respond_error(err, req.request_id)
 	publish_chain_changed(h, string(chain.owner_user_id), string(chain.chain_id), "updated")
@@ -2090,6 +2108,7 @@ list_task_events_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		taskv2.json_str(&o, "actor_id", e.actor_id)
 		taskv2.json_int(&o, "ts_ms", e.ts_ms)
 		taskv2.json_raw(&o, "payload", e.payload_json)
+		taskv2.json_str(&o, "origin", e.content_origin)
 		strings.write_string(&b, taskv2.json_end(&o))
 	}
 	strings.write_byte(&b, ']')

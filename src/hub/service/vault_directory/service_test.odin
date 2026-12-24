@@ -4,6 +4,7 @@
 package vault_directory
 
 import "core:crypto/ecdsa"
+import "core:encoding/json"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
@@ -715,4 +716,221 @@ test_vault_genesis_rejects_recovery_root :: proc(t: ^testing.T) {
 	testing.expect_value(t, err.code, domain.Error_Code.Validation_Failed)
 	exists, _ := directory_exists(&f.svc, USER)
 	testing.expect(t, !exists)
+}
+
+// The browser-style register path stays closed to every bridge-like kind (bridges,
+// local or remote, enrol only through the device grant with its PKCE binding), and a
+// grant that enrols as a local bridge cannot carry a remote_bridge approval.
+@(test)
+test_vault_remote_bridge_kind_not_enrollable_yet :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f := fixture(t)
+	defer fixture_close(f)
+	a := make_dev(1)
+	do_genesis(t, f, &a)
+	rb := make_dev(30, "remote_bridge")
+	s := statement("register", &rb, &rb, "", "")
+	_, rerr := register(&f.svc, USER, s, sign(&rb, s), lookup_of(&rb), PAIR_MAC, PAIR_SALT, PAIR_ORIGIN)
+	testing.expect_value(t, rerr.code, domain.Error_Code.Validation_Failed)
+	devs, _ := iface.vault_list_devices(&f.repo, USER)
+	for d in devs do testing.expect(t, d.device_id != rb.id, "no pending row for a remote bridge")
+	testing.expect(t, bridge_commit(t, f, &a, &rb, 1, "brg_rb").code != .None, "a local-bridge grant refuses a remote_bridge approval")
+}
+
+// remote_commit enrols `rb` as a remote bridge through the grant path with a standing
+// wrap. Knobs let a test break exactly one binding.
+remote_commit :: proc(f: ^Fixture, a, rb: ^Dev, version: i64, bridge_id: string, grant_wrap_pub := "", with_wrap := true, wrap_to: ^Dev = nil, kind := "remote_bridge") -> domain.Domain_Error {
+	w := wrap_for(a, wrap_to if wrap_to != nil else rb, version + 1, 1)
+	st := statement("approve", a, rb, itoa(version + 1), "1", wrap_sha = wrap_sha(w) if with_wrap else "", prev = head(f))
+	bin := Bridge_Approval_Input{user_id = USER, expected_version = version, statement = st, signature = sign(a, st), bridge_identity_public_key = rb.sign_pub,
+		device_kind = kind, wrap_public_key = grant_wrap_pub if grant_wrap_pub != "" else rb.ecdh_pub, has_wrap = with_wrap, wrap = w}
+	row, cerr := check_bridge_approval(&f.svc, bin)
+	if cerr.code != .None do return cerr
+	_, err := commit_bridge_approval(&f.svc, bin, row, bridge_id)
+	return err
+}
+
+// C11.3: a remote bridge enrols through the grant with a standing keyring wrap sealed
+// to the wrap key the grant named; every binding is enforced, a local bridge still
+// gets no wrap, and revoke/rotate must then cover the remote bridge.
+@(test)
+test_vault_remote_bridge_enrolment_with_standing_wrap :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f := fixture(t)
+	defer fixture_close(f)
+	a := make_dev(1)
+	do_genesis(t, f, &a)
+	rb := make_dev(31, "remote_bridge")
+	other := make_dev(32, "remote_bridge")
+	// No wrap, a wrap key other than the grant's (hub substitution), a wrap sealed to
+	// another device, or an unknown kind: refused, and nothing is written.
+	testing.expect_value(t, remote_commit(f, &a, &rb, 1, "brg_rb", with_wrap = false).code, domain.Error_Code.Validation_Failed)
+	testing.expect_value(t, remote_commit(f, &a, &rb, 1, "brg_rb", grant_wrap_pub = other.ecdh_pub).code, domain.Error_Code.Validation_Failed)
+	testing.expect_value(t, remote_commit(f, &a, &rb, 1, "brg_rb", wrap_to = &other).code, domain.Error_Code.Validation_Failed)
+	testing.expect_value(t, remote_commit(f, &a, &rb, 1, "brg_rb", kind = "browser").code, domain.Error_Code.Validation_Failed)
+	dir0, _, _ := iface.vault_get_directory(&f.repo, USER)
+	testing.expect_value(t, dir0.version, i64(1))
+	// A local bridge carrying a wrap is refused.
+	lb := make_dev(33, "bridge")
+	lw := wrap_for(&a, &lb, 2, 1)
+	lst := statement("approve", &a, &lb, "2", "1", prev = head(f))
+	lbin := Bridge_Approval_Input{user_id = USER, expected_version = 1, statement = lst, signature = sign(&a, lst), bridge_identity_public_key = lb.sign_pub, has_wrap = true, wrap = lw}
+	_, lerr := check_bridge_approval(&f.svc, lbin)
+	testing.expect_value(t, lerr.code, domain.Error_Code.Validation_Failed)
+
+	// The valid enrolment stores the device and its wrap.
+	testing.expect_value(t, remote_commit(f, &a, &rb, 1, "brg_rb").code, domain.Error_Code.None)
+	row := dev_row(f, rb.id)
+	testing.expect(t, row.kind == "remote_bridge" && row.status == .Approved && row.bridge_id == "brg_rb" && row.ecdh_public_key == rb.ecdh_pub, "remote bridge row")
+	_, has_wrap, _ := iface.vault_get_wrap(&f.repo, USER, rb.id)
+	testing.expect(t, has_wrap, "the remote bridge holds a standing wrap")
+	// It is still not a user device or an approver.
+	_, self := verify_request(&f.svc, USER, signed_req(&rb, "GET", "/api/v1/vault/devices/self", "", "nonce-00000000000000c1"), .Self)
+	_, appr := verify_request(&f.svc, USER, signed_req(&rb, "POST", "/api/v1/vault/devices/x/deny", "{}", "nonce-00000000000000c2"), .Approver)
+	testing.expect(t, self.code == .Forbidden && appr.code == .Forbidden, "a remote bridge signs nothing on user endpoints")
+
+	// Rotate (v2 -> epoch 2): wraps must cover the remote bridge.
+	signer := dev_row(f, a.id)
+	rot := proc(f: ^Fixture, a: ^Dev, signer: domain.Vault_Device, wraps: []Wrap_Input) -> domain.Domain_Error {
+		st := statement("rotate", a, nil, "3", "2", prev = head(f))
+		_, err := rotate(&f.svc, Rotate_Input{user_id = USER, expected_version = 2, statement = st, signature = sign(a, st), wraps = wraps, signer = signer})
+		return err
+	}
+	testing.expect_value(t, rot(f, &a, signer, {wrap_for(&a, &a, 3, 2)}).code, domain.Error_Code.Validation_Failed)
+	testing.expect_value(t, rot(f, &a, signer, {wrap_for(&a, &a, 3, 2), wrap_for(&a, &rb, 3, 2)}).code, domain.Error_Code.None)
+	_, still, _ := iface.vault_get_wrap(&f.repo, USER, rb.id)
+	testing.expect(t, still, "the rotation re-wrapped the remote bridge")
+}
+
+// C11.4: the hub half of a remote bridge's split wrap key is released only to that
+// bridge's live identity, with its current-epoch wrap, and audited every time;
+// revoke and retirement delete it; it never shows up in directory views.
+@(test)
+test_vault_remote_bridge_unlock_release :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f := fixture(t)
+	defer fixture_close(f)
+	a := make_dev(1)
+	do_genesis(t, f, &a)
+	// A local bridge (no standing wrap) and an unknown bridge get nothing.
+	lb := make_dev(40, "bridge")
+	testing.expect_value(t, bridge_commit(t, f, &a, &lb, 1, "brg_local").code, domain.Error_Code.None)
+	_, local := release_remote_unlock(&f.svc, USER, "brg_local")
+	_, unknown := release_remote_unlock(&f.svc, USER, "brg_nope")
+	_, other_owner := release_remote_unlock(&f.svc, OTHER, "brg_local")
+	testing.expect(t, local.code == .Forbidden && unknown.code == .Forbidden && other_owner.code == .Forbidden, "only a remote bridge is released anything")
+
+	rb := make_dev(41, "remote_bridge")
+	rb_old := rb
+	testing.expect_value(t, remote_commit(f, &a, &rb, 2, "brg_remote").code, domain.Error_Code.None)
+	half, has_half, _ := iface.vault_get_remote_half(&f.repo, USER, rb.id)
+	testing.expect(t, has_half && len(half.hub_half) == 64 && vault.is_lower_hex(half.hub_half), "a 32-byte hub half is stored with the approval")
+	u, err := release_remote_unlock(&f.svc, USER, "brg_remote")
+	testing.expect_value(t, err.code, domain.Error_Code.None)
+	testing.expect(t, u.device_id == rb.id && u.hub_half == half.hub_half && u.current_epoch == 1 && u.wrap.current_epoch == 1, "wrap and half released")
+	_, _ = release_remote_unlock(&f.svc, USER, "brg_remote")
+	rel, _ := iface.vault_list_remote_releases(&f.repo, USER, rb.id)
+	testing.expect_value(t, len(rel), 2)
+	testing.expect(t, len(rel) == 2 && rel[0].bridge_id == "brg_remote" && rel[0].current_epoch == 1 && rel[0].directory_version == 3, "each release is audited")
+	// A pending attach (a second live identity on the same bridge_id) refuses release
+	// to the bridge token, which cannot say which identity it is, and audits nothing.
+	rb_new := make_dev(43, "remote_bridge")
+	testing.expect_value(t, remote_commit(f, &a, &rb_new, 3, "brg_remote").code, domain.Error_Code.None)
+	_, during_attach := release_remote_unlock(&f.svc, USER, "brg_remote")
+	testing.expect_value(t, during_attach.code, domain.Error_Code.Forbidden)
+	rel_attach, _ := iface.vault_list_remote_releases(&f.repo, USER, rb.id)
+	rel_attach_new, _ := iface.vault_list_remote_releases(&f.repo, USER, rb_new.id)
+	testing.expect(t, len(rel_attach) == 2 && len(rel_attach_new) == 0, "no audit row for a refused release")
+	// The attach commits: the old identity is retired (its half deleted), the new one is released.
+	retired_old, _ := retire_bridge_attach_predecessors(&f.svc, USER, "brg_remote")
+	testing.expect(t, len(retired_old) == 1 && retired_old[0] == rb.id, "old identity retired on commit")
+	_, old_half, _ := iface.vault_get_remote_half(&f.repo, USER, rb.id)
+	testing.expect(t, !old_half, "the superseded identity's half is gone")
+	u_new, new_err := release_remote_unlock(&f.svc, USER, "brg_remote")
+	testing.expect(t, new_err.code == .None && u_new.device_id == rb_new.id, "after the commit the new identity is released")
+	rb = rb_new
+	half, _, _ = iface.vault_get_remote_half(&f.repo, USER, rb.id)
+	// The half is in no directory view (device rows, log, wraps).
+	view, _ := get_directory(&f.svc, USER)
+	vj, _ := json.marshal(view, allocator = context.temp_allocator)
+	testing.expect(t, !strings.contains(string(vj), half.hub_half), "the hub half never appears in the directory view")
+
+	// After a rotation that covers it, the bridge gets the new epoch's wrap.
+	signer := dev_row(f, a.id)
+	st := statement("rotate", &a, nil, "5", "2", prev = head(f))
+	_, rerr := rotate(&f.svc, Rotate_Input{user_id = USER, expected_version = 4, statement = st, signature = sign(&a, st), wraps = {wrap_for(&a, &a, 5, 2), wrap_for(&a, &rb, 5, 2), wrap_for(&a, &rb_old, 5, 2)}, signer = signer})
+	testing.expect_value(t, rerr.code, domain.Error_Code.None)
+	u2, _ := release_remote_unlock(&f.svc, USER, "brg_remote")
+	testing.expect(t, u2.current_epoch == 2 && u2.wrap.current_epoch == 2, "current-epoch wrap after rotation")
+
+	// Retirement (bridge revoked in settings) deletes the half and refuses release.
+	retired, ret_err := retire_bridge_identities(&f.svc, USER, "brg_remote", .All)
+	testing.expect(t, ret_err.code == .None && len(retired) == 1, "retired")
+	_, gone, _ := iface.vault_get_remote_half(&f.repo, USER, rb.id)
+	_, after_retire := release_remote_unlock(&f.svc, USER, "brg_remote")
+	testing.expect(t, !gone && after_retire.code == .Forbidden, "a retired remote bridge loses its half")
+
+	// A signed revoke deletes the half too (second remote bridge).
+	rb2 := make_dev(42, "remote_bridge")
+	v := dev_row(f, a.id)
+	dir, _, _ := iface.vault_get_directory(&f.repo, USER)
+	w := wrap_for(&a, &rb2, dir.version + 1, 2)
+	ast := statement("approve", &a, &rb2, itoa(dir.version + 1), "2", wrap_sha = wrap_sha(w), prev = head(f))
+	bin := Bridge_Approval_Input{user_id = USER, expected_version = dir.version, statement = ast, signature = sign(&a, ast), bridge_identity_public_key = rb2.sign_pub,
+		device_kind = "remote_bridge", wrap_public_key = rb2.ecdh_pub, has_wrap = true, wrap = w}
+	row, cerr := check_bridge_approval(&f.svc, bin)
+	testing.expect_value(t, cerr.code, domain.Error_Code.None)
+	_, cmerr := commit_bridge_approval(&f.svc, bin, row, "brg_remote2")
+	testing.expect_value(t, cmerr.code, domain.Error_Code.None)
+	_, has2, _ := iface.vault_get_remote_half(&f.repo, USER, rb2.id)
+	testing.expect(t, has2, "second remote bridge has a half")
+	dir2, _, _ := iface.vault_get_directory(&f.repo, USER)
+	r := statement("revoke", &a, &rb2, itoa(dir2.version + 1), "3", prev = head(f))
+	_, rv_err := revoke(&f.svc, Revoke_Input{user_id = USER, device_id = rb2.id, expected_version = dir2.version, revoke_statement = r, signature = sign(&a, r),
+		wraps = {wrap_for(&a, &a, dir2.version + 1, 3), wrap_for(&a, &rb, dir2.version + 1, 3), wrap_for(&a, &rb_old, dir2.version + 1, 3)}, signer = v})
+	// rb is retired (a hint only; still approved in the log), so it still receives a wrap.
+	testing.expect_value(t, rv_err.code, domain.Error_Code.None)
+	_, has2_after, _ := iface.vault_get_remote_half(&f.repo, USER, rb2.id)
+	_, after_revoke := release_remote_unlock(&f.svc, USER, "brg_remote2")
+	testing.expect(t, !has2_after && after_revoke.code == .Forbidden, "a revoked remote bridge loses its half")
+}
+
+// C6.1 REQ-CLD-13: Enable and the remote approval commit need an approved recovery
+// device whose wrap is at the CURRENT epoch. A browser alone does not count, a
+// recovery key wrapped at an older epoch does not count, a revoked one does not count.
+@(test)
+test_vault_has_current_recovery_wrap :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f := fixture(t)
+	defer fixture_close(f)
+	none, nerr := has_current_recovery_wrap(&f.svc, USER)
+	testing.expect(t, nerr.code == .None && !none, "no directory: false")
+	a, b, r := make_dev(1), make_dev(2), make_dev(3, "recovery")
+	do_genesis(t, f, &a)
+	only_browser, _ := has_current_recovery_wrap(&f.svc, USER)
+	testing.expect(t, !only_browser, "a browser is not a recovery device")
+	do_register(t, f, &b)
+	_, aerr := approve_b(t, f, &a, &b, 1)
+	testing.expect_value(t, aerr.code, domain.Error_Code.None)
+	_, rerr := add_recovery_by(f, &a, &r, 2, 1)
+	testing.expect_value(t, rerr.code, domain.Error_Code.None)
+	ok, oerr := has_current_recovery_wrap(&f.svc, USER)
+	testing.expect(t, oerr.code == .None && ok, "an approved recovery device wrapped at the current epoch counts")
+	other, _ := has_current_recovery_wrap(&f.svc, OTHER)
+	testing.expect(t, !other, "another account's recovery device does not count")
+
+	// a recovery device wrapped at an older epoch does not count. No signed op can
+	// produce it (revoke/rotate must wrap every approved device: the missing-wrap
+	// refusal in test_vault_genesis_register_approve_revoke_flow), so age the row.
+	testing.expect(t, sqlite.exec(&f.conn, strings.concatenate({"UPDATE vault_wrapped_keyrings SET current_epoch = current_epoch - 1 WHERE device_id = '", r.id, "';"})))
+	stale, _ := has_current_recovery_wrap(&f.svc, USER)
+	testing.expect(t, !stale, "a recovery wrap at an older epoch does not count")
+	testing.expect(t, sqlite.exec(&f.conn, strings.concatenate({"UPDATE vault_wrapped_keyrings SET current_epoch = current_epoch + 1 WHERE device_id = '", r.id, "';"})))
+
+	// Revoked (B signs, rotating to epoch 2 for the remaining devices): no longer counts.
+	rs := statement("revoke", &b, &r, "4", "2", prev = head(f))
+	_, rev_err := revoke(&f.svc, Revoke_Input{user_id = USER, device_id = r.id, expected_version = 3, revoke_statement = rs, signature = sign(&b, rs), wraps = {wrap_for(&b, &a, 4, 2), wrap_for(&b, &b, 4, 2)}, signer = dev_row(f, b.id)})
+	testing.expect_value(t, rev_err.code, domain.Error_Code.None)
+	revoked, _ := has_current_recovery_wrap(&f.svc, USER)
+	testing.expect(t, !revoked, "a revoked recovery device does not count")
 }

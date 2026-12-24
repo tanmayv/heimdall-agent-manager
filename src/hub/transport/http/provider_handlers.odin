@@ -600,7 +600,8 @@ provider_test_start_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	provider := json_string(req.body, "provider"); defer delete(provider)
 	model := json_string(req.body, "model"); defer delete(model)
 	profile_id:=json_string(req.body,"profile_id");defer delete(profile_id)
-	ps:=placement.Service{providers=h.providers}
+	// bridges: a non-Claude provider test is refused on a remote bridge (C6.1 remote_claude_only).
+	ps:=placement.Service{providers=h.providers,bridges=h.bridges.repo if h.bridges!=nil else nil}
  resolved,validation_err:=placement.launchable(&ps,"",bridge.bridge_id,provider,model,profile_id)
  defer {delete(resolved.provider);delete(resolved.model)}
  if launch_err:=validation_err; launch_err.code!=.None {

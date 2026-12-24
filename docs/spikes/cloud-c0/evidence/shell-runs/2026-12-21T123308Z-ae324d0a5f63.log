@@ -1,0 +1,48 @@
+# run run_18ef88801525dbe1_ae324d0a5f63
+# start 2026-12-21T12:33:08Z status exited exit 0 ms 52385
+$ podman machine start >/dev/null 2>&1; time WRANGLER_DOCKER_BIN=$HOME/c0-bin/docker-podman npx wrangler deploy 2>&1 | tail -40
+
+│       {
+│         "name": "ham-c0-spike-remotebridge",
+│         "scheduling_policy": "default",
+│         "observability": {
+│           "logs": {
+│             "enabled": true
+│           }
+│         },
+│         "configuration": {
+│           "image": "registry.cloudflare.com/<account-id>/ham-c0-spike-remotebridge@sha256:7978b2d1ad097528bef1c9a7ab6c56a1108f0ff3168fe902c9e8e62eb01fd1ea",
+│           "instance_type": "standard-1"
+│         },
+│         "instances": 0,
+│         "max_instances": 2,
+│         "constraints": {
+│           "tiers": [
+│             1,
+│             2
+│           ]
+│         },
+│         "durable_objects": {
+│           "namespace_id": "<do-namespace-id>"
+│         },
+│         "rollout_active_grace_period": 0
+│       }
+│     ]
+│   }
+│
+├ Creating "ham-c0-spike-remotebridge"
+│
+Untagged: localhost/ham-c0-spike-remotebridge:wrangler-e5d3fcd4-cf1f-4607-b46c-c4ab3008ddc7
+
+✘ [ERROR] Error creating application due to a misconfiguration:
+
+  IMAGE_REGISTRY_DOESNT_CONTAIN_IMAGE
+  registry registry.cloudflare.com
+  image registry.cloudflare.com/<account-id>/ham-c0-spike-remotebridge@sha256:7978b2d1ad097528bef1c9a7ab6c56a1108f0ff3168fe902c9e8e62eb01fd1ea
+
+
+🪵  Logs were written to "/Users/<user>/Library/Preferences/.wrangler/logs/wrangler-2026-12-21_12-33-17_673.log"
+
+real	0m43.635s
+user	0m1.204s
+sys	0m0.347s

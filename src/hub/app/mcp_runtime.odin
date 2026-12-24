@@ -71,7 +71,10 @@ mcp_runtime_call :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,tool:string,
 	if tool=="instances.create" || tool=="instances.reconfigure" {
 		bridge,found,err:=iface.bridge_get_bridge(&g.repos.bridges,a.bridge_id)
 		if !found || err.code!=.None || string(bridge.owner_user_id)!=view.owner do return "",mcp.not_found("bridge_id","bridges.list")
-		if !mcp.catalog_bridge_eligible(bridge) || !project.bridge_is_connected(g.agents.bridge_runtime_registry,bridge) do return "","bridge_offline"
+		// C4.2a: an instance created on a remote bridge that is not live waits for it
+		// (start_begin admits it or refuses with the reason).
+		waits:=tool=="instances.create" && bridge.kind=="remote"
+		if !waits && (!mcp.catalog_bridge_eligible(bridge) || !project.bridge_is_connected(g.agents.bridge_runtime_registry,bridge)) do return "","bridge_offline"
 		durable:=a.agent_id;if tool=="instances.reconfigure" do durable=i.agent_id
 		// A Provider Group is validated where it is resolved (instance
 		// preparation / reconfiguration select an entry on the bridge).
@@ -86,7 +89,10 @@ mcp_runtime_call :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,tool:string,
 	} else {
 		bridge,found,err:=iface.bridge_get_bridge(&g.repos.bridges,i.bridge_id)
 		if !found || err.code!=.None || string(bridge.owner_user_id)!=view.owner do return "","not_found"
-		if !mcp.catalog_bridge_eligible(bridge) || !project.bridge_is_connected(g.agents.bridge_runtime_registry,bridge) do return "","bridge_offline"
+		// C4.2a: a start on a remote bridge that is not live waits for it (start_begin
+		// admits it as a pending start or refuses with the reason).
+		waits:=tool=="instances.start" && bridge.kind=="remote"
+		if !waits && (!mcp.catalog_bridge_eligible(bridge) || !project.bridge_is_connected(g.agents.bridge_runtime_registry,bridge)) do return "","bridge_offline"
 	}
 	state:=MCP_Runtime_State{args=a,result={operation_id=mcp_runtime_key(view,tool,a.request_id),tool=tool,agent_instance_id=i.agent_instance_id,agent_id=i.agent_id,status="accepted",phase="prepared",created_at=platform.clock_now(&g.clock)},run_count=i.run_count}
 	if tool=="instances.start" do state.run_count+=1
@@ -104,7 +110,7 @@ mcp_runtime_call :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,tool:string,
 	}
 	prepared:=false
 	if tool=="instances.create" {
-		row,ok,err:=agent.create_instance_stopped(&g.agents,principal,{agent_id=a.agent_id,bridge_id=a.bridge_id,project_id=domain.Project_ID(a.project_id),chain_id=a.chain_id,provider=a.provider,provider_profile=a.provider_profile,model=a.model,member_role="worker",display_name=create_title,provider_group_id=a.provider_group_id,provider_group_strategy=a.provider_group_strategy},create_title)
+		row,ok,err:=agent.create_instance_stopped(&g.agents,mcp.delegated_auth(view.owner,view.grant),{agent_id=a.agent_id,bridge_id=a.bridge_id,project_id=domain.Project_ID(a.project_id),chain_id=a.chain_id,provider=a.provider,provider_profile=a.provider_profile,model=a.model,member_role="worker",display_name=create_title,provider_group_id=a.provider_group_id,provider_group_strategy=a.provider_group_strategy},create_title)
 		if !ok || err.code!=.None do return "",mcp_task_error(err)
 		// Persist the intended first generation before dispatch, even though the row is stopped at zero.
 		i=row;prepared=true;state.run_count=i.run_count+1;state.result.agent_instance_id=i.agent_instance_id;state.result.agent_id=i.agent_id
@@ -127,13 +133,18 @@ mcp_runtime_call :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,tool:string,
 	state.result.phase="awaiting_runtime"
 	switch tool {
 	case "instances.create":
-		row,_,sent,send_err:=agent.start(&g.agents,principal,i.agent_instance_id,{if_live=.Refuse,reason=.Instance_Create,guard=mcp_runtime_native_guard,guard_ctx=&guard})
-		if sent { state.run_count=row.run_count; state.launch_hash=auth.sha256_hex(row.launch_epoch); state.result.revision=mcp.runtime_revision(row) }
+		pending:=""
+		row,_,sent,send_err:=agent.start(&g.agents,principal,i.agent_instance_id,{if_live=.Refuse,reason=.Instance_Create,guard=mcp_runtime_native_guard,guard_ctx=&guard,pending_out=&pending})
+		// A pending start (C4.2a) keeps run_count: the launch comes after the report.
+		if sent && pending!="" {state.result.pending_start=pending} else if sent { state.run_count=row.run_count; state.launch_hash=auth.sha256_hex(row.launch_epoch); state.result.revision=mcp.runtime_revision(row) }
 		if !sent {state.result.status="repair_required";state.result.phase="launch_unconfirmed";state.result.error_code=mcp_task_error(send_err)}
 	case "instances.start":
-		row,accepted,action_err:=agent.start_instance_confirmed(&g.agents,principal,i.agent_instance_id,.User_Start,&guard,mcp_runtime_native_guard)
+		pending:=""
+		row,accepted,action_err:=agent.start_instance_confirmed(&g.agents,principal,i.agent_instance_id,.User_Start,&guard,mcp_runtime_native_guard,pending_out=&pending)
 		// A start can rotate the launch epoch; the poll compares with the started generation.
-		if accepted {state.run_count=row.run_count;state.launch_hash=auth.sha256_hex(row.launch_epoch)} else {state.result.status="repair_required";state.result.phase="start_unconfirmed";state.result.error_code=mcp_task_error(action_err)}
+		// A pending start (C4.2a) has launched nothing yet: the generation to follow is
+		// the next one (state.run_count already holds run_count + 1), launched after the report.
+		if accepted && pending!="" {state.result.pending_start=pending} else if accepted {state.run_count=row.run_count;state.launch_hash=auth.sha256_hex(row.launch_epoch)} else {state.result.status="repair_required";state.result.phase="start_unconfirmed";state.result.error_code=mcp_task_error(action_err)}
 	case "instances.stop":
 		_,accepted,action_err:=agent.stop_instance_confirmed(&g.agents,principal,i.agent_instance_id,{reason=agent.STOP_USER_REQUESTED},&guard,mcp_runtime_native_guard)
 		if !accepted {state.result.status="repair_required";state.result.phase="stop_unconfirmed";state.result.error_code=mcp_task_error(action_err)}
@@ -219,7 +230,14 @@ mcp_runtime_poll :: proc(g:^App_Graph,view:mcp.Access_View,state:MCP_Runtime_Sta
 	r.revision=mcp.runtime_revision(i)
 	if r.status=="failed" do return mcp_runtime_encoded(r)
 	if r.status=="repair_required" do return mcp_runtime_encoded(r)
-	if i.configuration_revision!=state.configuration_revision || auth.sha256_hex(i.launch_epoch)!=state.launch_hash {r.status="repair_required";r.phase="runtime_changed";return mcp_runtime_encoded(r)}
+	// C4.2a: still waiting for the remote bridge: pending, with no confirmation timeout.
+	// Once launched, the generation the report launched is the one to follow.
+	was_pending:=r.pending_start!=""
+	if r.tool=="instances.create" || r.tool=="instances.start" {
+		if p,_:=iface.agent_pending_start_get(&g.repos.agents,r.agent_instance_id);p!="" {r.pending_start=p;r.status="pending";r.phase="pending_start";return mcp_runtime_encoded(r)}
+		r.pending_start=""
+	}
+	if !was_pending && (i.configuration_revision!=state.configuration_revision || auth.sha256_hex(i.launch_epoch)!=state.launch_hash) {r.status="repair_required";r.phase="runtime_changed";return mcp_runtime_encoded(r)}
 	if r.tool=="instances.stop" && i.run_count==state.run_count && i.runtime_status=="stopped" {r.status="completed";r.phase="stopped";r.error_code=""} else if (r.tool=="instances.create" || r.tool=="instances.start") && i.run_count==state.run_count && i.startup_status=="ready" && agent.runtime_expected_active(i.runtime_status) {r.status="completed";r.phase="ready";r.error_code=""} else if i.runtime_status=="failed" || i.runtime_status=="blocked" || i.run_count>state.run_count {r.status="repair_required";r.phase="runtime_changed"} else if r.status!="repair_required" {
 		created,cok:=platform.rfc3339_to_unix_ms(r.created_at);now,nok:=platform.rfc3339_to_unix_ms(platform.clock_now(&g.clock))
 		if cok && nok && now-created>180_000 {r.status="repair_required";r.phase="confirmation_timeout"} else {r.status="pending"}

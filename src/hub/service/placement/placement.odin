@@ -1,6 +1,5 @@
 package placement
 
-import "core:fmt"
 import "core:mem"
 import "core:strings"
 import domain "odin_test:hub/domain"
@@ -35,6 +34,14 @@ Requirements :: struct {
 	only_bridge:     string,
 	exclude:         []string,
 	prefer_bridge:   string,
+	// C4 (plan rev 3 §3.3): an offline kind=remote bridge whose record is active
+	// (sleeping, starting, connected) is eligible, answered with REASON_WAITS_FOR_START.
+	// ONLY prepare_instance for user callers and start_begin (User, Chain_Create) pass
+	// it; every other caller keeps the live-connection rule. A draining record is never
+	// eligible, with or without it.
+	allow_remote_waiting: bool,
+	// candidates() only: skip kind=remote bridges (choose_bridge's local pass).
+	local_only:      bool,
 }
 Service :: struct {
 	bridges:      ^iface.Bridge_Repository,
@@ -43,7 +50,18 @@ Service :: struct {
 	registry:     ^project.Bridge_Runtime_Registry,
 	entitlements: domain.Entitlement_Lookup,
 	selectors:    [dynamic]Selector,
+	// The remote-bridge lifecycle records (C1): they decide a kind=remote bridge's
+	// eligibility (C4.1). Optional: nil leaves every bridge on the live-connection rule
+	// and choose_bridge local-only.
+	remote_bridges: ^iface.Remote_Bridge_Repository,
+	// remote_bridge.admission (shared rules §3), wired by the caller (this package must
+	// not import the remote_bridge service). nil admits everything. reason is
+	// limit_reached | paused | user_stop when !ok.
+	admission:     Admission_Check,
+	admission_ctx: rawptr,
 }
+
+Admission_Check :: proc(ctx: rawptr, owner: string) -> (ok: bool, reason: string)
 new_service :: proc(
 	bridges: ^iface.Bridge_Repository,
 	agents: ^iface.Agent_Repository,
@@ -98,6 +116,7 @@ candidates :: proc(s: ^Service, req: Requirements, allocator: mem.Allocator) -> 
 	out := make([dynamic]Candidate, allocator)
 	for b in bridges {
 		if req.only_bridge != "" && req.only_bridge != b.bridge_id do continue
+		if req.local_only && b.kind == "remote" do continue
 		excluded := false
 		for id in req.exclude do if id == b.bridge_id do excluded = true
 		if excluded do continue
@@ -108,9 +127,20 @@ candidates :: proc(s: ^Service, req: Requirements, allocator: mem.Allocator) -> 
 			if e.code != .None && e.code != .Not_Found do continue
 			if found && !support.enabled do continue
 		}
+		append_bridge_candidates(s, b, catalog, &out, allocator)
+	}
+	return out[:]
+}
+
+// append_bridge_candidates adds b's launchable (provider, model) pairs from its
+// provider views (the live catalogue, or a remote bridge's recorded or image-seeded
+// one). No eligibility check: callers decide that first.
+@(private)
+append_bridge_candidates :: proc(s: ^Service, b: domain.Bridge, catalog: [dynamic]domain.Provider_Catalog_Entry, out: ^[dynamic]Candidate, allocator: mem.Allocator) {
+	{
 		views, ve := provider.list_bridge_providers(s.providers, b.bridge_id)
 		defer provider.bridge_provider_views_destroy(views)
-		if ve.code != .None do continue
+		if ve.code != .None do return
 		for view in views {
 			if !view.enabled || view.detection_state != "present" || view.profile_state == "missing" || view.catalog.state != "active" do continue
 			po := len(catalog)
@@ -118,7 +148,7 @@ candidates :: proc(s: ^Service, req: Requirements, allocator: mem.Allocator) -> 
 			for model, mi in view.catalog.models {
 				if model.state != "active" do continue
 				append(
-					&out,
+					out,
 					candidate_clone(
 						Candidate {
 							bridge_id = b.bridge_id,
@@ -136,7 +166,6 @@ candidates :: proc(s: ^Service, req: Requirements, allocator: mem.Allocator) -> 
 			}
 		}
 	}
-	return out[:]
 }
 
 rank_before :: proc(a, b: Candidate) -> bool {
@@ -198,7 +227,8 @@ match :: proc(rules: []Rule, all: []Candidate, allocator: mem.Allocator) -> []Ca
 }
 detail_error :: proc(detail: string) -> domain.Domain_Error {
 	e := domain.domain_error(.Validation_Failed, detail)
-	e.details_json = fmt.tprintf(`{"code":"%s"}`, detail)
+	// Not fmt.tprintf: a literal `{` there opens a format directive and breaks the JSON.
+	e.details_json = strings.concatenate({`{"code":"`, detail, `"}`}, context.temp_allocator)
 	return e
 }
 validate_rules :: proc(s: ^Service, owner: string, rules: []Rule, max: int) -> domain.Domain_Error {

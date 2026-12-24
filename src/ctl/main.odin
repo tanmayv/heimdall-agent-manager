@@ -99,6 +99,12 @@ main :: proc() {
 		return
 	}
 
+	// Inside a sandbox box: the channel forwarder (docs/specs/sandboxed-agents.md §5.3).
+	if cmd[0] == "sandbox" {
+		ctl_sandbox_command(cmd[:], os.args)
+		return
+	}
+
 	if cmd[0] == "setup" || cmd[0] == "doctor" {
 		ctl_setup_command(os.args)
 		return

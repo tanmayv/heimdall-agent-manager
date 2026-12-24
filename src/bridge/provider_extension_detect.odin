@@ -287,7 +287,7 @@ bridge_provider_extension_probe :: proc(binary_path: string, ext: Bridge_Catalog
 	defer delete(argv)
 	argv[0] = binary_path
 	copy(argv[1:], ext.detect_argv)
-	stdout, stderr, _, ok, _ := bridge_process_run_capture_status_env(argv, timeout,env)
+	stdout, stderr, _, ok, _ := bridge_provider_cli_run(argv, timeout, env) // as box under uid separation
 	defer { delete(stdout); delete(stderr) }
 	bridge_dependency_breaker_record(breaker_key, ok)
 	return bridge_provider_extension_evaluate(ext, stdout, ok,env = env)

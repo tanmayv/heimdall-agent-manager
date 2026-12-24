@@ -98,6 +98,7 @@ import {
 } from '../../utils/vaultContent';
 import { ArtifactAttachmentPreview } from '../ArtifactAttachmentPreview';
 import Icon from '../Icon';
+import { InstanceExecutionModePill } from '../agents/SandboxTimeline';
 import Markdown from '../Markdown';
 import type { MarkdownTextSelection } from '../MarkdownBody';
 import { PREVIOUS_CONTEXT_MESSAGE_TYPE, PreviousContextBlock } from '../chat/PreviousContextBlock';
@@ -142,6 +143,7 @@ import type { ChatDeliveryStatus, ChatMessage } from '../chat/types';
 import type { SplitDirection } from '../../tiling/types';
 import { replaceVaultTokens } from '../../utils/vaultCrypto.ts';
 import { useProviderGroupRunState } from '../providers/ProviderGroupStatus';
+import { normalizeContentOrigin } from '../agents/SandboxOriginBadge';
 
 export const COMPOSER_DRAFT_KEY = 'heimdall:composer:draft';
 
@@ -251,6 +253,8 @@ type Message = {
   metadataJson?: string;
   channel?: ChatMessage['channel'];
   channel_quote?: ChatMessage['channelQuote'];
+  /** Content provenance: 'sandbox' when a sandboxed agent wrote it. */
+  origin?: string;
   sending?: boolean;
 };
 
@@ -677,6 +681,7 @@ function normalizeConversationMessages(rows: Message[], agentLabel: string, keyF
           optionsRevision: (message as any).optionsRevision,
           questionAnswer: (message as any).question_answer,
           acpDelivery: isUser ? parseAcpDelivery((message as any).acp_delivery) : null,
+          origin: normalizeContentOrigin(message.origin),
         } satisfies ChatMessage,
       };
     })
@@ -2758,6 +2763,8 @@ export function AgentChatPane({
               <span className="hidden sm:inline">Vault locked</span>
             </span>
           ) : null}
+          {/* REQ-SBX-1: host mode is always visible ("full machine access"), per instance. */}
+          {agentInstanceId ? <InstanceExecutionModePill instanceId={agentInstanceId} /> : null}
 
           {headerTrailing}
           <Menu

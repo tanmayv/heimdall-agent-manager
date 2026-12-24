@@ -198,6 +198,13 @@ bridge_hub_handle_extension_install_command :: proc(conn: ^ws.Connection, text: 
 	}
 
 	profile_id := extract_json_string(text,"profile_id",""); defer delete(profile_id)
+	// Uid-separated remote mode (C3.5b): install and uninstall (both on this frame) are
+	// refused. The steps would act in the bridge's own home (install lock, hooks,
+	// marketplace root) while the CLI runs as box; nothing is run.
+	if bridge_remote_uid_active() {
+		bridge_extension_install_fail(conn, command_id, prov, "unsupported_on_cloud_bridge", BRIDGE_EXTENSION_REMOTE_REFUSAL, profile_id)
+		return
+	}
 	canonical := bridge_extension_canonical_provider(prov)
 	pp, profile_error := profile_lookup(canonical,profile_id)
 	if profile_error != .None {
@@ -291,12 +298,15 @@ bridge_extension_install_fail :: proc(conn: ^ws.Connection, command_id, provider
 	if conn != nil do _ = bridge_hub_send(conn, final)
 }
 
+BRIDGE_EXTENSION_REMOTE_REFUSAL :: "provider extensions cannot be installed or removed on a cloud bridge (agents run under a separate uid)"
+
 bridge_extension_install_step :: proc(argv: []string, deadline: time.Time, env: []string = nil) -> (output, error_message: string, ok: bool) {
 	remaining := time.diff(time.now(), deadline)
 	if remaining <= 0 do return "", "extension installation timed out", false
 	stdout, stderr: string
 	exit_code: int
 	ran,timed_out: bool
+	if bridge_remote_uid_active() do return "", BRIDGE_EXTENSION_REMOTE_REFUSAL, false // every path (also reconcile) stops here
 	if env == nil {
 		stdout,stderr,exit_code,ran,timed_out = bridge_extension_install_runner(argv,min(remaining,25*time.Second))
 	} else {

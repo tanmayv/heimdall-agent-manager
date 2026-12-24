@@ -87,3 +87,43 @@ placement_candidates_handler :: proc(ctx: rawptr, req: Request) -> Response {
 			providers:  []Placement_Provider_Wire,
 		}{candidates, machines[:], providers[:]}, req.request_id, auth_ctx_server_time(req))
 }
+
+// GET /api/v1/placement/preview?agent_id=&provider=&model= (C4 plan rev 3 §3.7,
+// increment 4.1): where new work for this agent would run if nothing names a bridge.
+// Runs choose_bridge (which consults admission) with NO side effects: it never starts
+// a bridge and never clears a hold. A user_stop hold shows as remote_user_stop with
+// the hint that launching from the UI will start it.
+placement_preview_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Placement_Handlers)(ctx)
+	auth, ok, refusal := require_auth(h.auth, req)
+	if !ok do return refusal
+	if !contracts.is_user_auth(auth) || auth.user_id == "" do return respond_error(domain.domain_error(.Forbidden, "user authentication is required"), req.request_id)
+	agent_id := query_value(req.query, "agent_id")
+	if agent_id != "" {
+		agent, found, e := iface.agent_get(h.placement.agents, agent_id)
+		if e.code != .None do return respond_error(e, req.request_id)
+		if !found || string(agent.owner_user_id) != auth.user_id do return respond_error(domain.domain_error(.Not_Found, "agent not found"), req.request_id)
+	}
+	choice, err := placement.choose_bridge(h.placement, auth.user_id, agent_id, query_value(req.query, "provider"), query_value(req.query, "model"))
+	if err.code != .None do return respond_error(err, req.request_id)
+	label := ""
+	if choice.bridge_id != "" {
+		b, found, _ := iface.bridge_get_bridge(h.placement.bridges, choice.bridge_id)
+		if found do label = strings.clone(b.label, context.temp_allocator)
+		domain.bridge_destroy(&b)
+	}
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, `{"ok":`); strings.write_string(&b, "true" if placement.choice_ok(choice) else "false")
+	strings.write_string(&b, `,"bridge_id":"`); write_handler_json_string(&b, choice.bridge_id)
+	strings.write_string(&b, `","label":"`); write_handler_json_string(&b, label)
+	strings.write_string(&b, `","kind":"`); strings.write_string(&b, "" if choice.bridge_id == "" else ("remote" if choice.remote else "local"))
+	strings.write_string(&b, `","remote_state":"`); write_handler_json_string(&b, choice.remote_state)
+	strings.write_string(&b, `","waits_for_start":`); strings.write_string(&b, "true" if choice.waits_for_start else "false")
+	strings.write_string(&b, `,"provider":"`); write_handler_json_string(&b, choice.provider)
+	strings.write_string(&b, `","model":"`); write_handler_json_string(&b, choice.model)
+	strings.write_string(&b, `","reason":"`); write_handler_json_string(&b, choice.reason)
+	strings.write_string(&b, `","message":"`); write_handler_json_string(&b, choice.message)
+	strings.write_string(&b, `","action":"`); write_handler_json_string(&b, choice.action)
+	strings.write_string(&b, `"}`)
+	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req))
+}

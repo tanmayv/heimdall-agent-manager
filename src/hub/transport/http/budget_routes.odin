@@ -68,6 +68,9 @@ ROUTE_BUDGET_OVERRIDES := [?]Route_Budget{
 	{"POST", "/api/v1/device/bridge-refresh", .Public, "the refresh credential names no owner before rotation, and refusing after rotation would strand the bridge's new token"},
 	{"POST", "/api/v1/billing/paddle/webhook", .Public, ""},
 	{"POST", "/api/v1/forge/github/webhook", .Public, ""},
+	// C3.2: a cloud container whose state does not decrypt has no credential; the boot
+	// token of its current start is checked by the handler.
+	{"POST", "/api/v1/remote-bridge/report", .Public, ""},
 	{"*", "/api/v1/channels/whatsapp/webhook", .Public, ""},
 	{"*", "/api/v1/hooks/**", .Public, ""},
 	{"GET", "/api/v1/push/vapid-public-key", .Public, ""},

@@ -1,0 +1,4 @@
+# Build and harness outputs (build-bundle.sh, local-run.sh); never committed.
+/bundle/
+/.build/
+/.run/

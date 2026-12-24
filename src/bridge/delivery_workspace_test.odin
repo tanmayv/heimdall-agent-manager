@@ -3,6 +3,7 @@ package main
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:testing"
 import "core:time"
@@ -714,4 +715,36 @@ test_project_repo_workdir_uses_a_linked_checkout_or_makes_one :: proc(t: ^testin
 	// Garbage is refused, not launched somewhere else.
 	_, bad_repo, bad_ok, _ := bridge_project_repo_workdir_with(dw_g(&d), d.home, "heimdall-repo:{nope", "proj_1")
 	testing.expect(t, bad_repo && !bad_ok)
+}
+
+// E8-F3: on a cloud bridge a conversation's checkout of a private repo is refused
+// (the hub mints a repo token only for a task's work). The launch fails at once and
+// says what to do; any other checkout failure keeps its own text.
+@(test)
+test_project_repo_workdir_on_a_cloud_bridge_without_task_work_says_a_task_is_needed :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	home := fmt.tprintf("%s/.cache/heimdall-tests/e8f3-%d", os.get_env("HOME", context.temp_allocator), time.to_unix_nanoseconds(time.now()))
+	defer os.remove_all(home)
+	defer {
+		sync.atomic_store(&bridge_remote_active, false)
+		remote_git_forget()
+	}
+	// The clone answers as wd_git_remote does when the hub refuses the token.
+	refuse :: proc(user: rawptr, argv: []string, timeout: time.Duration, input: string) -> (string, int) {
+		for a in argv do if a == "clone" do return strings.concatenate({"fatal: ", REMOTE_GIT_NO_WORK}, context.temp_allocator), 128
+		return "", 1
+	}
+	g := WD_Git{run = refuse, run_errors = refuse}
+	repo := domain.Repo{repo_id = "repo_priv1", name = "o/private", vcs = "git", remote_url_norm = "github.com/o/private", clone_url = "https://github.com/o/private.git", default_branch = "main"}
+	path := domain.project_repo_launch_path(repo, context.temp_allocator)
+
+	sync.atomic_store(&bridge_remote_active, true)
+	_, is_repo, ok, detail := bridge_project_repo_workdir_with(g, home, path, "proj_1")
+	testing.expect(t, is_repo && !ok, "the conversation launch fails")
+	testing.expect_value(t, detail, PROJECT_REPO_CONVERSATION_NEEDS_TASK)
+
+	sync.atomic_store(&bridge_remote_active, false)
+	_, _, local_ok, local_detail := bridge_project_repo_workdir_with(g, home, path, "proj_1")
+	testing.expect(t, !local_ok, "still fails")
+	testing.expectf(t, strings.has_prefix(local_detail, "could not prepare a checkout of o/private: "), "its own text: %s", local_detail)
 }

@@ -10,6 +10,13 @@ import httpc "odin_test:lib/httpc"
 import vault "odin_test:lib/vault"
 
 TASK_CHAIN_SEARCH_REFRESH_SECONDS :: 30
+// A cloud bridge is woken for a launch, a recall or an MCP call, and the
+// launch waits at most B (20 s) for the index (P-cloud4 RC1/RC2). Until its
+// first full refresh succeeds, it retries every 2 s for the first 30 s, then
+// falls back to the regular period, instead of waiting a whole period after a
+// failed first fetch. A hub that comes back is picked up within 2 s.
+TASK_CHAIN_SEARCH_FIRST_RETRY_SECONDS :: 2
+TASK_CHAIN_SEARCH_FIRST_RETRIES :: TASK_CHAIN_SEARCH_REFRESH_SECONDS / TASK_CHAIN_SEARCH_FIRST_RETRY_SECONDS
 
 // status is the Hub's HTTP status when one arrived, 0 when none did (transport)
 // and -1 when the fetch was not attempted (no Hub URL or credential yet).
@@ -320,15 +327,38 @@ bridge_task_chain_search_sync :: proc(source: Task_Chain_Document_Source, kr: ^v
 	}
 }
 
+// The wait before the next refresh pass. base is the regular wait for the
+// outcome (task_chain_search_next_delay: the cadence, or a backoff after a
+// failure). P-cloud4 RC1/RC1b: a remote (cloud) bridge whose first full
+// recall-feed pass has not committed waits at most TASK_CHAIN_SEARCH_FIRST_RETRY_SECONDS,
+// up to TASK_CHAIN_SEARCH_FIRST_RETRIES times, so the first agent after a wake
+// gets recall within ~2 s of the hub being reachable. retries counts the passes
+// so far without a full pass; it resets once the feed is ready. Local bridges
+// keep base.
+bridge_task_chain_search_refresh_delay :: proc(base: time.Duration, remote, ready: bool, retries: int) -> time.Duration {
+	if remote && !ready && retries < TASK_CHAIN_SEARCH_FIRST_RETRIES do return min(base, TASK_CHAIN_SEARCH_FIRST_RETRY_SECONDS * time.Second)
+	return base
+}
+
+// One worker step: a refresh pass, then the wait before the next one. The
+// pass and the readiness check are parameters so tests drive the real
+// readiness predicate through a failing-then-succeeding feed.
+bridge_task_chain_search_refresh_step :: proc(retries: int, failures: ^int, remote: bool, once: proc() -> Task_Chain_Search_Refresh_Outcome, ready: proc() -> bool) -> (delay: time.Duration, next_retries: int) {
+	outcome := once()
+	base := task_chain_search_next_delay(outcome, failures)
+	is_ready := ready()
+	return bridge_task_chain_search_refresh_delay(base, remote, is_ready, retries), 0 if is_ready else retries + 1
+}
+
 // The steady cadence after a success; failures back off from 5 s up to it, and
 // an unlock, a vault-generation change or a Hub reconnect wakes the worker at
-// once (REQ-SR-3).
+// once (REQ-SR-3). A remote bridge retries faster until its first full pass.
 bridge_task_chain_search_refresh_worker :: proc() {
-	failures := 0
+	failures, retries := 0, 0
 	for {
 		if sync.atomic_load(&bridge_hub_traffic_stopped) do return
-		outcome := bridge_task_chain_search_refresh_once()
-		delay := task_chain_search_next_delay(outcome, &failures)
+		delay: time.Duration
+		delay, retries = bridge_task_chain_search_refresh_step(retries, &failures, bridge_remote_mode_active(), bridge_task_chain_search_refresh_once, bridge_recall_feed_ready)
 		free_all(context.temp_allocator)
 		_ = task_chain_search_worker_wait(&bridge_task_chain_search_wake, delay, &failures)
 	}
