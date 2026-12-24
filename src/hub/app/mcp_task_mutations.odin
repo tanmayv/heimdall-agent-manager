@@ -174,6 +174,8 @@ mcp_task_target :: proc(g:^App_Graph,owner:domain.User_ID,chain:domain.Task_Chai
 	if a.state!=.Active do return "agent_archived"
 	// An agent that works in this chain only as an external agent is never
 	// launched, so its task needs no bridge, provider or model (12.7 R1).
+	// A bridge_id sent anyway is still checked for ownership by the task
+	// service (validate_task_bridge) when the task is saved.
 	{
 		rows,rerr:=iface.taskchain_list_fleets_by_chain(&g.repos.taskchains,chain,owner)
 		if rerr.code!=.None do return "request_failed"

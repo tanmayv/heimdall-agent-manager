@@ -271,7 +271,9 @@ send_chat_message :: proc(h: ^Content_Handlers, req: Request, auth: contracts.Au
         m, delivery, created, err = send_generation_message(h, auth, cid, input, req.body)
     } else {
         if allow_wake {
-            if restarted, start_err := restart_stopped_conversation_instance(h, auth, cid, .User_Message); !restarted do return respond_error(start_err, req.request_id)
+            // An offline bridge does not refuse the send: the message is stored
+            // and answers delivery pending (bridge_offline) until it reconnects.
+            if restarted, start_err := restart_stopped_conversation_instance(h, auth, cid, .User_Message); !restarted && start_err.code != .Bridge_Offline do return respond_error(start_err, req.request_id)
         }
         m, delivery, ok, err = content_service.send_message_delivered(h.content, auth, cid, input)
         if !ok do return respond_error(err, req.request_id)
@@ -720,6 +722,9 @@ restart_stopped_conversation_instance :: proc(h:^Content_Handlers, auth:contract
  if h.content.agent_configuration_service != nil {
   if valid, validity_err := agent_service.validate_instance_message_configuration(h.agents,c.owner_user_id,c.agent_instance_id); !valid do return false,validity_err
  }
+ // With its bridge offline or gone the agent cannot start now. Wakes retry on
+ // this error; a chat send stores the message anyway (send_chat_message).
+ if !agent_service.instance_bridge_connected(h.agents, c.agent_instance_id) do return false, domain.domain_error(.Bridge_Offline, "the agent's bridge is offline")
  inst, kept, started, start_err := agent_service.ensure_running(h.agents, auth, c.agent_instance_id, reason, guard_ctx, guard)
  if !started do return false, start_err
  defer domain.agent_instance_destroy(&inst)

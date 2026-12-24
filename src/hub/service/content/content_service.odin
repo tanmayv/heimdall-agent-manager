@@ -860,6 +860,29 @@ pane_capture_json_int :: proc(body,key:string,fallback:int)->int{
 	return jsonx.extract_int(body,key,fallback)
 }
 
+// notify_newest_unread announces the newest unread inbound message of the
+// conversation's agent, if any: on start-success and when its bridge
+// reconnects, so a message stored while the agent could not be reached is not
+// left unread. Scanning all recent messages regardless of read state produced
+// false "New message from user" notices, so only unread receiver rows count.
+notify_newest_unread :: proc(s:^Content_Service, auth:contracts.Auth_Context, c:domain.Chat_Conversation) {
+	unread, unread_err := list_agent_inbox_messages(s, auth, Agent_Inbox_Filter{agent_instance_id=c.agent_instance_id, unread_only=true, receiver_only=true, limit=50})
+	if unread_err.code != .None do return
+	for msg in unread {
+		// A previous_context handoff is the agent's own note, read via the
+		// rollover prompt; announcing it as "from User" would be false.
+		if msg.read_at != "" || msg.message_type == MESSAGE_TYPE_PREVIOUS_CONTEXT do continue
+		if msg.direction == "user_to_agent" {
+			notify_agent_message(s, c, "user_to_agent", "user", msg.message_id, created_at=msg.created_at)
+			return
+		}
+		if msg.direction == "agent_to_agent" {
+			notify_agent_message(s, c, "agent_to_agent", msg.sender_agent_instance_id, msg.message_id)
+			return
+		}
+	}
+}
+
 notify_agent_message :: proc(s:^Content_Service,c:domain.Chat_Conversation,direction,sender_instance_id,message_id:string,sender_display_name:string="",created_at:string="") {
  _,_=notify_agent_message_checked(s,c,direction,sender_instance_id,message_id,sender_display_name,created_at=created_at)
 }

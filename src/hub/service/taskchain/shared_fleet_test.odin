@@ -134,6 +134,34 @@ test_shared_fleet_audit_runtime_does_not_block_staffing :: proc(t: ^testing.T) {
 	testing.expect(t, err.code != .None, "the row profile would launch on a bridge without Fleet settings")
 }
 
+// The staffing modal repeats the row's runtime on every save. Repeating a
+// stored profile the bridge no longer reports is not a new choice, so a
+// capacity or runner change still saves; a new profile is still checked.
+@(test)
+test_fleet_row_repeated_runtime_skips_profile_check :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f: Brief_Contract_Fixture
+	if !brief_contract_open(t, &f, "fleet_repeat_runtime") do return
+	defer brief_contract_close(&f)
+	bi: sqlite.Bridge_Repo_SQLite
+	br := sqlite.new_bridge_repository(&bi, &f.conn)
+	pi: sqlite.Provider_Repo_SQLite
+	providers := sqlite.new_provider_repository(&pi, &f.conn)
+	_, _, _ = iface.bridge_save_bridge(&br, {bridge_id="plain", owner_user_id="owner", created_at="now", updated_at="now"})
+	as := agent.new_agent_service(&f.agents, &br, &f.clock, &f.ids)
+	as.taskchains = &f.repo
+	as.providers = &providers
+	legacy := domain.Task_Chain_Fleet{task_chain_id=f.chain.chain_id, agent_id="agt_worker", capacity=1, idle_ttl_seconds=600, provider="claude", provider_profile="retired-profile", model="retired", bridge_id="plain", created_at="now", updated_at="now"}
+	_, uerr := iface.taskchain_upsert_fleet(&f.repo, legacy)
+	if !testing.expect_value(t, uerr.code, domain.Error_Code.None) do return
+	f.svc.agent_service = &as
+	external := domain.FLEET_RUNNER_EXTERNAL
+	row, err := upsert_fleet(&f.svc, f.owner, {chain_id=f.chain.chain_id, agent_id="agt_worker", capacity=2, provider="claude", provider_profile="retired-profile", has_provider_profile=true, model="retired", has_runtime=true, runner=&external})
+	testing.expectf(t, err.code == .None && row.runner == domain.FLEET_RUNNER_EXTERNAL && row.provider_profile == "retired-profile" && row.model == "retired", "%s", err.message)
+	_, err = upsert_fleet(&f.svc, f.owner, {chain_id=f.chain.chain_id, agent_id="agt_worker", capacity=2, provider="claude", provider_profile="other-profile", has_provider_profile=true, model="retired", has_runtime=true})
+	testing.expect(t, err.code != .None, "a new profile is still checked on the bridge")
+}
+
 // A fleet row's runner (docs/plans/external-agents.md 12.7 R1) is saved,
 // kept by edits that do not name it, read back, and refused when unknown.
 @(test)

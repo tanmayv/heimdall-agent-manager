@@ -608,3 +608,61 @@ test_coordinator_wake_guard_next_allowed_and_release :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, coordinator_wake_guard_next_allowed_locked(&g, "s", "b", 200), 10 + COORDINATOR_WAKE_SENDER_WINDOW_MS)
 }
+
+// A stopped agent whose bridge is offline is not started there: the restart
+// answers bridge offline (wakes retry on it) and launches nothing.
+@(test)
+test_user_chat_to_offline_bridge_is_stored_not_started :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	c := coordinator_wake_fixture(t); defer coordinator_wake_fixture_destroy(c)
+	coordinator_wake_idle_stop(t, c, "coordinator_idle")
+	project_service.bridge_runtime_registry_mark_offline(&c.registry, c.f.bridge_pin, 0)
+	ch := Content_Handlers{auth = c.f.ah.auth, agents = c.f.ah.agents, content = c.f.ah.content, event_bus = c.f.ah.event_bus}
+	restarted, err := restart_stopped_conversation_instance(&ch, {kind = .Internal_User, user_id = string(c.f.owner)}, "chat_wake", .User_Message)
+	testing.expect(t, !restarted)
+	testing.expect_value(t, err.code, domain.Error_Code.Bridge_Offline)
+	testing.expect_value(t, coordinator_wake_launches(c), 0)
+}
+
+// When a bridge reconnects, the agents it reports running hear about a
+// message stored while it was offline; another bridge's or owner's agents,
+// named in the hello, do not.
+@(test)
+test_bridge_hello_renotifies_unread_messages :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	c := coordinator_wake_fixture(t); defer coordinator_wake_fixture_destroy(c)
+	coordinator_wake_set_status(t, c, "running")
+	_, saved, save_err := iface.content_save_message(&c.content_repo, {message_id = "msg_offline", conversation_id = "chat_wake", owner_user_id = c.f.owner, direction = "user_to_agent", body = "stored while offline", created_at = "now"})
+	testing.expectf(t, saved, "%s", save_err.message)
+	bridge, found, _ := iface.bridge_get_bridge(&c.f.br_repo, c.f.bridge_pin)
+	if !testing.expect(t, found) do return
+	notices :: proc(c: ^Coordinator_Wake_Fixture) -> int {
+		n := 0
+		for command in c.commands do if strings.contains(command, `"type":"notify_agent_message"`) && strings.contains(command, `"msg_offline"`) do n += 1
+		return n
+	}
+	bh := Bridge_Handlers{agents = c.f.ah.agents, content = c.f.ah.content}
+	other := bridge
+	other.bridge_id = "brg_other"
+	bridge_renotify_unread(&bh, other, {"inst_wake"})
+	testing.expect_value(t, notices(c), 0)
+	bridge_renotify_unread(&bh, bridge, {"inst_wake", "inst_missing"})
+	testing.expect_value(t, notices(c), 1)
+}
+
+// The chat send itself is not refused by the offline bridge: the message is
+// stored and the reply says delivery is pending (the agent is not running).
+@(test)
+test_user_chat_send_to_offline_bridge_is_pending :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	c := coordinator_wake_fixture(t); defer coordinator_wake_fixture_destroy(c)
+	coordinator_wake_idle_stop(t, c, "coordinator_idle")
+	project_service.bridge_runtime_registry_mark_offline(&c.registry, c.f.bridge_pin, 0)
+	ch := Content_Handlers{auth = c.f.ah.auth, agents = c.f.ah.agents, content = c.f.ah.content, event_bus = c.f.ah.event_bus}
+	resp := send_chat_message_handler(&ch, wire_cookie_request(c.f, "POST", "/api/v1/chats/chat_wake/messages", `{"body":"stored while offline"}`))
+	testing.expectf(t, resp.status == 201, "%d %s", resp.status, resp.body)
+	testing.expectf(t, strings.contains(resp.body, `"delivery":{"state":"pending"`), "%s", resp.body)
+	testing.expect_value(t, coordinator_wake_launches(c), 0)
+	rows, err := iface.content_list_messages(&c.content_repo, "chat_wake", c.f.owner, -1, "")
+	testing.expect(t, err.code == .None && len(rows) == 1)
+}

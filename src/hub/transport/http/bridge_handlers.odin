@@ -2056,6 +2056,7 @@ bridge_ws_upgrade_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_Soc
 	taskv2.on_bridge_hello(h.task_engine, bridge.bridge_id, hello_active)
 	if h.bots != nil do bots.bots_on_bridge_hello(h.bots, bridge.bridge_id)
 	if h.delivery != nil do delivery.on_bridge_online(h.delivery, bridge.bridge_id)
+	bridge_renotify_unread(h, bridge, hello_active)
 	for s in hello_active do delete(s)
 	delete(hello_active)
 	// REQ-SHELL-3: deliver this bridge's OUTSTANDING KILL INTENTS. A kill accepted
@@ -4553,4 +4554,23 @@ bridge_ws_auth_error :: proc(client: net.TCP_Socket, err: domain.Domain_Error, r
     }
     code := bridge_ws_auth_error_code(err, refresh_on_invalid)
     _ = write_ws_text_frame(client, bridge_ws_session_error_payload(code, err.message, context.temp_allocator))
+}
+
+// bridge_renotify_unread re-announces unread messages to the agents a
+// reconnecting bridge reports running: a message sent while the bridge was
+// offline is stored undelivered, and without this the agent would not learn of
+// it until its next start. Only instances that this bridge runs for its owner
+// are announced; the hello's ids are hints, not authority.
+bridge_renotify_unread :: proc(h: ^Bridge_Handlers, bridge: domain.Bridge, active_instance_ids: []string) {
+	if h.content == nil || h.agents == nil do return
+	auth := contracts.Auth_Context{kind = .Internal_User, user_id = string(bridge.owner_user_id)}
+	for id in active_instance_ids {
+		inst, found, _ := iface.agent_get_instance(h.agents.agents, id)
+		if !found do continue
+		mine := inst.bridge_id == bridge.bridge_id && inst.owner_user_id == bridge.owner_user_id
+		domain.agent_instance_destroy(&inst)
+		if !mine do continue
+		conv, conv_ok, _ := content_service.get_conversation_by_instance(h.content, auth, id)
+		if conv_ok do content_service.notify_newest_unread(h.content, auth, conv)
+	}
 }

@@ -2290,6 +2290,10 @@ upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
   if bridge_models!="" do _=json.unmarshal_string(bridge_models,&entries,allocator=context.temp_allocator)
   profile_unused=managed || bridge_id in entries
  }
+ // A save that repeats the row's stored runtime on the same bridge (a
+ // capacity or runner change from the staffing modal) is not a new choice:
+ // the profile was checked when it was chosen, and the bridge may be gone.
+ if existing.agent_id!="" && bridge_id==existing.bridge_id && input.provider==existing.provider && input.model==existing.model && domain.profile_effective_id(input.provider,profile_id)==existing.provider_profile do profile_unused=true
  if profile_id!="" && profile_id!=input.provider && bridge_id!="" && service.agent_service!=nil && !profile_unused {
   if e:=provider_service.validate_profile(service.agent_service.providers,bridge_id,input.provider,profile_id);e.code!=.None do return {},e
  }

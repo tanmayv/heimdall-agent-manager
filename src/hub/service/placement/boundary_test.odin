@@ -19,6 +19,12 @@ BOUNDARY_EXCEPTIONS :: []Boundary_Exception {
 		"connected := bridge_ok && project_service.bridge_is_connected(service.bridge_runtime_registry, bridge)",
 	},
 	{
+		"agent/instance_reconfiguration.odin",
+		"instance_bridge_connected",
+		"Connectivity only: a chat send stores its message and skips starting an agent whose bridge is offline.",
+		"return project_service.bridge_is_connected(service.bridge_runtime_registry, bridge)",
+	},
+	{
 		"agent/agent_service.odin",
 		"cleanup_provider_test_instance",
 		"Stop a provider test only while its transport is connected.",

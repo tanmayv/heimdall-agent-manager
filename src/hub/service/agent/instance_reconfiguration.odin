@@ -873,6 +873,20 @@ send_reconfiguration_launch :: proc(service: ^Agent_Service, op: domain.Instance
 	return start_command_send(service,inst.bridge_id,op.launch_command_id,inst.chain_id,{{bridge_id=inst.bridge_id,deliver=contracts.START_DELIVER_LAUNCH,launch_json=frame}},nil)
 }
 
+// instance_bridge_connected reports whether the instance's bridge is
+// connected now, so a send can start a stopped agent there. When it is not,
+// the message is stored and the agent is started when it can be.
+instance_bridge_connected :: proc(service: ^Agent_Service, instance_id: string) -> bool {
+	inst, found, _ := iface.agent_get_instance(service.agents, instance_id)
+	if !found do return false
+	defer domain.agent_instance_destroy(&inst)
+	if inst.bridge_id == "" do return false
+	bridge, bridge_ok, _ := iface.bridge_get_bridge(service.bridges, inst.bridge_id)
+	if !bridge_ok do return false
+	defer domain.bridge_destroy(&bridge)
+	return project_service.bridge_is_connected(service.bridge_runtime_registry, bridge)
+}
+
 validate_instance_message_configuration :: proc(service: ^Agent_Service, owner: domain.User_ID, instance_id: string) -> (bool, domain.Domain_Error) {
 	inst, found, err := iface.agent_get_instance(service.agents, instance_id)
 	if !found do return false, err
@@ -883,6 +897,11 @@ validate_instance_message_configuration :: proc(service: ^Agent_Service, owner: 
 	// now: an external agent pulls it (inbox.read, ham-ctl chat read), and a
 	// bridge agent gets it when its bridge reconnects or it next starts. The
 	// send answers delivery pending with the reason (message_delivery_for).
+	if inst.project_id != "" {
+		project, project_ok, project_err := iface.project_get(service.projects, inst.project_id)
+		if !project_ok do return false, project_err
+		if project.owner_user_id != owner || project.state != .Active do return false, domain.domain_error(.Conflict, "conversation is read-only: choose an accessible active project or clear the project")
+	}
 	if domain.agent_instance_is_external(inst) do return true, {}
 	bridge, bridge_ok, bridge_err := iface.bridge_get_bridge(service.bridges, inst.bridge_id)
 	if !bridge_ok && bridge_err.code != .None && bridge_err.code != .Not_Found do return false, bridge_err
@@ -892,11 +911,6 @@ validate_instance_message_configuration :: proc(service: ^Agent_Service, owner: 
 	// An offline bridge's catalog may be stale, so its provider is checked again
 	// at the next start, not here.
 	connected := bridge_ok && project_service.bridge_is_connected(service.bridge_runtime_registry, bridge)
-	if inst.project_id != "" {
-		project, project_ok, project_err := iface.project_get(service.projects, inst.project_id)
-		if !project_ok do return false, project_err
-		if project.owner_user_id != owner || project.state != .Active do return false, domain.domain_error(.Conflict, "conversation is read-only: choose an accessible active project or clear the project")
-	}
 	if !connected do return true, {}
 	_, valid, validation_err := validate_pinned_provider_model(service, contracts.Auth_Context{kind = .Internal_User, user_id = string(owner)}, inst, inst.provider, inst.model)
 	return valid, validation_err
