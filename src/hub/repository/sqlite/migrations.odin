@@ -879,6 +879,7 @@ MIGRATION_ARTIFACTS_002_ANNOTATIONS :: #load("migrations/artifacts_002_annotatio
 MIGRATION_EXTERNAL_AGENTS_001 :: #load("migrations/external_agents_001.sql", string)
 // External agent seats: one-time join codes and seat tokens (docs/plans/external-agents.md 11.2).
 MIGRATION_EXTERNAL_AGENTS_002_SEATS :: #load("migrations/external_agents_002_seats.sql", string)
+MIGRATION_EXTERNAL_AGENTS_003_FLEET_RUNNER :: #load("migrations/external_agents_003_fleet_runner.sql", string)
 
 MIGRATION_299_EXTENSION_VERSION_SYNC :: #load("migrations/299_extension_version_sync_0_5_113.sql", string)
 
@@ -1551,6 +1552,7 @@ migration_order :: [?]string {
 	"394_extension_version_sync_0_5_167.sql",
 	"395_extension_version_sync_0_5_168.sql",
 	"external_agents_002_seats.sql",
+	"external_agents_003_fleet_runner.sql",
 }
 
 // Test hubs on the sandboxed-agents line applied these under their old numbered
@@ -1696,6 +1698,11 @@ run_migrations :: proc(
 		}
 		// external_agents_002 is transactional; its last object is the live-seat trigger.
 		if name == "external_agents_002_seats.sql" && sqlite_object_exists(conn, "agent_instance_seats_live_needs_attached") {
+			mark_migration_applied(conn, name)
+			continue
+		}
+		// ALTER TABLE ADD COLUMN: skip when the column already exists.
+		if name == "external_agents_003_fleet_runner.sql" && table_column_exists(conn, "task_chain_fleets", "runner") {
 			mark_migration_applied(conn, name)
 			continue
 		}
@@ -2408,6 +2415,7 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "artifacts_002_annotations.sql" do return strings.clone(MIGRATION_ARTIFACTS_002_ANNOTATIONS)
 	if name == "external_agents_001.sql" do return strings.clone(MIGRATION_EXTERNAL_AGENTS_001)
 	if name == "external_agents_002_seats.sql" do return strings.clone(MIGRATION_EXTERNAL_AGENTS_002_SEATS)
+	if name == "external_agents_003_fleet_runner.sql" do return strings.clone(MIGRATION_EXTERNAL_AGENTS_003_FLEET_RUNNER)
 	if name == "budgets_001_quota_tables.sql" do return strings.clone(MIGRATION_BUDGETS_001_QUOTA_TABLES)
 	if name == "298_extension_version_sync_0_5_112.sql" do return strings.clone(MIGRATION_298_EXTENSION_VERSION_SYNC)
 	if name == "297_extension_version_sync_0_5_111.sql" do return strings.clone(MIGRATION_297_EXTENSION_VERSION_SYNC)

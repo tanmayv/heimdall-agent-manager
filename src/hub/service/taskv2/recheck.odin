@@ -308,7 +308,7 @@ recheck_reasons :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.Ta
 review_process_verification_wait :: proc(svc: ^Service, ctx: ^Match_Context, task: domain.Task, agent_id: string) -> string {
 	if review_lease_live_for(ctx, svc, task.task_id, agent_id) do return ""
 	fleet, found := fleet_row_for_agent(ctx.fleets[:], agent_id)
-	if !found || fleet.paused do return ""
+	if !found || fleet.paused || domain.fleet_is_external(fleet) do return ""
 	base, _ := resolve_placement(ctx, task, fleet, false)
 	scan := reuse_scan(svc, nil, ctx, task, fleet, placement_restriction(task, fleet, false), base.bridge_id, domain.LEASE_KIND_REVIEW, "")
 	if scan.occupied < scan.capacity || scan.held >= scan.capacity || reuse_scan_has_candidate(scan) do return ""

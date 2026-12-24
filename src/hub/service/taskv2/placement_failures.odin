@@ -225,7 +225,7 @@ collect_placement_failures :: proc(svc: ^Service, ctx: ^Match_Context, task: dom
 			}
 		} else if f, has_row := fleet_row_for_agent(ctx.fleets, assignee); !has_row {
 			append_placement_failure(&out, ctx, task, domain.Task_Chain_Fleet{agent_id = assignee}, {}, "work", "worker_missing", "the assignee has no row in the chain fleet", "unresolved")
-		} else if !f.paused {
+		} else if !f.paused && !domain.fleet_is_external(f) {
 			p, resolved := resolve_placement(ctx, task, f, true)
 			queued := (!fleet_owns_task(ctx, task, f.agent_id) && placement_target_queued(svc, ctx, f, p)) || (p.directory_id != "" && directory_has_work_lease_ctx(ctx, p.directory_id))
 			// An instance on another bridge can take it (REQ-SCHED-31): the
@@ -249,7 +249,7 @@ collect_placement_failures :: proc(svc: ^Service, ctx: ^Match_Context, task: dom
 			if ctx.has_coordinator && id == ctx.coordinator.agent_id do continue // pulled by the coordinator
 			f, has_row := fleet_row_for_agent(ctx.fleets, id)
 			if !has_row do f.agent_id = id
-			if has_row && f.paused do continue
+			if has_row && (f.paused || domain.fleet_is_external(f)) do continue
 			p, resolved := resolve_placement(ctx, task, f, false)
 			if has_row && placement_target_queued(svc, ctx, f, p) do continue
 			if has_row {

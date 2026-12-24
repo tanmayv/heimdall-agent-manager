@@ -10,6 +10,7 @@ import {
   useGetTaskChainQuery,
   useUpdateTaskChainCapsMutation,
   useUpdateTaskChainFleetMutation,
+  type FleetRunner,
   type TaskChainFleet,
 } from '../../api/endpoints/taskChains';
 import { useDispatch } from 'react-redux';
@@ -39,7 +40,7 @@ export function ChainStaffingModal({ chainId, open, onClose }: { chainId: string
     lock.current = true; setBusy(true); setError('');
     try { await fn(); } catch (e) { setError(apiErrorText(e)); } finally { lock.current = false; setBusy(false); }
   };
-  const save = (row: TaskChainFleet, patch: Partial<{ capacity: number; minWarm: number; idleTtlSeconds: number; bridgeId: string }>) =>
+  const save = (row: TaskChainFleet, patch: Partial<{ capacity: number; minWarm: number; idleTtlSeconds: number; bridgeId: string; runner: FleetRunner }>) =>
     update({ chainId, agentId: row.agent_id, capacity: row.capacity, minWarm: row.min_warm, idleTtlSeconds: row.idle_ttl_seconds, ...patch }).unwrap();
   const agents: any[] = identities.data?.agents || [];
   const staffed = new Set((rows.data || []).map((r) => r.agent_id));
@@ -109,14 +110,14 @@ function ChainCapsSection({ chainId, open, busy, run }: { chainId: string; open:
 
 function StaffingRow({ row, name, bridges, busy, onSave, onPause, onRemove }: {
   row: TaskChainFleet; name: string; bridges: any[]; busy: boolean;
-  onSave: (patch: { capacity?: number; minWarm?: number; idleTtlSeconds?: number; bridgeId?: string }) => void; onPause: (paused: boolean) => void; onRemove: () => void;
+  onSave: (patch: { capacity?: number; minWarm?: number; idleTtlSeconds?: number; bridgeId?: string; runner?: FleetRunner }) => void; onPause: (paused: boolean) => void; onRemove: () => void;
 }) {
   const [capacity, setCapacity] = useState(String(row.capacity));
   const [warm, setWarm] = useState(String(row.min_warm || 0));
   const [ttl, setTtl] = useState(String(row.idle_ttl_seconds ?? 600));
   const valid = /^\d+$/.test(capacity) && Number(capacity) >= 1 && /^\d+$/.test(warm) && Number(warm) <= Number(capacity) && /^\d+$/.test(ttl);
   return <div className="space-y-2 border-t border-subtle pt-3" data-debug-id={`chain-staffing-row-${row.agent_id}`}>
-    <Text role="label">{name}{row.paused ? ' · paused' : ''}</Text>
+    <Text role="label">{name}{row.paused ? ' · paused' : ''}{row.runner === 'external' ? ' · external agents only' : ''}</Text>
     <div className="grid grid-cols-3 gap-2">
       <label className="text-xs">Capacity<Input size="sm" value={capacity} onChange={setCapacity} aria-label={`${name} capacity`} data-debug-id={`chain-staffing-capacity-${row.agent_id}`} /></label>
       <label className="text-xs">Warm instances<Input size="sm" value={warm} onChange={setWarm} aria-label={`${name} warm instances`} data-debug-id={`chain-staffing-warm-${row.agent_id}`} /></label>
@@ -124,6 +125,7 @@ function StaffingRow({ row, name, bridges, busy, onSave, onPause, onRemove }: {
     </div>
     <Button size="sm" disabled={busy || !valid} data-debug-id={`chain-staffing-save-${row.agent_id}`} onClick={() => onSave({ capacity: Number(capacity), minWarm: Number(warm), idleTtlSeconds: Number(ttl) })}>Save staffing</Button>
     <Button size="sm" variant="ghost" disabled={busy} aria-pressed={row.paused === true} data-debug-id={`chain-staffing-pause-${row.agent_id}`} onClick={() => onPause(!row.paused)}>{row.paused ? 'Resume grants' : 'Pause grants'}</Button>
+    <Button size="sm" variant="ghost" disabled={busy} aria-pressed={row.runner === 'external'} data-debug-id={`chain-staffing-runner-${row.agent_id}`} title="External agents pull this agent's work over MCP or ham-ctl; Ninjy never launches it on a bridge" onClick={() => onSave({ runner: row.runner === 'external' ? 'bridge' : 'external' })}>{row.runner === 'external' ? 'Run on a bridge' : 'External agents only'}</Button>
     <Button size="sm" variant="ghost" tone="danger" disabled={busy} data-debug-id={`chain-staffing-remove-${row.agent_id}`} onClick={onRemove}>Remove agent</Button>
     <Select size="sm" value={row.bridge_id || ''} disabled={busy} aria-label={`${name} placement bridge`} data-debug-id={`chain-staffing-bridge-${row.agent_id}`} onChange={(bridgeId) => onSave({ bridgeId })}>
       <option value="">Inherit chain placement</option>

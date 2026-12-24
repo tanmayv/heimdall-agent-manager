@@ -1,5 +1,6 @@
 package taskv2
 
+import "core:strings"
 import "core:testing"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
@@ -72,4 +73,48 @@ test_reuse_scan_does_not_count_external_instance :: proc(t: ^testing.T) {
 	ctx.held["inst_ext"] = true
 	scan = reuse_scan(&fx.svc, nil, &ctx, domain.Task{task_id = "task_x", chain_id = chain.chain_id}, fleet, "", "br_1", domain.LEASE_KIND_WORK, "")
 	testing.expect_value(t, scan.occupied, 0)
+}
+
+// An external-runner fleet row (docs/plans/external-agents.md 12.7 R1): the
+// matcher never launches or wakes a Bridge instance for its work, a Bridge
+// instance of the same agent is refused on lease next, and dispatch says
+// the work waits for an external agent.
+@(test)
+test_external_runner_row_is_never_launched_on_a_bridge :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "m_external_runner")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	fx.svc.fixture_process_fact = external_process_fact
+	chain := seed_live_chain(t, fx, "chain_xr")
+	seed_fleet(fx, chain, "agt_w", capacity = 1, runner = domain.FLEET_RUNNER_EXTERNAL)
+	seed_instance(fx, chain, "inst_w1", "agt_w", "br_1", "idle")
+	seed_instance(fx, chain, "inst_ext", "agt_w", "", domain.RUNTIME_STATUS_EXTERNAL)
+
+	t1 := publish_task(t, fx, chain, "task_1")
+	testing.expect_value(t, t1.state, domain.Task_State.Ready)
+	_, bridge_held := lease_of(fx, "inst_w1")
+	testing.expect(t, !bridge_held, "the bridge instance is never granted external work")
+	testing.expect(t, !wake_log_has_run(log, "inst_w1"), "the bridge instance is never woken for it")
+	testing.expect(t, !wake_log_has_run(log, "inst_ext"), "the external instance is never woken")
+
+	res, nok, _ := lease_next(&fx.svc, inst_auth("inst_w1"), Lease_Next_Input{})
+	testing.expect(t, nok && res.status == "none", res.status)
+	testing.expect(t, strings.contains(res.reason, "external agent"), res.reason)
+
+	// An explicit claim is refused the same way, by the instance itself or
+	// for it by the user.
+	_, cok, cerr := lease_claim(&fx.svc, inst_auth("inst_w1"), Lease_Claim_Input{task_id = t1.task_id})
+	testing.expect(t, !cok && strings.contains(cerr.message, "external agent"), cerr.message)
+	_, uok, uerr := lease_claim(&fx.svc, user_auth(), Lease_Claim_Input{task_id = t1.task_id, instance_id = "inst_w1"})
+	testing.expect(t, !uok && strings.contains(uerr.message, "external agent"), uerr.message)
+	_, tok, terr := lease_transfer(&fx.svc, user_auth(), Lease_Claim_Input{task_id = t1.task_id, instance_id = "inst_w1", reason = "move", request_id = "req_t1"})
+	testing.expect(t, !tok && strings.contains(terr.message, "external agent"), terr.message)
+	_, bridge_held = lease_of(fx, "inst_w1")
+	testing.expect(t, !bridge_held, "no claim reached the bridge instance")
+	// The external instance's own inline grant needs PR 80's bridge-less
+	// grant path; its test lands with the pull-loop change (12.7 R4).
+	blockers := dispatch_blockers(&fx.svc, chain, get_task(fx, "task_1"))
+	found := false
+	for b in blockers do if strings.contains(b, "external agent") do found = true
+	testing.expect(t, found, "dispatch blockers say the work waits for an external agent")
 }

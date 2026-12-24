@@ -657,6 +657,8 @@ recovery_restart_target :: proc(svc: ^Service, task: domain.Task, problem: Recov
 	}
 	for inst in instances {
 		if inst.agent_id != problem.agent_id || (problem.bridge_id != "" && inst.bridge_id != problem.bridge_id) do continue
+		// Never restart a Bridge instance for an external-runner row (12.7 R1).
+		if instance_runner_refusal(svc, task, inst).code != .None do continue
 		if _, held, _ := iface.taskchain_get_lease_by_holder(svc.repo, inst.agent_instance_id); held do continue
 		if inst.stopped_by == agent.STOPPED_BY_USER { user_stopped = true; continue }
 		return inst.agent_instance_id, true, false, {}

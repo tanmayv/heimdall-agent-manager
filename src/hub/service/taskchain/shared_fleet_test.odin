@@ -133,3 +133,27 @@ test_shared_fleet_audit_runtime_does_not_block_staffing :: proc(t: ^testing.T) {
 	_, err = upsert_fleet(&f.svc, f.owner, {chain_id=f.chain.chain_id, agent_id="agt_worker", capacity=2, bridge_id=&bridge})
 	testing.expect(t, err.code != .None, "the row profile would launch on a bridge without Fleet settings")
 }
+
+// A fleet row's runner (docs/plans/external-agents.md 12.7 R1) is saved,
+// kept by edits that do not name it, read back, and refused when unknown.
+@(test)
+test_fleet_row_runner_saved_kept_and_validated :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f: Brief_Contract_Fixture
+	if !brief_contract_open(t, &f, "fleet_runner") do return
+	defer brief_contract_close(&f)
+	external := domain.FLEET_RUNNER_EXTERNAL
+	row, err := upsert_fleet(&f.svc, f.owner, {chain_id=f.chain.chain_id, agent_id="agt_worker", capacity=1, provider="legacy", model="m", runner=&external})
+	if !testing.expect_value(t, err.code, domain.Error_Code.None) do return
+	testing.expect_value(t, row.runner, domain.FLEET_RUNNER_EXTERNAL)
+	kept, ke := upsert_fleet(&f.svc, f.owner, {chain_id=f.chain.chain_id, agent_id="agt_worker", capacity=2})
+	testing.expect(t, ke.code == .None && kept.runner == domain.FLEET_RUNNER_EXTERNAL, "an edit that does not name runner keeps it")
+	rows, le := list_fleets(&f.svc, f.owner, f.chain.chain_id)
+	testing.expect(t, le.code == .None && len(rows) == 1 && rows[0].runner == domain.FLEET_RUNNER_EXTERNAL, "the runner reads back")
+	bad := "laptop"
+	_, be := upsert_fleet(&f.svc, f.owner, {chain_id=f.chain.chain_id, agent_id="agt_worker", capacity=1, runner=&bad})
+	testing.expect_value(t, be.code, domain.Error_Code.Validation_Failed)
+	bridge := domain.FLEET_RUNNER_BRIDGE
+	back, bk := upsert_fleet(&f.svc, f.owner, {chain_id=f.chain.chain_id, agent_id="agt_worker", capacity=1, runner=&bridge})
+	testing.expect(t, bk.code == .None && back.runner == domain.FLEET_RUNNER_BRIDGE, "runner switches back to bridge")
+}

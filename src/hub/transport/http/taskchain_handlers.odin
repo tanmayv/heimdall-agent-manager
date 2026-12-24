@@ -341,6 +341,9 @@ Task_Chain_Fleet_Wire :: struct {
 	bridge_id:              string                         `json:"bridge_id"`,
 	// REQ-SCHED-2: no new lease of any kind for this row.
 	paused:                 bool                           `json:"paused"`,
+	// bridge (default) or external: the agent works here only as an external
+	// agent and is never launched (docs/plans/external-agents.md 12.7 R1).
+	runner:                 string                         `json:"runner"`,
 	restarted_instance_ids: Maybe([]string)                `json:"restarted_instance_ids,omitempty"`,
 	restart_failures:       Maybe([]Fleet_Restart_Failure) `json:"restart_failures,omitempty"`,
 	restart_results:        Maybe([]Fleet_Restart_Result) `json:"restart_results,omitempty"`,
@@ -785,6 +788,7 @@ make_chain_fleet_wire :: proc(
 		provider_group_strategy = domain.provider_group_strategy_normalize(f.provider_group_strategy),
 		bridge_id              = f.bridge_id,
 		paused                 = f.paused,
+		runner                 = f.runner if f.runner != "" else domain.FLEET_RUNNER_BRIDGE,
 		restarted_instance_ids = restarted_ids_maybe,
 		restart_failures       = restart_failures_maybe,
 	}
@@ -2475,6 +2479,9 @@ upsert_chain_fleet_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	has_paused := jsonx.has_key(req.body, "paused", top_level_only = true)
 	paused, paused_ok := json_bool_literal(req.body, "paused")
 	if has_paused && !paused_ok do return respond_error(domain.domain_error(.Validation_Failed, "paused must be a boolean"), req.request_id)
+	has_runner := jsonx.has_key(req.body, "runner", top_level_only = true)
+	runner := jsonx.extract_string(req.body, "runner", "", true, context.temp_allocator)
+	if has_runner && !domain.fleet_runner_valid(runner) do return respond_error(domain.domain_error(.Validation_Failed, "runner must be bridge or external"), req.request_id)
 	fleet_bridge_id, has_fleet_bridge := task_bridge_id_from_body(req.body)
 	fleet_bridge_ptr: ^string
 	if has_fleet_bridge do fleet_bridge_ptr = &fleet_bridge_id
@@ -2494,6 +2501,7 @@ upsert_chain_fleet_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		has_roles        = has_roles,
 		bridge_id        = fleet_bridge_ptr,
 		paused           = &paused if has_paused else nil,
+		runner           = &runner if has_runner else nil,
 		provider_group_id = &group_id if has_group else nil,
 		provider_group_strategy = group_strategy,
 	})

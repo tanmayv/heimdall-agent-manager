@@ -303,6 +303,10 @@ Task_Chain_Fleet :: struct {
 	// paused (REQ-SCHED-2): no new lease of any kind for this agent in the chain;
 	// live leases are untouched.
 	paused: bool,
+	// runner (docs/plans/external-agents.md 12.7 R1): FLEET_RUNNER_BRIDGE ("" reads
+	// as bridge) or FLEET_RUNNER_EXTERNAL, an agent that works in this chain only as
+	// an external agent. The matcher never launches or wakes an external row.
+	runner: string,
 	created_at: string,
 	updated_at: string,
 	// provider_group_id (REQ-PG-5): "" keeps provider/profile/model (an inline
@@ -311,6 +315,18 @@ Task_Chain_Fleet :: struct {
 	// entries still win on their bridges.
 	provider_group_id: string,
 	provider_group_strategy: string,
+}
+
+FLEET_RUNNER_BRIDGE :: "bridge"
+FLEET_RUNNER_EXTERNAL :: "external"
+
+fleet_runner_valid :: proc(runner: string) -> bool {
+	return runner == "" || runner == FLEET_RUNNER_BRIDGE || runner == FLEET_RUNNER_EXTERNAL
+}
+
+// fleet_is_external: this row's agent works in the chain only as an external agent.
+fleet_is_external :: proc(fleet: Task_Chain_Fleet) -> bool {
+	return fleet.runner == FLEET_RUNNER_EXTERNAL
 }
 
 task_is_workable :: proc(task: Task) -> bool {
