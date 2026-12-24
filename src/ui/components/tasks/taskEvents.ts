@@ -260,6 +260,17 @@ export function describeTaskEvent(ev: TaskEventWire, names: TaskNames): Describe
   }
 }
 
+/**
+ * The note a reviewer (or the user) wrote with a review, shown under its
+ * activity row. Only review_posted carries it; changes_requested is the gate's
+ * echo and has none.
+ */
+export function reviewEventNote(ev: TaskEventWire): string {
+  if (ev?.kind !== 'review_posted') return '';
+  const p = ev.payload && typeof ev.payload === 'object' ? ev.payload : {};
+  return s(p.summary).trim();
+}
+
 export interface PostedReview {
   reviewer: string;
   verdict: string;

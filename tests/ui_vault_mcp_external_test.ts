@@ -99,7 +99,7 @@ test('work waiting for an external agent is opened under mcp:tasks:read', async 
     owner_user_id: f.job.owner, task_id: 'task_a', chain_id: 'chain_a', chain_title: await encryptVaultText('Pricing', f.keyring), project_id: '',
     title: await encryptVaultText('Research prices', f.keyring), state: 'ready', status: 'changes_requested', assignee_agent_id: 'agt_a',
     holder_agent_instance_id: 'inst_a', holder_label: await encryptVaultText('ChatGPT: pricing', f.keyring),
-    holder_conversation_url: await encryptVaultText('https://chatgpt.com/c/a', f.keyring), attempt_no: 1, requirements_revision: 2, updated_at: '2026-12-24T00:00:00Z',
+    holder_conversation_url: await encryptVaultText('https://chatgpt.com/c/a', f.keyring), rework: true, attempt_no: 1, requirements_revision: 2, updated_at: '2026-12-24T00:00:00Z',
   };
   const job = { ...f.job, operation: 'read' as const, tool: 'work.pending', payload: JSON.stringify({ records_kind: 'pending_work', records: [record] }) };
   job.digest = await mcpJobDigest(job);
@@ -111,6 +111,7 @@ test('work waiting for an external agent is opened under mcp:tasks:read', async 
   assert.equal(out.records[0].holder_label, 'ChatGPT: pricing');
   assert.equal(out.records[0].holder_conversation_url, 'https://chatgpt.com/c/a');
   assert.equal(out.records[0].status, 'changes_requested');
+  assert.equal(out.records[0].rework, true);
   await assert.rejects(transformMcpWorkerJob({ ...job, payload: JSON.stringify({ records_kind: 'inbox_message', records: [] }) }, f.keyring));
   assert.equal(mcpJobScopeAllowed(read, 'work.pending', 'read'), true);
   assert.equal(mcpJobScopeAllowed('mcp:chains mcp:claims', 'work.pending', 'read'), false);

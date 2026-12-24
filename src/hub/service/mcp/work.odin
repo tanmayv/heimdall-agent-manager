@@ -41,6 +41,9 @@ Work_Result :: struct {
 	task_state, chain_status, outcome, reported_by: string,
 	// new_record: work.start opened a chain for this work.
 	new_record: bool,
+	// resumed: work.start found the task held by a session of this
+	// connection and returned it; nothing new was attached or claimed.
+	resumed: bool,
 	requirements_revision: i64,
 }
 
@@ -87,6 +90,9 @@ WORK_PENDING_LIMIT_MAX :: 100
 
 WORK_PENDING_UNCLAIMED :: "unclaimed"
 WORK_PENDING_CLAIMED :: "claimed"
+// yours: a session of the calling connection holds it; work.start with its
+// task_id resumes it in that session, so a later run can finish it.
+WORK_PENDING_YOURS :: "yours"
 WORK_PENDING_CHANGES_REQUESTED :: "changes_requested"
 WORK_PENDING_IN_REVIEW :: "in_review"
 WORK_PENDING_BLOCKED :: "blocked"
@@ -97,7 +103,8 @@ WORK_PENDING_QUEUED :: "queued"
 Work_Pending_Arguments :: struct {
 	// Filters, all optional. agent_instance_id: only the work a row names that
 	// session for (it holds it, last worked on it, or is attached ahead of it).
-	// unclaimed_only: only work work.start can take now.
+	// unclaimed_only: only work work.start can take now (unclaimed, and the
+	// calling connection's own: yours, or its own rework).
 	chain_id, project_id, agent_id, agent_instance_id: string,
 	unclaimed_only: bool,
 	limit: int,

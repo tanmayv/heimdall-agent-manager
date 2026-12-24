@@ -10,7 +10,7 @@ import iface "odin_test:hub/repository/iface"
 // it is atomic for direct callers and inside a unit of work alike.
 
 new_external_agent_repository :: proc(conn: ^Conn) -> iface.External_Agent_Repository {
-	return {ctx = conn, create = xa_create, get = xa_get, list_by_chain = xa_list_by_chain,
+	return {ctx = conn, create = xa_create, get = xa_get, list_by_chain = xa_list_by_chain, list_attached_by_connection = xa_list_attached_by_connection,
 		update_link = xa_update_link, list_links = xa_list_links, touch = xa_touch, detach = xa_detach,
 		seat_issue = xa_seat_issue, seat_get = xa_seat_get, seat_activate = xa_seat_activate, seat_joined = xa_seat_joined}
 }
@@ -128,6 +128,24 @@ xa_list_by_chain :: proc(ctx: rawptr, owner, chain_id: string) -> ([]domain.Agen
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
 	stmt, err := wd_prepare(conn, "SELECT " + XA_COLUMNS + " FROM agent_instance_external WHERE owner_user_id=? AND chain_id=? ORDER BY state='detached', created_at, agent_instance_id LIMIT 500", []WD_Arg{owner, chain_id})
+	if err.code != .None do return nil, err
+	defer sqlite3_finalize(stmt)
+	out := make([dynamic]domain.Agent_Instance_External, context.temp_allocator)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return nil, wd_error("could not list external agents")
+		append(&out, xa_scan(stmt))
+	}
+	return out[:], {}
+}
+
+xa_list_attached_by_connection :: proc(ctx: rawptr, owner, connection_id: string) -> ([]domain.Agent_Instance_External, domain.Domain_Error) {
+	if connection_id == "" do return nil, {}
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	stmt, err := wd_prepare(conn, "SELECT " + XA_COLUMNS + " FROM agent_instance_external WHERE owner_user_id=? AND mcp_connection_id=? AND state='attached' ORDER BY created_at, agent_instance_id LIMIT 500", []WD_Arg{owner, connection_id})
 	if err.code != .None do return nil, err
 	defer sqlite3_finalize(stmt)
 	out := make([dynamic]domain.Agent_Instance_External, context.temp_allocator)

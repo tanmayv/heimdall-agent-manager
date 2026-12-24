@@ -19,6 +19,10 @@ MCP_Delegation_Handlers :: struct {
 	service: ^mcp.Delegation_Service,
 	login_requests: ^mcp.Store,
 	origin: string,
+	// Runs after a connection is revoked: the external sessions it attached
+	// are detached (connection_revoked) and their claims released.
+	on_revoked: proc(ctx: rawptr, owner, grant: string),
+	on_revoked_ctx: rawptr,
 }
 mcp_delegation_register_routes :: proc(r: ^Router, h: ^MCP_Delegation_Handlers) {
 	for p in ([]string{"/.well-known/oauth-protected-resource/api/v1/mcp", "/.well-known/oauth-protected-resource", "/.well-known/oauth-authorization-server"}) do router_add(r, "GET", p, h, mcp_delegation_metadata_handler)
@@ -150,6 +154,7 @@ mcp_delegation_connections_handler :: proc(ctx: rawptr, req: Request) -> Respons
 		input:struct {grant:string}
 		if len(req.body)>1024 || json.unmarshal(transmute([]byte)req.body,&input,.JSON,context.temp_allocator)!=nil do return mcp_oauth_error("invalid_request")
 		if err:=mcp.delegation_revoke(h.service,principal.user_id,input.grant);err.code!=.None do return respond_error(err,req.request_id)
+		if h.on_revoked!=nil do h.on_revoked(h.on_revoked_ctx,principal.user_id,input.grant)
 		return mcp_json(struct {disconnected:bool}{true})
 	}
 	rows,err:=mcp.delegation_grants(h.service,principal.user_id)

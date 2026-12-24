@@ -145,7 +145,9 @@ mcp_work_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Handler
 	testing.expect_value(t, len(leases), 0)
 	replay = work_call(&w, "work.finish", work_finish_args("finish_1", task_id, "done"))
 	testing.expect_value(t, work_text(replay, "task_state"), "done")
-	testing.expect(t, strings.contains(work_refusal(&w, "work.finish", work_finish_args("finish_2", task_id, "done")), "work_not_held"))
+	testing.expect(t, strings.contains(work_refusal(&w, "work.finish", work_finish_args("finish_2", task_id, "done")), "work_not_held: this task is closed"))
+	finished_record, _ := replay["new_record"].(json.Boolean);testing.expect(t, bool(finished_record), "work.finish names the record it closed")
+	finished_revision, _ := replay["requirements_revision"].(json.Integer);testing.expect(t, finished_revision >= 1, "work.finish returns the revision it finished against")
 
 	// The next record reuses the same durable agent. With user_review the user
 	// decides; nothing is launched while the task waits.
@@ -174,6 +176,7 @@ mcp_work_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Handler
 	mcp_work_edges_test(&w)
 	mcp_work_pending_test(&w)
 	mcp_work_takeover_test(&w)
+	mcp_work_revoked_connection_test(&w)
 }
 
 // An existing task of the user's: taken only while nobody works on it, given
@@ -197,10 +200,13 @@ mcp_work_existing_task_test :: proc(w: ^Work_Test) {
 	started := work_call(w, "work.start", args);if started == nil do return
 	testing.expect_value(t, work_text(started, "agent_id"), "agt_placement")
 	new_record, _ := started["new_record"].(json.Boolean);testing.expect(t, !bool(new_record))
-	// Taken: a second session is told, on this task and on this agent's chain.
+	// Taken: a later run of the same connection resumes it in its session;
+	// another task of this agent's chain is refused while that session is attached.
 	args["request_id"] = json.String("existing_2")
-	testing.expect(t, strings.contains(work_refusal(w, "work.start", args), "task_in_progress"))
-	args["task_id"] = json.String(string(other.task_id))
+	resumed := work_call(w, "work.start", args);if resumed == nil do return
+	again_flag, _ := resumed["resumed"].(json.Boolean);testing.expect(t, bool(again_flag), "the later run is told it resumes")
+	testing.expect_value(t, work_text(resumed, "agent_instance_id"), work_text(started, "agent_instance_id"))
+	args["request_id"] = json.String("existing_3");args["task_id"] = json.String(string(other.task_id))
 	testing.expect(t, strings.contains(work_refusal(w, "work.start", args), "external_already_attached"))
 	testing.expect_value(t, work_task(w, string(other.task_id)).state, domain.Task_State.Ready)
 
@@ -379,7 +385,7 @@ mcp_work_pending_test :: proc(w: ^Work_Test) {
 	started := work_call(w, "work.start", take);if started == nil do return
 	instance_id := work_text(started, "agent_instance_id")
 	rows = pending_row(pending_records(w, only), task);if !testing.expect_value(t, len(rows), 1) do return
-	testing.expect_value(t, work_text(rows[0], "status"), "claimed")
+	testing.expect_value(t, work_text(rows[0], "status"), "yours") // held by this connection's session
 	testing.expect_value(t, work_text(rows[0], "holder_agent_instance_id"), instance_id)
 	testing.expect_value(t, work_text(rows[0], "holder_label"), "Pending session")
 	testing.expect_value(t, work_text(rows[0], "holder_conversation_url"), "https://claude.ai/code/session_pending")
@@ -387,12 +393,13 @@ mcp_work_pending_test :: proc(w: ^Work_Test) {
 	testing.expect_value(t, len(pending_records(w, json.Object{"agent_instance_id" = json.String("inst_someone_else")})), 0)
 	// Nothing to do answers a short empty list, without decrypting anything.
 	// One session per agent and chain: the other task waits for it, naming it.
-	testing.expect_value(t, len(pending_records(w, json.Object{"chain_id" = json.String(string(chain.chain_id)), "unclaimed_only" = json.Boolean(true)})), 0)
+	// unclaimed_only keeps this connection's own unfinished work for a later run.
+	testing.expect_value(t, len(pending_records(w, json.Object{"chain_id" = json.String(string(chain.chain_id)), "unclaimed_only" = json.Boolean(true)})), 1)
 	queued := pending_row(pending_records(w, only), second);if !testing.expect_value(t, len(queued), 1) do return
 	testing.expect_value(t, work_text(queued[0], "status"), "queued")
 	testing.expect_value(t, work_text(queued[0], "holder_agent_instance_id"), instance_id)
 	testing.expect_value(t, work_text(queued[0], "holder_label"), "Pending session")
-	empty := mcp_task_test_call(w.h, w.headers, "work.pending", json.Object{"agent_instance_id" = json.String(instance_id), "unclaimed_only" = json.Boolean(true)})
+	empty := mcp_task_test_call(w.h, w.headers, "work.pending", json.Object{"agent_instance_id" = json.String("inst_someone_else"), "unclaimed_only" = json.Boolean(true)})
 	testing.expectf(t, strings.contains(empty.body, `records_kind\":\"pending_work\",\"records\":[]`), "empty answer: %s", empty.body)
 
 	// In review, then changes requested: back to the session that did it.
@@ -400,10 +407,14 @@ mcp_work_pending_test :: proc(w: ^Work_Test) {
 	testing.expect_value(t, work_text(done, "task_state"), "in_review")
 	rows = pending_row(pending_records(w, only), task);if !testing.expect_value(t, len(rows), 1) do return
 	testing.expect_value(t, work_text(rows[0], "status"), "in_review")
-	_, posted, rerr := tv2.user_review(&g.task_engine, {user_id = w.view.owner, kind = .Session}, task.task_id, {verdict = "request_changes", summary = "Add the missing tests"})
+	testing.expect_value(t, work_text(rows[0], "holder_agent_instance_id"), instance_id) // the session that submitted it
+	testing.expect_value(t, len(pending_records(w, json.Object{"chain_id" = json.String(string(chain.chain_id)), "unclaimed_only" = json.Boolean(true)})), 1) // only the other task
+	_, posted, rerr := tv2.user_review(&g.task_engine, {user_id = w.view.owner, kind = .Session}, task.task_id, {verdict = "request_changes", summary = "Add the missing tests", findings_json = `[{"message":"cover the empty list"}]`})
 	testing.expectf(t, posted, "review: %v", rerr)
 	rows = pending_row(pending_records(w, only), task);if !testing.expect_value(t, len(rows), 1) do return
-	testing.expect_value(t, work_text(rows[0], "status"), "changes_requested")
+	// work.finish detached the session that did it, so the rework is anyone's (R8).
+	testing.expect_value(t, work_text(rows[0], "status"), "unclaimed")
+	rework, _ := rows[0]["rework"].(json.Boolean);testing.expect(t, bool(rework), "it is marked as rework")
 	// The same fetch that shows the brief says what the review asked for (R5).
 	detail := work_call(w, "tasks.get", json.Object{"chain_id" = json.String(string(chain.chain_id)), "task_id" = json.String(string(task.task_id))})
 	if items, _ := detail["tasks"].(json.Array); testing.expect_value(t, len(items), 1) {
@@ -411,13 +422,20 @@ mcp_work_pending_test :: proc(w: ^Work_Test) {
 		testing.expect_value(t, work_text(got, "changes_requested_summary"), "Add the missing tests")
 		testing.expect_value(t, work_text(got, "changes_requested_by"), "user")
 		attempt, _ := got["changes_requested_attempt_no"].(json.Integer);testing.expect_value(t, i64(attempt), 1)
+		findings, _ := got["changes_requested_findings"].(json.Array);testing.expect_value(t, len(findings), 1)
 	}
 	testing.expect_value(t, work_text(rows[0], "holder_agent_instance_id"), instance_id)
 	testing.expect_value(t, work_text(rows[0], "holder_label"), "Pending session")
-	testing.expect_value(t, len(pending_records(w, json.Object{"agent_instance_id" = json.String(instance_id), "unclaimed_only" = json.Boolean(true)})), 0)
+	testing.expect_value(t, len(pending_records(w, json.Object{"agent_instance_id" = json.String(instance_id), "unclaimed_only" = json.Boolean(true)})), 1)
 	// Once the rework is submitted, the old request no longer shows.
 	again := work_take_args("pending_rework", task);again["label"] = json.String("Pending session")
 	if work_call(w, "work.start", again) == nil do return
+	// Claimed rework still shows what the last session submitted.
+	if claimed_rework := pending_detail_now(w, chain, task); testing.expect(t, claimed_rework != nil) {
+		prev, _ := claimed_rework["previous_attempt_no"].(json.Integer);testing.expect_value(t, i64(prev), 1)
+		testing.expect(t, work_text(claimed_rework, "previous_attempt_summary") != "", "the earlier report is returned")
+		_, latest := claimed_rework["latest_attempt_summary"];testing.expect(t, !latest, "the new attempt has no report yet")
+	}
 	resubmitted := work_call(w, "work.finish", work_finish_args("pending_rework_done", string(task.task_id), "done"))
 	testing.expect_value(t, work_text(resubmitted, "task_state"), "in_review")
 	detail = work_call(w, "tasks.get", json.Object{"chain_id" = json.String(string(chain.chain_id)), "task_id" = json.String(string(task.task_id))})
@@ -499,4 +517,41 @@ mcp_work_takeover_test :: proc(w: ^Work_Test) {
 	if started == nil do return
 	testing.expect_value(t, work_task(w, string(task.task_id)).state, domain.Task_State.In_Progress)
 	_ = work_call(w, "work.finish", work_finish_args("takeover_done", string(task.task_id), "stopped"))
+}
+
+// A revoked connection's sessions (plan F3): their claims are released as a
+// user stop and they are detached as connection_revoked, so a new session of
+// the same agent can take the task. Runs last: it detaches every session of
+// this test's connection.
+@(private = "file")
+mcp_work_revoked_connection_test :: proc(w: ^Work_Test) {
+	t := w.t;g := w.g
+	task := work_user_task(w)
+	started := work_call(w, "work.start", work_take_args("revoked_1", task))
+	if started == nil do return
+	instance_id := work_text(started, "agent_instance_id")
+	_, held, _ := iface.taskchain_get_lease_by_holder(&g.repos.taskchains, instance_id)
+	testing.expect(t, held, "the session holds the task")
+
+	mcp_connection_revoked(g, w.view.owner, "grant_someone_else")
+	_, held, _ = iface.taskchain_get_lease_by_holder(&g.repos.taskchains, instance_id)
+	testing.expect(t, held, "another connection's revocation leaves the session alone")
+
+	mcp_connection_revoked(g, w.view.owner, w.view.grant)
+	_, held, _ = iface.taskchain_get_lease_by_holder(&g.repos.taskchains, instance_id)
+	testing.expect(t, !held, "the claim is released")
+	side, found, _ := g.repos.external_agents.get(g.repos.external_agents.ctx, w.view.owner, instance_id)
+	testing.expect(t, found && side.state == domain.EXTERNAL_STATE_DETACHED, "the session is detached")
+	testing.expect_value(t, side.detached_reason, domain.EXTERNAL_DETACH_CONNECTION_REVOKED)
+	current := work_task(w, string(task.task_id))
+	testing.expect_value(t, current.state, domain.Task_State.Ready)
+	rows, _ := g.repos.external_agents.list_attached_by_connection(g.repos.external_agents.ctx, w.view.owner, w.view.grant)
+	testing.expect_value(t, len(rows), 0)
+}
+
+@(private = "file")
+pending_detail_now :: proc(w: ^Work_Test, chain: domain.Task_Chain, task: domain.Task) -> json.Object {
+	detail := work_call(w, "tasks.get", json.Object{"chain_id" = json.String(string(chain.chain_id)), "task_id" = json.String(string(task.task_id))})
+	items, _ := detail["tasks"].(json.Array);if len(items) != 1 do return nil
+	got, _ := items[0].(json.Object);return got
 }

@@ -163,6 +163,19 @@ detach_external_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_C
 	// Callers detach for themselves; takeover and connection revocation are
 	// recorded by the hub's own paths, never claimed by a caller.
 	if reason != domain.EXTERNAL_DETACH_USER && reason != domain.EXTERNAL_DETACH_CLIENT do return {}, false, domain.domain_error(.Validation_Failed, "detach reason must be user or client")
+	return detach_external_with_reason(service, auth, instance_id, expected_revision, reason)
+}
+
+// detach_revoked_connection_instance is the hub's own detach when the MCP
+// connection that attached the instance is revoked (plan F3). The caller
+// releases the instance's claims first; a claim still held is refused.
+detach_revoked_connection_instance :: proc(service: ^Agent_Service, owner: domain.User_ID, instance_id: string, expected_revision: int) -> (External_Instance, bool, domain.Domain_Error) {
+	auth := contracts.Auth_Context{kind = .Internal_User, user_id = string(owner)}
+	return detach_external_with_reason(service, auth, instance_id, expected_revision, domain.EXTERNAL_DETACH_CONNECTION_REVOKED)
+}
+
+@(private = "file")
+detach_external_with_reason :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, expected_revision: int, reason: string) -> (External_Instance, bool, domain.Domain_Error) {
 	current, ok, err := get_external_instance(service, auth, instance_id)
 	if !ok do return {}, false, err
 	defer domain.agent_instance_destroy(&current.instance)

@@ -169,3 +169,36 @@ test_external_takeover_of_waiting_bridge_claim :: proc(t: ^testing.T) {
 	ext, ext_held := lease_of(fx, "inst_ext")
 	testing.expect(t, ext_held && ext.task_id == task.task_id, "the external agent holds the work")
 }
+
+// Two external sessions each stop with a report: each report is its own
+// attempt's, so the second never erases the first. A stopped report does
+// not count toward the budget; a failed one does.
+@(test)
+test_external_stopped_reports_each_keep_their_attempt :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "m_external_reports")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	fx.svc.fixture_process_fact = external_process_fact
+	chain := seed_live_chain(t, fx, "chain_xrep")
+	seed_fleet(fx, chain, "agt_w", capacity = 1, runner = domain.FLEET_RUNNER_EXTERNAL)
+	seed_instance(fx, chain, "inst_ext1", "agt_w", "", domain.RUNTIME_STATUS_EXTERNAL)
+	seed_instance(fx, chain, "inst_ext2", "agt_w", "", domain.RUNTIME_STATUS_EXTERNAL)
+	task := publish_task(t, fx, chain, "task_xrep")
+	first, fok, ferr := lease_claim(&fx.svc, inst_auth("inst_ext1"), Lease_Claim_Input{task_id = task.task_id})
+	if !testing.expectf(t, fok && first.status == "granted", "first claim: %s", ferr.message) do return
+	_, h1, herr1 := lease_handoff(&fx.svc, inst_auth("inst_ext1"), Handoff_Input{lease_id = first.lease.lease_id, summary = "first report", ends_attempt = true})
+	if !testing.expectf(t, h1, "first report: %s", herr1.message) do return
+	second, sok, serr := lease_claim(&fx.svc, inst_auth("inst_ext2"), Lease_Claim_Input{task_id = task.task_id})
+	if !testing.expectf(t, sok && second.status == "granted", "second claim: %s", serr.message) do return
+	testing.expect(t, second.lease.attempt_no == first.lease.attempt_no + 1, "the next session starts its own attempt")
+	_, h2, herr2 := lease_handoff(&fx.svc, inst_auth("inst_ext2"), Handoff_Input{lease_id = second.lease.lease_id, summary = "second report", ends_attempt = true, counting = true})
+	if !testing.expectf(t, h2, "second report: %s", herr2.message) do return
+	current := get_task(fx, "task_xrep")
+	one, found1 := get_facet(&fx.svc, current, first.lease.attempt_no, FACET_HANDOFF)
+	two, found2 := get_facet(&fx.svc, current, second.lease.attempt_no, FACET_HANDOFF)
+	testing.expect(t, found1 && strings.contains(one.body_json, "first report"), "the first report is kept")
+	testing.expect(t, found2 && strings.contains(two.body_json, "second report"), "the second report is its own")
+	evs, _ := iface.taskchain_list_events_by_task(&fx.repo, current.task_id, current.owner_user_id)
+	view := fold_task(evs, fold_input_for_task(current, true))
+	testing.expect_value(t, view.counting_attempts, 1)
+}
