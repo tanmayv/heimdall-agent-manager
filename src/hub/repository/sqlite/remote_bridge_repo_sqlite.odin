@@ -40,6 +40,9 @@ new_remote_bridge_repository :: proc(impl: ^Remote_Bridge_Repo_SQLite, conn: ^Co
 		note_stop = remote_bridge_note_stop_sqlite,
 		set_stop_failed = remote_bridge_set_stop_failed_sqlite,
 		clear_stop = remote_bridge_clear_stop_sqlite,
+		switch_get = remote_bridge_switch_get_sqlite,
+		switch_set = remote_bridge_switch_set_sqlite,
+		switch_bump = remote_bridge_switch_bump_sqlite,
 	}
 }
 
@@ -593,5 +596,42 @@ remote_bridge_clear_stop_sqlite :: proc(ctx: rawptr, owner: domain.User_ID) -> d
 	if _, done := rb_exec_owner(impl, "UPDATE remote_bridges SET stop_requested_at = '', stop_failed_at = '' WHERE owner_user_id = ?1 AND (stop_requested_at != '' OR stop_failed_at != '');", owner); !done {
 		return domain.domain_error(.Internal_Error, "failed to clear the stop marks")
 	}
+	return {}
+}
+
+// ── C5.4: the hub kill switch (migration remote_bridge_009, one row) ─────────────
+
+remote_bridge_switch_get_sqlite :: proc(ctx: rawptr) -> (domain.Remote_Bridge_Switch, domain.Domain_Error) {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return {}, domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	stmt, p_ok := rb_prepare(impl, "SELECT paused, version, actor, updated_at FROM hub_remote_bridge_switch WHERE id = 1;")
+	if !p_ok do return {}, domain.domain_error(.Internal_Error, "failed to prepare the kill switch read")
+	defer sqlite3_finalize(stmt)
+	if sqlite3_step(stmt) != SQLITE_ROW do return {}, domain.domain_error(.Internal_Error, "the kill switch row is missing")
+	return domain.Remote_Bridge_Switch{
+		paused = sqlite3_column_int64(stmt, 0) != 0, version = sqlite3_column_int64(stmt, 1),
+		actor = column_text(stmt, 2), updated_at = column_text(stmt, 3),
+	}, {}
+}
+
+remote_bridge_switch_set_sqlite :: proc(ctx: rawptr, paused: bool, actor, now: string) -> domain.Domain_Error {
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	changes, done := rb_exec_owner(impl, "UPDATE hub_remote_bridge_switch SET paused = CAST(?1 AS INTEGER), version = version + 1, actor = ?2, updated_at = ?3 WHERE id = 1;", domain.User_ID("1" if paused else "0"), actor, now)
+	if !done || changes != 1 do return domain.domain_error(.Internal_Error, "failed to store the kill switch")
+	return {}
+}
+
+remote_bridge_switch_bump_sqlite :: proc(ctx: rawptr, actor, now: string) -> domain.Domain_Error {
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	impl, ok := rb_open(ctx)
+	if !ok do return domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	changes, done := rb_exec_owner(impl, "UPDATE hub_remote_bridge_switch SET version = version + 1, actor = ?1, updated_at = ?2 WHERE id = 1;", domain.User_ID(actor), now)
+	if !done || changes != 1 do return domain.domain_error(.Internal_Error, "failed to store the kill switch")
 	return {}
 }

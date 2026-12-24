@@ -40,6 +40,15 @@ main :: proc() {
 		}
 		return
 	}
+	if is_remote_bridges_command() {
+		ok, message := run_remote_bridges_command(&config)
+		if !ok {
+			fmt.eprintln(message)
+			os.exit(1)
+		}
+		if message != "" do fmt.println(message)
+		return
+	}
 	if is_tokens_command() {
 		fmt.eprintln("ham-hub tokens was removed: Ninjy user tokens are no longer supported; users sign in with OIDC")
 		os.exit(1)
@@ -150,6 +159,24 @@ run_users_command :: proc(config: ^app.Hub_Config) -> (bool, string) {
 		return true, ""
 	}
 	return false, USERS_USAGE
+}
+
+// C5.4: the cloud bridge kill switch, run on the hub host (no HTTP route).
+is_remote_bridges_command :: proc() -> bool {
+	return len(os.args) > 1 && os.args[1] == "remote-bridges"
+}
+
+REMOTE_BRIDGES_USAGE :: "usage: ham-hub remote-bridges pause|resume [--owner <user_id>] | remote-bridges status"
+
+run_remote_bridges_command :: proc(config: ^app.Hub_Config) -> (bool, string) {
+	if len(os.args) < 3 do return false, REMOTE_BRIDGES_USAGE
+	action := os.args[2]
+	parse_token_global_args(config)
+	graph: app.App_Graph
+	ok, message := app.build_graph(&graph, config^)
+	if !ok do return false, message
+	defer app.shutdown_graph(&graph)
+	return app.remote_bridges_switch_command(&graph, action, arg_value("--owner"))
 }
 
 USERS_USAGE :: "usage: ham-hub users create --name <name> --email <email> | users link-oidc --user <user_id> [--issuer <iss>] --subject <sub> | users unlink-oidc --user <user_id> [--issuer <iss>] | users logout --user <user_id> | users disable|enable --user <user_id>"
@@ -595,6 +622,7 @@ apply_coordinator_idle_env :: proc(config: ^app.Hub_Config) {
 // the keys come only from the environment or a file, and are never logged.
 apply_remote_worker_env :: proc(config: ^app.Hub_Config) {
 	if v := os.get_env_alloc("HEIMDALL_REMOTE_WORKER_URL", context.allocator); v != "" do config.remote_worker_url = v
+	if v := os.get_env_alloc("HEIMDALL_REMOTE_BRIDGES_PAUSED", context.temp_allocator); v == "1" || v == "true" do config.remote_bridges_paused = true
 	if key := os.get_env_alloc("HEIMDALL_REMOTE_WORKER_KEY", context.allocator); key != "" {
 		config.remote_worker_key = key
 	} else if path := os.get_env_alloc("HEIMDALL_REMOTE_WORKER_KEY_FILE", context.temp_allocator); path != "" {

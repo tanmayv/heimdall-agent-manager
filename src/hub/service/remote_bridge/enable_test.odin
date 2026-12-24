@@ -386,3 +386,20 @@ test_enable_plan_gate_free_refused_hobbyist_unchanged :: proc(t: ^testing.T) {
 	testing.expect(t, res.ticket != "", "a Hobbyist account gets its ticket")
 	testing.expect_value(t, len(e.fake.paths), 1)
 }
+
+// C5.4: Enable is refused while the hub's kill switch is on (the real switch row, not
+// the admission fake), and destroys nothing; resumed, it proceeds.
+@(test)
+test_enable_is_refused_while_paused :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := en_env(t)
+	defer en_env_destroy(e)
+	testing.expect_value(t, set_hub_paused(&e.f.svc, true, "operator").code, domain.Error_Code.None)
+	_, err := en_enable(e)
+	testing.expect_value(t, en_reason(err), ADMISSION_PAUSED)
+	testing.expect_value(t, err.code, domain.Error_Code.Conflict)
+	testing.expect_value(t, len(e.fake.paths), 0)
+	testing.expect_value(t, set_hub_paused(&e.f.svc, false, "operator").code, domain.Error_Code.None)
+	_, ok := en_enable(e)
+	testing.expect_value(t, ok.code, domain.Error_Code.None)
+}

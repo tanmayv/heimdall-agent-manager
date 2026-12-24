@@ -178,3 +178,13 @@ REMOTE_BRIDGE_DEFAULT_SETTINGS :: Remote_Bridge_Settings{
 	concurrency_cap    = 2,
 	alert_percent      = 80,
 }
+
+// Remote_Bridge_Switch is the hub operator's kill switch (C5.4, migration
+// remote_bridge_009): paused as stored (the HEIMDALL_REMOTE_BRIDGES_PAUSED env force
+// is applied by the service), and version, which moves on every operator write.
+Remote_Bridge_Switch :: struct {
+	paused:     bool,
+	version:    i64,
+	actor:      string,
+	updated_at: string,
+}

@@ -533,6 +533,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.sandbox_access_repo = sqlite.new_sandbox_access_repository(&graph.sqlite_sandbox_access, &graph.db)
 	graph.remote_bridge_repo = sqlite.new_remote_bridge_repository(&graph.sqlite_remote_bridge, &graph.db)
 	graph.remote_bridges = remote_bridge_service.new_service(&graph.remote_bridge_repo, &graph.clock, &graph.event_bus)
+	remote_bridge_service.with_env_paused(&graph.remote_bridges, config.remote_bridges_paused) // C5.4
 	http.set_instance_activity_bridges(&graph.remote_bridges) // C5.2: relayed instance calls are activity
 	remote_bridge_service.with_busy_signals(&graph.remote_bridges, remote_bridge_busy_signals, graph)
 	graph.provider_credential_repo = sqlite.new_provider_credential_repository(&graph.sqlite_provider_credential, &graph.db)

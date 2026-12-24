@@ -147,3 +147,37 @@ remote_bridge_busy_signals :: proc(ctx: rawptr, owner: domain.User_ID, bridge_id
 	if err.code != .None do return true // fail busy: never stop on a failed read
 	return len(rows) > 0
 }
+
+// remote_bridges_switch_command is `ham-hub remote-bridges pause|resume [--owner id] |
+// status` (C5.4, hub host only). Without --owner it is the operator-wide switch; with
+// it, that account's paused hold. The running hub reads the switch every monitor
+// sweep, drains and stops while paused, and re-runs placement after a resume.
+remote_bridges_switch_command :: proc(graph: ^App_Graph, action, owner: string) -> (bool, string) {
+	svc := &graph.remote_bridges
+	actor := "operator"
+	switch action {
+	case "status":
+		sw, err := iface.remote_bridge_switch_get(&graph.remote_bridge_repo)
+		if err.code != .None do return false, err.message
+		forced := " (forced by HEIMDALL_REMOTE_BRIDGES_PAUSED)" if graph.config.remote_bridges_paused else ""
+		return true, fmt.tprintf("cloud bridges: %s%s; last change %s by %s", "paused" if sw.paused || graph.config.remote_bridges_paused else "running", forced, sw.updated_at if sw.updated_at != "" else "never", sw.actor if sw.actor != "" else "-")
+	case "pause":
+		if owner != "" {
+			r, err := remote_bridge_service.pause_owner(svc, domain.User_ID(owner), &graph.remote_worker, actor)
+			if err.code != .None do return false, err.message
+			return true, fmt.tprintf("cloud bridge of %s paused (%v); the hub stops it within its next sweeps", owner, r)
+		}
+		if err := remote_bridge_service.set_hub_paused(svc, true, actor); err.code != .None do return false, err.message
+		return true, "cloud bridges paused for every account; the hub drains and stops them within its next sweeps"
+	case "resume":
+		if owner != "" {
+			cleared, err := remote_bridge_service.resume_owner(svc, domain.User_ID(owner), actor)
+			if err.code != .None do return false, err.message
+			if !cleared do return true, fmt.tprintf("cloud bridge of %s was not paused", owner)
+			return true, fmt.tprintf("cloud bridge of %s resumed", owner)
+		}
+		if err := remote_bridge_service.set_hub_paused(svc, false, actor); err.code != .None do return false, err.message
+		return true, "cloud bridges resumed; the hub re-runs placement at its next sweep"
+	}
+	return false, "usage: ham-hub remote-bridges pause|resume [--owner <user_id>] | remote-bridges status"
+}

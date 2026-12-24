@@ -93,11 +93,11 @@ monitor_watched :: proc(svc: ^Service, rec: domain.Remote_Bridge, has_run: bool)
 }
 
 // monitor_prompt: whether this owner is read at the prompt pace (see the header).
-monitor_prompt :: proc(rec: domain.Remote_Bridge, has_run: bool, now: i64) -> bool {
+monitor_prompt :: proc(rec: domain.Remote_Bridge, has_run: bool, now: i64, hub_paused := false) -> bool {
 	if rec.stop_requested_at != "" && rec.stop_failed_at == "" do return true
 	#partial switch rec.state {
 	case .Starting, .Connected:
-		return rec.hold_reason != "" // a held record that connects is drained at once
+		return rec.hold_reason != "" || hub_paused // a held record that connects is drained at once
 	case .Draining:
 		return true // the stop is in flight (or its note is missing: DRAIN_UNMARKED_AFTER_MS)
 	case .Sleeping:
@@ -120,6 +120,8 @@ monitor_all :: proc(svc: ^Service, worker: ^Worker_Client) -> (int, domain.Domai
 	quick := worker^ // shares the key and URL; never destroyed
 	quick.max_attempts = 1
 	quick.timeout_ms = MONITOR_TIMEOUT_MS
+	// C5.4: the kill switch, read once per sweep (a CLI change re-runs placement).
+	paused := pause_sweep(svc)
 	reads, failed := 0, 0
 	// The sweep starts where the last one ended early, so owners whose reads keep
 	// failing cannot keep every later owner unread (each sweep reads past them).
@@ -151,7 +153,7 @@ monitor_all :: proc(svc: ^Service, worker: ^Worker_Client) -> (int, domain.Domai
 			}
 		}
 		st := monitor_state(svc, rec.owner_user_id)
-		gap := i64(STATUS_READ_MIN_GAP_MS) if monitor_prompt(rec, has_run, now) else i64(MONITOR_INTERVAL_MS)
+		gap := i64(STATUS_READ_MIN_GAP_MS) if monitor_prompt(rec, has_run, now, paused) else i64(MONITOR_INTERVAL_MS)
 		if st.last_read_ms != 0 && now - st.last_read_ms < gap do continue
 		status, answered, limited := read_status(svc, rec.owner_user_id, &quick, .Monitor)
 		if !limited {
@@ -172,14 +174,14 @@ monitor_all :: proc(svc: ^Service, worker: ^Worker_Client) -> (int, domain.Domai
 		st.failing_since = 0
 		if worker_state_running(status.state) do st.last_running_ms = now
 		monitor_store(svc, rec.owner_user_id, st)
-		monitor_answer(svc, &quick, rec, status, now)
+		monitor_answer(svc, &quick, rec, status, now, paused)
 	}
 	return reads, {}
 }
 
 // monitor_answer acts on one answered read (plan §3.2's table).
 @(private = "file")
-monitor_answer :: proc(svc: ^Service, worker: ^Worker_Client, rec: domain.Remote_Bridge, status: Worker_Status, now: i64) {
+monitor_answer :: proc(svc: ^Service, worker: ^Worker_Client, rec: domain.Remote_Bridge, status: Worker_Status, now: i64, hub_paused := false) {
 	owner := rec.owner_user_id
 	if status.state_lost && rec.bridge_id != "" && is_active(rec.state) {
 		_ = mark_needs_reenroll(svc, rec.bridge_id, "state_lost")
@@ -228,14 +230,20 @@ monitor_answer :: proc(svc: ^Service, worker: ^Worker_Client, rec: domain.Remote
 	case .Sleeping:
 		if held && rec.hold_reason != "" {
 			_ = stop_unconnected(svc, owner, worker, hold_stop_reason(hold))
+		} else if hub_paused {
+			_ = stop_unconnected(svc, owner, worker, .Hub_Paused)
 		} else if moved, ok := ms_of(rec.updated_at); ok && now - moved > ORPHAN_AFTER_MS {
 			_ = stop_unconnected(svc, owner, worker, .Orphan)
 		}
 	case .Connected:
-		if held && rec.hold_reason != "" do _, _ = drain(svc, owner, worker, hold_drain_reason(hold))
+		if held && rec.hold_reason != "" {
+			_, _ = drain(svc, owner, worker, hold_drain_reason(hold))
+		} else if hub_paused {
+			_, _ = drain(svc, owner, worker, .Hub_Paused) // no per-owner hold
+		}
 	}
 	// Disabled (no marker): no Worker call (C6.1's expiry pass owns the destroy retry).
-	// Starting while held: drained when it connects (the Connected case above).
+	// Starting while held or paused: drained when it connects (the Connected case above).
 }
 
 hold_stop_reason :: proc(k: Hold_Kind) -> Stop_Reason {

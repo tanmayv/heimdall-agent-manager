@@ -55,6 +55,10 @@ admission :: proc(svc: ^Service, owner: domain.User_ID) -> (Admission, domain.Do
 	if perr.code != .None do return {}, perr
 	if !allowed do return {ok = false, reason = ADMISSION_PLAN_REQUIRED}, {}
 	if svc == nil do return {ok = true}, {}
+	// C5.4: the operator's kill switch refuses every owner (a failed read fails closed).
+	paused, perr2 := hub_paused(svc)
+	if perr2.code != .None do return {}, perr2
+	if paused do return {ok = false, reason = ADMISSION_PAUSED}, {}
 	// C5.2: a stored hold (user_stop, limit, paused) refuses every new start.
 	held, herr := hold_admission(svc, owner)
 	if herr.code != .None do return {}, herr
