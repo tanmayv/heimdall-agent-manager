@@ -730,13 +730,13 @@ restart_stopped_conversation_instance :: proc(h:^Content_Handlers, auth:contract
  if agent_service.instance_is_external(h.agents, c.agent_instance_id) do return true, {}
  if h.content.agent_configuration_service != nil {
   if valid, validity_err := agent_service.validate_instance_message_configuration(h.agents,c.owner_user_id,c.agent_instance_id); !valid do return false,validity_err
- }
- // With its bridge offline or removed the agent cannot start now. Wakes retry
- // an offline bridge and give up on a removed one; a chat send stores the
- // message either way (send_chat_message).
- if connected, exists := agent_service.instance_bridge_connected(h.agents, c.agent_instance_id); !connected {
-  if !exists do return false, domain.domain_error(.Not_Found, "the agent's bridge was removed", MESSAGE_BRIDGE_REMOVED_DETAILS)
-  return false, domain.domain_error(.Bridge_Offline, "the agent's bridge is offline")
+  // With its bridge offline or removed (deleted or revoked) the agent cannot
+  // start now. Wakes retry an offline bridge and give up on a removed one; a
+  // chat send stores the message either way (send_chat_message).
+  if connected, exists := agent_service.instance_bridge_connected(h.agents, c.agent_instance_id); !connected {
+   if !exists do return false, domain.domain_error(.Not_Found, "the agent's bridge was removed", MESSAGE_BRIDGE_REMOVED_DETAILS)
+   return false, domain.domain_error(.Bridge_Offline, "the agent's bridge is offline")
+  }
  }
  inst, kept, started, start_err := agent_service.ensure_running(h.agents, auth, c.agent_instance_id, reason, guard_ctx, guard)
  if !started do return false, start_err

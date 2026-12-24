@@ -875,16 +875,18 @@ send_reconfiguration_launch :: proc(service: ^Agent_Service, op: domain.Instance
 
 // instance_bridge_connected reports whether the instance's bridge is
 // connected now, so a send can start a stopped agent there, and whether the
-// bridge still exists at all. When it is not connected the message is stored
-// and the agent is started when it can be.
+// bridge can still come back: a deleted or revoked bridge never will. A failed
+// lookup counts as offline (retryable), never as removed. When it is not
+// connected the message is stored and the agent is started when it can be.
 instance_bridge_connected :: proc(service: ^Agent_Service, instance_id: string) -> (connected: bool, exists: bool) {
-	inst, found, _ := iface.agent_get_instance(service.agents, instance_id)
-	if !found do return false, false
+	inst, found, inst_err := iface.agent_get_instance(service.agents, instance_id)
+	if !found do return false, inst_err.code != .None && inst_err.code != .Not_Found
 	defer domain.agent_instance_destroy(&inst)
 	if inst.bridge_id == "" do return false, false
-	bridge, bridge_ok, _ := iface.bridge_get_bridge(service.bridges, inst.bridge_id)
-	if !bridge_ok do return false, false
+	bridge, bridge_ok, bridge_err := iface.bridge_get_bridge(service.bridges, inst.bridge_id)
+	if !bridge_ok do return false, bridge_err.code != .None && bridge_err.code != .Not_Found
 	defer domain.bridge_destroy(&bridge)
+	if bridge.status == .Revoked || bridge.revoked_at != "" do return false, false
 	return project_service.bridge_is_connected(service.bridge_runtime_registry, bridge), true
 }
 
