@@ -44,9 +44,9 @@ mcp_task_test_call :: proc(h:^http.MCP_Control_Handlers,headers:[]contracts.HTTP
 	encoded,_:=json.marshal(struct {jsonrpc:string,id:int,method:string,params:struct {name:string,arguments:json.Object}}{"2.0",1,"tools/call",{tool,args}},allocator=context.temp_allocator)
 	return http.mcp_control_handler(h,{method="POST",path="/api/v1/mcp",headers=headers,body=string(encoded)})
 }
-mcp_task_test_output :: proc(t:^testing.T,response:http.Response)->json.Object {
+mcp_task_test_output :: proc(t:^testing.T,response:http.Response,loc:=#caller_location)->json.Object {
 	outer:struct {result:struct {content:[]struct {text:string},isError:bool}}
-	if !testing.expectf(t,json.unmarshal_string(response.body,&outer,.JSON,context.temp_allocator)==nil && !outer.result.isError && len(outer.result.content)==1,"MCP result: %s",response.body) do return nil
+	if !testing.expectf(t,json.unmarshal_string(response.body,&outer,.JSON,context.temp_allocator)==nil && !outer.result.isError && len(outer.result.content)==1,"MCP result: %s",response.body,loc=loc) do return nil
 	value,err:=json.parse_string(outer.result.content[0].text,parse_integers=true,allocator=context.temp_allocator)
 	obj,typed:=value.(json.Object)
 	testing.expect(t,err==nil && typed)

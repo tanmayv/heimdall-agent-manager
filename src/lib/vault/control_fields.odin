@@ -9,6 +9,10 @@ CONTROL_TEXT_BASIC := [?]string{"title","description"}
 // sealed; ids, direction and times stay plain.
 CONTROL_FIELDS_INBOX_MESSAGE := [?]string{"message_id","conversation_id","direction","sender_agent_instance_id","body","message_type","created_at","read_at"}
 CONTROL_TEXT_INBOX_MESSAGE := [?]string{"body"}
+// work.pending (12.7 R3): one task waiting for an external agent. The task and
+// chain titles and the holding session's label and link are sealed.
+CONTROL_FIELDS_PENDING_WORK := [?]string{"task_id","chain_id","chain_title","project_id","title","state","status","assignee_agent_id","holder_agent_instance_id","holder_label","holder_conversation_url","attempt_no","requirements_revision","updated_at"}
+CONTROL_TEXT_PENDING_WORK := [?]string{"title","chain_title","holder_label","holder_conversation_url"}
 CONTROL_TEXT_COMMENT := [?]string{"body"}
 CONTROL_TEXT_DETAIL := [?]string{"title","description","goal","blocked_reason","hold_reason","latest_attempt_summary","requirements_history"}
 control_record_fields :: proc(kind:Control_Record_Kind)->([]string,[]string) {
@@ -30,5 +34,6 @@ control_record_fields :: proc(kind:Control_Record_Kind)->([]string,[]string) {
 	if kind==.Task do return CONTROL_FIELDS_TASK[:],CONTROL_TEXT_BASIC[:]
 	if kind==.Comment do return CONTROL_FIELDS_COMMENT[:],CONTROL_TEXT_COMMENT[:]
 	if kind==.Inbox_Message do return CONTROL_FIELDS_INBOX_MESSAGE[:],CONTROL_TEXT_INBOX_MESSAGE[:]
+	if kind==.Pending_Work do return CONTROL_FIELDS_PENDING_WORK[:],CONTROL_TEXT_PENDING_WORK[:]
 	return CONTROL_FIELDS_DETAIL[:],CONTROL_TEXT_DETAIL[:]
 }

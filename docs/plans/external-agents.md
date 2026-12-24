@@ -677,3 +677,11 @@ Requirements:
 
 Build order: R1 + R2 (one PR), then R3, then R5 + R6, then R4 + R7 + R8 (edits to `work.start` /
 `work.finish`, after the PR 80 follow-up lands; agreed with that thread), then R9.
+
+Status: R1 + R2 merged (PR 81). R3 is built as `work.pending` (scope `mcp:tasks:read`): records of
+kind `pending_work` with the task and chain titles and the holder's label and link sealed; status
+`unclaimed`, `claimed`, `changes_requested`, `in_review` or `blocked`; filters `chain_id`,
+`project_id`, `agent_id`, `agent_instance_id` (R6's `session_id` lookup replaces it later) and
+`unclaimed_only`; an empty list is answered without a decrypting device. Records that `work.start`
+opens now use an external-runner fleet row instead of a paused one; `work.finish` still accepts a
+record opened with a paused row.

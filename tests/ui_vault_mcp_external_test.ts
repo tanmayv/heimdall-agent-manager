@@ -89,3 +89,30 @@ test('an external agent work record is sealed only with both mcp:claims and mcp:
   }
   await assert.rejects(transformMcpWorkerJob({ ...f.job, operation: 'seal_resource' as const, tool: 'work.start', payload: JSON.stringify({ label: 'x'.repeat(201) }) }, f.keyring));
 });
+
+// work.pending (12.7 R3): opens the task and chain titles and the holding
+// session's label and link, under mcp:tasks:read only.
+test('work waiting for an external agent is opened under mcp:tasks:read', async () => {
+  const read = 'mcp:chains mcp:tasks:read';
+  const f = await mcpWorkerFixture(Date.now(), read);
+  const record = {
+    owner_user_id: f.job.owner, task_id: 'task_a', chain_id: 'chain_a', chain_title: await encryptVaultText('Pricing', f.keyring), project_id: '',
+    title: await encryptVaultText('Research prices', f.keyring), state: 'ready', status: 'changes_requested', assignee_agent_id: 'agt_a',
+    holder_agent_instance_id: 'inst_a', holder_label: await encryptVaultText('ChatGPT: pricing', f.keyring),
+    holder_conversation_url: await encryptVaultText('https://chatgpt.com/c/a', f.keyring), attempt_no: 1, requirements_revision: 2, updated_at: '2026-12-24T00:00:00Z',
+  };
+  const job = { ...f.job, operation: 'read' as const, tool: 'work.pending', payload: JSON.stringify({ records_kind: 'pending_work', records: [record] }) };
+  job.digest = await mcpJobDigest(job);
+  await verifyMcpWorkerJob(job, f.identity, f.chain, job.resource, f.now);
+  const out = JSON.parse(await transformMcpWorkerJob(job, f.keyring));
+  assert.equal(out.records_kind, 'pending_work');
+  assert.equal(out.records[0].title, 'Research prices');
+  assert.equal(out.records[0].chain_title, 'Pricing');
+  assert.equal(out.records[0].holder_label, 'ChatGPT: pricing');
+  assert.equal(out.records[0].holder_conversation_url, 'https://chatgpt.com/c/a');
+  assert.equal(out.records[0].status, 'changes_requested');
+  await assert.rejects(transformMcpWorkerJob({ ...job, payload: JSON.stringify({ records_kind: 'inbox_message', records: [] }) }, f.keyring));
+  assert.equal(mcpJobScopeAllowed(read, 'work.pending', 'read'), true);
+  assert.equal(mcpJobScopeAllowed('mcp:chains mcp:claims', 'work.pending', 'read'), false);
+  assert.equal(mcpJobScopeAllowed(read, 'work.pending', 'seal_resource'), false);
+});

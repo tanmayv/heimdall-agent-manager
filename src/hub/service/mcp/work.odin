@@ -76,3 +76,48 @@ work_report :: proc(outcome, summary, checked, not_checked: string, links: []str
 	}
 	return strings.to_string(b)
 }
+
+// work.pending (docs/plans/external-agents.md 12.7 R3, scope mcp:tasks:read):
+// the work waiting for an external agent, for a scheduled pull loop. A task is
+// listed when its assignee works in its chain only as an external agent
+// (fleet runner external) or an external agent already holds its work claim.
+// It is read-only: nothing is claimed, marked or woken.
+WORK_PENDING_LIMIT_DEFAULT :: 50
+WORK_PENDING_LIMIT_MAX :: 100
+
+WORK_PENDING_UNCLAIMED :: "unclaimed"
+WORK_PENDING_CLAIMED :: "claimed"
+WORK_PENDING_CHANGES_REQUESTED :: "changes_requested"
+WORK_PENDING_IN_REVIEW :: "in_review"
+WORK_PENDING_BLOCKED :: "blocked"
+
+Work_Pending_Arguments :: struct {
+	// Filters, all optional. agent_instance_id: only work that external agent
+	// holds or last held. unclaimed_only: only work no session holds yet.
+	chain_id, project_id, agent_id, agent_instance_id: string,
+	unclaimed_only: bool,
+	limit: int,
+	// cursor: the offset next_cursor named.
+	cursor: string,
+}
+
+// Lists pending_work records for the decrypting party to open; an empty list
+// needs no decryption.
+Work_Pending_Proc :: proc(ctx: rawptr, raw: string, view: Access_View, args: Work_Pending_Arguments) -> (Control_Data, string)
+
+// work_pending_status says where one open task stands for an external agent,
+// or "" when there is nothing to do for it yet (backlog, done, cancelled).
+// held: some agent holds the work claim (also while it waits for review).
+// changes_requested: the last review asked for changes. blocked: a human
+// block or a hold is open.
+work_pending_status :: proc(state: string, held, changes_requested, blocked: bool) -> string {
+	switch state {
+	case "in_review": return WORK_PENDING_IN_REVIEW
+	case "in_progress": return WORK_PENDING_BLOCKED if blocked else WORK_PENDING_CLAIMED
+	case "ready":
+		if blocked do return WORK_PENDING_BLOCKED if held else ""
+		if changes_requested do return WORK_PENDING_CHANGES_REQUESTED
+		return WORK_PENDING_CLAIMED if held else WORK_PENDING_UNCLAIMED
+	}
+	return ""
+}

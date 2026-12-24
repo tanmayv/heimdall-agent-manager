@@ -22,6 +22,8 @@ control_job_scope_ok :: proc(scope,tool,operation:string)->bool {
 	case "instances.attach_external","instances.update_external":return operation=="seal_resource" && control_scope_has(scope,"mcp:claims")
 	case "work.start","work.finish":return operation=="seal_resource" && control_scope_has(scope,"mcp:claims") && control_scope_has(scope,"mcp:tasks:write")
 	case "inbox.read":return operation=="read" && control_scope_has(scope,"mcp:claims")
+	// work.pending lists work waiting for an external agent: a task read.
+	case "work.pending":return operation=="read" && control_scope_has(scope,"mcp:tasks:read")
 	case "inbox.send":return operation=="seal_message" && control_scope_has(scope,"mcp:claims")
 	case "memories.create","memories.update":return operation=="seal_resource" && control_scope_has(scope,"mcp:memories:write")
 	case "projects.create","projects.update":return operation=="seal_resource" && control_scope_has(scope,"mcp:projects:write")
