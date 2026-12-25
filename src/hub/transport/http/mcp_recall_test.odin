@@ -38,6 +38,7 @@ test_mcp_recall_search_asks_a_bridge_within_the_grant :: proc(t:^testing.T) {
 	b:=Recall_Bridge{keyring=kr,device_id=v.bridge_device_id,h=&f.h};defer vault.keyring_wipe(&b.keyring)
 	f.h.bridge_ctx=&b;f.h.bridge_transform=recall_bridge
 	listed:=mcp_control_request(&f.h,f.token,`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	testing.expect(t,strings.contains(listed.body,`"anthropic/alwaysLoad":true`),"tools/list keeps _meta")
 	testing.expect(t,strings.contains(listed.body,`"recall.search"`))
 
 	b.result=strings.clone(`{"items":[{"kind":"decision","id":"dec_1","title":"Timeout","excerpt":"rejected 30 seconds","chain_id":"chain_a","task_id":"task_a"}],"warnings":["semantic_unavailable"]}`)
