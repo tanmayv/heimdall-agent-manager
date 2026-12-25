@@ -527,3 +527,42 @@ test_rejects_bad_inputs :: proc(t: ^testing.T) {
 		testing.expect(t, !strings.contains(err.message, "hunter2"))
 	}
 }
+
+// The repository's own package manifests (.ninjy/apps) must parse: a broken one only
+// shows up when someone runs `ham-ctl app create` or the Hub checks a new version.
+@(test)
+test_repository_manifests_parse :: proc(t: ^testing.T) {
+	Repo_Manifest :: struct {
+		path: string,
+		text: string,
+	}
+	manifests := [?]Repo_Manifest{
+		{"board.json", #load("../../../.ninjy/apps/board.json", string)},
+		{"cloud-bridge.json", #load("../../../.ninjy/apps/cloud-bridge.json", string)},
+		{"local-dev.json", #load("../../../.ninjy/apps/local-dev.json", string)},
+		{"speech-mlx.json", #load("../../../.ninjy/apps/speech-mlx.json", string)},
+	}
+	for rm in manifests {
+		m, err, ok := parse(rm.text)
+		testing.expectf(t, ok, "%s: %s: %s", rm.path, err.path, err.message)
+		manifest_destroy(&m)
+		error_destroy(err)
+	}
+	m, err, ok := parse(#load("../../../.ninjy/apps/cloud-bridge.json", string))
+	defer manifest_destroy(&m)
+	defer error_destroy(err)
+	testing.expect(t, ok)
+	s := find_script(&m, "update-image")
+	testing.expect(t, s != nil, "cloud-bridge.json declares update-image")
+}
+
+// The unsupported-pattern message names "{n,m}" literally (it once went through fmt as
+// a format string and came out as "%!(MISSING ARGUMENT)").
+@(test)
+test_unsupported_pattern_message_is_literal :: proc(t: ^testing.T) {
+	m, err, ok := parse(`{"version":1,"name":"P","scripts":{"a":{"run":"./a","role":"r","inputs":[{"name":"x","type":"text","label":"X","pattern":"(a|b)"}]}}}`)
+	defer manifest_destroy(&m)
+	defer error_destroy(err)
+	testing.expect(t, !ok)
+	testing.expectf(t, strings.contains(err.message, "{n,m}") && !strings.contains(err.message, "%!"), "message: %s", err.message)
+}

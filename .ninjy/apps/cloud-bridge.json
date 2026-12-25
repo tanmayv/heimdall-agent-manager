@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "name": "Cloud bridge",
+  "scripts": {
+    "update-image": {
+      "role": "ops",
+      "build": "npm --prefix deploy/cloudflare ci --no-audit --no-fund",
+      "run": "deploy/cloudflare/app-update-image.sh",
+      "timeout": 1800,
+      "secrets": ["CLOUD_BRIDGE_HUB_KEY"],
+      "inputs": [
+        {"name": "version", "type": "text", "label": "Release version", "help": "The hub release to match, e.g. 0.5.172 (tag v0.5.172). Its image is built by the Remote bridge image workflow.", "pattern": "v?[0-9]+\\.[0-9]+\\.[0-9]+", "patternHint": "X.Y.Z", "required": true},
+        {"name": "account", "type": "text", "label": "Cloudflare account id", "help": "The account the Worker runs in. The machine needs a wrangler login for it.", "pattern": "[0-9a-fA-F]{32}", "patternHint": "32 hex characters", "required": true},
+        {"name": "probe_owner", "type": "text", "label": "Probe owner id", "help": "Owner id for the read-only status probe after the deploy", "pattern": "[A-Za-z0-9_.-]{1,128}", "patternHint": "letters, digits, . _ -", "required": true},
+        {"name": "worker_name", "type": "text", "label": "Worker name", "default": "heimdall-remote-bridge", "pattern": "[a-z0-9][a-z0-9-]{0,53}", "patternHint": "lower-case letters, digits and dashes"},
+        {"name": "dry_run", "type": "toggle", "label": "Dry run", "help": "Download and check the image and dry-run the deploy; push and deploy nothing", "default": true}
+      ]
+    }
+  }
+}

@@ -98,7 +98,8 @@ parse_text_limits :: proc(p: ^Parser, path: string, value: ^Json_Value, out: ^In
 	if out.pattern != "" {
 		pattern: Pattern
 		if !pattern_parse(out.pattern, &pattern) {
-			return fail(p, path_key(p, path, "pattern"), "is not a supported pattern: use characters, classes like [a-z], \\d, \\w, '.', and ? * + {n,m}; no groups, '|' or anchors")
+			// The text holds "{n,m}": pass it as an argument so fmt does not read it as a placeholder.
+			return fail(p, path_key(p, path, "pattern"), "%s", "is not a supported pattern: use characters, classes like [a-z], \\d, \\w, '.', and ? * + {n,m}; no groups, '|' or anchors")
 		}
 	} else if out.pattern_hint != "" {
 		return fail(p, path_key(p, path, "patternHint"), "needs a pattern")
