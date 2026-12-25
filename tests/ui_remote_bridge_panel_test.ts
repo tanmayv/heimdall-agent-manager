@@ -21,7 +21,8 @@ import { createRoot } from 'react-dom/client';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
 const ceremonyMod = await import('../src/ui/utils/remoteBridgeCeremony.ts');
-const { runEnableCeremony, classifyWorkerAnswer, CeremonyError, postWorkerEnrol } = ceremonyMod;
+const { runEnableCeremony, classifyWorkerAnswer, CeremonyError, postWorkerEnrol, ceremonyFailureCopy, CEREMONY_FAILURE_COPY } = ceremonyMod;
+const { ApiError } = await import('../src/ui/api/cookieFetch.ts');
 const { drawRemoteBridgePairing, remoteBridgeApprovalBody, waitForRemoteGrant } = await import('../src/ui/utils/remoteBridgePairing.ts');
 const { parseRemoteWorkerOrigin } = await import('../src/ui/utils/remoteWorkerOrigin.ts');
 const { enableRemoteBridge, disableRemoteBridge, normalizeRemoteBridgeStatus } = await import('../src/ui/api/endpoints/remoteBridge.ts');
@@ -410,4 +411,61 @@ test('Hobbyist gate: a free account sees an upgrade prompt instead of Turn on; a
   assert.match(ceremonyMod.hubRefusalCopy('plan_required').title, /Hobbyist/);
   const { planLimitMessage } = await import('../src/ui/utils/planLimit.ts');
   assert.match(planLimitMessage({ limit: 'cloud_bridge_enabled' }), /Hobbyist/);
+});
+
+test('an approval failure shows why: the plan limit in words, else a reason code, never hub prose', async () => {
+  const warn = console.warn;
+  console.warn = () => undefined;
+  try {
+    const failApproval = async (err: unknown) => {
+      const s = scripted([{ status: 200, body: { accepted: true } }]);
+      s.deps.approve = async () => { s.log.push('approve'); throw err; };
+      let caught: any;
+      await runEnableCeremony(s.deps).catch((e) => { caught = e; });
+      assert.ok(caught instanceof CeremonyError);
+      assert.deepEqual(s.log, ['enable', 'enrol ticket-1', 'approve', 'cancel'], 'a failed approval ends on the hub');
+      return caught;
+    };
+
+    // The hub's domain.plan_limit_error on /device/approve: 402 plan_limit_reached + details.
+    const planErr = new ApiError('Free plan limit reached (max_bridges: 2 allowed, 2 current). Upgrade your plan to continue.', 402, 'plan_limit_reached', undefined, undefined,
+      { limit: 'max_bridges', allowed: 2, current: 2, plan_label: 'Free', upgrade_path: '/settings/account' });
+    let e = await failApproval(planErr);
+    assert.equal(e.kind, 'plan_limit');
+    let copy = ceremonyFailureCopy(e);
+    assert.equal(copy.title, CEREMONY_FAILURE_COPY.plan_limit.title);
+    assert.equal(copy.body, 'Your plan allows 2 bridges. Reuse an existing bridge or upgrade to add another.');
+
+    // Any other hub refusal: its reason code, not its sentence.
+    e = await failApproval(new ApiError('pairing lookup is not pending for <script>', 409, 'conflict', undefined, 'pair_lookup_not_pending'));
+    assert.equal(e.kind, 'approval_failed');
+    assert.equal(e.reason, 'pair_lookup_not_pending');
+    copy = ceremonyFailureCopy(e);
+    assert.equal(copy.title, 'This device could not approve your cloud bridge');
+    assert.match(copy.body, /Reason: pair_lookup_not_pending$/);
+    assert.doesNotMatch(copy.body, /script/);
+
+    // A hub error with no usable code: only its status.
+    e = await failApproval(new ApiError('Internal <b>oops</b>', 500, 'Internal Server Error'));
+    assert.equal(e.reason, 'HTTP 500');
+
+    // This app's own sentence (no HTTP status) is shown as written.
+    e = await failApproval(new Error('Your cloud bridge did not ask for approval in time; start again.'));
+    assert.match(ceremonyFailureCopy(e).body, /Reason: Your cloud bridge did not ask for approval in time; start again\.$/);
+
+    // Nothing known: the plain copy.
+    e = await failApproval(undefined);
+    assert.equal(e.reason, '');
+    assert.deepEqual(ceremonyFailureCopy(e), CEREMONY_FAILURE_COPY.approval_failed);
+  } finally { console.warn = warn; }
+
+  // The panel puts that copy in its failure alert.
+  const failure = { tone: 'danger' as const, ...ceremonyFailureCopy(new CeremonyError('approval_failed', 'x', 'pair_lookup_not_pending')) };
+  const v = await render({ status: status({}), failure });
+  try {
+    const alert = v.q('settings-remote-bridge-failure')!;
+    assert.match(alert.textContent || '', /could not approve your cloud bridge/);
+    assert.match(alert.textContent || '', /Reason: pair_lookup_not_pending/);
+    assert.ok(v.q('settings-remote-bridge-enable'), 'Turn on stays available to start again');
+  } finally { await v.restore(); }
 });

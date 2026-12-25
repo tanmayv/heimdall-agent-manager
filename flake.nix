@@ -223,7 +223,26 @@
           extraDefines = "-define:HAM_RELEASE_TARGET=termux-arm64";
         };
 
-      mkOdinUiPackage = pkgs: pkgs.buildNpmPackage {
+      # The web UI. The cloud bridge origins come from the UI BUILD, never from the hub
+      # (src/ui/utils/remoteWorkerOrigin.ts), so a deployment sets them here:
+      #   packages.<system>.heimdall.override {
+      #     remoteWorkerOrigin = "https://<worker>.workers.dev"; # = the hub's HEIMDALL_REMOTE_WORKER_URL
+      #     remoteHubOrigin = "https://hub.example.com";          # only when the Worker's HUB_URL is not the UI's own origin
+      #   }
+      # Empty (the default) leaves the variable unset: no Worker means no cloud bridge
+      # Enable; no hub origin means the page's own. See deploy/cloudflare/README.md.
+      mkOdinUiPackage = pkgs: pkgs.lib.makeOverridable ({ remoteWorkerOrigin ? "", remoteHubOrigin ? "" }:
+        let
+          lib = pkgs.lib;
+          # Mirrors parseRemoteWorkerOrigin: an https origin (http only for loopback), no
+          # path. The UI silently drops anything else, so fail the build instead.
+          checkOrigin = name: value:
+            lib.assertMsg (value == "" || builtins.match "https://[^/[:space:]?#@]+|http://(localhost|127\\.0\\.0\\.1)(:[0-9]{1,5})?" value != null)
+              "heimdall: ${name} must be an https origin without a path (got '${value}')";
+        in
+        assert checkOrigin "remoteWorkerOrigin" remoteWorkerOrigin;
+        assert checkOrigin "remoteHubOrigin" remoteHubOrigin;
+        pkgs.buildNpmPackage ({
         pname = "heimdall";
         version = appVersion;
         src = ./.;
@@ -242,7 +261,8 @@
             --add-flags "$out/share/heimdall/electron-dist/main.cjs"
           runHook postInstall
         '';
-      };
+      } // lib.optionalAttrs (remoteWorkerOrigin != "") { VITE_REMOTE_WORKER_ORIGIN = remoteWorkerOrigin; }
+        // lib.optionalAttrs (remoteHubOrigin != "") { VITE_REMOTE_HUB_ORIGIN = remoteHubOrigin; })) { };
 
       mkNodeModules = pkgs: pkgs.buildNpmPackage {
         pname = "heimdall-node-modules";
