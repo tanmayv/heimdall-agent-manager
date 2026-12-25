@@ -892,6 +892,37 @@ instance_bridge_connected :: proc(service: ^Agent_Service, instance_id: string) 
 	return project_service.bridge_is_connected(service.bridge_runtime_registry, bridge), true
 }
 
+// message_waits_for_cloud_bridge (C9 9.4): bridge is a cloud bridge (a remote_bridges
+// record names it) in a state a wake can start from or wait for. Disabled and
+// needs_reenroll stay read-only (a wake there is refused anyway).
+@(private = "file")
+message_waits_for_cloud_bridge :: proc(service: ^Agent_Service, bridge: domain.Bridge) -> bool {
+	if service.remote_bridges == nil || bridge.kind != "remote" do return false
+	context.allocator = context.temp_allocator
+	rec, named, err := iface.remote_bridge_find_by_bridge(service.remote_bridges.repo, bridge.bridge_id)
+	if err.code != .None || !named do return false
+	#partial switch rec.state {
+	case .Sleeping, .Starting, .Connected, .Draining:
+		return true
+	}
+	return false
+}
+
+// instance_message_wakes_cloud_bridge (C9 9.4): the instance's bridge is a
+// cloud bridge a message can wake or wait for (sleeping, starting, connected or
+// draining). A send then still runs ensure_running, which records the pending
+// start that the bridge's wake launches, instead of only storing the message.
+instance_message_wakes_cloud_bridge :: proc(service: ^Agent_Service, instance_id: string) -> bool {
+	inst, found, _ := iface.agent_get_instance(service.agents, instance_id)
+	if !found do return false
+	defer domain.agent_instance_destroy(&inst)
+	if inst.bridge_id == "" do return false
+	bridge, bridge_ok, _ := iface.bridge_get_bridge(service.bridges, inst.bridge_id)
+	if !bridge_ok do return false
+	defer domain.bridge_destroy(&bridge)
+	return message_waits_for_cloud_bridge(service, bridge)
+}
+
 validate_instance_message_configuration :: proc(service: ^Agent_Service, owner: domain.User_ID, instance_id: string) -> (bool, domain.Domain_Error) {
 	inst, found, err := iface.agent_get_instance(service.agents, instance_id)
 	if !found do return false, err

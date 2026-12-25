@@ -9,6 +9,7 @@ import "core:strings"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import agent "odin_test:hub/service/agent"
+import placement_service "odin_test:hub/service/placement"
 
 // Hub-owned snapshot, independent of blocked_on and the business event fold.
 // Attempt zero is valid: placement can fail before the first work grant.
@@ -61,6 +62,18 @@ placement_reason_remote_user :: proc(reason: string) -> bool {
 	return false
 }
 
+// remote_admission_problem asks remote_bridge.admission (plan, pause, hold, monthly
+// limit) whether owner's cloud bridge may take new work, as a placement reason and
+// sentence (placement.admission_refusal). Without a wired remote-bridge service
+// (unit fixtures, hubs without cloud bridges) everything is admitted.
+remote_admission_problem :: proc(svc: ^Service, owner: domain.User_ID) -> (string, string) {
+	if svc.agent_service == nil || svc.agent_service.remote_bridges == nil do return "", ""
+	ok, why := agent.remote_admission(svc.agent_service.remote_bridges, string(owner))
+	if ok do return "", ""
+	c := placement_service.admission_refusal(why)
+	return c.reason, c.message
+}
+
 // Match dispatch and diagnosis share this check. Queue checks belong BEFORE it.
 placement_problem :: proc(svc: ^Service, ctx: ^Match_Context, placement: Placement, resolved: bool, agent_id := "", mode := Placement_Mode.Dispatch) -> (string, string) {
 	if !resolved {
@@ -87,6 +100,11 @@ placement_problem :: proc(svc: ^Service, ctx: ^Match_Context, placement: Placeme
 			case .Draining:       return REASON_REMOTE_DRAINING, "the remote bridge is stopping"
 			case .Sleeping, .Starting:
 				remote_sleeping = bridge.status != .Online
+			case .Connected:
+				// C5.3: new work on a running cloud bridge passes admission too (shared
+				// rules §3), so the monthly limit refuses a chain already placed there.
+				// A sleeping bridge is gated where it is started (ensure_started).
+				if reason, message := remote_admission_problem(svc, rec.owner_user_id); reason != "" do return reason, message
 			}
 		}
 	}

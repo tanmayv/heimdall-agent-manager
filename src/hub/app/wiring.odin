@@ -533,6 +533,9 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.sandbox_access_repo = sqlite.new_sandbox_access_repository(&graph.sqlite_sandbox_access, &graph.db)
 	graph.remote_bridge_repo = sqlite.new_remote_bridge_repository(&graph.sqlite_remote_bridge, &graph.db)
 	graph.remote_bridges = remote_bridge_service.new_service(&graph.remote_bridge_repo, &graph.clock, &graph.event_bus)
+	remote_bridge_service.with_env_paused(&graph.remote_bridges, config.remote_bridges_paused) // C5.4
+	http.set_instance_activity_bridges(&graph.remote_bridges) // C5.2: relayed instance calls are activity
+	remote_bridge_service.with_busy_signals(&graph.remote_bridges, remote_bridge_busy_signals, graph)
 	graph.provider_credential_repo = sqlite.new_provider_credential_repository(&graph.sqlite_provider_credential, &graph.db)
 	graph.provider_credentials = provider_credential_service.new_service(&graph.provider_credential_repo, &graph.clock)
 	remote_bridge_service.with_live_check(&graph.remote_bridges, remote_bridge_live, graph)
@@ -764,6 +767,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	// service exists, so wiring it there would store a pointer to a zero value.
 	graph.taskchains.shell_sessions = &graph.shell_session_service
 	graph.shell_session_stream_handlers = http.Shell_Session_Stream_Handlers{
+		remote_bridges = &graph.remote_bridges,
 		tunnel_budget = graph.budgets.tunnel_bytes,
 		entitlements = billing_service.entitlement_lookup(&graph.billing),
 		auth                = &graph.auth,
@@ -838,6 +842,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	bridge_log_service.start(&graph.bridge_logs)
 	sandbox_events_service.start(&graph.sandbox_events)
 	graph.agent_handlers = http.Agent_Handlers{
+		remote_bridges = &graph.remote_bridges,
 		sandbox_events = &graph.sandbox_event_repo,
 		agent_writes = &graph.agent_write_repo,
 		entitlements = billing_service.entitlement_lookup(&graph.billing),
@@ -997,6 +1002,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		factory = &graph.uow_factory, ids = &graph.ids,
 		notice_ctx = graph, notice = event_inbox_notice, notice_process = event_inbox_notice_process,
 		notice_user_stop = event_inbox_notice_user_stop,
+		sleep_stop = event_inbox_sleep_stop,
 		options = {url = config.nats_url, creds_file = config.nats_creds_file, ca_file = config.nats_ca_file, timeout_ms = 1000},
 	}
 	graph.mcp_control_handlers.inbox = &graph.event_inbox
@@ -1344,6 +1350,8 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/events/watch", rawptr(&graph.event_inbox_handlers), http.event_watch_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/events/unwatch", rawptr(&graph.event_inbox_handlers), http.event_unwatch_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/events/subscriptions", rawptr(&graph.event_inbox_handlers), http.event_subscriptions_handler)
+	// C9 9.1: `ham-ctl agent sleep` (agent.agents.sleep).
+	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/sleep", rawptr(&graph.event_inbox_handlers), http.agent_sleep_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/channel/read", rawptr(&graph.bot_agent_handlers), http.bot_agent_channel_read_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/channel/send", rawptr(&graph.bot_agent_handlers), http.bot_agent_channel_send_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/channel/history", rawptr(&graph.bot_agent_handlers), http.bot_agent_channel_history_handler)
@@ -1661,6 +1669,7 @@ register_routes :: proc(graph: ^App_Graph) {
 		disable = remote_bridge_disable_seam, disable_ctx = graph,
 	}
 	http.router_add(&graph.router, "GET", "/api/v1/remote-bridge", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_status_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/remote-bridge/usage", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_usage_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/remote-bridge/enable", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_enable_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/remote-bridge/start", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_start_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/remote-bridge/wake", rawptr(&graph.remote_bridge_handlers), http.remote_bridge_wake_handler)
@@ -1981,6 +1990,19 @@ event_inbox_notice :: proc(
 		{bridge_id = inst.bridge_id, command_id = id, body_json = body},
 	)
 	return .Sent if accepted else .Rejected
+}
+
+// event_inbox_sleep_stop stops an instance that recorded its `agent sleep`
+// (C9 9.1) through the hub's own run-fenced stop path, like the bot idle stop:
+// the reason agent_sleep is recorded before the bridge sees the stop, and it is
+// not a user stop, so the event and time wakes stay armed.
+event_inbox_sleep_stop :: proc(ctx: rawptr, owner, instance: string) -> domain.Domain_Error {
+	graph := (^App_Graph)(ctx)
+	row, stopped, err := agent_service.stop_instance(&graph.agents, {kind = .Internal_User, user_id = owner}, instance, {reason = agent_service.STOP_AGENT_SLEEP, run_fenced = true})
+	defer domain.agent_instance_destroy(&row)
+	if stopped do return {}
+	if err.code == .None do err = domain.domain_error(.Internal_Error, "the instance could not be stopped")
+	return err
 }
 
 // start_instance invokes this while holding reconfiguration_mutex, the same

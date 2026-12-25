@@ -28,7 +28,7 @@ import httpc "odin_test:lib/httpc"
 
 // Agent API v2 dispatch (docs/agent-api-redesign.md). Groups: bridge, agents
 // (identity|template|instance), task-chain, task, chat, memory, artifact,
-// context, start-success. Positional ids; one flag per concept. The legacy
+// context, start-success, sleep (`ham-ctl agent sleep`, agent_sleep_cmds.odin). Positional ids; one flag per concept. The legacy
 // `agent` prefix is still accepted (idx skips it) but not required.
 ctl_agent_mode :: proc(cmd: []string, args: []string) {
 	idx := 0
@@ -67,6 +67,7 @@ ctl_agent_mode :: proc(cmd: []string, args: []string) {
 	case "verify":        ctl_v2_verify(endpoint, token, rest, args); return
 	case "workflow", "workflows": ctl_v2_workflow(endpoint, token, rest, args); return
 	case "events": ctl_v2_events(endpoint, token, rest, args); return
+	case "sleep": ctl_agent_sleep(endpoint, token, args); return
 	case "channel", "channels": ctl_v2_channel(endpoint, token, rest, args); return
 	case "chat", "chats", "conversation", "conversations": ctl_v2_chat(endpoint, token, rest, args); return
 	case "topic":         ctl_v2_topic(endpoint, token, rest, args); return
@@ -2157,6 +2158,7 @@ print_agent_help :: proc(cmd: []string) {
 	case "verify": print_help_verify(); return
 	case "workflow", "workflows": print_help_workflow(); return
 	case "events": print_help_events(); return
+	case "sleep": print_help_agent_sleep(); return
 	case "channel", "channels": print_help_channel(); return
 	case "chat", "chats", "conversation", "conversations": print_help_chat(); return
 	case "artifact", "artifacts": print_help_artifact(); return

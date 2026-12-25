@@ -386,3 +386,49 @@ test_enable_plan_gate_free_refused_hobbyist_unchanged :: proc(t: ^testing.T) {
 	testing.expect(t, res.ticket != "", "a Hobbyist account gets its ticket")
 	testing.expect_value(t, len(e.fake.paths), 1)
 }
+
+// C5.4: Enable is refused while the hub's kill switch is on (the real switch row, not
+// the admission fake), and destroys nothing; resumed, it proceeds.
+@(test)
+test_enable_is_refused_while_paused :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := en_env(t)
+	defer en_env_destroy(e)
+	testing.expect_value(t, set_hub_paused(&e.f.svc, true, "operator").code, domain.Error_Code.None)
+	_, err := en_enable(e)
+	testing.expect_value(t, en_reason(err), ADMISSION_PAUSED)
+	testing.expect_value(t, err.code, domain.Error_Code.Conflict)
+	testing.expect_value(t, len(e.fake.paths), 0)
+	testing.expect_value(t, set_hub_paused(&e.f.svc, false, "operator").code, domain.Error_Code.None)
+	_, ok := en_enable(e)
+	testing.expect_value(t, ok.code, domain.Error_Code.None)
+}
+
+// C5.4 review: the per-account pause refuses Enable too, for a disabled record, a
+// needs_reenroll record and an account with no record yet.
+@(test)
+test_enable_is_refused_while_the_account_is_paused :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	e := en_env(t)
+	defer en_env_destroy(e)
+	// No record yet: paused ahead of the first Enable.
+	_, perr := pause_owner(&e.f.svc, OWNER, &e.w, "operator")
+	testing.expect_value(t, perr.code, domain.Error_Code.None)
+	_, err := en_enable(e)
+	testing.expect_value(t, en_reason(err), ADMISSION_PAUSED)
+	testing.expect_value(t, len(e.fake.paths), 0)
+	// needs_reenroll (Set up again) and disabled with a bridge (re-enable).
+	en_add_bridge(t, e, "brg_p")
+	testing.expect_value(t, on_enrolled(&e.f.svc, OWNER, "brg_p").code, domain.Error_Code.None)
+	for to in ([]domain.Remote_Bridge_State{.Needs_Reenroll, .Disabled}) { // sleeping -> needs_reenroll -> disabled
+		_, terr := transition(&e.f.svc, {owner = OWNER, to = to, reason = "test", actor_kind = .System})
+		testing.expect_value(t, terr.code, domain.Error_Code.None)
+		_, eerr := en_enable(e)
+		testing.expectf(t, en_reason(eerr) == ADMISSION_PAUSED, "%v: refused (%s)", to, en_reason(eerr))
+	}
+	testing.expect_value(t, len(e.fake.paths), 0)
+	cleared, _ := resume_owner(&e.f.svc, OWNER, "operator")
+	testing.expect(t, cleared, "resumed")
+	_, ok := en_enable(e)
+	testing.expect_value(t, ok.code, domain.Error_Code.None)
+}

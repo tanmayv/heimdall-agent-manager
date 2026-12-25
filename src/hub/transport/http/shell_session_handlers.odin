@@ -3,6 +3,7 @@ package http
 // T7: Hub WS attach/stream endpoint + HTTP input/resize fallback.
 // REQ-SH-CONTRACT §2 row 12, §7 (terminal view).
 
+import rb "odin_test:hub/service/remote_bridge"
 import base64 "core:encoding/base64"
 import "core:fmt"
 import "core:net"
@@ -22,6 +23,8 @@ import shell_session_svc "odin_test:hub/service/shell_session"
 import project_service "odin_test:hub/service/project"
 
 Shell_Session_Stream_Handlers :: struct {
+	// C5.2: an open shell stream keeps a remote bridge busy (idle stop).
+	remote_bridges: ^rb.Service,
 	tunnel_budget: ^budget.Resource,
 	entitlements: domain.Entitlement_Lookup,
 	auth:                ^auth_service.Auth_Service,
@@ -154,6 +157,9 @@ shell_session_stream_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_
 		project_service.ws_track_rejected(project_service.WS_KIND_SHELL, "other")
 		return
 	}
+	// C5.2: open from here to handler return (function scope, so the defer runs then).
+	rb.stream_open(h.remote_bridges, session.bridge_id)
+	defer rb.stream_close(h.remote_bridges, session.bridge_id)
 
 	// Telemetry (plan 3.4): the connection exists from here until the handler
 	// returns. tx bytes are counted by the pane viewer writer (it owns every write to

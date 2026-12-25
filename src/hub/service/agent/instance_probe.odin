@@ -24,7 +24,7 @@ Instance_Probe :: struct {
 }
 
 Agent_Liveness_State :: enum {Unknown, Alive, Exited}
-Agent_Liveness_Reason :: enum {not_observed, never_started, retired, stop_confirmed, previous_exit_confirmed, bridge_unavailable, probe_timed_out, invalid_probe, stale_process_generation, missing_from_pty_roster, orphan_reaped, pty_child_alive, pty_child_exited, launch_absence_verified, external_runtime}
+Agent_Liveness_Reason :: enum {not_observed, never_started, retired, stop_confirmed, previous_exit_confirmed, bridge_unavailable, probe_timed_out, invalid_probe, stale_process_generation, missing_from_pty_roster, orphan_reaped, pty_child_alive, pty_child_exited, launch_absence_verified, external_runtime, container_stopped}
 Agent_Liveness :: struct {
 	state: Agent_Liveness_State,
 	reason: Agent_Liveness_Reason,
@@ -79,7 +79,17 @@ agent_liveness :: proc(service: ^Agent_Service, inst: domain.Agent_Instance, for
 	// F5: the bridge stopped the PTY host for an update and verified this
 	// generation's process is gone. As durable as an acknowledged close.
 	if inst.status_message == BRIDGE_UPDATE_STOPPED_STATUS && inst.stopped_at != "" do return {state = .Exited, reason = .stop_confirmed}
+	// C9 9.4: a pending start recorded while the cloud container was stopped kept
+	// that evidence on the row (start_pending_ticket). It outlives the bridge's
+	// reconnect (a new container never ran this generation) until the launch clears it.
+	if inst.status_message == CONTAINER_STOPPED_STATUS && inst.stopped_at != "" do return {state = .Exited, reason = .container_stopped}
 	if service == nil do return {}
+	// C9 9.4: the instance's cloud bridge is sleeping or disabled with no open run.
+	// A run closes on a stopped status read of its container, so no process of
+	// this instance runs: as durable as stop_confirmed, no probe, the same answer
+	// for cache_only and for_launch (a wake then passes start_begin's
+	// previous-exit check). Cleared by the bridge starting again (a run opens).
+	if cloud_container_stopped(service, inst.bridge_id) do return {state = .Exited, reason = .container_stopped}
 	key := agent_liveness_key(inst)
 	index := int(key[0]) % len(service.liveness_cache.rows)
 	cache := &service.liveness_cache
@@ -124,6 +134,23 @@ agent_liveness :: proc(service: ^Agent_Service, inst: domain.Agent_Instance, for
 	if target.at._nsec <= at._nsec do target^ = {key = key, at = time.tick_now(), fact = fact}
 	sync.mutex_unlock(&cache.mutex)
 	return fact
+}
+
+// The status_message of an instance whose cloud container stopped under it (C9 9.4).
+CONTAINER_STOPPED_STATUS :: "container_stopped"
+
+// cloud_container_stopped: a remote_bridges record names bridge_id, it is sleeping
+// or disabled, and its owner has no open run (the container read stopped). Reads
+// only the database, so it is safe inside a unit of work. A failed read answers
+// false (no evidence; today's rules apply).
+cloud_container_stopped :: proc(service: ^Agent_Service, bridge_id: string) -> bool {
+	if service == nil || service.remote_bridges == nil || service.remote_bridges.repo == nil || bridge_id == "" do return false
+	context.allocator = context.temp_allocator
+	rec, named, err := iface.remote_bridge_find_by_bridge(service.remote_bridges.repo, bridge_id)
+	if err.code != .None || !named do return false
+	if rec.state != .Sleeping && rec.state != .Disabled do return false
+	_, open, oerr := iface.remote_bridge_open_run(service.remote_bridges.repo, rec.owner_user_id)
+	return oerr.code == .None && !open
 }
 
 // Run outside a Hub UoW and off the Bridge websocket read loop. Otherwise the

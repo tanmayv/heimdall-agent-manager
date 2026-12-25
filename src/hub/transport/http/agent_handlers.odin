@@ -1,5 +1,6 @@
 package http
 
+import rb "odin_test:hub/service/remote_bridge"
 import "core:fmt"
 import "core:encoding/json"
 import "core:strings"
@@ -16,6 +17,8 @@ import iface "odin_test:hub/repository/iface"
 import shell_session_svc "odin_test:hub/service/shell_session"
 
 Agent_Handlers :: struct {
+	// C5.2: an open agent pane stream keeps a remote bridge busy (idle stop).
+	remote_bridges: ^rb.Service,
 	// sandbox_events: the per-instance sandbox audit timeline (§5.10).
 	sandbox_events: ^iface.Sandbox_Event_Repository,
 	entitlements: domain.Entitlement_Lookup,

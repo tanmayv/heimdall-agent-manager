@@ -5,6 +5,7 @@ package agent
 // per-agent cap, and blobs served from the database rather than the fragment
 // cache.
 
+import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:sync"
@@ -398,6 +399,9 @@ test_catalog_blob_served_from_database_after_eviction_and_owner_scoped :: proc(t
 		for i in 0 ..< HUB_FRAGMENT_CACHE_MAX + 16 {
 			hub_fragment_cache_put(fmt.tprintf("sha256:catalog-evict-filler-%d", i), "filler")
 		}
+		// Drop the fillers again: a cache left full makes later puts in other
+		// tests (the scaffold drift check) evict the entries they just wrote.
+		hub_fragment_cache_test_drop_prefix("sha256:catalog-evict-filler-")
 	}
 
 	for h in hashes {
@@ -415,4 +419,19 @@ test_catalog_blob_served_from_database_after_eviction_and_owner_scoped :: proc(t
 	}
 	_, unknown := resolve_single_blob(&f.service, "sha256:0000", f.owner)
 	testing.expect(t, !unknown, "unknown hash")
+}
+
+// Test-only: removes every fragment cache entry whose hash starts with prefix.
+hub_fragment_cache_test_drop_prefix :: proc(prefix: string) {
+	heap := runtime.heap_allocator()
+	sync.mutex_lock(&global_hub_fragment_cache.lock)
+	defer sync.mutex_unlock(&global_hub_fragment_cache.lock)
+	keys := make([dynamic]string, context.temp_allocator)
+	for k in global_hub_fragment_cache.entries do if strings.has_prefix(k, prefix) do append(&keys, k)
+	for k in keys {
+		entry := global_hub_fragment_cache.entries[k]
+		delete_key(&global_hub_fragment_cache.entries, k)
+		delete(entry.body, heap)
+		delete(entry.hash, heap)
+	}
 }

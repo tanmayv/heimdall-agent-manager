@@ -163,6 +163,11 @@ Agent_Repository :: struct {
 	pending_start_clear:       Agent_Pending_Start_Clear_Proc,
 	pending_start_list:        Agent_Pending_Start_List_Proc,
 	pending_start_clear_chain: Agent_Pending_Start_Clear_Chain_Proc,
+	// Agent sleep (C9 9.1, agent_sleep.odin); nil in repository doubles.
+	set_sleep:      Agent_Set_Sleep_Proc,
+	clear_sleep_if: Agent_Clear_Sleep_If_Proc,
+	get_sleep:      Agent_Get_Sleep_Proc,
+	list_sleep_due: Agent_List_Sleep_Due_Proc,
 }
 
 agent_next_title_counter :: proc(repo: ^Agent_Repository, agent_id: string, owner_user_id: domain.User_ID, now: string) -> (int, bool, domain.Domain_Error) {

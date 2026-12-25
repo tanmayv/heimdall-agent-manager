@@ -398,7 +398,8 @@ subscription_notice_target :: proc(
 	stmt, err := subscription_prepare(
 		ctx,
 		`SELECT ai.agent_instance_id,ai.bridge_id,ai.runtime_status,ai.activity_status,ai.stopped_by,
- EXISTS(SELECT 1 FROM bots b WHERE b.owner_user_id=ai.owner_user_id AND b.agent_instance_id=ai.agent_instance_id)
+ EXISTS(SELECT 1 FROM bots b WHERE b.owner_user_id=ai.owner_user_id AND b.agent_instance_id=ai.agent_instance_id),
+ ai.sleep_wake_on
  FROM event_subscriptions s JOIN agent_instances ai
   ON ai.agent_instance_id=s.subscriber_instance_id AND ai.owner_user_id=s.owner_user_id
  WHERE s.subscription_id=? AND s.owner_user_id=? AND s.subscriber_instance_id=? AND ai.kind='agent';`,
@@ -417,6 +418,7 @@ subscription_notice_target :: proc(
 		activity_status = column_text(stmt, 3),
 		stopped_by      = column_text(stmt, 4),
 		is_bot          = sqlite3_column_int64(stmt, 5) != 0,
+		sleep_wake_on   = column_text(stmt, 6),
 	}
 	return
 }
@@ -476,7 +478,7 @@ subscription_snapshot_query :: proc(ctx: rawptr, owner, chain: string) -> ([]dom
  SELECT s.subscription_id,COALESCE(ai.agent_instance_id,''),COALESCE(ai.bridge_id,''),
  COALESCE(ai.runtime_status,''),COALESCE(ai.activity_status,''),COALESCE(ai.stopped_by,''),
  EXISTS(SELECT 1 FROM bots b WHERE b.owner_user_id=s.owner_user_id AND b.agent_instance_id=ai.agent_instance_id),
- COALESCE(d.oldest,''),COALESCE(d.total,0)
+ COALESCE(d.oldest,''),COALESCE(d.total,0),COALESCE(ai.sleep_wake_on,'')
  FROM event_subscriptions s LEFT JOIN agent_instances ai
  ON ai.agent_instance_id=s.subscriber_instance_id AND ai.owner_user_id=s.owner_user_id AND ai.kind='agent'
  LEFT JOIN outstanding d ON d.subscription_id=s.subscription_id WHERE (?1='' OR s.owner_user_id=?1) AND (?2='' OR s.chain_id=?2) ORDER BY s.subscription_id;`
@@ -488,7 +490,7 @@ subscription_snapshot_query :: proc(ctx: rawptr, owner, chain: string) -> ([]dom
  SELECT s.subscription_id,COALESCE(ai.agent_instance_id,''),COALESCE(ai.bridge_id,''),
  COALESCE(ai.runtime_status,''),COALESCE(ai.activity_status,''),COALESCE(ai.stopped_by,''),
  EXISTS(SELECT 1 FROM bots b WHERE b.owner_user_id=s.owner_user_id AND b.agent_instance_id=ai.agent_instance_id),
- COALESCE(d.oldest,''),COALESCE(d.total,0)
+ COALESCE(d.oldest,''),COALESCE(d.total,0),COALESCE(ai.sleep_wake_on,'')
  FROM event_subscriptions s LEFT JOIN agent_instances ai
  ON ai.agent_instance_id=s.subscriber_instance_id AND ai.owner_user_id=s.owner_user_id AND ai.kind='agent'
  LEFT JOIN outstanding d ON d.subscription_id=s.subscription_id WHERE s.owner_user_id=?1 AND s.chain_id=?2 ORDER BY s.subscription_id;`
@@ -509,7 +511,8 @@ subscription_snapshot_query :: proc(ctx: rawptr, owner, chain: string) -> ([]dom
 			subscription_id=column_text(stmt,0),
 			target={instance_id=column_text(stmt,1),bridge_id=column_text(stmt,2),
 				runtime_status=column_text(stmt,3),activity_status=column_text(stmt,4),
-				stopped_by=column_text(stmt,5),is_bot=sqlite3_column_int64(stmt,6)!=0},
+				stopped_by=column_text(stmt,5),is_bot=sqlite3_column_int64(stmt,6)!=0,
+				sleep_wake_on=column_text(stmt,9)},
 			oldest_delivery=column_text(stmt,7), outstanding=sqlite3_column_int64(stmt,8),
 		})
 	}

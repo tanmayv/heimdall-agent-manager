@@ -62,6 +62,12 @@ Remote_Bridge :: struct {
 	// pending; every transition clears both.
 	enrol_nonce:      string,
 	enrol_expires_at: string,
+	// C5 (migration remote_bridge_008): the idle clock, the hold ('' | user_stop |
+	// limit | paused; read only through admission), and the stop_unconnected marks.
+	last_busy_at:      string,
+	hold_reason:       string,
+	stop_requested_at: string,
+	stop_failed_at:    string,
 }
 
 // Remote_Bridge_Transition is one audit row (written by a trigger with the change).
@@ -112,4 +118,74 @@ Remote_Bridge_Start_Answer :: struct {
 	// Kick: the state_version the kick's sleeping->starting move wrote.
 	// Status_Read: the state_version read before the Worker call.
 	version:       i64,
+}
+
+// Remote_Bridge_Run_Start_Kind says what opened a metered run (C5.1, plan §3.1).
+Remote_Bridge_Run_Start_Kind :: enum u8 {
+	Starting,       // a move into starting (a hub start)
+	Reconnect,      // a move into connected from sleeping, disabled or needs_reenroll
+	Status_Running, // a Worker status read answering starting, running or draining
+}
+
+REMOTE_BRIDGE_RUN_START_KIND_IDS := [Remote_Bridge_Run_Start_Kind]string{
+	.Starting       = "starting",
+	.Reconnect      = "reconnect",
+	.Status_Running = "status_running",
+}
+
+// Remote_Bridge_Run_End_Kind says how a metered run ended.
+Remote_Bridge_Run_End_Kind :: enum u8 {
+	Stopped,        // a status read answered stopped
+	Stop_Failed,    // the hub's stop kept failing; closed at stop_requested_at
+	Status_Unknown, // status reads failed for 30 min; closed at last running + 5 min
+}
+
+REMOTE_BRIDGE_RUN_END_KIND_IDS := [Remote_Bridge_Run_End_Kind]string{
+	.Stopped        = "stopped",
+	.Stop_Failed    = "stop_failed",
+	.Status_Unknown = "status_unknown",
+}
+
+// Remote_Bridge_Run is one metered container run. ended_at is '' while it is open.
+// The unix seconds carry the same instants as the RFC 3339 strings.
+Remote_Bridge_Run :: struct {
+	run_id:        i64,
+	owner_user_id: User_ID,
+	started_at:    string,
+	started_unix:  i64,
+	ended_at:      string,
+	ended_unix:    i64, // 0 while open
+	start_kind:    string,
+	end_kind:      string,
+}
+
+// Remote_Bridge_Settings are the owner's limits (C5.1; C6.5's form edits them, and C5
+// enforces every one of them). alerted_month is the UTC month ('YYYY-MM') whose 80 %
+// alert was raised, '' when none.
+Remote_Bridge_Settings :: struct {
+	idle_stop_minutes:  int,
+	monthly_hour_limit: int,
+	concurrency_cap:    int,
+	alert_percent:      int,
+	alerted_month:      string,
+	updated_at:         string, // '' while the owner has no row (the defaults)
+}
+
+// The approved defaults (P-cloud2 §7, C5 plan §1).
+REMOTE_BRIDGE_DEFAULT_SETTINGS :: Remote_Bridge_Settings{
+	idle_stop_minutes  = 5,
+	monthly_hour_limit = 10,
+	concurrency_cap    = 2,
+	alert_percent      = 80,
+}
+
+// Remote_Bridge_Switch is the hub operator's kill switch (C5.4, migration
+// remote_bridge_009): paused as stored (the HEIMDALL_REMOTE_BRIDGES_PAUSED env force
+// is applied by the service), and version, which moves on every operator write.
+Remote_Bridge_Switch :: struct {
+	paused:     bool,
+	version:    i64,
+	env_forced: bool, // the running hub was started with HEIMDALL_REMOTE_BRIDGES_PAUSED
+	actor:      string,
+	updated_at: string,
 }

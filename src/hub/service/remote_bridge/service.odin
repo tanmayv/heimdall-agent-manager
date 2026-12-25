@@ -12,6 +12,7 @@
 // compare-and-set statement whose audit row a trigger writes.
 package remote_bridge
 
+import "core:fmt"
 import "core:sync"
 import domain "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
@@ -72,14 +73,36 @@ Service :: struct {
 	// status_mu.
 	status_mu:    sync.Mutex,
 	status_reads: map[string][dynamic]i64,
-	// Keepalive (keepalive.odin): owner -> when (unix ms) its last keepalive read was
-	// made. Heap-owned, guarded by keepalive_mu.
-	keepalive_mu: sync.Mutex,
-	keepalive_at: map[string]i64,
 	// Enable's rate limit (enable.odin): owner -> the times (unix ms) of its Enable
 	// calls in the last hour. Heap-owned, guarded by enable_mu.
 	enable_mu:    sync.Mutex,
 	enable_calls: map[string][dynamic]i64,
+	// Monitor (monitor.odin): owner -> its read state. Heap-owned, under monitor_mu.
+	monitor_mu:      sync.Mutex,
+	monitor_owners:  map[string]Monitor_Owner,
+	monitor_cursor:  int, // where the next monitor sweep starts (monitor_mu)
+	stop_failed:     Stop_Failed_Hook, // nil: logged only
+	stop_failed_ctx: rawptr,
+	// Idle stop (idle.odin): the busy re-check drain makes after its CAS, and the
+	// app's busy signals this package cannot read (streams, pending starts, login).
+	busy_check:      Busy_Check,
+	busy_signals:     Busy_Signals,
+	busy_signals_ctx: rawptr,
+	// C5.3 (limits.odin): the usage alert hook, and whether reaching the limit drains
+	// running work (false until C3.6's drain-time WIP push is merged: the limit then
+	// refuses new work only).
+	usage_alert:      Usage_Alert_Hook,
+	usage_alert_ctx:  rawptr,
+	limit_drains:     bool,
+	// C5.4 (pause.odin): HEIMDALL_REMOTE_BRIDGES_PAUSED, and the switch row version the
+	// last monitor sweep saw (only the reaper thread's sweep touches it).
+	env_paused:          bool,
+	switch_seen_version: i64,
+	switch_last_paused:  bool, // the last switch value read (kept on a failed read)
+	// note_activity throttle: bridge_id -> the last idle-clock write (unix ms).
+	activity_mu:     sync.Mutex,
+	activity_at:     map[string]i64,
+	open_streams:    map[string]int, // bridge_id -> open shell / agent pane streams
 }
 
 with_on_changed :: proc(svc: ^Service, hook: proc(ctx: rawptr), ctx: rawptr) {
@@ -93,7 +116,7 @@ with_live_check :: proc(svc: ^Service, live: Live_Check, ctx: rawptr) {
 }
 
 new_service :: proc(repo: ^iface.Remote_Bridge_Repository, clock: ^platform.Clock, bus: ^events.User_Event_Bus = nil) -> Service {
-	return Service{repo = repo, clock = clock, bus = bus}
+	return Service{repo = repo, clock = clock, bus = bus, busy_check = is_busy}
 }
 
 // get returns the owner's record, creating it as 'disabled' on first use.
@@ -139,6 +162,17 @@ transition :: proc(svc: ^Service, req: Transition_Request) -> (domain.Remote_Bri
 	})
 	if terr.code != .None do return current, terr
 	if !changed do return row, domain.domain_error(.Conflict, "the remote bridge changed; reload and retry")
+	// C5.2: a restart before the monitor's stopped read ends the earlier container's run
+	// at its stop (the repository cleared the stop marks in the same statement).
+	if is_restart_move(current.state, req.to) {
+		if _, cerr := run_close_restart(svc, current); cerr.code != .None {
+			fmt.eprintfln("hub: remote bridge run not closed at the restart (%v -> %v): %s", current.state, req.to, cerr.message)
+		}
+	}
+	// C5.1 metering: a move into starting, or a reconnect, opens a run (runs.odin).
+	if _, rerr := run_on_transition(svc, req.owner, current.state, req.to); rerr.code != .None {
+		fmt.eprintfln("hub: remote bridge run not opened (%v -> %v): %s", current.state, req.to, rerr.message)
+	}
 	if svc.bus != nil {
 		events.publish_resource_changed(svc.bus, string(req.owner), RESOURCE, string(req.owner), "state_changed", "{}")
 	}

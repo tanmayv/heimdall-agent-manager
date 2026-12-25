@@ -22,6 +22,7 @@ import agent_service "odin_test:hub/service/agent"
 import project_service "odin_test:hub/service/project"
 import rb "odin_test:hub/service/remote_bridge"
 import api_http "odin_test:hub/transport/http"
+import eventinbox "odin_test:hub/service/eventinbox"
 import httpc "odin_test:lib/httpc"
 import platform "odin_test:hub/platform"
 import "core:time"
@@ -654,7 +655,9 @@ test_c42a_restart_failover_reconfiguration_and_matcher_launches_still_refuse_an_
 	res := pending_call(env, "POST", fmt.tprintf("/api/v1/agent-instances/%s/restart", id), "")
 	testing.expectf(t, res.status >= 400 && !strings.contains(res.body, "pending_start"), "restart refused: %d %s", res.status, res.body)
 	auth := contracts.Auth_Context{kind = .Internal_User, user_id = env.user_id}
-	for reason in ([]agent_service.Start_Reason{.User_Restart, .Provider_Failover, .Reconfiguration, .Lease_Wake, .Coordinator_Dispatch, .Coordinator_Wake}) {
+	// C9 9.4: Coordinator_Wake (with the message and event wakes) now waits for a remote
+	// bridge like an owner's start (remote_bridge_pending_start_test, the 9.4 section).
+	for reason in ([]agent_service.Start_Reason{.User_Restart, .Provider_Failover, .Reconfiguration, .Lease_Wake, .Coordinator_Dispatch}) {
 		_, _, started, err := agent_service.start(&env.graph.agents, auth, id, {if_live = .Relaunch, reason = reason})
 		testing.expectf(t, !started && err.code != .None, "%v refused: %s", reason, err.message)
 	}
@@ -884,4 +887,177 @@ test_c42a_a_sweep_between_the_record_and_the_kick_keeps_the_owners_start :: proc
 	// The bridge start succeeds; the start still waits for the report.
 	pending_run_jobs(env)
 	testing.expect_value(t, pending_of(env, id), "remote_start")
+}
+
+// C9 9.4: an idle coordinator on a cloud bridge sleeps with the bridge drain; a new
+// message wakes it. Driven through the production paths of this file: the chain
+// route, the chat message route, the event-inbox notice, the Worker kick, the hello
+// and the catalogue report.
+
+@(private = "file")
+Drained :: struct {
+	coordinator, chain_id, conversation_id: string,
+}
+
+// pending_drained_coordinator: a chain whose coordinator launched on the cloud
+// bridge, then the bridge drained (disconnect, back to sleeping) and the monitor read
+// the container stopped (the run closed).
+@(private = "file")
+pending_drained_coordinator :: proc(t: ^testing.T, env: ^Pending_Env) -> (d: Drained, ok: bool) {
+	chain := pending_call(env, "POST", "/api/v1/task-chains", fmt.tprintf(`{{"title":"Sleepy","coordinator_agent_id":"%s","provider":"claude","model":"%s"}}`, env.agent_id, PENDING_MODEL))
+	if !testing.expectf(t, chain.status == 202, "chain: %d %s", chain.status, chain.body) do return
+	d.chain_id = pending_id_of(chain.body, "chain_id")
+	d.coordinator = pending_id_of(chain.body, "coordinator_agent_instance_id")
+	pending_run_jobs(env)
+	gen := pending_hello(t, env)
+	_ = pending_report(env, gen)
+	if !testing.expect_value(t, pending_launches(env, d.coordinator), 1) do return
+	owner := domain.User_ID(env.user_id)
+	cur := pending_record(env)
+	_, _ = rb.transition(&env.graph.remote_bridges, rb.Transition_Request{owner = owner, to = .Draining, reason = "idle", actor_kind = .System, expected_version = cur.state_version})
+	project_service.bridge_runtime_registry_mark_offline(&env.graph.bridge_runtime_registry, env.box.bridge_id, gen)
+	_ = rb.sync_with_liveness(&env.graph.remote_bridges, env.box.bridge_id, "disconnect")
+	_ = agent_service.mark_bridge_instances_unreachable(&env.graph.agents, env.box.bridge_id)
+	_, _ = rb.run_on_status(&env.graph.remote_bridges, owner, "stopped")
+	_, open, _ := iface.remote_bridge_open_run(&env.graph.remote_bridge_repo, owner)
+	if !testing.expect(t, !open && pending_record(env).state == .Sleeping, "drained: sleeping with no open run") do return
+	d.conversation_id = strings.clone(pending_instance(env, d.coordinator).conversation_id, context.temp_allocator)
+	if !testing.expect(t, d.conversation_id != "", "the coordinator has its conversation") do return
+	return d, true
+}
+
+@(private = "file")
+pending_message :: proc(env: ^Pending_Env, d: Drained, body: string) -> api_http.Response {
+	return pending_call(env, "POST", fmt.tprintf("/api/v1/chats/%s/messages", d.conversation_id), fmt.tprintf(`{{"body":"%s"}}`, body))
+}
+
+@(private = "file")
+internal_auth :: proc(env: ^Pending_Env) -> contracts.Auth_Context {
+	return contracts.Auth_Context{kind = .Internal_User, user_id = env.user_id}
+}
+
+@(private = "file")
+pending_event_wake :: proc(env: ^Pending_Env, id: string) -> eventinbox.Notice_Dispatch {
+	return app.event_inbox_notice(&env.graph, env.user_id, id, domain.Event_Notice_Target{instance_id = id}, 1, true)
+}
+
+@(test)
+test_message_wakes_a_coordinator_on_a_drained_cloud_bridge :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	env, ok := pending_env(t, "c94-message-wake")
+	defer pending_env_close(env)
+	if !ok do return
+	d, dok := pending_drained_coordinator(t, env)
+	if !dok do return
+	fact := agent_service.agent_liveness(&env.graph.agents, pending_instance(env, d.coordinator))
+	testing.expectf(t, fact.state == .Exited && fact.reason == .container_stopped, "drained coordinator exited: %v", fact)
+	kicks := pending_kicks(env)
+	res := pending_message(env, d, "wake up")
+	testing.expectf(t, res.status == 201, "message: %d %s", res.status, res.body)
+	testing.expect_value(t, pending_of(env, d.coordinator), "remote_start")
+	testing.expect_value(t, pending_kicks(env), kicks + 1)
+	testing.expect_value(t, pending_record(env).state, domain.Remote_Bridge_State.Starting)
+	row := pending_instance(env, d.coordinator)
+	testing.expectf(t, row.runtime_status == "stopped" && row.status_message == agent_service.CONTAINER_STOPPED_STATUS && row.run_count == 1, "the evidence stays on the row: %s %s run=%d", row.runtime_status, row.status_message, row.run_count)
+	// An event for the sleeping coordinator counts as started (the inbox does not
+	// retry every 5 s) and records nothing new.
+	testing.expect_value(t, pending_event_wake(env, d.coordinator), eventinbox.Notice_Dispatch.Sent)
+	testing.expect_value(t, pending_kicks(env), kicks + 1)
+	testing.expect_value(t, pending_of(env, d.coordinator), "remote_start")
+	// The bridge starts, connects, reports: the coordinator launches (run 2) then.
+	pending_run_jobs(env)
+	gen := pending_hello(t, env)
+	testing.expect_value(t, pending_launches(env, d.coordinator), 1) // not at hello
+	testing.expect_value(t, pending_report(env, gen).code, domain.Error_Code.None)
+	testing.expect_value(t, pending_launches(env, d.coordinator), 2)
+	testing.expect_value(t, pending_of(env, d.coordinator), "")
+	launched := pending_instance(env, d.coordinator)
+	testing.expectf(t, launched.run_count == 2 && launched.runtime_status == "launching" && launched.status_message == "", "relaunched: run=%d status=%s msg=%s", launched.run_count, launched.runtime_status, launched.status_message)
+	// The message is there for the relaunched coordinator to read.
+	got := pending_call(env, "GET", fmt.tprintf("/api/v1/chats/%s/messages", d.conversation_id), "")
+	testing.expectf(t, got.status == 200 && strings.contains(got.body, "wake up"), "message stored: %d %s", got.status, got.body)
+}
+
+@(test)
+test_automatic_wake_of_a_user_stopped_cloud_coordinator_records_nothing :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	env, ok := pending_env(t, "c94-user-stopped")
+	defer pending_env_close(env)
+	if !ok do return
+	d, dok := pending_drained_coordinator(t, env)
+	if !dok do return
+	testing.expect(t, sqlite.exec(&env.graph.db, fmt.tprintf("UPDATE agent_instances SET stopped_by = '%s' WHERE agent_instance_id = '%s';", agent_service.STOPPED_BY_USER, d.coordinator)), "the owner stopped it")
+	kicks := pending_kicks(env)
+	for reason in ([]agent_service.Start_Reason{.Coordinator_Wake, .Event_Wake}) {
+		_, _, started, err := agent_service.start(&env.graph.agents, internal_auth(env), d.coordinator, {if_live = .Refuse, reason = reason})
+		testing.expectf(t, !started && err.code == .Conflict && strings.contains(err.details_json, `"code":"user_stopped"`), "%v refused: %v %s", reason, err.code, err.details_json)
+	}
+	testing.expect_value(t, pending_event_wake(env, d.coordinator), eventinbox.Notice_Dispatch.Stopped_By_User)
+	testing.expect_value(t, pending_of(env, d.coordinator), "")
+	testing.expect_value(t, pending_kicks(env), kicks)
+	testing.expect_value(t, pending_instance(env, d.coordinator).stopped_by, agent_service.STOPPED_BY_USER)
+	// The owner's own message supersedes the stop, as their Start does.
+	res := pending_message(env, d, "back to work")
+	testing.expectf(t, res.status == 201, "message: %d %s", res.status, res.body)
+	testing.expect_value(t, pending_of(env, d.coordinator), "remote_start")
+	testing.expect_value(t, pending_instance(env, d.coordinator).stopped_by, "")
+	testing.expect_value(t, pending_kicks(env), kicks + 1)
+}
+
+@(test)
+test_user_stop_between_record_and_launch_cancels_the_wake :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	env, ok := pending_env(t, "c94-stop-cancels")
+	defer pending_env_close(env)
+	if !ok do return
+	d, dok := pending_drained_coordinator(t, env)
+	if !dok do return
+	res := pending_message(env, d, "wake up")
+	testing.expectf(t, res.status == 201, "message: %d %s", res.status, res.body)
+	testing.expect_value(t, pending_of(env, d.coordinator), "remote_start")
+	stop := pending_call(env, "POST", fmt.tprintf("/api/v1/agent-instances/%s/stop", d.coordinator), "")
+	testing.expectf(t, stop.status == 202, "stop: %d %s", stop.status, stop.body)
+	testing.expect_value(t, pending_of(env, d.coordinator), "")
+	testing.expect_value(t, pending_instance(env, d.coordinator).stopped_by, agent_service.STOPPED_BY_USER)
+	pending_run_jobs(env)
+	gen := pending_hello(t, env)
+	_ = pending_report(env, gen)
+	_ = agent_service.sweep_pending_starts(&env.graph.agents)
+	testing.expect_value(t, pending_launches(env, d.coordinator), 1) // only the first run
+	testing.expect_value(t, pending_instance(env, d.coordinator).run_count, 1)
+}
+
+@(private = "file")
+Refusing :: struct {reason: string}
+
+@(private = "file")
+refusing_admission :: proc(ctx: rawptr, owner: domain.User_ID) -> rb.Admission {
+	return {ok = false, reason = (^Refusing)(ctx).reason}
+}
+
+@(test)
+test_message_wake_over_the_limit_is_refused :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	env, ok := pending_env(t, "c94-over-limit")
+	defer pending_env_close(env)
+	if !ok do return
+	d, dok := pending_drained_coordinator(t, env)
+	if !dok do return
+	kicks := pending_kicks(env)
+	refusing := Refusing{}
+	rb.with_admission_check(&env.graph.remote_bridges, refusing_admission, &refusing)
+	cases := [][2]string{{rb.ADMISSION_LIMIT_REACHED, "remote_limit_reached"}, {rb.ADMISSION_PAUSED, "remote_paused"}}
+	for c in cases {
+		refusing.reason = c[0]
+		res := pending_message(env, d, "over the limit")
+		testing.expectf(t, res.status == 409 && strings.contains(res.body, c[1]), "%s: message wake refused: %d %s", c[0], res.status, res.body)
+		for reason in ([]agent_service.Start_Reason{.Event_Wake, .Coordinator_Wake, .Chain_Message}) {
+			_, _, started, err := agent_service.start(&env.graph.agents, internal_auth(env), d.coordinator, {if_live = .Refuse, reason = reason})
+			testing.expectf(t, !started && err.code == .Conflict && strings.contains(err.details_json, c[1]), "%v %s: refused, got %v %s", reason, c[0], err.code, err.details_json)
+		}
+		testing.expect_value(t, pending_event_wake(env, d.coordinator), eventinbox.Notice_Dispatch.Rejected)
+	}
+	testing.expect_value(t, pending_of(env, d.coordinator), "")
+	testing.expect_value(t, pending_kicks(env), kicks)
+	testing.expect_value(t, pending_record(env).state, domain.Remote_Bridge_State.Sleeping)
 }
