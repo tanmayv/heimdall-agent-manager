@@ -151,7 +151,8 @@ ACP_OPENCODE_DESCRIPTOR :: ACP_Provider_Descriptor{
 }
 
 // Antigravity is detect-only: `agy acp` (agy >= 1.5.0) is the CLI's own ACP v1
-// stdio server ("Antigravity ACP Server"); the PTY transport stays the default.
+// stdio server ("Antigravity ACP Server"); ACP is the catalog default
+// (provider_groups_003) and PTY its fallback.
 // Evidence: https://antigravity.google/docs/ide/extensions/acp/ and third-party
 // wire probes of agy 1.5.2-1.5.14 (openclaw/acpx#1039, charliek/craze#153,
 // openclaw/openclaw#213281). Not yet verified by Heimdall against a live

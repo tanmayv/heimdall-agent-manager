@@ -238,12 +238,13 @@ begin_instance_reconfiguration :: proc(service: ^Agent_Service, auth: contracts.
 	// destination bridge now (strategy, cooldowns, ACP readiness), with its
 	// effective transport; later launches and failovers select from the group.
 	group_transport := ""
+	group_transport_source: provider_service.Runtime_Transport_Source
 	if group_select {
 		if service.provider_groups == nil do return {}, false, providergroup.unavailable_error()
 		sel, sel_err := providergroup.select_for_bridge(service.provider_groups, providergroup.Select_Request{owner = string(inst.owner_user_id), agent_id = inst.agent_id, bridge_id = input.bridge_id, ref = domain.provider_group_ref_of(group_id, group_strategy, "", "", ""), instance_override = transport_override}, context.temp_allocator)
 		if sel_err.code != .None do return {}, false, sel_err
 		input.provider, input.provider_profile, input.model = sel.entry.provider, sel.entry.provider_profile, sel.model
-		group_transport = sel.transport
+		group_transport, group_transport_source = sel.transport, sel.transport_source
 	}
 	next := inst
 	next.provider_group_id = group_id; next.provider_group_strategy = group_strategy
@@ -255,7 +256,7 @@ begin_instance_reconfiguration :: proc(service: ^Agent_Service, auth: contracts.
 	if !provider_ok do return {}, false, provider_err
 	if offered_err := reconfiguration_require_offered_model(input.model, resolved_provider.model, next.provider_profile); offered_err.code != .None do return {}, false, offered_err
 	if group_transport != "" {
-		next.runtime_transport = group_transport
+		next.runtime_transport = sandbox_runtime_transport(service, next, group_transport, group_transport_source)
 	} else if err:=freeze_runtime_transport(service,&next);err.code!=.None {
 		return {},false,err
 	}

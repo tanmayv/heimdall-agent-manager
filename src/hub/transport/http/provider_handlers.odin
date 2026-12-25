@@ -477,6 +477,7 @@ bridge_provider_discover_handler :: proc(ctx: rawptr, req: Request) -> Response 
 	if apply_err := provider_service.apply_discovery_report(h.providers, bridge.bridge_id, statuses); apply_err.code != .None do return respond_error(apply_err, req.request_id)
 	// One hint after every upsert of the report, not one per provider.
 	publish_bridge_provider_status_changed(h.event_bus, string(bridge.owner_user_id), bridge.bridge_id, "")
+	provider_service.acp_auto_install(h.providers, bridge.bridge_id)
 	return bridge_provider_status_response(
 		h,
 		bridge.bridge_id,

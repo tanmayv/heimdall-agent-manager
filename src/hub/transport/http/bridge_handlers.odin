@@ -2043,6 +2043,8 @@ bridge_ws_upgrade_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_Soc
 	// C4.2a: a remote bridge is asked for its catalogue report on every connect; its
 	// pending starts launch only once that report is applied (never at the hello).
 	_ = bridge_remote_connect_discover(h, bridge, hello.generation)
+	// REQ-ACP-AUTO-1: a detected provider whose ACP runtime is not ready yet.
+	provider_service.acp_auto_install_on_connect(h.providers, bridge.bridge_id)
 	if telemetry_enabled {
 		cmd_id := fmt.tprintf("cmd_tel_%d", time.to_unix_nanoseconds(time.now()))
 		payload := bridge_set_telemetry_payload(cmd_id, true)

@@ -475,7 +475,8 @@ The full walkthrough, with every field and the reviewer checklist (G1-G12), is
   Only Adapter runtimes are installed, and only as exact published npm packages verified against a pinned SHA-512
   (`npm install --ignore-scripts`). Detection is live on every scan, Re-check, install and launch, so a newly
   installed Node.js or CLI never needs a bridge restart; the Hub also re-detects a stale or not-ready report on its
-  own. A missing Node.js or npm reports the exact install command for the host (`install_command`, from
+  own. A detected provider that defaults to ACP is made ready without a click: the Hub installs its adapter, or runs
+  the initialize probe, as soon as the bridge reports it (`acp_auto_install`). A missing Node.js or npm reports the exact install command for the host (`install_command`, from
   `acp_host_install_command`), and a failed install carries npm's redacted diagnostics.
 - **No provider or transport branching in shared code (G9).** `scripts/check-provider-branches.sh` (also
   `nix flake check`, `checks.provider-branches`) fails when shared Odin or UI code compares a provider or transport
