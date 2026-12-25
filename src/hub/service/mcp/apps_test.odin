@@ -25,9 +25,12 @@ apps_merge_puts_opened_text_and_fails_closed :: proc(t:^testing.T) {
 		`{"records_kind":"app","records":[{"app_id":"app_a","name":"Alpha"}]}`, // one app left sealed
 		`{"records_kind":"app","records":[{"app_id":"app_a","name":"Alpha"},{"app_id":"app_a","name":"Again"}]}`, // duplicate
 		`{"records_kind":"app","records":[{"app_id":"app_a","name":"Alpha"},{"app_id":"app_c","name":"Other"}]}`, // unknown app
-		`{"records_kind":"app","records":[{"app_id":"app_a","name":"vault:v2:x"},{"app_id":"app_b","name":"B"}]}`, // still sealed
+		`{"records_kind":"app","records":[{"app_id":"app_a","name":"vault:v2:0123456789abcdef:e1:QUJD"},{"app_id":"app_b","name":"B"}]}`, // still sealed
 		`not json`,
 	}) {_,merged_ok:=apps_merge(apps_test_read(`{"apps":[{"app_id":"app_a","name":"vault:v2:x"},{"app_id":"app_b","name":"vault:v2:y"}]}`,"app_a","app_b"),bad);testing.expect(t,!merged_ok,bad)}
+	// Opened text that only mentions the bare prefix is not ciphertext.
+	merged,ok=apps_merge(single,`{"records_kind":"app","records":[{"app_id":"app_a","name":"Shows vault:v2:... names"}]}`)
+	testing.expectf(t,ok && strings.contains(merged,"Shows vault:v2:... names"),"%s",merged)
 	big:=apps_name_record("usr_a","app_a",strings.repeat("n",APPS_TEXT_MAX+1),"d")
 	_,has_name:=big["name"];testing.expect(t,!has_name && big["name_error"].(json.String)=="field_too_large" && big["description"].(json.String)=="d")
 }

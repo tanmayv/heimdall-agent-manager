@@ -162,7 +162,7 @@ control_record_matches :: proc(expected,actual:json.Object,kind:Hosted_Record_Ki
 // Treat device output as untrusted even though its signature verifies: the Hub
 // forwards only the exact records/metadata it requested, without nested extras.
 control_result_ok :: proc(data:Control_Data,result:string)->bool {
-	if len(result)>vault.control_data_payload_max(data) || strings.contains(result,vault.VAULT_V2_PREFIX) do return false
+	if len(result)>vault.control_data_payload_max(data) || vault.contains_token(result) do return false
 	parser:=json.make_parser_from_string(result,.JSON,true,context.temp_allocator)
 	value,err:=json.parse_value(&parser)
 	defer vault.control_wipe_value(value)

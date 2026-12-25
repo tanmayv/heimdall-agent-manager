@@ -423,7 +423,7 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 				encoded,eerr:=json.marshal(apps_read.body,allocator=context.temp_allocator)
 				if eerr!=nil do return mcp_tool_result(id,"request_failed",true)
 				// Skills relay every sealed field, so none may remain here.
-				if is_skills && strings.contains(string(encoded),vault.VAULT_V2_PREFIX) do return mcp_tool_result(id,"decryption_unavailable",true)
+				if is_skills && vault.contains_token(string(encoded)) do return mcp_tool_result(id,"decryption_unavailable",true)
 				return mcp_tool_result(id,string(encoded),false)
 			}
 			data=apps_read.names

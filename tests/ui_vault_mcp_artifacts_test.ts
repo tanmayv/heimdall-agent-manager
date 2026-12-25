@@ -170,3 +170,13 @@ test('artifact workers open a relayed html-bundle download byte-exact (>4 MiB jo
   other.digest = await mcpJobDigest(other);
   await assert.rejects(verifyMcpWorkerJob(other, f.identity, f.chain, other.resource, f.now));
 });
+
+test('artifact text may mention the bare vault prefix but never carries a complete token', async () => {
+  const f = await mcpWorkerFixture(Date.now(), scope);
+  const read = async (content: string) => JSON.parse(await transformMcpWorkerJob({ ...f.job, tool: 'artifacts.get', payload: JSON.stringify({ records_kind: 'artifact', records: [{ owner_user_id: f.job.owner, artifact_id: 'art_a', content_type: 'text/markdown', content }] }) }, f.keyring)).records[0].content;
+  for (const prose of ['names show as vault:v2: here', 'names show as `vault:v2:...`', 'vault:v2:<vault_id>:e<epoch>:<b64>']) {
+    assert.equal(await read(await encryptVaultText(prose, f.keyring)), prose);
+  }
+  const token = await encryptVaultText('never expose', f.keyring);
+  for (const bad of [await encryptVaultText(token, f.keyring), token.slice(0, -8), 'vault:v2:broken']) await assert.rejects(read(bad));
+});

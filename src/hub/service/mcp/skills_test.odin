@@ -46,12 +46,15 @@ skills_merge_opens_sealed_text_and_fails_closed :: proc(t:^testing.T) {
 		`{"records_kind":"skill","records":[]}`, // a record went missing
 		`{"records_kind":"skill","records":[{"slug":"notes","title":"A"},{"slug":"notes","title":"B"}]}`, // duplicate
 		`{"records_kind":"skill","records":[{"slug":"other","title":"A"}]}`, // unknown skill
-		`{"records_kind":"skill","records":[{"slug":"notes","title":"vault:v2:t","description":"D"}]}`, // still sealed
+		`{"records_kind":"skill","records":[{"slug":"notes","title":"vault:v2:0123456789abcdef:e1:QUJD","description":"D"}]}`, // still sealed
 		`not json`,
 	}) {_,merged_ok:=skills_merge(skills_test_read(list_body,rec),bad);testing.expect(t,!merged_ok,bad)}
 	// Sealed text without a record is never passed through.
-	_,leak:=skills_merge(skills_test_read(`{"skills":[{"slug":"x","title":"vault:v2:z"}]}`),`{"records_kind":"skill","records":[]}`)
+	_,leak:=skills_merge(skills_test_read(`{"skills":[{"slug":"x","title":"vault:v2:0123456789abcdef:e1:QUJD"}]}`),`{"records_kind":"skill","records":[]}`)
 	testing.expect(t,!leak)
+	// Opened text that only mentions the bare prefix is not ciphertext.
+	merged,ok=skills_merge(skills_test_read(one,body_rec),`{"records_kind":"skill","records":[{"slug":"notes","title":"T","description":"","body":"Names show as vault:v2:... when locked"}]}`)
+	testing.expectf(t,ok && strings.contains(merged,"Names show as vault:v2:... when locked"),"%s",merged)
 }
 
 @(test)

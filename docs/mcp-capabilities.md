@@ -181,7 +181,8 @@ Complete download: `artifacts.get` with `include_content: true` on a
 bytes as canonical standard base64 (never `content`). The Hub relays the stored
 `vault:v2:` token in a normal `read` job; the decrypting device (browser worker or
 bridge) or hosted keyring opens it, checks the ZIP signature and the 15 MiB budget,
-and returns base64; the Hub checks the shape and that no `vault:v2:` token leaks.
+and returns base64; the Hub checks the shape and that no complete `vault:v2:` token leaks
+(readable text may mention the bare prefix).
 Decode it to get the same `.zip` that ham-ctl or the UI viewer downloads. Text
 artifacts keep `content` (64 KiB inline / 128 KiB stored); other binaries still
 report `content_error: unsupported_content_type`; a bundle not stored as vault

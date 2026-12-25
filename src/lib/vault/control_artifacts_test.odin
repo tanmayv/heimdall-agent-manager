@@ -115,3 +115,25 @@ test_control_job_deadline_window_is_per_job_kind :: proc(t:^testing.T) {
 	}
 	testing.expect(t,checked>0)
 }
+
+// Opened prose may mention the bare "vault:v2:" prefix (a report about vault
+// bugs does); a complete token, or a damaged stored envelope, still fails closed.
+@(test)
+test_artifact_text_may_mention_the_vault_prefix :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	v:struct {keyring_hex:string,entries:[]struct {job:Control_Job}}
+	if !testing.expect(t,json.unmarshal_string(#load("../../../tests/fixtures/mcp_artifacts_worker_v2.json",string),&v,.JSON,context.temp_allocator)==nil) do return
+	bytes:=make([]byte,len(v.keyring_hex)/2,context.temp_allocator);if !testing.expect(t,hex_decode_into(bytes,v.keyring_hex)) do return
+	kr,parsed:=keyring_parse(bytes,v.entries[0].job.owner);if !testing.expect(t,parsed) do return
+	defer keyring_wipe(&kr)
+	read :: proc(kr:^Vault_Keyring,content:string)->(string,bool) {
+		return control_record_json(kr,.Artifact,json.Object{"owner_user_id"=json.String(keyring_user_id(kr)),"content_type"=json.String("text/markdown"),"content"=json.String(content)})
+	}
+	seal :: proc(kr:^Vault_Keyring,text:string)->string {token,_:=seal_string(text,kr,context.temp_allocator);return token}
+	for prose in ([]string{"names show as vault:v2: here","names show as `vault:v2:...`","vault:v2:<vault_id>:e<epoch>:<b64>"}) {
+		out,ok:=read(&kr,seal(&kr,prose))
+		testing.expectf(t,ok && strings.contains(out,"vault:v2:"),"%s: %s",prose,out)
+	}
+	token:=seal(&kr,"never expose")
+	for bad in ([]string{seal(&kr,token),token[:len(token)-8],"vault:v2:broken"}) {_,ok:=read(&kr,bad);testing.expectf(t,!ok,"%s",bad)}
+}

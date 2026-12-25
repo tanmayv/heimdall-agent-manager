@@ -96,6 +96,6 @@ skills_merge :: proc(read:Apps_Read,response:string)->(string,bool) {
 	if used!=len(opened) do return "",false
 	encoded,merr:=json.marshal(body,allocator=context.temp_allocator)
 	if merr!=nil {if len(encoded)>0 do crypto.zero_explicit(raw_data(encoded),len(encoded));return "",false}
-	if strings.contains(string(encoded),vault.VAULT_V2_PREFIX) {crypto.zero_explicit(raw_data(encoded),len(encoded));return "",false}
+	if vault.contains_token(string(encoded)) {crypto.zero_explicit(raw_data(encoded),len(encoded));return "",false}
 	return string(encoded),true
 }
