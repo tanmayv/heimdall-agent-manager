@@ -57,6 +57,25 @@ Keep the key files **outside the repository** (for example `umask 077; mkdir -p 
   openssl pkey -in ~/heimdall-secrets/ticket.key -pubout -outform DER | tail -c 65 | base64 | tr '+/' '-_' | tr -d '=\n'
   ```
 
+### Web UI side
+The browser hands the Worker the pairing code, so the UI takes the Worker's origin from its **build**, never from the hub (`src/ui/utils/remoteWorkerOrigin.ts`). A UI built without it shows no Enable ("This build of the app has no cloud bridge service").
+
+| Build variable | Flake override | What |
+|---|---|---|
+| `VITE_REMOTE_WORKER_ORIGIN` | `remoteWorkerOrigin` | This Worker's origin. Must equal the hub's `HEIMDALL_REMOTE_WORKER_URL`. |
+| `VITE_REMOTE_HUB_ORIGIN` | `remoteHubOrigin` | The Worker's `HUB_URL`, only when it is not the UI's own origin (for example the UI is served from `web.example.com` but bridges dial `hub.example.com`). The pairing keys bind the hub origin on both sides, so a mismatch leaves the approval waiting until it times out. Leave it empty otherwise. |
+
+With the flake, override the UI package instead of setting the variables by hand:
+
+```nix
+heimdall = inputs.heimdall.packages.${system}.heimdall.override {
+  remoteWorkerOrigin = "https://heimdall-remote-bridge.example.workers.dev";
+  remoteHubOrigin = "https://hub.example.com"; # optional
+};
+```
+
+The build fails if either value is not an https origin without a path (http is allowed for `localhost` and `127.0.0.1`). With `npm run build`, export the `VITE_*` variables instead.
+
 ## The image
 
 The container image (`ham-bridge` plus the remote-bridge entrypoint) is built by C3. `deploy.sh` takes either:

@@ -20,7 +20,7 @@ import {
 import { apiUrl } from '../../api/cookieFetch';
 import { REMOTE_HUB_ORIGIN, REMOTE_WORKER_ORIGIN } from '../../utils/remoteWorkerOrigin';
 import {
-  CEREMONY_FAILURE_COPY, CeremonyError, hubRefusalCopy, runEnableCeremony, type CeremonyStep,
+  CEREMONY_FAILURE_COPY, CeremonyError, ceremonyFailureCopy, hubRefusalCopy, runEnableCeremony, type CeremonyStep,
 } from '../../utils/remoteBridgeCeremony';
 import { CredentialInputError, saveClaudeCredential } from '../../utils/remoteBridgeCredential';
 import { pairHubOrigin } from '../../utils/vaultPairing';
@@ -331,8 +331,7 @@ export default function RemoteBridgePanel({ ownerUserId, workerOrigin = REMOTE_W
       setNotice('Your cloud bridge is on.');
     } catch (err) {
       if (err instanceof CeremonyError) {
-        const copy = err.kind === 'hub_refused' ? hubRefusalCopy(err.reason) : CEREMONY_FAILURE_COPY[err.kind];
-        setFailure({ tone: err.kind === 'cancelled' || err.kind === 'busy' ? 'warning' : 'danger', ...copy });
+        setFailure({ tone: err.kind === 'cancelled' || err.kind === 'busy' ? 'warning' : 'danger', ...ceremonyFailureCopy(err) });
       } else {
         setFailure({ tone: 'danger', ...CEREMONY_FAILURE_COPY.bad_request });
       }

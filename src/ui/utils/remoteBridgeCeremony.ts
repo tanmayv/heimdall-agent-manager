@@ -16,6 +16,7 @@
 // a dependency, so the order and the Worker answer mapping are testable without a hub.
 
 import type { RemoteBridgePairing, RemoteBridgeTarget } from './remoteBridgePairing.ts';
+import { isPlanLimitError, planLimitDetails, planLimitMessage } from './planLimit.ts';
 
 /** The Worker's answer, as the panel treats it (plan §3.2 table). */
 export type WorkerAnswer = 'accepted' | 'container_active' | 'invalid_ticket' | 'bad_request' | 'internal' | 'unreachable';
@@ -29,12 +30,17 @@ export type CeremonyFailure =
   | 'unreachable'     // network error, including a CORS refusal
   | 'no_worker'       // this build has no Worker origin
   | 'hub_refused'     // the hub refused Enable (reason in `reason`)
-  | 'approval_failed' // the device approval did not complete
+  | 'approval_failed' // the device approval did not complete (why in `reason`, when known)
+  | 'plan_limit'      // the hub refused the approval: the plan has no room (copy in `reason`)
   | 'cancelled';
 
 export class CeremonyError extends Error {
   readonly kind: CeremonyFailure;
-  /** For hub_refused: the hub's reason (recovery_required, rate_limited, paused, ...). */
+  /**
+   * hub_refused: the hub's reason (recovery_required, rate_limited, paused, ...).
+   * approval_failed: a short reason code or this app's own message ('' when unknown).
+   * plan_limit: the plan-limit sentence (planLimitMessage).
+   */
   readonly reason: string;
   constructor(kind: CeremonyFailure, message: string, reason = '') {
     super(message);
@@ -56,6 +62,7 @@ export const CEREMONY_FAILURE_COPY: Record<Exclude<CeremonyFailure, 'hub_refused
   },
   no_worker: { title: 'Cloud bridges are not available in this app', body: 'This build of the app has no cloud bridge service.' },
   approval_failed: { title: 'This device could not approve your cloud bridge', body: 'Start again. If it keeps failing, unlock your vault on this device first.' },
+  plan_limit: { title: 'Your plan has no room for the cloud bridge', body: 'Remove a bridge you no longer use, or upgrade in Settings › Account.' },
   cancelled: { title: 'Cancelled', body: 'Your cloud bridge was not turned on, and nothing is left running.' },
 };
 
@@ -74,6 +81,32 @@ export const HUB_REFUSAL_COPY: Record<string, { title: string; body: string }> =
 
 export function hubRefusalCopy(reason: string): { title: string; body: string } {
   return HUB_REFUSAL_COPY[reason] ?? { title: 'Your hub refused to turn on the cloud bridge', body: 'Try again.' };
+}
+
+/** The panel's copy for a failed ceremony, with the reason where the failure has one. */
+export function ceremonyFailureCopy(err: CeremonyError): { title: string; body: string } {
+  if (err.kind === 'hub_refused') return hubRefusalCopy(err.reason);
+  const base = CEREMONY_FAILURE_COPY[err.kind];
+  if (err.kind === 'plan_limit' && err.reason) return { ...base, body: err.reason };
+  if (err.kind === 'approval_failed' && err.reason) return { ...base, body: `${base.body} Reason: ${err.reason}` };
+  return base;
+}
+
+// A hub reason code (snake_case), safe to show verbatim.
+const REASON_CODE = /^[a-z][a-z0-9_.:-]{0,63}$/;
+
+/**
+ * Why the device approval failed, as the panel may show it. Hub errors (they carry an
+ * HTTP status) give only their reason code or status, never their free text; an Error
+ * without a status is this app's own sentence (e.g. "did not ask for approval in time").
+ */
+export function approvalFailureReason(err: unknown): string {
+  const code = hubReason(err) || String((err as { code?: unknown } | null)?.code ?? '');
+  if (REASON_CODE.test(code)) return code;
+  const status = (err as { status?: unknown } | null)?.status;
+  if (typeof status === 'number') return `HTTP ${status}`;
+  if (err instanceof Error && err.message) return err.message.replace(/\s+/g, ' ').trim().slice(0, 200);
+  return '';
 }
 
 /** Map an HTTP answer of POST /v1/enrol (status null = the request never got an answer). */
@@ -199,7 +232,9 @@ export async function runEnableCeremony(deps: CeremonyDeps): Promise<{ bridgeId:
         } catch (err) {
           signal?.throwIfAborted();
           if (hubReason(err) === 'enrolment_not_current') throw new CeremonyError('expired', CEREMONY_FAILURE_COPY.expired.title);
-          throw new CeremonyError('approval_failed', CEREMONY_FAILURE_COPY.approval_failed.title);
+          if (isPlanLimitError(err)) throw new CeremonyError('plan_limit', CEREMONY_FAILURE_COPY.plan_limit.title, planLimitMessage(planLimitDetails(err)));
+          console.warn('[cloud bridge] the device approval failed:', err);
+          throw new CeremonyError('approval_failed', CEREMONY_FAILURE_COPY.approval_failed.title, approvalFailureReason(err));
         }
         deps.onStep?.('done');
         return outcome;
