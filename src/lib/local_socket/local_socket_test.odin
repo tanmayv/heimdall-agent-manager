@@ -153,3 +153,95 @@ shutdown_read_wakes_a_blocked_tcp_reader :: proc(t: ^testing.T) {
 		thread.destroy(reader)
 	}
 }
+
+// The bridge's bounded pty-host requests (its readiness ping included) dial this way.
+// On Windows a nonblocking AF_UNIX connect reports WSAEWOULDBLOCK while it completes;
+// reading that as a refusal made every ping fail and no Windows bridge could use its
+// PTY host.
+@(test)
+dial_nonblocking_reaches_a_listener :: proc(t: ^testing.T) {
+	tmp, _ := os.temp_dir(context.temp_allocator)
+	path := fmt.tprintf("%s/ls-nb-%d.sock", tmp, os.get_pid())
+	listener, lok := listen(path)
+	testing.expect(t, lok, "listen")
+	if !lok do return
+	defer {
+		close(listener)
+		remove_path(path)
+	}
+	client, cok := dial_nonblocking(path)
+	testing.expect(t, cok, "dial_nonblocking must connect to a live listener")
+	if !cok do return
+	defer close(client)
+	server, aok := accept(listener)
+	testing.expect(t, aok, "accept")
+	if !aok do return
+	defer close(server)
+
+	// The socket is nonblocking: no data is Would_Block, not a park and not an error.
+	buf: [16]byte
+	n, err := recv_ex(client, buf[:])
+	testing.expect_value(t, n, -1)
+	testing.expect_value(t, err, Error.Would_Block)
+
+	sent, serr := send_ex(client, transmute([]byte)string("ping"))
+	testing.expect_value(t, sent, 4)
+	testing.expect_value(t, serr, Error.None)
+	testing.expect_value(t, recv(server, buf[:]), 4)
+	testing.expect_value(t, string(buf[:4]), "ping")
+	testing.expect_value(t, send(server, transmute([]byte)string("pong")), 4)
+	ready, pok := poll_readable(client, 2000)
+	testing.expect(t, pok && ready, "the reply arrives")
+	n, err = recv_ex(client, buf[:])
+	testing.expect_value(t, n, 4)
+	testing.expect_value(t, err, Error.None)
+}
+
+// A path nobody listens on (missing, or left behind by a dead listener) fails, and fails
+// promptly: ensure_daemon polls it while a daemon starts.
+@(test)
+dial_nonblocking_fails_fast_without_a_listener :: proc(t: ^testing.T) {
+	tmp, _ := os.temp_dir(context.temp_allocator)
+	path := fmt.tprintf("%s/ls-nb-dead-%d.sock", tmp, os.get_pid())
+	started := time.tick_now()
+	s, ok := dial_nonblocking(path)
+	testing.expect(t, !ok, "a missing socket path must not connect")
+	if ok do close(s)
+
+	listener, lok := listen(path)
+	testing.expect(t, lok, "listen")
+	if !lok do return
+	close(listener)
+	defer remove_path(path)
+	s, ok = dial_nonblocking(path)
+	testing.expect(t, !ok, "a dead listener's socket file must not connect")
+	if ok do close(s)
+	testing.expect(t, time.tick_since(started) < 3 * time.Second, "both failures are prompt")
+}
+
+// A listener that stopped accepting (a wedged daemon) must never park the caller, however
+// full its backlog gets.
+@(test)
+dial_nonblocking_is_bounded_on_a_full_backlog :: proc(t: ^testing.T) {
+	tmp, _ := os.temp_dir(context.temp_allocator)
+	path := fmt.tprintf("%s/ls-nb-full-%d.sock", tmp, os.get_pid())
+	listener, lok := listen(path, 1)
+	testing.expect(t, lok, "listen")
+	if !lok do return
+	defer {
+		close(listener)
+		remove_path(path)
+	}
+	clients: [8]Socket
+	count := 0
+	defer for c in clients[:count] do close(c)
+	for _ in 0 ..< len(clients) {
+		started := time.tick_now()
+		s, ok := dial_nonblocking(path)
+		testing.expect(t, time.tick_since(started) < 3 * time.Second, "a dial is bounded")
+		if !ok do break
+		clients[count] = s
+		count += 1
+	}
+	testing.expect(t, count >= 1, "the backlog takes at least one connection")
+}

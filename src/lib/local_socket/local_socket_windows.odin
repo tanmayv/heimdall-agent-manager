@@ -187,8 +187,29 @@ dial_nonblocking :: proc(path: string) -> (Socket, bool) {
     nonblocking: u32 = 1
     if win.ioctlsocket(s, transmute(i32)win.FIONBIO, &nonblocking) != 0 { win.closesocket(s); return INVALID_SOCKET, false }
     addr := make_addr(path)
-    if win.connect(s, (^win.SOCKADDR_STORAGE_LH)(&addr), size_of(addr)) != 0 { win.closesocket(s); return INVALID_SOCKET, false }
+    if win.connect(s, (^win.SOCKADDR_STORAGE_LH)(&addr), size_of(addr)) != 0 {
+        if win.WSAGetLastError() != win.WSAEWOULDBLOCK || !connect_completes(s) { win.closesocket(s); return INVALID_SOCKET, false }
+    }
     return s, true
+}
+
+// CONNECT_WAIT bounds dial_nonblocking's wait for a connect in progress. A local
+// connect settles at once; the bound only matters for a listener that never answers.
+CONNECT_WAIT :: win.timeval{tv_sec = 1}
+
+// connect_completes waits for a nonblocking connect in progress. Unlike POSIX, Winsock
+// does not settle a nonblocking AF_UNIX connect inside the call: it fails with
+// WSAEWOULDBLOCK even when the listener is up, and the outcome arrives through select
+// (writable: connected, except: refused). select, not WSAPoll: WSAPoll does not report a
+// refused connect on Windows before 10 2004.
+@(private)
+connect_completes :: proc(s: Socket) -> bool {
+	writable := win.fd_set{fd_count = 1}
+	writable.fd_array[0] = s
+	refused := writable
+	wait := CONNECT_WAIT
+	// select leaves in each set only the sockets it is reporting.
+	return win.select(0, nil, &writable, &refused, &wait) > 0 && writable.fd_count == 1 && refused.fd_count == 0
 }
 send_ex :: proc(s: Socket, bytes: []byte) -> (int, Error) {
     n := send(s, bytes)

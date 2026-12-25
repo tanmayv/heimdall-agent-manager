@@ -7,6 +7,7 @@
 // syscalls; the API is identical:
 //
 //   dial(path)                 -> (Socket, ok)
+//   dial_nonblocking(path)     -> (Socket, ok)   a connected nonblocking socket; bounded
 //   listen(path, backlog)      -> (Socket, ok)   replaces a stale file; owner-only
 //   accept(listener)           -> (Socket, ok)
 //   pair()                     -> (a, b, ok)     a connected pair (tests, in-process)
