@@ -5,8 +5,11 @@
 #
 #   ./deploy.sh --account <id> (--image <registry tag> | --image-dir <dir with Dockerfile>) \
 #     --hub-url <https://hub> --worker-origin <https://worker> --ui-origins <https://app[,..]> \
-#     --ticket-public-key <b64url P-256 point> --hub-key-file <path> --state-key-file <path> \
+#     --ticket-public-key <b64url P-256 point> (--hub-key-file <path> --state-key-file <path> | --keep-secrets) \
 #     [--name heimdall-remote-bridge] [--hub-silence-limit-ms <ms>] [--confirm <account id>] [--dry-run]
+#
+# --keep-secrets updates an existing Worker (for example to a new image) and leaves
+# its HUB_KEY and STATE_KEY as they are: no key files are read or uploaded.
 #
 # --dry-run validates everything, writes the pinned config and runs
 # `wrangler deploy --dry-run` against it: no confirmation, no upload, no secrets.
@@ -14,10 +17,11 @@ set -eu
 cd "$(dirname "$0")"
 die() { echo "deploy.sh: $*" >&2; exit 2; }
 ACCOUNT=""; IMAGE=""; IMAGE_DIR=""; HUB_URL=""; WORKER_ORIGIN=""; UI_ORIGINS=""; TICKET_KEY=""
-HUB_KEY_FILE=""; STATE_KEY_FILE=""; NAME="heimdall-remote-bridge"; CONFIRM=""; SILENCE_MS=""; DRY_RUN=0
+HUB_KEY_FILE=""; STATE_KEY_FILE=""; NAME="heimdall-remote-bridge"; CONFIRM=""; SILENCE_MS=""; DRY_RUN=0; KEEP_SECRETS=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1; shift; continue ;;
+    --keep-secrets) KEEP_SECRETS=1; shift; continue ;;
   esac
   [ $# -ge 2 ] || die "$1 needs a value"
   case "$1" in
@@ -57,13 +61,17 @@ matches "($ORIGIN_RE)(,($ORIGIN_RE))*" "$UI_ORIGINS" \
 matches '[A-Za-z0-9_-]{80,100}' "$TICKET_KEY" || die "--ticket-public-key must be the base64url P-256 point"
 [ -z "$SILENCE_MS" ] || matches '[1-9][0-9]{4,8}' "$SILENCE_MS" \
   || die "--hub-silence-limit-ms must be whole milliseconds, 10000 or more"
-[ -f "$HUB_KEY_FILE" ] || die "--hub-key-file must name a file"
-[ -f "$STATE_KEY_FILE" ] || die "--state-key-file must name a file"
-# wrangler trims surrounding whitespace from a secret read on stdin: count without it.
-HUB_KEY_LEN=$(tr -d ' \t\r\n' < "$HUB_KEY_FILE" | wc -c | tr -d ' ')
-[ "$HUB_KEY_LEN" -ge 32 ] || die "the hub key must be at least 32 characters"
-grep -Eqx '[0-9a-fA-F]{64}' "$STATE_KEY_FILE" && [ "$(wc -l < "$STATE_KEY_FILE" | tr -d ' ')" -le 1 ] \
-  || die "the state key must be 64 hex characters"
+if [ "$KEEP_SECRETS" = 1 ]; then
+  [ -z "$HUB_KEY_FILE$STATE_KEY_FILE" ] || die "--keep-secrets leaves the secrets as they are: drop --hub-key-file and --state-key-file"
+else
+  [ -f "$HUB_KEY_FILE" ] || die "--hub-key-file must name a file (or pass --keep-secrets to keep the Worker's secrets)"
+  [ -f "$STATE_KEY_FILE" ] || die "--state-key-file must name a file"
+  # wrangler trims surrounding whitespace from a secret read on stdin: count without it.
+  HUB_KEY_LEN=$(tr -d ' \t\r\n' < "$HUB_KEY_FILE" | wc -c | tr -d ' ')
+  [ "$HUB_KEY_LEN" -ge 32 ] || die "the hub key must be at least 32 characters"
+  grep -Eqx '[0-9a-fA-F]{64}' "$STATE_KEY_FILE" && [ "$(wc -l < "$STATE_KEY_FILE" | tr -d ' ')" -le 1 ] \
+    || die "the state key must be 64 hex characters"
+fi
 
 if [ "$DRY_RUN" = 0 ]; then
   if [ -z "$CONFIRM" ]; then
@@ -120,6 +128,11 @@ if [ -n "$IMAGE_DIR" ]; then
 fi
 pin "$IMAGE"
 wrangler_deploy
+if [ "$KEEP_SECRETS" = 1 ]; then
+  # wrangler deploy keeps a Worker's existing secrets.
+  echo "deployed $NAME to account $ACCOUNT with image $IMAGE (secrets unchanged)"
+  exit 0
+fi
 # The Worker refuses every control call (401) and every container start (no state
 # key) until both secrets exist. If a step below fails, re-run deploy.sh.
 npx wrangler secret put HUB_KEY --config "$CFG" < "$HUB_KEY_FILE"

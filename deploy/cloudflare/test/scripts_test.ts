@@ -168,6 +168,22 @@ test('deploy.sh with a confirmed account deploys and passes secrets only on stdi
   assert.deepEqual(leftovers(), [], 'generated config removed');
 });
 
+test('deploy.sh --keep-secrets deploys the image and leaves the Worker\'s secrets alone', () => {
+  const s = sandbox();
+  const args = fullArgs(s).filter((a, i, all) => ![a, all[i - 1]].some((x) => x === '--hub-key-file' || x === '--state-key-file'));
+  const r = s.run('deploy.sh', [...args, '--keep-secrets', '--confirm', 'acc123']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(s.calls(), /npx wrangler deploy --config/);
+  assert.doesNotMatch(s.calls(), /secret put/);
+  assert.equal(s.stdin(), '', 'no secret read');
+  assert.match(r.stdout, /secrets unchanged/);
+  // Key files and --keep-secrets together are refused: which one wins would be a guess.
+  const both = s.run('deploy.sh', fullArgs(s, ['--keep-secrets', '--confirm', 'acc123']));
+  assert.notEqual(both.status, 0);
+  assert.match(both.stderr, /--keep-secrets/);
+  assert.deepEqual(leftovers(), [], 'generated config removed');
+});
+
 test('deploy.sh --name renames the Worker and its container application', () => {
   const s = sandbox();
   const r = s.run('deploy.sh', fullArgs(s, ['--confirm', 'acc123', '--name', 'rb-staging']));

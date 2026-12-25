@@ -99,9 +99,27 @@ Check first without an account login or upload: add `--dry-run`. It validates ev
 
 Every value is validated before anything runs: origins are `https://host[:port]` (UI origins may also be `http://localhost`), the ticket key is base64url, `--name` is lower-case letters, digits and dashes.
 
-**Order and partial failure.** The script deploys the Worker, then sets `HUB_KEY`, then `STATE_KEY`. Until both secrets exist the Worker is safe but useless: every control call gets 401 (no hub key) and a container start fails without starting anything (no state key). If a step fails, fix the cause and re-run `deploy.sh` with the same arguments; every step is repeatable. With `--image-dir`, a failed build or push prints wrangler's output and stops before the secrets.
+**Order and partial failure.** The script deploys the Worker, then sets `HUB_KEY`, then `STATE_KEY`. With `--keep-secrets` (no key files) it only deploys; the Worker keeps the secrets it has. Until both secrets exist the Worker is safe but useless: every control call gets 401 (no hub key) and a container start fails without starting anything (no state key). If a step fails, fix the cause and re-run `deploy.sh` with the same arguments; every step is repeatable. With `--image-dir`, a failed build or push prints wrangler's output and stops before the secrets.
 
 The script refuses to run without every argument, and it asks you to **type the account id** to confirm. Pass `--confirm <account id>` only for unattended runs. You need a wrangler login (`npx wrangler login`) for that account. Log out afterwards (`npx wrangler logout`) on shared machines.
+
+## Update to a release's image
+
+Every release tag `vX.Y.Z` builds the cloud bridge image (`Remote bridge image` workflow, artifact kept 30 days). After the hub is deployed at `vX.Y.Z`, move the Worker to the matching image:
+
+```sh
+npm ci
+./update-image.sh --version X.Y.Z --account <cloudflare account id> --probe-owner <owner id> --dry-run
+./update-image.sh --version X.Y.Z --account <cloudflare account id> --probe-owner <owner id>
+```
+
+It finds the successful image build for the tag's commit, downloads it into a temporary directory (removed afterwards; about 800 MB free disk needed), checks `SHA256SUMS` and that the image was built from that commit, then reads the live Worker's settings (`HUB_URL`, `WORKER_ORIGIN`, `UI_ORIGINS`, ticket key, timeouts) so nothing is retyped. It pushes the image as `<name>:X.Y.Z` and runs `deploy.sh --keep-secrets` (dry run first). The Worker keeps its `HUB_KEY` and `STATE_KEY`. Finally it probes `/v1/u/<owner>/status` (401 without a credential, 200 with the hub key, which goes to curl on stdin) and checks that the container application runs the new image with unchanged settings.
+
+- `--dry-run` downloads and checks the image and runs the deploy dry run, but pushes and deploys nothing.
+- `--hub-key-file` defaults to `~/heimdall-secrets/prod/hub.key` (used only for the probe). `--confirm <account id>` skips the typed confirmation for unattended runs.
+- **Rollback:** run it again with the previous version. Old tags stay in the registry, but the build artifact expires after 30 days; re-run the workflow on the tag (`gh workflow run remote-bridge-image.yml --ref vX.Y.Z`) if it has gone.
+- Running cloud bridges keep their old image until their next start.
+- Every check runs before the push; any failure stops before the Worker changes. A changed `DRAIN_DEADLINE_MS` is refused (deploy.sh takes it from `wrangler.jsonc`).
 
 ## Tear down
 
