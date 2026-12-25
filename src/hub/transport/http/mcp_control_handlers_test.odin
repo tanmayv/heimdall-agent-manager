@@ -348,14 +348,14 @@ test_mcp_control_instructions_lead_with_purpose_and_keep_rules :: proc(t:^testin
 	text,_:=result["instructions"].(json.String)
 	instructions:=string(text)
 	testing.expectf(t,strings.has_prefix(instructions,"Ninjy is the user's system of record"),"%s",instructions)
-	for phrase in ([]string{"what am I working on","this week","status of X","what did we decide","remember","chains.list","memories.list","memories.create","stays pending","recall.search finds earlier work, decisions and dead ends","if search is unavailable","Use only the tools in tools/list","without being asked","tasks.comment","ask if several fit","Tell the user you recorded it","If work.start is not in tools/list","ham-ctl instead","another provider sees only Ninjy","next step","tasks.get with include_comments","external agent permission"}) do testing.expectf(t,strings.contains(instructions,phrase),"missing %q",phrase)
+	for phrase in ([]string{"what am I working on","this week","status of X","what did we decide","remember","chains.list","memories.list","memories.create","stays pending","recall.search finds earlier work, decisions and dead ends","if search is unavailable","Use only the tools in tools/list","a review or document","tasks.comment","ask if several fit","Tell the user","If work.start is not in tools/list","ham-ctl instead","another provider sees only Ninjy","next step","tasks.get with include_comments","external agent permission"}) do testing.expectf(t,strings.contains(instructions,phrase),"missing %q",phrase)
 	testing.expect(t,strings.has_suffix(instructions,strings.concatenate({"Rules: ",MCP_CONTROL_RULES})))
 	testing.expect(t,strings.index(instructions,"Rules: ")>strings.index(instructions,"chains.list"))
 	for rule in ([]string{"Act as the connected user","Task and runtime writes can dispatch work","Reuse a stable request_id","configuration_revision","Runtime acceptance is not readiness","Hold and checkpoint active task leases","Coordinator messages appear as the connected user","No review approval authority","stopping condition and budget","Never automatically retry an ambiguous chains.create result","Default decryption requires an approved unlocked device","hosted decryption requires explicit connection consent"}) do testing.expectf(t,strings.contains(MCP_CONTROL_RULES,rule),"rule %q missing",rule)
 	// What a client that cuts the text still shows.
 	testing.expectf(t,len(instructions)<=MCP_CLIENT_TEXT_MAX,"instructions are %d bytes, over %d",len(instructions),MCP_CLIENT_TEXT_MAX)
 	opening:=instructions[:min(len(instructions),MCP_CLIENT_LEAD_MAX)]
-	for phrase in ([]string{"what am I working on","recall.search before substantial work","Record: ","work.start","work.finish","without being asked","any provider can continue it","Never log your own work with tasks.create or chains.create"}) do testing.expectf(t,strings.contains(opening,phrase),"%q is not in the first %d bytes",phrase,MCP_CLIENT_LEAD_MAX)
+	for phrase in ([]string{"even if the user does not ask","recall.search before substantial work","work.start","work.finish before your last reply","load them first (tool search)","any provider can continue it","Never log your own work with tasks.create or chains.create"}) do testing.expectf(t,strings.contains(opening,phrase),"%q is not in the first %d bytes",phrase,MCP_CLIENT_LEAD_MAX)
 }
 
 mcp_large_body :: proc(prefix,suffix:string)->string {
@@ -411,6 +411,19 @@ test_mcp_tools_catalog_has_no_top_level_schema_combinators :: proc(t:^testing.T)
 		}
 		kind,_:=schema["type"].(json.String)
 		testing.expectf(t,string(kind)=="object","%s: inputSchema type %s",name,kind)
+	}
+}
+
+// Clients that list tools by name only must still show the two that begin a piece
+// of work, or agents never open them. Each one costs context, so keep it to these.
+@(test)
+test_mcp_tools_that_begin_work_load_upfront :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	catalog:[]struct {name,description:string,_meta:struct {always:bool `json:"anthropic/alwaysLoad"`}}
+	if !testing.expect(t,json.unmarshal_string(#load("mcp_tools.json",string),&catalog,.JSON)==nil) do return
+	for tool in catalog {
+		testing.expectf(t,tool._meta.always==(tool.name=="work.start" || tool.name=="recall.search"),"%s",tool.name)
+		if tool._meta.always do testing.expectf(t,len(tool.description)<=MCP_CLIENT_TEXT_MAX,"%s is cut",tool.name)
 	}
 }
 
