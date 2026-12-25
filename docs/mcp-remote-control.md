@@ -84,6 +84,14 @@ using its existing unsealed keyring. It gains no directory approval or wrap
 privilege. One bridge gets up to 1.5 seconds before browser fallback, within the
 four-second device budget. No new pairing/recovery/key-transfer flow is used.
 
+The connector's address is `<ui_origin>/api/v1/mcp`, which can be on another host
+than the hub API the bridge connects to. The bridge accepts the address that the
+approved device signed in the consent, over HTTPS; plain HTTP only when it is the
+bridge's own hub. A refused job gets no answer; the bridge logs
+`mcp: connector request refused: <reason>` with one fixed word: `vault_locked`,
+`epoch_floor`, `bridge_identity`, `resource_address`, `not_verified`,
+`transform_failed` or `deadline_passed`.
+
 The existing user WebSocket carries only a bounded availability hint. Browser
 registration, job fetch and replies use signed-device HTTP (same-origin session,
 or native OIDC with its existing v2 proof). This refines the plan's proposed

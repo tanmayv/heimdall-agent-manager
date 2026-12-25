@@ -1,8 +1,10 @@
 package main
 
 import "base:runtime"
+import "core:encoding/json"
 import "core:strings"
 import "core:testing"
+import vault "odin_test:lib/vault"
 import ws "odin_test:lib/ws"
 
 @(test)
@@ -34,4 +36,35 @@ test_mcp_dispatch_never_caches_plaintext_worker_results :: proc(t:^testing.T) {
 	bridge_command_dispatch_drain(&closed,3)
 	testing.expect_value(t,len(bridge_dispatch_outputs),0)
 	testing.expect_value(t,bridge_dispatch_outbox_bytes,0)
+}
+
+// A hub serves its API and its UI, which names the connector, on different hosts.
+@(test)
+test_mcp_job_names_the_connector_address_not_the_hub_api :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	v:struct {now_ms:i64,keyring_hex,bridge_device_id:string,job:vault.Control_Job}
+	if !testing.expect(t,json.unmarshal_string(#load("../../tests/fixtures/mcp_worker_v2.json",string),&v,.JSON)==nil) do return
+	raw:=make([]byte,len(v.keyring_hex)/2)
+	testing.expect(t,vault.hex_decode_into(raw,v.keyring_hex))
+	kr,parsed:=vault.keyring_parse(raw,v.job.owner)
+	defer vault.keyring_wipe(&kr)
+	dir,verified:=vault.directory_verify(v.job.directory)
+	if !testing.expect(t,parsed && verified) do return
+	root:=dir.ever_approved[dir.root_device_id]
+	pin,pinned:=vault.root_pin_from_hex(dir.root_device_id,root.sign_alg,dir.root_public_key)
+	testing.expect(t,pinned)
+
+	for hub in ([]string{"https://hub.example","https://api.other.example","http://127.0.0.1:8081"}) {
+		testing.expect_value(t,bridge_mcp_job_refusal(v.job,v.job.owner,v.bridge_device_id,hub,&kr,&pin,v.now_ms),"")
+	}
+	// Another address than the one the user's device signed is refused, even with a
+	// digest the hub recomputed.
+	bad:=v.job;bad.resource="https://api.other.example/api/v1/mcp";bad.digest=vault.control_job_digest(bad)
+	testing.expect_value(t,bridge_mcp_job_refusal(bad,bad.owner,v.bridge_device_id,"https://api.other.example",&kr,&pin,v.now_ms),"not_verified")
+	for resource in ([]string{"","http://hub.example/api/v1/mcp","https://hub.example/api/v1/other","https://hub.example/x/api/v1/mcp","https://hub.example/api/v1/mcp?a=b"}) {
+		bad.resource=resource;bad.digest=vault.control_job_digest(bad)
+		testing.expect_value(t,bridge_mcp_job_refusal(bad,bad.owner,v.bridge_device_id,"https://api.other.example",&kr,&pin,v.now_ms),"resource_address")
+	}
+	pin.sign_pub[1]~=1
+	testing.expect_value(t,bridge_mcp_job_refusal(v.job,v.job.owner,v.bridge_device_id,"https://hub.example",&kr,&pin,v.now_ms),"not_verified")
 }
