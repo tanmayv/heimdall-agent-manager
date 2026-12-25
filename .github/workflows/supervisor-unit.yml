@@ -36,8 +36,9 @@ concurrency:
   group: supervisor-unit-${{ github.ref }}
   cancel-in-progress: true
 env:
-  # Packages under test; one `odin test` run each.
-  PACKAGES: src/supervisor/resolver src/supervisor/engine src/supervisor/procs src/supervisor/runtimectl src/supervisor/service
+  # Packages under test; one `odin test` run each. local_socket is the bridge <-> pty-host
+  # transport: this is the only place its Windows half runs under test.
+  PACKAGES: src/lib/local_socket src/supervisor/resolver src/supervisor/engine src/supervisor/procs src/supervisor/runtimectl src/supervisor/service
 jobs:
   unix:
     name: odin test (${{ matrix.os }})
