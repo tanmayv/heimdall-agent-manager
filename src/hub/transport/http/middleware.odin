@@ -1,5 +1,6 @@
 package http
 
+import rb "odin_test:hub/service/remote_bridge"
 import "core:strings"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
@@ -112,6 +113,7 @@ require_auth_any :: proc(auth: ^auth_service.Auth_Service, req: Request) -> (con
 		return contracts.Auth_Context{}, false, respond_error(err, req.request_id)
 	}
 	if refused, refusal := seat_scope_refusal(ctx, req); refused do return contracts.Auth_Context{}, false, refusal
+	note_instance_activity(ctx)
 	gated, gate_ok, gate_resp := oidc_device_gate(auth, ctx, req)
 	return budget_gate(gated, gate_ok, gate_resp, req)
 }
@@ -145,6 +147,18 @@ require_auth_or_bridge_token :: proc(auth: ^auth_service.Auth_Service, req: Requ
 		return contracts.Auth_Context{}, false, respond_error(err, req.request_id)
 	}
 	if refused, refusal := seat_scope_refusal(ctx, req); refused do return contracts.Auth_Context{}, false, refusal
+	note_instance_activity(ctx)
 	gated, gate_ok, gate_resp := oidc_device_gate(auth, ctx, req)
 	return budget_gate(gated, gate_ok, gate_resp, req)
+}
+
+// note_instance_activity (C5.2, plan §3.3): an agent instance's call relayed by its
+// bridge (the agent REST relay, chat sent by the instance, lease verbs) is activity
+// that keeps a remote bridge from idling. Called where an Instance_Token context is
+// resolved: require_auth_any, require_auth_or_bridge_token and
+// require_instance_action_auth (require_auth rejects bridge bearers). Throttled and a
+// no-op for a local bridge or a hub without cloud bridges.
+note_instance_activity :: proc(ctx: contracts.Auth_Context) {
+	if ctx.kind != .Instance_Token || ctx.bridge_id == "" || ctx.agent_instance_id == "" do return
+	rb.note_activity(instance_activity_bridges, ctx.bridge_id)
 }

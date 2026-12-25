@@ -13,6 +13,11 @@ package agent
 // (launch_pending_starts, called by the report hook), through start_begin with a CAS
 // that takes the pending start only while it is still set.
 //
+// C9 9.4: a wake for new input (User_Message, Chain_Message, Coordinator_Wake,
+// Event_Wake) of an instance whose cloud bridge drained waits the same way. The
+// drained bridge answers the previous-exit check (agent_liveness: Exited,
+// container_stopped); an automatic wake never clears the owner's stop.
+//
 //   start answer             start_begin
 //   Refused, Off, Reenroll,  synchronous refusal, nothing recorded
 //   Not_Configured,
@@ -56,10 +61,73 @@ Remote_Start_Decision :: enum u8 {
 	Pending,    // record a pending start
 }
 
-// start_reason_may_wait: the starts that may wait for a remote bridge. Restart,
-// failover, reconfiguration, wakes and matcher launches keep requiring a live bridge.
+// start_reason_may_wait: the starts that may wait for a remote bridge: the owner's
+// own starts, and (C9 9.4) the wakes of an instance whose cloud bridge drained (a
+// message to it, a coordinator wake, an event wake). Restart, failover,
+// reconfiguration, lease wakes and matcher launches keep requiring a live bridge.
 start_reason_may_wait :: proc(reason: Start_Reason) -> bool {
+	return start_reason_owner_start(reason) || start_reason_message_wake(reason)
+}
+
+// start_reason_owner_start: the owner's own start. Only these skip start_begin's
+// previous-exit check on a remote bridge that is not live (start_remote_not_live);
+// a wake needs the Exited answer of a drained cloud bridge (agent_liveness,
+// container_stopped).
+start_reason_owner_start :: proc(reason: Start_Reason) -> bool {
 	return reason == .User_Start || reason == .Instance_Create || reason == .Chain_Create
+}
+
+// start_reason_message_wake (C9 9.4): a wake for new input to an instance that slept
+// with its cloud bridge. A failed bridge start clears the pending start with its
+// card (pending_start_fail) and the owner retries; nothing retries on its own.
+start_reason_message_wake :: proc(reason: Start_Reason) -> bool {
+	#partial switch reason {
+	case .User_Message, .Chain_Message, .Coordinator_Wake, .Event_Wake:
+		return true
+	}
+	return false
+}
+
+// start_reason_clears_user_stop: a pending start by the owner (their start, a new
+// instance or chain, their own message) supersedes their earlier stop. An automatic
+// wake (Coordinator_Wake, Event_Wake) never does: it is refused (user_stopped).
+start_reason_clears_user_stop :: proc(reason: Start_Reason) -> bool {
+	#partial switch reason {
+	case .User_Start, .Instance_Create, .Chain_Create, .User_Message, .Chain_Message:
+		return true
+	}
+	return false
+}
+
+// start_reason_new_work: the starts that do not wait for a remote bridge but begin
+// new work on it, so a record-named remote bridge admits them first (shared rules §3:
+// start_begin consults admission whatever the bridge's state, connected included).
+// Over the monthly limit or under a pause they are refused with the admission reason.
+// Not gated, because they continue work that was already admitted: Lease_Wake (the
+// grant passed the grant re-read), Context_Rollover, Provider_Failover and
+// Reconfiguration (a live agent relaunched), Remote_Pending_Start (admitted when the
+// pending start was recorded). The waiting starts (start_reason_may_wait, which since
+// C9 9.4 include the message wakes User_Message, Chain_Message, Coordinator_Wake and
+// Event_Wake) are admitted in start_remote_decide's own branch.
+start_reason_new_work :: proc(reason: Start_Reason) -> bool {
+	#partial switch reason {
+	case .User_Restart, .Coordinator_Dispatch, .Bridge_Wake:
+		return true
+	}
+	return false
+}
+
+// remote_start_admission refuses a new-work start on a record-named remote bridge
+// that admission does not admit (C5: monthly limit, pause, hold, plan).
+@(private = "file")
+remote_start_admission :: proc(service: ^Agent_Service, bridge: domain.Bridge) -> domain.Domain_Error {
+	_, named, rerr := iface.remote_bridge_find_by_bridge(service.remote_bridges.repo, bridge.bridge_id)
+	if rerr.code != .None do return rerr // fail closed
+	if !named do return {}
+	adm, aerr := remote_bridge_service.admission(service.remote_bridges, bridge.owner_user_id)
+	if aerr.code != .None do return aerr
+	if !adm.ok do return placement.choice_error(placement.admission_refusal(adm.reason))
+	return {}
 }
 
 // remote_bridge_reported: the bridge has a live connection that applied its catalogue
@@ -80,7 +148,7 @@ pending_bridge_live :: proc(service: ^Agent_Service, bridge: domain.Bridge) -> b
 // start_remote_not_live: a start that may wait, on a remote bridge with no live
 // connection (start_begin then never refuses on an unconfirmable old process).
 start_remote_not_live :: proc(service: ^Agent_Service, inst: domain.Agent_Instance, reason: Start_Reason) -> bool {
-	if !start_reason_may_wait(reason) || service.remote_bridges == nil do return false
+	if !start_reason_owner_start(reason) || service.remote_bridges == nil do return false
 	bridge, found, _ := iface.bridge_get_bridge(service.bridges, inst.bridge_id)
 	if !found do return false
 	defer domain.bridge_destroy(&bridge)
@@ -90,7 +158,13 @@ start_remote_not_live :: proc(service: ^Agent_Service, inst: domain.Agent_Instan
 // start_remote_decide is start_begin's remote branch. It has no side effect besides
 // clearing the owner's user_stop hold for an owner UI action (clear, then admit).
 start_remote_decide :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, bridge: domain.Bridge, reason: Start_Reason) -> (Remote_Start_Decision, remote_bridge_service.Start_Retry, domain.Domain_Error) {
-	if !start_reason_may_wait(reason) || bridge.kind != "remote" || service.remote_bridges == nil do return .Not_Remote, .Never_After_Failure, {}
+	if bridge.kind != "remote" || service.remote_bridges == nil do return .Not_Remote, .Never_After_Failure, {}
+	if !start_reason_may_wait(reason) {
+		if start_reason_new_work(reason) {
+			if aerr := remote_start_admission(service, bridge); aerr.code != .None do return .Not_Remote, .Never_After_Failure, aerr
+		}
+		return .Not_Remote, .Never_After_Failure, {}
+	}
 	rec, named, rerr := iface.remote_bridge_find_by_bridge(service.remote_bridges.repo, bridge.bridge_id)
 	if rerr.code != .None do return .Not_Remote, .Never_After_Failure, rerr
 	if !named do return .Not_Remote, .Never_After_Failure, {}
@@ -134,8 +208,12 @@ pending_start_refusal_choice :: proc(st: remote_bridge_service.Start_Status) -> 
 }
 
 // start_pending_ticket records the pending start (idempotent: a second start while
-// pending is the same answer and starts nothing new).
-start_pending_ticket :: proc(service: ^Agent_Service, inst: domain.Agent_Instance, retry: remote_bridge_service.Start_Retry) -> (Start_Ticket, domain.Domain_Error) {
+// pending is the same answer and starts nothing new). An automatic wake of an
+// instance its owner stopped records nothing (C9 9.4: the user stop stays sticky).
+start_pending_ticket :: proc(service: ^Agent_Service, inst: domain.Agent_Instance, retry: remote_bridge_service.Start_Retry, reason: Start_Reason) -> (Start_Ticket, domain.Domain_Error) {
+	if inst.stopped_by != "" && !start_reason_clears_user_stop(reason) {
+		return {}, domain.domain_error(.Conflict, "the owner stopped this instance", `{"code":"user_stopped"}`)
+	}
 	existing, gerr := iface.agent_pending_start_get(service.agents, inst.agent_instance_id)
 	if gerr.code != .None do return {}, gerr
 	kick := false
@@ -159,7 +237,18 @@ start_pending_ticket :: proc(service: ^Agent_Service, inst: domain.Agent_Instanc
 		next.last_error_json = ""
 		next.status_message = ""
 	}
-	if inst.stopped_by != "" || old_card {
+	// C9 9.4: recorded while the instance's cloud container is stopped. Keep that
+	// evidence on the row (stopped, container_stopped): the launch runs after the
+	// bridge connected again, when the bridge record no longer says so, and a new
+	// container cannot answer for this generation's process.
+	contained := inst.run_count > 0 && cloud_container_stopped(service, inst.bridge_id) &&
+		!(inst.status_message == CONTAINER_STOPPED_STATUS && inst.stopped_at != "")
+	if contained {
+		next.runtime_status, next.startup_status, next.activity_status = "stopped", "stopped", "idle"
+		next.status_message = CONTAINER_STOPPED_STATUS
+		next.stopped_at = platform.clock_now(service.clock)
+	}
+	if inst.stopped_by != "" || old_card || contained {
 		next.stopped_by = ""
 		next.updated_at = platform.clock_now(service.clock)
 		if _, saved, serr := iface.agent_save_instance(service.agents, next); !saved {

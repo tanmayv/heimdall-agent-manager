@@ -1,5 +1,6 @@
 package http
 
+import rb "odin_test:hub/service/remote_bridge"
 import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
@@ -171,6 +172,9 @@ agent_instance_stream_handler :: proc(ctx: rawptr, req: Request, client: net.TCP
 		project_service.ws_track_rejected(project_service.WS_KIND_AGENT_STREAM, "other")
 		return
 	}
+	// C5.2: open from here to handler return (function scope, so the defer runs then).
+	rb.stream_open(h.remote_bridges, inst.bridge_id)
+	defer rb.stream_close(h.remote_bridges, inst.bridge_id)
 
 	// Telemetry (plan 3.4): open from here to handler return. tx bytes are counted by
 	// the pane viewer writer, which owns every write to this socket; rx bytes and the

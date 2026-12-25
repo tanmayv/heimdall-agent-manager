@@ -329,6 +329,9 @@ route :: proc(method, params: string) -> Route {
 		return Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "events", "unwatch")}
 	case "agent.events.subscriptions":
 		return Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "events", "subscriptions")}
+	// C9 9.1: the calling instance sleeps until an event of a listed type or a time.
+	case "agent.agents.sleep":
+		return Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "sleep")}
 
 	// ---- channel ----------------------------------------------------------
 	case "agent.channel.read":
@@ -506,6 +509,7 @@ method_allowed :: proc(method: string) -> bool {
 	     // chat + self/misc
 	     "agent.channel.read", "agent.channel.send", "agent.channel.history",
 	     "agent.events.next", "agent.events.ack", "agent.events.watch", "agent.events.unwatch", "agent.events.subscriptions",
+	     "agent.agents.sleep",
 	     "agent.voice.transfer", "agent.chat.send", "agent.chat.prepare_reply", "agent.chat.read", "agent.chat.assistant_message", "agent.chat.previous_context",
 	     "agent.context.get", "agent.conversation.set_title",
 	     "agent.topic.list", "agent.topic.show", "agent.topic.create", "agent.topic.append", "agent.topic.edit", "agent.topic.pin", "agent.topic.archive", "agent.topic.unarchive", "agent.topic.batch",

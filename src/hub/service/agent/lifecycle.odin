@@ -84,6 +84,13 @@ STOP_LEASE_REVOKED           :: Stop_Reason("lease_revoked")
 STOP_COORDINATOR_IDLE        :: Stop_Reason("coordinator_idle")
 STOP_COORDINATOR_IDLE_DONE   :: Stop_Reason("coordinator_idle_completed")
 STOP_ACTION_FRESH_PER_RUN    :: Stop_Reason("action_fresh_per_run")
+// C9 9.1: the instance asked to sleep (`ham-ctl agent sleep`); an event of a
+// listed type or its sleep_until wakes it. Not a user stop.
+STOP_AGENT_SLEEP             :: Stop_Reason("agent_sleep")
+// C9 9.2: a holder on a cloud bridge whose lease became a waiting claim
+// (submitted or blocked) is stopped after a short grace; a grant relaunches it.
+// Not a user stop.
+STOP_WAITING_REMOTE          :: Stop_Reason("waiting_remote")
 
 // Every reason a caller outside the service may send (UI, MCP, ham-ctl).
 STOP_USER_FORCE              :: Stop_Reason("user_force_stop")

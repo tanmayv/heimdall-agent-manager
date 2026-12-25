@@ -85,6 +85,7 @@ grant_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request) -> (domain.Task
 grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stopping: bool) -> (domain.Task_Lease, bool, domain.Domain_Error) {
 	req := req
 	task := req.task
+	if err := remote_bridge_grant_refusal(svc, req.instance.bridge_id if req.instance.bridge_id != "" else req.placement.bridge_id); err.code != .None do return {}, false, err
 	if task.workflow_run_id != "" {
 		wf, ok, err := workflow_context(svc, task.workflow_run_id, task.owner_user_id)
 		if !ok do return {}, false, err
@@ -332,7 +333,9 @@ instance_id_is_external :: proc(svc: ^Service, instance_id: string) -> bool {
 // The holder keeps its process by default: a worker is not stopped or
 // re-bootstrapped per attempt or review round, only when its task becomes done
 // or cancelled (clear_task_claims_in_uow) or its context rolls over on the
-// bridge. stop_holder=true is for the agent's own `lease handoff` (it asked for
+// bridge. On a cloud bridge a holder whose lease becomes a waiting claim keeps
+// it only for a grace window (C9 9.2, fire_waiting_remote_stop); the claim stays
+// and the next grant relaunches it. stop_holder=true is for the agent's own `lease handoff` (it asked for
 // a fresh context window) and for a dispatch failure on a live-but-broken child.
 release_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease, actor: Actor, event_kind: string, payload_json: string, outcome: string, stop_holder := false, vcs := "", submission_bridge := "", release_claim := false) -> (domain.Task, bool, domain.Domain_Error) {
 	task, tok, terr := iface.taskchain_get_task(svc.repo, lease.task_id)
@@ -351,6 +354,9 @@ release_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease, actor: 
 		match_scope_note_claim_freed(lease)
 		refolded, _, ok, err := record_event(svc, u, task, actor, event_kind, payload_json, submission_bridge=submission_bridge, submission_vcs=vcs)
 		if ok do close_attempt(svc, u, lease, outcome)
+		// C9 9.2: a cloud-bridge holder keeps its process only for a grace
+		// window after it submits or blocks (time to comment or message).
+		if ok && !coordinator && (event_kind == EV_SUBMITTED || event_kind == EV_BLOCKED) do arm_waiting_remote_stop(svc, waiting)
 		return refolded, ok, err
 	}
 	if deleted, derr := delete_claim(svc, lease, vcs); !deleted {
@@ -395,10 +401,15 @@ STOP_REASON_REVIEW_POSTED :: agent.STOP_REVIEW_POSTED
 STOP_REASON_IDLE_TTL :: agent.STOP_IDLE_TTL
 STOP_REASON_HANDOFF :: agent.STOP_LEASE_HANDOFF
 STOP_REASON_INVALIDATED :: agent.STOP_LEASE_INVALIDATED
+// C9 9.1: an `agent sleep` stop; a grant supersedes it like the lease system's own.
+STOP_REASON_AGENT_SLEEP :: agent.STOP_AGENT_SLEEP
+// C9 9.2: a cloud-bridge holder stopped after its waiting-claim grace
+// (fire_waiting_remote_stop); the next grant relaunches it and clears it.
+STOP_REASON_WAITING_REMOTE :: agent.STOP_WAITING_REMOTE
 
 lease_stop_reason :: proc(stored: string) -> bool {
 	reason := agent.Stop_Reason(stored)
-	return reason == STOP_REASON_TASK_COMPLETED || reason == STOP_REASON_REVIEW_POSTED || reason == STOP_REASON_IDLE_TTL || reason == STOP_REASON_CAPACITY_YIELD || reason == STOP_REASON_HANDOFF || reason == STOP_REASON_INVALIDATED
+	return reason == STOP_REASON_TASK_COMPLETED || reason == STOP_REASON_REVIEW_POSTED || reason == STOP_REASON_IDLE_TTL || reason == STOP_REASON_CAPACITY_YIELD || reason == STOP_REASON_HANDOFF || reason == STOP_REASON_INVALIDATED || reason == STOP_REASON_AGENT_SLEEP || reason == STOP_REASON_WAITING_REMOTE
 }
 
 // stop_instance_in_uow records the stop intent, then queues the stop effect:
@@ -1444,4 +1455,27 @@ clear_task_claims_in_uow :: proc(svc: ^Service, u: ^Uow, task: domain.Task) -> b
 		arm_idle_ttl(svc, inst.agent_instance_id, fleet_idle_ttl(svc, task.chain_id, task.owner_user_id, inst.agent_id), now)
 	}
 	return true
+}
+
+// remote_bridge_grant_refusal re-reads a remote bridge's record INSIDE the grant's write
+// unit of work (C5 plan §3.3): a grant is refused unless the record is connected or one
+// of C4's waiting states (sleeping, starting). So a grant that read connected before an
+// idle drain's CAS but commits after it is refused and requeued, and the drain's busy
+// re-check sees every grant that committed before the CAS. A local bridge (no record
+// names it) is never refused here. C5.3: a connected bridge's grant also passes
+// admission (monthly limit, pause, hold, plan): every grant, including a reused live
+// instance that never reaches placement_problem, comes through here.
+remote_bridge_grant_refusal :: proc(svc: ^Service, bridge_id: string) -> domain.Domain_Error {
+	if svc.remote_bridges == nil || bridge_id == "" do return {}
+	rec, named, err := iface.remote_bridge_find_by_bridge(svc.remote_bridges, bridge_id)
+	if err.code != .None do return err // fail closed
+	if !named do return {}
+	#partial switch rec.state {
+	case .Connected:
+		if reason, message := remote_admission_problem(svc, rec.owner_user_id); reason != "" do return domain.domain_error(.Conflict, message)
+		return {}
+	case .Sleeping, .Starting:
+		return {}
+	}
+	return domain.domain_error(.Conflict, "the remote bridge is stopping or not enrolled; the task waits")
 }

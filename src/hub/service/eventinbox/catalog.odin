@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:mem"
 import "core:time"
 import "core:strings"
+import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import nats "odin_test:lib/nats"
 
@@ -90,10 +91,7 @@ catalog_read :: proc(conn: ^nats.Connection, owner, chain, cursor: string, limit
 				event_chain := catalog_chain(obj)
                 chain_ok := event_chain != ""
 				typ, type_ok := obj["type"].(json.String)
-				catalog := false
-				switch string(typ) {
-				case "chain.state", "task.state", "task.review_requested_from_user", "task.blocked_on_human", "task.requirements_changed", "task.review_verdict", "task.merge_conflict", "task.lease_stalled", "chain.work_finished", "chain.knowledge_check": catalog = true
-				}
+				catalog := contracts.event_catalog_type(string(typ))
 				if object && tenant_ok && string(tenant) == owner && chain_ok && (chain == "" || string(event_chain) == chain) && type_ok && catalog {
 					append(&page.events, value)
 				} else {json.destroy_value(value)}

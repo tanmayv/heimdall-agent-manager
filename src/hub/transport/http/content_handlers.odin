@@ -733,7 +733,9 @@ restart_stopped_conversation_instance :: proc(h:^Content_Handlers, auth:contract
   // With its bridge offline (or revoked) or deleted the agent cannot
   // start now. Wakes retry an offline bridge and give up on a deleted one; a
   // chat send stores the message either way (send_chat_message).
-  if connected, exists := agent_service.instance_bridge_connected(h.agents, c.agent_instance_id); !connected {
+  // C9 9.4: a sleeping (or starting, draining) cloud bridge is not connected
+  // but a message wakes it: ensure_running records the pending start.
+  if connected, exists := agent_service.instance_bridge_connected(h.agents, c.agent_instance_id); !connected && !agent_service.instance_message_wakes_cloud_bridge(h.agents, c.agent_instance_id) {
    if !exists do return false, domain.domain_error(.Not_Found, "the agent's bridge was removed", MESSAGE_BRIDGE_REMOVED_DETAILS)
    return false, domain.domain_error(.Bridge_Offline, "the agent's bridge is offline")
   }

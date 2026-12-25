@@ -227,6 +227,10 @@ fire_coordinator_idle :: proc(svc: ^Service, t: Timer, now_ms: i64) -> (stop: Co
 	// A user event since arming moved the stamp: the newer timer owns it.
 	if !sfound || stamp != t.armed do return {}, false
 	if now_ms < to_ms(stamp) + i64(secs) * 1000 do return {}, false
+	// C9 9.4: a coordinator on a disconnected cloud bridge sleeps with the bridge
+	// drain (its container stops; agent_liveness then answers container_stopped).
+	// Nothing to stop and nothing to retry: a relaunch re-arms at start-success.
+	if cloud_bridge_away(svc, inst.bridge_id) do return {}, false
 	fact := match_process_fact(svc, nil, inst, domain.Task_Chain_ID(inst.chain_id))
 	if inst.stopped_by == agent.STOPPED_BY_USER || fact.state == .Exited || fact.reason == .never_started do return {}, false
 	chains := coordinated_chains(svc, inst)
@@ -269,6 +273,18 @@ coordinator_idle_stop_after_commit :: proc(svc: ^Service, stop: Coordinator_Idle
 		fmt.eprintfln("[taskv2] coordinator %s stopped: %s", stop.instance_id, stop.reason)
 		return
 	}
+	// A stop that failed because the cloud bridge went away is not retried (the
+	// drain ends the coordinator; see fire_coordinator_idle).
+	if inst, found, _ := iface.agent_get_instance(svc.agents, stop.instance_id); found && cloud_bridge_away(svc, inst.bridge_id) {
+		fmt.eprintfln("[taskv2] coordinator idle stop of %s (%s) failed: %s; its cloud bridge is disconnected, not retrying", stop.instance_id, stop.reason, msg)
+		return
+	}
 	fmt.eprintfln("[taskv2] coordinator idle stop of %s (%s) failed: %s; retrying", stop.instance_id, stop.reason, msg)
 	timers_arm(svc, stop.kind, stop.instance_id, now_ms + COORDINATOR_IDLE_RETRY_SECONDS * 1000, stop.armed)
+}
+
+// cloud_bridge_away (C9 9.4): the instance's bridge is a cloud bridge that is not
+// connected. Local bridges keep today's retry: no reconnect re-arms the idle timers.
+cloud_bridge_away :: proc(svc: ^Service, bridge_id: string) -> bool {
+	return bridge_is_cloud(svc, bridge_id) && !bridge_connected(svc, bridge_id)
 }

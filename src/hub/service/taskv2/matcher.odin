@@ -607,6 +607,10 @@ Pick :: struct {
 	reuse_note: string, // why an existing instance was not reused (jit only)
 }
 
+// STOP_IN_FLIGHT_REMATCH_MS: how soon a grant that waits for its holder's stop
+// to land looks again (the holder's exit report also rematches; this is the safety net).
+STOP_IN_FLIGHT_REMATCH_MS :: 5000
+
 // pick_instance chooses WHO runs a grant for `fleet`, over all bridges unless
 // `restrict` names one (task pin or fleet-row bridge; REQ-SCHED-30/31):
 //   1. the holder of a waiting claim on the task (rework, a parked review);
@@ -647,6 +651,13 @@ pick_instance :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 			if fact.state == .Unknown && fact.reason != .never_started do return {placement = placement}
 			if disposition := agent.failure_disposition_from_process(inst, fact, ctx.now_ms); disposition == .Dead || disposition == .Hold do return {placement = placement, why = instance_failure(inst)}
 			if inst.stopped_by == agent.STOPPED_BY_USER do return {placement = placement, why = launch_failure("assigned instance was stopped by the user")}
+			// C9 9.2: a lease-system stop of the live holder is in flight (its
+			// waiting_remote grace ended, or it went to sleep). Wait for it to land,
+			// without a card; the next pass relaunches it (Lease_Wake).
+			if fact.state == .Alive && instance_stopping(ctx, u, inst) {
+				timers_arm_unless_due_by(svc, .Rematch, string(task.task_id), ctx.now_ms + STOP_IN_FLIGHT_REMATCH_MS, domain.task_state_string(task.state))
+				return {placement = placement}
+			}
 			if busy, err := iface.agent_runtime_busy(svc.agents, inst.agent_instance_id); busy || err.code != .None do return {placement = placement, why = launch_failure("assigned instance has a pending runtime action")}
 			if fact.state != .Alive {
 				if problem := instance_runtime_failure(svc, inst); problem.reason != "" do return {placement = placement, why = problem}
