@@ -5,7 +5,7 @@ import type { VerifiedChain } from './vaultDirectoryVerify.ts';
 import type { VaultKeyring } from './vaultKeyring.ts';
 import { kindPolicy, signP256, verifySignature } from './vaultStatements.ts';
 import { sha256HexOfText } from './vaultRequestSigner.ts';
-import { decryptVaultBytes, encryptVaultText, findVaultTokens, replaceVaultTokens, VAULT_TOKEN_RE } from './vaultContent.ts';
+import { containsVaultArmored, decryptVaultBytes, encryptVaultText, findVaultTokens, replaceVaultTokens, VAULT_TOKEN_RE } from './vaultContent.ts';
 
 // Mirrors vault.control_job_deadline_max_ms: html-bundle capable artifact jobs
 // (artifacts.create seal_resource, artifacts.get read) may run up to 20 s.
@@ -119,7 +119,8 @@ async function readable(raw: Record<string, unknown>, fields: string[], textFiel
       out[key] = value.replace(new RegExp(VAULT_TOKEN_RE.source, 'g'), (token) => tokens.get(token)!);
     }
   }
-  if (JSON.stringify(out).includes('vault:v2:')) throw new Error('MCP decryption failed');
+  // Only a complete token is unopened ciphertext; opened prose may mention the bare prefix.
+  if (containsVaultArmored(JSON.stringify(out))) throw new Error('MCP decryption failed');
   return out;
 }
 export async function transformMcpWorkerJob(job: McpWorkerJob, keyring: VaultKeyring): Promise<string> {

@@ -35,6 +35,10 @@ test_artifact_device_content_cannot_forge_task_link_metadata_or_exceed_bound :: 
 	encoded,_:=json.marshal(data,allocator=context.temp_allocator);value,_:=json.parse_string(string(encoded),parse_integers=true,allocator=context.temp_allocator)
 	root,_:=value.(json.Object);records,_:=root["records"].(json.Array);actual,_:=records[0].(json.Object);actual["name"]=json.String("Readable");actual["content"]=json.String("Readable body")
 	text,_:=json.marshal(root,allocator=context.temp_allocator);testing.expect(t,control_result_ok(data,string(text)))
+	// Readable text may mention the bare prefix; a complete token is ciphertext.
+	actual["content"]=json.String("Names show as vault:v2:... here");text,_=json.marshal(root,allocator=context.temp_allocator);testing.expect(t,control_result_ok(data,string(text)))
+	actual["content"]=json.String("left vault:v2:0123456789abcdef:e1:QUJD sealed");text,_=json.marshal(root,allocator=context.temp_allocator);testing.expect(t,!control_result_ok(data,string(text)))
+	actual["content"]=json.String("Readable body")
 	for key,bad in (map[string]string{"task_id"="task_foreign","link"="https://forged","content"=strings.repeat("x",65537,context.temp_allocator)}) {
 		old:=actual[key];actual[key]=json.String(bad);text,_=json.marshal(root,allocator=context.temp_allocator);testing.expect(t,!control_result_ok(data,string(text)));actual[key]=old
 	}

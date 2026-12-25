@@ -189,7 +189,9 @@ control_record_json :: proc(kr:^Vault_Keyring,kind:Control_Record_Kind,record:js
 		}
 	}
 	data,err:=json.marshal(out,allocator=context.temp_allocator)
-	if err==nil && strings.contains(string(data),VAULT_V2_PREFIX) {
+	// Only a complete token is unopened ciphertext. Opened prose may mention the
+	// bare "vault:v2:" prefix; damaged stored envelopes already failed control_text.
+	if err==nil && contains_token(string(data)) {
 		crypto.zero_explicit(raw_data(data),len(data))
 		return "",false
 	}
