@@ -3,8 +3,10 @@ name: Remote bridge image
 # (scripts/remote-bridge/Dockerfile; deploy/cloudflare/README.md "The image").
 #
 # Build only: natively on an amd64 runner, with a read-only token and no secrets.
-# Nothing is pushed to a registry or released. The image is a short-lived workflow
-# artifact that a person loads and pushes to their own Cloudflare registry:
+# Nothing is pushed to a registry or released. Every release tag (v*) builds the
+# image automatically, so each hub release has a matching cloud bridge image. The
+# image is a workflow artifact (kept 30 days) that a person loads and pushes to
+# their own Cloudflare registry:
 #
 #   gh run download <run-id> -n remote-bridge-image-linux-amd64
 #   shasum -a 256 -c SHA256SUMS && podman load -i remote-bridge-image.tar.gz
@@ -14,6 +16,7 @@ name: Remote bridge image
 on:
   push:
     branches: ['feat/sandboxed-agents', 'heimdall/**']
+    tags: ['v*']
     paths:
       - 'scripts/remote-bridge/**'
       - '.github/workflows/remote-bridge-image.yml'
@@ -86,4 +89,4 @@ jobs:
           path: out/
           if-no-files-found: error
           compression-level: 0
-          retention-days: 7
+          retention-days: 30
