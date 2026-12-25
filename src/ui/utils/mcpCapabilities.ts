@@ -16,6 +16,8 @@ export const MCP_CAPABILITIES = [
   ['mcp:skills:read', 'Read skills and their usage'],
   ['mcp:skills:write', 'Install, disable and pin skills for your agents'],
   ['mcp:claims', 'Work on chains as an external agent: attach, record its work, edit its conversation link, detach'],
+  ['mcp:messages:read', 'Read and search your chats with agents'],
+  ['mcp:topics:open', 'Read and search knowledge topics as text'],
 ] as const;
 
 /**

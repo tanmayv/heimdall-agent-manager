@@ -44,7 +44,7 @@ MCP_Control_Fixture :: struct {
 	bus:events.User_Event_Bus,
 	token:string,
 }
-mcp_control_fixture :: proc(t:^testing.T,use_device:=false)->^MCP_Control_Fixture {
+mcp_control_fixture :: proc(t:^testing.T,use_device:=false,worker_fixture:=#load("../../../../tests/fixtures/mcp_worker_v1.json",string))->^MCP_Control_Fixture {
 	f:=new(MCP_Control_Fixture,context.temp_allocator)
 	f.base=mcp_test_fixture(t)
 	vectors:struct {alice:struct {initial:MCP_HTTP_Vector,content:json.Object}}
@@ -52,7 +52,7 @@ mcp_control_fixture :: proc(t:^testing.T,use_device:=false)->^MCP_Control_Fixtur
 	f.state.vector=vectors.alice.initial
 	if use_device {
 		device:struct {initial:MCP_HTTP_Vector,job:vault.Control_Job}
-		testing.expect(t,json.unmarshal_string(#load("../../../../tests/fixtures/mcp_worker_v1.json",string),&device,.JSON,context.temp_allocator)==nil)
+		testing.expect(t,json.unmarshal_string(worker_fixture,&device,.JSON,context.temp_allocator)==nil)
 		f.state.vector=device.initial
 		payload:mcp.Control_Data
 		testing.expect(t,json.unmarshal_string(device.job.payload,&payload,.JSON,context.temp_allocator)==nil)
@@ -348,14 +348,14 @@ test_mcp_control_instructions_lead_with_purpose_and_keep_rules :: proc(t:^testin
 	text,_:=result["instructions"].(json.String)
 	instructions:=string(text)
 	testing.expectf(t,strings.has_prefix(instructions,"Ninjy is the user's system of record"),"%s",instructions)
-	for phrase in ([]string{"what am I working on","this week","status of X","what did we decide","remember","chains.list","memories.list","memories.create","stays pending","no free-text search or recall tool","Use only the tools in tools/list","without being asked","tasks.comment","ask if several fit","Tell the user you recorded it","If work.start is not in tools/list","ham-ctl instead"}) do testing.expectf(t,strings.contains(instructions,phrase),"missing %q",phrase)
+	for phrase in ([]string{"what am I working on","this week","status of X","what did we decide","remember","chains.list","memories.list","memories.create","stays pending","recall.search finds earlier work, decisions and dead ends","if search is unavailable","Use only the tools in tools/list","without being asked","tasks.comment","ask if several fit","Tell the user you recorded it","If work.start is not in tools/list","ham-ctl instead","another provider sees only Ninjy","next step","tasks.get with include_comments","external agent permission"}) do testing.expectf(t,strings.contains(instructions,phrase),"missing %q",phrase)
 	testing.expect(t,strings.has_suffix(instructions,strings.concatenate({"Rules: ",MCP_CONTROL_RULES})))
 	testing.expect(t,strings.index(instructions,"Rules: ")>strings.index(instructions,"chains.list"))
 	for rule in ([]string{"Act as the connected user","Task and runtime writes can dispatch work","Reuse a stable request_id","configuration_revision","Runtime acceptance is not readiness","Hold and checkpoint active task leases","Coordinator messages appear as the connected user","No review approval authority","stopping condition and budget","Never automatically retry an ambiguous chains.create result","Default decryption requires an approved unlocked device","hosted decryption requires explicit connection consent"}) do testing.expectf(t,strings.contains(MCP_CONTROL_RULES,rule),"rule %q missing",rule)
 	// What a client that cuts the text still shows.
 	testing.expectf(t,len(instructions)<=MCP_CLIENT_TEXT_MAX,"instructions are %d bytes, over %d",len(instructions),MCP_CLIENT_TEXT_MAX)
 	opening:=instructions[:min(len(instructions),MCP_CLIENT_LEAD_MAX)]
-	for phrase in ([]string{"what am I working on","Record: ","work.start","work.finish","without being asked","Never log your own work with tasks.create or chains.create"}) do testing.expectf(t,strings.contains(opening,phrase),"%q is not in the first %d bytes",phrase,MCP_CLIENT_LEAD_MAX)
+	for phrase in ([]string{"what am I working on","recall.search before substantial work","Record: ","work.start","work.finish","without being asked","any provider can continue it","Never log your own work with tasks.create or chains.create"}) do testing.expectf(t,strings.contains(opening,phrase),"%q is not in the first %d bytes",phrase,MCP_CLIENT_LEAD_MAX)
 }
 
 mcp_large_body :: proc(prefix,suffix:string)->string {

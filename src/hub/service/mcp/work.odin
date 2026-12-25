@@ -18,6 +18,9 @@ WORK_LINK_BYTES_MAX :: 500
 WORK_DONE :: "done"
 WORK_STOPPED :: "stopped"
 WORK_FAILED :: "failed"
+// handoff: the caller stops, and the task stays open for another agent or
+// provider to continue with work.start.
+WORK_HANDOFF :: "handoff"
 
 Work_Arguments :: struct {
 	request_id, task_id, agent_id, kind, outcome: string,
@@ -28,6 +31,9 @@ Work_Arguments :: struct {
 	// check between the connection's conversations, not a credential.
 	agent_instance_id: string,
 	user_review: bool,
+	// work.start with task_id: continue a task another external session holds.
+	// That session loses its claim and is detached.
+	take_over: bool,
 	// work.finish: the edited revision the caller has read; 0 when not sent.
 	requirements_revision: i64,
 	// fields: the plaintext to seal. work.start: label, conversation_url and,
@@ -47,6 +53,8 @@ Work_Result :: struct {
 	task_state, chain_status, outcome, reported_by: string,
 	// new_record: work.start opened a chain for this work.
 	new_record: bool,
+	// The session work.start took the task over from; empty otherwise.
+	taken_over_agent_instance_id: string,
 	// resumed: work.start found the task held by a session of this
 	// connection and returned it; nothing new was attached or claimed.
 	resumed: bool,
@@ -69,6 +77,11 @@ work_digest :: proc(tool: string, a: Work_Arguments) -> string {
 		resumed, _ := json.marshal(struct {v: int, tool, task_id, agent_instance_id, kind, label, conversation_url: string}{
 			2, tool, a.task_id, a.agent_instance_id, a.kind, resource_text(a.fields, "label"), resource_text(a.fields, "conversation_url")}, allocator = context.temp_allocator)
 		return auth.sha256_hex(string(resumed))
+	}
+	if a.take_over {
+		taken, _ := json.marshal(struct {v: int, tool, task_id: string, take_over: bool, kind, label, conversation_url: string}{
+			4, tool, a.task_id, true, a.kind, resource_text(a.fields, "label"), resource_text(a.fields, "conversation_url")}, allocator = context.temp_allocator)
+		return auth.sha256_hex(string(taken))
 	}
 	encoded, _ := json.marshal(struct {
 		v: int,

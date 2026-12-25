@@ -51,7 +51,7 @@ scope_allows_tool :: proc(scope,tool:string)->bool {
 	// A record is a task written as an external agent, so it needs both: a
 	// grant signed for one of them gains nothing new.
 	case "work.start","work.finish":return vault.control_scope_has(scope,"mcp:claims") && vault.control_scope_has(scope,"mcp:tasks:write")
-	case "tasks.list","tasks.get","work.pending":capability="mcp:tasks:read"
+	case "tasks.list","tasks.get","work.pending","recall.search":capability="mcp:tasks:read"
 	case "tasks.create","tasks.update","tasks.comment","tasks.control","chains.configure","chains.update":capability="mcp:tasks:write"
 	case "agents.list","agents.get":capability="mcp:agents:read"
 	case "agents.create","agents.update","agents.archive":capability="mcp:agents:write"
@@ -60,6 +60,8 @@ scope_allows_tool :: proc(scope,tool:string)->bool {
 	case "fleet.apply","fleet.retry":capability="mcp:instances:control"
 	case "chains.create","instances.create","instances.start","instances.stop","instances.reconfigure":capability="mcp:instances:control"
 	case "topics.list","topics.get":capability="mcp:topics:read"
+	case "topics.read":capability="mcp:topics:open"
+	case "messages.read":capability="mcp:messages:read"
 	case "topics.create","topics.append","topics.edit","topics.pin":capability="mcp:topics:write"
 	case "memories.list","memories.get":capability="mcp:memories:read"
 	case "memories.create","memories.update","memories.archive":capability="mcp:memories:write"

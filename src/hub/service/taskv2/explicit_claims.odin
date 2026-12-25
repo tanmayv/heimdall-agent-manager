@@ -262,3 +262,30 @@ instance_runner_refusal :: proc(svc: ^Service, task: domain.Task, inst: domain.A
 // The administrative reason of an external agent's takeover of a Bridge
 // holder's waiting claim (revoke_claim_in_uow).
 EXTERNAL_TAKEOVER_REASON :: "external_takeover"
+
+// external_holder_release ends an external instance's active work claim so
+// another external session can continue the task (work.start take_over). The
+// attempt ends without spending the budget and nothing is stopped: the holder
+// has no process here. No matching runs, so the caller, which claims the task
+// in the same unit of work, never races a launch of the assigned agent.
+external_holder_release :: proc(svc: ^Service, owner: domain.User_ID, task_id: domain.Task_ID, holder_instance_id: string) -> (bool, domain.Domain_Error) {
+	u, begun, berr := begin_uow(svc)
+	if !begun do return false, berr
+	ok, err := external_holder_release_in_uow(svc, &u, owner, task_id, holder_instance_id)
+	_, cerr := end_uow(svc, &u, ok)
+	if !ok do return false, err
+	return cerr.code == .None, cerr
+}
+
+@(private = "file")
+external_holder_release_in_uow :: proc(svc: ^Service, u: ^Uow, owner: domain.User_ID, task_id: domain.Task_ID, holder_instance_id: string) -> (bool, domain.Domain_Error) {
+	task, found, terr := iface.taskchain_get_task(svc.repo, task_id)
+	if !found || task.owner_user_id != owner do return false, domain.domain_error(.Not_Found, "task not found") if terr.code == .None || found else terr
+	inst, ifound, ierr := iface.agent_get_instance(svc.agents, holder_instance_id)
+	if !ifound do return false, ierr
+	if !domain.agent_instance_is_external(inst) do return false, domain.domain_error(.Conflict, "the holder is not an external agent")
+	lease, held, lerr := iface.taskchain_get_lease_by_holder(svc.repo, holder_instance_id)
+	if lerr.code != .None && lerr.code != .Not_Found do return false, lerr
+	if !held || lease.task_id != task_id || lease.kind != domain.LEASE_KIND_WORK || lease.phase != domain.LEASE_PHASE_ACTIVE do return false, domain.domain_error(.Conflict, "lease_lost")
+	return revoke_claim_in_uow(svc, u, task, lease, Actor{kind = ACTOR_USER, id = string(owner)}, EXTERNAL_TAKEOVER_REASON)
+}

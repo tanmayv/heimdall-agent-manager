@@ -171,12 +171,87 @@ mcp_work_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Handler
 	failed := work_call(&w, "work.finish", work_finish_args("finish_4", work_text(second, "task_id"), "failed"))
 	testing.expect_value(t, work_text(failed, "task_state"), "cancelled")
 	testing.expect_value(t, work_text(failed, "chain_status"), "cancelled")
+	// What the descriptions tell the next provider: the closed record cannot be
+	// started again, and its report stays readable for the record that continues it.
+	again["request_id"] = json.String("start_closed")
+	testing.expect(t, strings.contains(work_refusal(&w, "work.start", again), "task_terminal"))
+	closed := work_call(&w, "tasks.get", json.Object{"chain_id" = json.String(work_text(second, "chain_id")), "task_id" = json.String(work_text(second, "task_id")), "include_comments" = json.Boolean(true)})
+	closed_rows, _ := closed["tasks"].(json.Array)
+	if testing.expect_value(t, len(closed_rows), 1) {
+		closed_row, _ := closed_rows[0].(json.Object)
+		testing.expect(t, strings.contains(work_text(closed_row, "latest_attempt_summary"), "Private work summary"), "the report is readable")
+	}
 
 	mcp_work_existing_task_test(&w)
 	mcp_work_edges_test(&w)
 	mcp_work_pending_test(&w)
 	mcp_work_takeover_test(&w)
+	mcp_work_move_provider_test(&w)
 	mcp_work_revoked_connection_test(&w)
+}
+
+// Moving a record to another provider: its MCP connection is another grant.
+// An open record moves only with take_over, a handed-off one like any other
+// unclaimed work; the earlier session can no longer finish it.
+@(private = "file")
+mcp_work_move_provider_test :: proc(w: ^Work_Test) {
+	t := w.t;g := w.g
+	owner := domain.User_ID(w.view.owner)
+	started := work_call(w, "work.start", work_start_args("move_1"));if started == nil do return
+	task_id := work_text(started, "task_id");chain_id := work_text(started, "chain_id");first := work_text(started, "agent_instance_id")
+	// The same session, as if another provider's connection had opened it.
+	testing.expect(t, sqlite.exec(&g.db, strings.concatenate({"UPDATE agent_instance_external SET mcp_connection_id='grant_other' WHERE agent_instance_id='", first, "'"}, context.temp_allocator)))
+
+	take := json.Object{"request_id" = json.String("move_2"), "kind" = json.String("mcp_client"), "label" = json.String("Codex"), "conversation_url" = json.String("https://chatgpt.com/codex/x"), "task_id" = json.String(task_id)}
+	refused := work_refusal(w, "work.start", take)
+	testing.expectf(t, strings.contains(refused, "task_in_progress") && strings.contains(refused, "take_over"), "the refusal names the way: %s", refused)
+	_, _, still := mcp_work_holder(g, {owner = w.view.owner, grant = "grant_other"}, domain.Task_ID(task_id))
+	testing.expect(t, still, "a refused start leaves the holder alone")
+	take["take_over"] = json.Boolean(true);take["agent_instance_id"] = json.String(first)
+	testing.expect(t, strings.contains(mcp_task_test_call(w.h, w.headers, "work.start", take).body, "agent_instance_id is not accepted"))
+	delete_key(&take, "agent_instance_id")
+	taken := work_call(w, "work.start", take);if taken == nil do return
+	testing.expect_value(t, work_text(taken, "taken_over_agent_instance_id"), first)
+	testing.expect_value(t, work_text(taken, "task_state"), "in_progress")
+	testing.expect_value(t, work_text(taken, "chain_id"), chain_id)
+	testing.expect(t, work_text(taken, "agent_instance_id") != first)
+	replayed := work_call(w, "work.start", take)
+	testing.expect_value(t, work_text(replayed, "agent_instance_id"), work_text(taken, "agent_instance_id"))
+	old, _, _ := g.repos.external_agents.get(g.repos.external_agents.ctx, w.view.owner, first)
+	testing.expect_value(t, old.state, domain.EXTERNAL_STATE_DETACHED)
+	testing.expect_value(t, old.detached_reason, domain.EXTERNAL_DETACH_TAKEOVER)
+	leases, _ := iface.taskchain_list_leases_by_task(&g.repos.taskchains, domain.Task_ID(task_id))
+	testing.expect(t, len(leases) == 1 && leases[0].holder_instance_id == work_text(taken, "agent_instance_id"), "one claim, the new session's")
+	_, _, stale := mcp_work_holder(g, {owner = w.view.owner, grant = "grant_other"}, domain.Task_ID(task_id))
+	testing.expect(t, !stale, "the earlier connection cannot finish it")
+	work_only_external(w, chain_id, 2)
+
+	// Handed off: still open, offered to any external agent, and closed by
+	// whoever finishes it.
+	handed := work_call(w, "work.finish", work_finish_args("move_3", task_id, "handoff"));if handed == nil do return
+	testing.expect_value(t, work_text(handed, "task_state"), "ready")
+	testing.expect_value(t, work_text(handed, "chain_status"), "active")
+	rows := pending_row(pending_records(w, json.Object{"chain_id" = json.String(chain_id)}), work_task(w, task_id))
+	if testing.expect_value(t, len(rows), 1) do testing.expect_value(t, work_text(rows[0], "status"), "unclaimed")
+	detail := pending_detail_now(w, work_chain(w, chain_id), work_task(w, task_id))
+	testing.expect(t, strings.contains(work_text(detail, "latest_attempt_summary"), "Private work summary"), "the next agent reads the hand-off report")
+	delete_key(&take, "take_over");take["request_id"] = json.String("move_4")
+	next := work_call(w, "work.start", take);if next == nil do return
+	done := work_call(w, "work.finish", work_finish_args("move_5", task_id, "done"))
+	testing.expect_value(t, work_text(done, "task_state"), "done")
+	testing.expect_value(t, work_text(done, "chain_status"), "completed")
+
+	// A Bridge agent's active claim is never taken over.
+	task := work_user_task(w);now := mcp_task_test_now(nil)
+	_, iok, _ := iface.agent_save_instance(&g.repos.agents, {agent_instance_id = "inst_move_bridge", owner_user_id = owner, agent_id = "agt_placement", bridge_id = "brg_placement_a", display_name = "inst_move_bridge", provider = "codex", chain_id = string(task.chain_id), runtime_status = "running", activity_status = "working", run_count = 1, created_at = now, updated_at = now, last_seen_at = now})
+	_, lok, _ := iface.taskchain_save_lease(&g.repos.taskchains, {phase = domain.LEASE_PHASE_ACTIVE, lease_id = "lease_move", task_id = task.task_id, chain_id = task.chain_id, owner_user_id = owner, attempt_no = 1, holder_instance_id = "inst_move_bridge", kind = "work", bridge_id = "brg_placement_a", granted_at = now, confirmed_at = now})
+	held := work_task(w, string(task.task_id));held.state = .In_Progress
+	_, sok, _ := iface.taskchain_save_task(&g.repos.taskchains, held)
+	if !testing.expect(t, iok && lok && sok) do return
+	bridge_take := work_take_args("move_6", task);bridge_take["take_over"] = json.Boolean(true)
+	testing.expect(t, strings.contains(work_refusal(w, "work.start", bridge_take), "task_in_progress"))
+	_, kept, _ := iface.taskchain_get_lease_by_holder(&g.repos.taskchains, "inst_move_bridge")
+	testing.expect(t, kept, "the Bridge agent keeps its claim")
 }
 
 // An existing task of the user's: taken only while nobody works on it, given

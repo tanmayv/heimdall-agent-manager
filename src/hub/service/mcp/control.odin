@@ -18,7 +18,7 @@ import project "odin_test:hub/service/project"
 import issue "odin_test:hub/service/issue"
 
 Control_Service :: struct {chains:^tc.Taskchain_Service,agents:^agent.Agent_Service,providers:^provider.Provider_Service,bridges:^iface.Bridge_Repository,content:^content.Content_Service,projects:^project.Project_Service,issues:^issue.Issue_Service,resource_ctx:rawptr,resource_page:iface.Resource_Page_Proc}
-Control_Arguments :: struct {chain_id,title,description,cursor,catalog_cursor,task_id,request_id,body,state,assignee_agent_id,comment_cursor:string,coordinator_agent_id,bridge_id,project_id,provider,provider_profile,model,provider_group_id,provider_group_strategy:string,limit,timeout_ms,comment_limit:int,task_write:Task_Tool_Arguments,catalog:Catalog_Arguments,runtime:Runtime_Arguments,fleet:Fleet_Arguments,resource:Resource_Arguments,apps:Apps_Arguments,skills:Skills_Arguments,external:External_Arguments,work:Work_Arguments,pending:Work_Pending_Arguments,topic:contracts.Topic_Wire_Write,include_configuration,include_comments:bool,refusal:string}
+Control_Arguments :: struct {chain_id,title,description,cursor,catalog_cursor,task_id,request_id,body,state,assignee_agent_id,comment_cursor:string,coordinator_agent_id,bridge_id,project_id,provider,provider_profile,model,provider_group_id,provider_group_strategy:string,limit,timeout_ms,comment_limit:int,task_write:Task_Tool_Arguments,catalog:Catalog_Arguments,runtime:Runtime_Arguments,fleet:Fleet_Arguments,resource:Resource_Arguments,apps:Apps_Arguments,skills:Skills_Arguments,external:External_Arguments,work:Work_Arguments,pending:Work_Pending_Arguments,recall:vault.Control_Recall_Request,history:History_Arguments,topic:contracts.Topic_Wire_Write,include_configuration,include_comments:bool,refusal:string}
 Control_Data :: vault.Control_Data
 control_auth :: proc(owner:string)->contracts.Auth_Context {return {kind=.Internal_User,user_id=owner}}
 // control_auth that also names the AI connection, so the apps service records
@@ -98,7 +98,7 @@ control_read :: proc(s:^Control_Service,owner,name:string,args:Control_Arguments
 	return out,""
 }
 control_transform :: vault.control_transform_data
-Control_Transform :: struct {data:Control_Data,title,description,tool,body:string,seal:bool,task_fields,agent_fields,resource_fields:json.Object}
+Control_Transform :: struct {data:Control_Data,title,description,tool,body:string,seal:bool,task_fields,agent_fields,resource_fields:json.Object,recall:^vault.Control_Recall_Request}
 
 control_payload_ok :: proc(data:Control_Data)->bool {
 	encoded,err:=json.marshal(data,allocator=context.temp_allocator)
@@ -131,7 +131,7 @@ control_record_matches :: proc(expected,actual:json.Object,kind:Hosted_Record_Ki
 					if k=="label" {if _,typed:=model[k].(json.String);!typed do return false} else if !tc.json_values_equal(original[k],model[k]) do return false
 				}
 			}
-		} else if kind==.Task_Detail && (key=="acceptance" || key=="inputs") {
+		} else if kind==.Task_Detail && (key=="acceptance" || key=="inputs") || kind==.Topic && key=="sections" {
 			items,typed:=value.(json.Array);expected_items,expected_typed:=expected[key].(json.Array)
 			if !typed || !expected_typed || len(items)!=len(expected_items) do return false
 			for item in items do if _,string_item:=item.(json.String);!string_item do return false

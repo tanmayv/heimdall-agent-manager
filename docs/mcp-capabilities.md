@@ -907,6 +907,45 @@ For CLI access, read the numeric `requirements_revision` from `task show` and pa
 
 If the objective, deliverable or approach changes significantly enough to invalidate the original plan or review basis, record the decision on the original task: rationale, original/new scope, retained work and disposition. Create a self-contained replacement task linked to the original, retain required approvals, and record the replacement ID on the original. Checkpoint active work and explicitly rewire future dependencies. Preserve the original history; do not silently overwrite it into a new assignment. A provenance link does not require making the replacement depend on success of a superseded task.
 
+## Searching earlier work
+
+`recall.search` finds earlier work from a `query`. It needs `mcp:tasks:read`. Optional: `kinds`,
+`project_id`, `chain_id` and `limit` (1-20, default 8). Without `kinds` it searches every kind the
+grant may read:
+
+| Kind | Permission | Opened in full with |
+|---|---|---|
+| `chain`, `task` (also hand-offs, decisions, dead ends, hiccups), `comment` | `mcp:tasks:read` | `chains.get`, `tasks.get` |
+| `memory` | `mcp:memories:read` | `memories.get` |
+| `message` | `mcp:messages:read` | `messages.read` |
+| `topic` | `mcp:topics:open` | `topics.read` |
+
+One of the owner's own bridges answers from its [recall index](recall.md#recall-over-mcp), the local
+bridges first and the cloud bridge last. The bridge must advertise `mcp_recall_v1` and be online and
+unlocked. The bridge checks the kinds against the signed consent again. An approved browser cannot
+answer, and a connection with hosted decryption cannot search. Refusals:
+
+- `permission_denied`: `kinds` names something the grant may not read.
+- `recall_unavailable`: no bridge can answer now. The text gives the reason and the tools to use instead.
+
+`warnings` in a result can say that the index is incomplete (`index_warming`, `index_stale`,
+`index_unavailable`, `vault_locked`): then an empty list proves nothing.
+
+### Reading chats and topics
+
+`messages.read` (`mcp:messages:read`) returns one conversation between the user and an agent, oldest
+message first. With `message_id` the page is that message and those around it. `next_cursor` leads to
+older messages. Messages between agents and tool activity are left out, and nothing is marked read.
+
+`topics.read` (`mcp:topics:open`) returns a knowledge topic's question and answer as text. It is a
+separate permission from `mcp:topics:read`, which returns sealed topics only: connections approved for
+that never gain the text. Neither implies the other.
+
+Both work like other reads: an approved device opens the text, or the Hub does for a connection with
+hosted decryption. Both permissions are appended after `mcp:claims`, so existing connections do not gain
+them; reconnect and tick them. Update bridges first. An older bridge or browser does not know the new
+permissions and refuses every job of a connection that has them.
+
 ## Work records
 
 `work.start` and `work.finish` let an agent that Ninjy did not launch record its own work.
@@ -916,15 +955,17 @@ nothing. Neither launches an agent.
 - `work.start` with `title` and `goal` opens a chain without a coordinator, with one task. The
   task's agent is `agent_id`, or the owner's "External agent" (slug `external-agent`, created on
   first use), and it is paused in that chain, so the matcher never starts it. With `task_id` it
-  takes an existing published, ready task that nobody holds. Either way the caller is attached as an
+  takes an existing published, ready task that nobody holds. With `task_id` and `take_over: true` it
+  also takes a task another external session holds, of any connection: that session's claim ends, it is
+  detached with reason `takeover`, and `taken_over_agent_instance_id` names it. Either way the caller is attached as an
   external instance and holds the task's work claim.
 - `tasks.comment` on a task this connection holds is stored as the external instance's comment
   (`author_kind: external_agent`).
 - `work.finish` with `outcome: done` submits through the task's review gate. The submitted event
   carries `reported_by: external_agent`. A record that finishes `done`
   without a user review completes its own chain; after a later approval the user completes it.
-  `stopped` and `failed` store the report as the attempt's handoff; a record is then cancelled, and
-  an existing task is ready for its assigned agent again. The external instance is always detached.
+  `handoff`, `stopped` and `failed` store the report as the attempt's handoff. `handoff` leaves a record
+  open and ready for any external agent; the other two cancel it. An existing task is ready for its assigned agent again. The external instance is always detached.
 
 If the task's goal or acceptance is edited while the agent works, `outcome: done` answers
 `conflict: requirements_changed` with the new revision, and succeeds once the call carries it as

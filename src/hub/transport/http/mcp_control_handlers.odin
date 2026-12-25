@@ -42,6 +42,7 @@ MCP_Control_Handlers :: struct {
 	mutate_external:mcp.External_Write_Proc,
 	work:mcp.Work_Write_Proc,
 	work_pending:mcp.Work_Pending_Proc,
+	history:mcp.History_Proc,
 	inbox_read:mcp.External_Inbox_Read_Proc,
 	inbox_ack:mcp.External_Inbox_Ack_Proc,
 	inbox_send:mcp.External_Inbox_Send_Proc,
@@ -98,6 +99,8 @@ mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool
 	if mcp.external_tool(name) do return mcp_external_arguments(name,value)
 	if mcp.work_tool(name) do return mcp_work_arguments(name,value)
 	if name=="work.pending" do return mcp_work_pending_arguments(value)
+	if mcp.history_tool(name) do return mcp_history_arguments(name,value)
+	if name=="recall.search" do return mcp_recall_arguments(value)
 	if mcp.inbox_tool(name) do return mcp_inbox_arguments(name,value)
 	if mcp.runtime_tool(name) do return mcp_runtime_arguments(name,value)
 	if mcp.catalog_tool(name) do return mcp_catalog_arguments(name,value)
@@ -222,8 +225,8 @@ mcp_large_body_plausible :: proc(body:string)->bool {
 // Codex asks for a self-contained first 512. Tests hold both budgets.
 MCP_CLIENT_TEXT_MAX :: 2048
 MCP_CLIENT_LEAD_MAX :: 512
-MCP_CONTROL_RULES :: "Act as the connected user, within tools/list. Task and runtime writes can dispatch work on owned machines. Reuse a stable request_id with identical arguments after ambiguous results; re-read the revision (tasks.get, instances.get, chains.get configuration_revision) before a new update. Never automatically retry an ambiguous chains.create result. Runtime acceptance is not readiness; poll instances.operations. Hold and checkpoint active task leases before lifecycle changes. Coordinator messages appear as the connected user and can wake it. No review approval authority. Poll events.wait only with a stopping condition and budget. Default decryption requires an approved unlocked device; hosted decryption requires explicit connection consent."
-MCP_CONTROL_INSTRUCTIONS :: "Ninjy is the user's system of record for work across AI providers and machines. Look up: check it first for 'what am I working on', 'this week', 'status of X', 'what did we decide', 'remember this'. Record: when you do substantial work for the user in this conversation, open a record with work.start and close it with work.finish, without being asked. Never log your own work with tasks.create or chains.create: they launch Ninjy agents that would do it again. Use only the tools in tools/list.\nLooking up: chains.list (newest first), chains.get, tasks.get; memories.list for past context. There is no free-text search or recall tool; if nothing fits, say so. memories.create stays pending until the user approves it.\nRecording: substantial means changed code or files, finished research or a document, a decision, or a failed attempt worth knowing. Skip questions, small edits and anything the user wants kept out. Check chains.list and tasks.list for a matching task and pass its task_id; ask if several fit. Log milestones with tasks.comment. Tell the user you recorded it. If work.start is not in tools/list, use tasks.comment on the matching task. If Ninjy launched you (TASK.md, ham-ctl), report through ham-ctl instead.\nRules: " + MCP_CONTROL_RULES
+MCP_CONTROL_RULES :: "Act as the connected user. Task and runtime writes can dispatch work. Reuse a stable request_id with identical arguments after ambiguous results; re-read the revision (or configuration_revision) before an update. Never automatically retry an ambiguous chains.create result. Runtime acceptance is not readiness. Hold and checkpoint active task leases before lifecycle changes. Coordinator messages appear as the connected user and can wake it. No review approval authority. Poll events.wait only with a stopping condition and budget. Default decryption requires an approved unlocked device; hosted decryption requires explicit connection consent."
+MCP_CONTROL_INSTRUCTIONS :: "Ninjy is the user's system of record for work across AI providers and machines. Look up: search it with recall.search before substantial work, and for 'what am I working on', 'status of X', 'what did we decide'. Record: when you do substantial work for the user, open a record with work.start and close it with work.finish, without being asked, so any provider can continue it. Never log your own work with tasks.create or chains.create: they launch Ninjy agents that would do it again. Use only the tools in tools/list.\nLooking up: recall.search finds earlier work, decisions and dead ends; open what fits with tasks.get. For 'this week', or if search is unavailable, use chains.list and memories.list; for 'remember this', memories.create (stays pending).\nRecording: substantial means changed files, finished research or a document, a decision, or a failed attempt. Skip small asks and anything the user wants kept out. If a task fits, pass its task_id; ask if several fit. Tell the user you recorded it. If work.start is not in tools/list, use tasks.comment there; reconnecting with external agent permission adds it. If Ninjy launched you (TASK.md), use ham-ctl instead.\nMoving: another provider sees only Ninjy, not this chat or files. Log milestones with tasks.comment: done, decided, where it is (branch, link, artifact), next step. To continue work, read tasks.get with include_comments.\nRules: " + MCP_CONTROL_RULES
 
 mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 	h:=(^MCP_Control_Handlers)(ctx)
@@ -333,6 +336,8 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 	if mcp.external_tool(string(name)) do return mcp_external_call(h,id,raw,view,string(name),args.external,handle,started)
 	if mcp.work_tool(string(name)) do return mcp_work_call(h,id,raw,view,string(name),args.work,handle,started)
 	if string(name)=="work.pending" do return mcp_work_pending_call(h,id,raw,view,args.pending,handle,started)
+	if mcp.history_tool(string(name)) do return mcp_history_call(h,id,raw,view,string(name),args.history,handle,started)
+	if string(name)=="recall.search" do return mcp_recall_call(h,id,raw,view,args.recall,handle,started)
 	if mcp.inbox_tool(string(name)) do return mcp_inbox_call(h,id,raw,view,string(name),args.external,handle,started)
 	if mcp.runtime_tool(string(name)) {
 		if h.runtime==nil do return mcp_tool_result(id,"request_failed",true)

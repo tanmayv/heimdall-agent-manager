@@ -13,6 +13,9 @@ CONTROL_TEXT_INBOX_MESSAGE := [?]string{"body"}
 // chain titles and the holding session's label and link are sealed.
 CONTROL_FIELDS_PENDING_WORK := [?]string{"task_id","chain_id","chain_title","project_id","title","state","status","assignee_agent_id","holder_agent_instance_id","holder_label","holder_conversation_url","rework","attempt_no","requirements_revision","updated_at"}
 CONTROL_TEXT_PENDING_WORK := [?]string{"title","chain_title","holder_label","holder_conversation_url"}
+// topics.read: a knowledge topic. The header and every section are sealed JSON text.
+CONTROL_FIELDS_TOPIC := [?]string{"topic_id","project_id","revision","header","sections"}
+CONTROL_TEXT_TOPIC := [?]string{"header"}
 CONTROL_TEXT_COMMENT := [?]string{"body"}
 CONTROL_TEXT_DETAIL := [?]string{"title","description","goal","blocked_reason","hold_reason","latest_attempt_summary","changes_requested_summary","previous_attempt_summary","requirements_history"}
 control_record_fields :: proc(kind:Control_Record_Kind)->([]string,[]string) {
@@ -35,5 +38,6 @@ control_record_fields :: proc(kind:Control_Record_Kind)->([]string,[]string) {
 	if kind==.Comment do return CONTROL_FIELDS_COMMENT[:],CONTROL_TEXT_COMMENT[:]
 	if kind==.Inbox_Message do return CONTROL_FIELDS_INBOX_MESSAGE[:],CONTROL_TEXT_INBOX_MESSAGE[:]
 	if kind==.Pending_Work do return CONTROL_FIELDS_PENDING_WORK[:],CONTROL_TEXT_PENDING_WORK[:]
+	if kind==.Topic do return CONTROL_FIELDS_TOPIC[:],CONTROL_TEXT_TOPIC[:]
 	return CONTROL_FIELDS_DETAIL[:],CONTROL_TEXT_DETAIL[:]
 }

@@ -86,6 +86,12 @@ mcp_work_write :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, command:
 			domain.agent_instance_destroy(&inst)
 		}
 	}
+	if result.taken_over_agent_instance_id != "" {
+		if inst, found, _ := iface.agent_get_instance(&g.repos.agents, result.taken_over_agent_instance_id); found {
+			http.publish_instance_changed(&g.event_bus, inst, "status_changed")
+			domain.agent_instance_destroy(&inst)
+		}
+	}
 	http.publish_chain_event(&g.event_bus, view.owner, result.chain_id, "created" if result.new_record else "updated")
 	contracts.attention_notify(g.taskchains.attention, view.owner, contracts.ATTENTION_SOURCE_TASK, result.task_id)
 	return string(encoded), ""
@@ -117,6 +123,7 @@ mcp_work_start :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.A
 	agent_id, chain_id: string
 	task: domain.Task
 	new_record := a.task_id == ""
+	taken_from: string
 	if new_record {
 		code: string
 		agent_id, code = mcp_work_agent(g, principal, a.agent_id);if code != "" do return {}, code
@@ -145,12 +152,19 @@ mcp_work_start :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.A
 		// finish). One connection serves many conversations, so only a caller
 		// naming that session resumes it; the edit check is not acknowledged
 		// for it: work.finish still asks for the new revision.
-		if task.state == .In_Progress {
+		if task.state == .In_Progress && a.take_over {
+			code: string
+			taken_from, code = mcp_work_take_over(g, principal, task);if code != "" do return {}, code
+			fresh, ok, ferr := iface.taskchain_get_task(&g.repos.taskchains, task.task_id)
+			if !ok || ferr.code != .None do return {}, "request_failed"
+			task = fresh
+		} else if task.state == .In_Progress {
 			if side, lease, mine := mcp_work_holder(g, view, task.task_id); mine {
 				if a.agent_instance_id != side.agent_instance_id do return {}, "conflict: task_in_progress: an unfinished session of this connection holds it; to continue that work, call work.start again with agent_instance_id set to the holder_agent_instance_id work.pending lists for this task, or the id an earlier work.start returned"
 				current, known, rerr := tv2.requirements_acknowledged(&g.task_engine, task, lease);if rerr.code != .None do return {}, "request_failed"
 				return {task_id = string(task.task_id), chain_id = string(task.chain_id), agent_id = side.agent_id, agent_instance_id = side.agent_instance_id, resumed = true, requirements_changed = !known, requirements_revision = current}, ""
 			}
+			if _, external := mcp_work_external_holder(g, view.owner, task.task_id); external do return {}, "conflict: task_in_progress: an external agent in another conversation or provider holds it; only if the user wants you to continue that work here, call work.start again with take_over true"
 		}
 		if code := mcp_work_startable(task);code != "" do return {}, code
 		// A takeover already asked the Bridge holder to stop: a retry before it
@@ -186,7 +200,36 @@ mcp_work_start :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.A
 	// The caller starts from the task as it is now. A later edit is not
 	// acknowledged for it: work.finish refuses until the caller has read it.
 	revision, code := mcp_work_acknowledge(g, view.owner, claim.task, claim.lease);if code != "" do return {}, code
-	return {task_id = string(task.task_id), chain_id = chain_id, agent_id = agent_id, agent_instance_id = instance_id, new_record = new_record, requirements_revision = revision}, ""
+	return {task_id = string(task.task_id), chain_id = chain_id, agent_id = agent_id, agent_instance_id = instance_id, new_record = new_record, taken_over_agent_instance_id = taken_from, requirements_revision = revision}, ""
+}
+
+// The attached external instance, of any connection, that holds the task's
+// active work claim.
+@(private = "file")
+mcp_work_external_holder :: proc(g: ^App_Graph, owner: string, task_id: domain.Task_ID) -> (ext: domain.Agent_Instance_External, found: bool) {
+	leases, err := iface.taskchain_list_leases_by_task(&g.repos.taskchains, task_id)
+	if err.code != .None || g.agents.externals == nil do return
+	for row in leases {
+		if row.kind != domain.LEASE_KIND_WORK || row.phase != domain.LEASE_PHASE_ACTIVE do continue
+		side, exists, xerr := iface.external_agent_get(g.agents.externals, owner, row.holder_instance_id)
+		if exists && xerr.code == .None && side.state == domain.EXTERNAL_STATE_ATTACHED do return side, true
+	}
+	return
+}
+
+// mcp_work_take_over moves an open task away from the external session that
+// holds it, of this or another connection: its claim ends and it is detached,
+// so its later work.finish is refused (work_not_held). A Bridge agent's active
+// claim is never taken: the caller gets the ordinary task_in_progress.
+@(private = "file")
+mcp_work_take_over :: proc(g: ^App_Graph, principal: contracts.Auth_Context, task: domain.Task) -> (string, string) {
+	side, found := mcp_work_external_holder(g, principal.user_id, task.task_id)
+	if !found do return "", ""
+	if ok, err := tv2.external_holder_release(&g.task_engine, task.owner_user_id, task.task_id, side.agent_instance_id);!ok do return "", mcp_work_error(err)
+	out, ok, derr := agent.detach_taken_over_instance(&g.agents, principal, side.agent_instance_id, side.revision)
+	if !ok do return "", mcp_external_error(derr)
+	domain.agent_instance_destroy(&out.instance)
+	return strings.clone(side.agent_instance_id, context.temp_allocator), ""
 }
 
 // Records that the holder works to the current goal and acceptance.
@@ -322,12 +365,14 @@ mcp_work_finish :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.
 			}
 		}
 	case:
-		// Stopped or failed: the report is stored as the attempt's handoff, and
+		// Stopped, failed or handed off: the report is stored as the attempt's handoff, and
 		// the user's own task goes back to its assignee with it.
 		// Each session's report is its own attempt's, so a later session's
 		// report never replaces it.
 		if _, ok, herr := tv2.lease_handoff(&g.task_engine, self, {lease_id = lease.lease_id, summary = summary, ends_attempt = true, counting = a.outcome == mcp.WORK_FAILED});!ok do return {}, mcp_work_error(herr)
-		// A record of the caller's own closes: nobody else picks it up.
+		// A record of the caller's own closes, unless it is handed off: then it
+		// stays ready, and work.pending offers it to any external agent.
+		if record && a.outcome == mcp.WORK_HANDOFF do record = false
 		if record {
 			reason := "the external agent reported that it failed" if a.outcome == mcp.WORK_FAILED else "the external agent stopped before the goal was met"
 			if _, ok, xerr := tc.cancel_task(chains, principal, task.task_id, reason);!ok do return {}, mcp_work_error(xerr)

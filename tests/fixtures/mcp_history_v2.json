@@ -1,0 +1,53 @@
+{
+  "synthetic_fixture": true,
+  "now_ms": 1793430000000,
+  "request": {
+    "owner": "usr_mcp_task_fixture",
+    "client": "client-task-fixture",
+    "redirect": "https://client.example/callback",
+    "resource": "https://hub.example/api/v1/mcp",
+    "scope": "mcp:chains mcp:tasks:read mcp:tasks:write mcp:messages:read mcp:topics:open",
+    "grant": "grant-task-fixture",
+    "family": "family-task-fixture",
+    "revision": 1,
+    "expires_ms": 1793430300000
+  },
+  "directory": {
+    "version": 1,
+    "current_epoch": 1,
+    "root_device_id": "dev_b41a4c88081fb9f3dfd90f29f94a580b",
+    "head_hash": "5036da502289aeeb7588a881390dba325916f1dacc92529a3ea4137a6d6e86ea",
+    "log": [
+      {
+        "seq": 1,
+        "statement": "heimdall-vault-statement/v2\ntype=genesis\nuser_id=usr_mcp_task_fixture\nseq=1\nprev_hash=\nissuer_device_id=dev_b41a4c88081fb9f3dfd90f29f94a580b\nissued_at_ms=1798197850680\nsubject_device_id=dev_b41a4c88081fb9f3dfd90f29f94a580b\nsubject_kind=browser\nsubject_sign_pub=0445b42e9dd4ff83ff56baf1d7a1e022ac7c91145189a842dd4618bb7d75fb976a47afb978b784a58b9454ebc9ca128cdb3eaf82c94dc1a0fa5d538f54dd18ce03\nsubject_ecdh_pub=044ffbc897d58a4cdc98ca4d321ae80ebfceb1eaf205ff9a60fda52e64ffbef804fc7ee51c23f9ee35048404354ccf5e9ba03eabb03fe82e6145f7073683ae9b18\nsubject_sign_alg=ecdsa-p256-sha256\nsubject_wrap_alg=ecdh-p256-hkdf-sha256-aes256gcm\nsubject_label_b64=Um9vdCBicm93c2Vy\nepoch=1\nepoch_commit=c14af3d74d003a181fa11bf8f68d7ef473ec4f4f75f07ed21cd821d45a5e4883\nwrap_sha256=83ff8a426302b2d73606b19ab9e6bcdc129c06276bf38c69ff6f36b20d4ab3c6",
+        "signature": {
+          "alg": "ecdsa-p256-sha256",
+          "sig": "64c449689e17568d30ee16ad233b9c184d850a950b4239e54d2f0febffcbec5b1df20407289b7a0f6051938526f38d956b7b94bb86cf6f38e7a6d3b608880c50"
+        }
+      }
+    ],
+    "devices": [
+      {
+        "device_id": "dev_b41a4c88081fb9f3dfd90f29f94a580b",
+        "kind": "browser",
+        "label": "Root browser",
+        "fingerprint": "0739 02d4 29bd f0a2",
+        "status": "approved",
+        "sign_alg": "ecdsa-p256-sha256",
+        "wrap_alg": "ecdh-p256-hkdf-sha256-aes256gcm",
+        "sign_public_key": "0445b42e9dd4ff83ff56baf1d7a1e022ac7c91145189a842dd4618bb7d75fb976a47afb978b784a58b9454ebc9ca128cdb3eaf82c94dc1a0fa5d538f54dd18ce03",
+        "ecdh_public_key": "044ffbc897d58a4cdc98ca4d321ae80ebfceb1eaf205ff9a60fda52e64ffbef804fc7ee51c23f9ee35048404354ccf5e9ba03eabb03fe82e6145f7073683ae9b18"
+      }
+    ],
+    "retired_hints": [],
+    "reset": null
+  },
+  "hosted": {
+    "request": "ticket-task-fixture",
+    "consent": "{\"v\":2,\"owner\":\"usr_mcp_task_fixture\",\"vault_id\":\"b41a4c88081fb9f3\",\"client\":\"client-task-fixture\",\"resource\":\"https://hub.example/api/v1/mcp\",\"scope\":\"mcp:chains mcp:tasks:read mcp:tasks:write mcp:messages:read mcp:topics:open\",\"grant\":\"grant-task-fixture\",\"family\":\"family-task-fixture\",\"revision\":1,\"mode\":\"hosted\",\"recipient\":\"mcp_b7851afd-3489-4a18-b355-ea108349281e\",\"recipient_public_key\":\"04afc1ad2c17f747ca34e41cbeb14923f3d086266114c116f6c14e3c92c67bc763e97f385e6ae61f6073d65a70bf650440e07b5af471fac494e02ec1d1b18f6bac\",\"approver\":\"dev_b41a4c88081fb9f3dfd90f29f94a580b\",\"directory_version\":1,\"directory_head\":\"5036da502289aeeb7588a881390dba325916f1dacc92529a3ea4137a6d6e86ea\",\"epoch\":1,\"issued_ms\":1793430000000,\"wrap_sha256\":\"368dd1258ed33aff0b02abd253be17556e1481de32df93da09775911e32c28e1\"}",
+    "signature": "{\"alg\":\"ecdsa-p256-sha256\",\"sig\":\"9aad7eb72fe0bb4e0d0258f7c7c2bb018c9462c75acec66524e1681564f580b06d75500b9895988b235bff127c2cadb00a735d5a02ba995dc0f9dbcf6ba5dde3\"}",
+    "wrap_json": "{\"v\":1,\"alg\":\"ecdh-p256-hkdf-sha256-aes256gcm\",\"recipient_device_id\":\"mcp_b7851afd-3489-4a18-b355-ea108349281e\",\"directory_version\":1,\"current_epoch\":1,\"ephemeral_public_key\":\"04e7856d64b5cfa744076c40e6bd30a7eaf479f655a2602abd291cd0bf1268627d4869a4d3318867bc7686b5f8374140ca090273c30e8cf20b14a8be5f232ff020\",\"iv\":\"4b8aacf100477835e7628a31\",\"ciphertext\":\"f1c870cc62a5ce335640605c7332bf937ea237920a29318b418862b2860d470cef544e342a56676ab8709eb390b081c99d61d5fc4e612c7a493e5e4c2892eb358a7d918d5cce52d19fc5bdd431cf2b92c8ed63fc5db631b3454829a8\",\"wrapped_by_device_id\":\"dev_b41a4c88081fb9f3dfd90f29f94a580b\",\"signature\":{\"alg\":\"ecdsa-p256-sha256\",\"sig\":\"d09b9dca71f3384e57cfb089feb62d32b7afd0edd8e849adf77007c4622c250cfd58f2a5671ef41e3ac40b7c44621ecc3bb18df3d862bc244154a6dce63b9fcf\"}}",
+    "private_capability": "24b69e06e197fbcabf68b54069bc94304335f9b2c7269673231e9a446165844a"
+  }
+}

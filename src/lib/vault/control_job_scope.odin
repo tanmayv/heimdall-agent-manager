@@ -24,6 +24,11 @@ control_job_scope_ok :: proc(scope,tool,operation:string)->bool {
 	case "inbox.read":return operation=="read" && control_scope_has(scope,"mcp:claims")
 	// work.pending lists work waiting for an external agent: a task read.
 	case "work.pending":return operation=="read" && control_scope_has(scope,"mcp:tasks:read")
+	// recall.search is answered from a bridge's index; control_recall_request holds the
+	// kinds it names to the same consent.
+	case CONTROL_RECALL_TOOL:return operation==CONTROL_RECALL_OPERATION && control_scope_has(scope,"mcp:tasks:read")
+	case "messages.read":return operation=="read" && control_scope_has(scope,"mcp:messages:read")
+	case "topics.read":return operation=="read" && control_scope_has(scope,"mcp:topics:open")
 	case "inbox.send":return operation=="seal_message" && control_scope_has(scope,"mcp:claims")
 	case "memories.create","memories.update":return operation=="seal_resource" && control_scope_has(scope,"mcp:memories:write")
 	case "projects.create","projects.update":return operation=="seal_resource" && control_scope_has(scope,"mcp:projects:write")

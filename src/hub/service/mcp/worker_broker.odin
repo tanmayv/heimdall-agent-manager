@@ -7,7 +7,8 @@ import "core:strings"
 import "core:sync"
 import vault "odin_test:lib/vault"
 
-Worker_Slot :: struct {active,claimed,done:bool,owner,id,generation,device,registration,job,result:string,deadline_ms:i64,connection_generation,max_result:int}
+// bridge_only: a job no browser can answer, so a polling browser never takes it.
+Worker_Slot :: struct {active,claimed,done,bridge_only:bool,owner,id,generation,device,registration,job,result:string,deadline_ms:i64,connection_generation,max_result:int}
 Worker_Broker :: struct {mutex:sync.Mutex,slots:[64]Worker_Slot}
 worker_assign :: proc(b:^Worker_Broker,id,generation,device:string,connection_generation:=0)->bool {
 	sync.mutex_lock(&b.mutex);defer sync.mutex_unlock(&b.mutex)
@@ -38,14 +39,14 @@ worker_begin :: proc(b:^Worker_Broker,job:vault.Control_Job)->bool {
 	if count>=4 do return false
 	for &slot in b.slots do if !slot.active {
 		a:=runtime.heap_allocator()
-		slot={active=true,owner=strings.clone(job.owner,a),id=strings.clone(job.request_id,a),generation=strings.clone(job.generation,a),job=strings.clone(string(encoded),a),deadline_ms=job.deadline_ms,max_result=vault.control_reply_max(job.operation,job.tool)}
+		slot={active=true,owner=strings.clone(job.owner,a),id=strings.clone(job.request_id,a),generation=strings.clone(job.generation,a),job=strings.clone(string(encoded),a),deadline_ms=job.deadline_ms,max_result=vault.control_reply_max(job.operation,job.tool),bridge_only=job.operation==vault.CONTROL_RECALL_OPERATION}
 		return true
 	}
 	return false
 }
 worker_take :: proc(b:^Worker_Broker,owner,device:string,now:i64,registration:="")->(string,bool) {
 	sync.mutex_lock(&b.mutex);defer sync.mutex_unlock(&b.mutex)
-	for &slot in b.slots do if slot.active && !slot.claimed && slot.owner==owner && slot.deadline_ms>now {
+	for &slot in b.slots do if slot.active && !slot.claimed && !slot.bridge_only && slot.owner==owner && slot.deadline_ms>now {
 		slot.claimed=true;slot.device=strings.clone(device,runtime.heap_allocator())
 		slot.registration=strings.clone(registration,runtime.heap_allocator())
 		return strings.clone(slot.job,context.temp_allocator),true

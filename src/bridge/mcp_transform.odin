@@ -32,7 +32,9 @@ bridge_mcp_transform :: proc(conn:^ws.Connection,text:string) {
 	resource:=input.job.resource
 	now:=time.to_unix_nanoseconds(time.now())/1_000_000
 	if !vault.control_job_verify(input.job,owner,resource,device,&kr,now,&floor.root) do return
-	result,ok:=vault.control_job_transform(input.job,&kr)
+	result:string
+	ok:bool
+	if input.job.operation==vault.CONTROL_RECALL_OPERATION {result,ok=bridge_mcp_recall(input.job,owner,&bridge_task_chain_search_state)} else {result,ok=vault.control_job_transform(input.job,&kr)}
 	defer if result!="" do crypto.zero_explicit(raw_data(result),len(result))
 	if !ok || time.to_unix_nanoseconds(time.now())/1_000_000>=input.job.deadline_ms do return
 	// Identity belongs to this enrolled bridge; sign only this domain-separated

@@ -65,6 +65,19 @@ index. A palette recall that is already running checks again once its query
 embedding is ready, before it takes the index lock; a query already inside
 SQLite runs to the end.
 
+## Recall over MCP
+
+Agents outside Ninjy search through the MCP tool `recall.search`
+([arguments and refusals](mcp-capabilities.md#searching-earlier-work)). The Hub sends one Bridge a
+`recall` device job with the signed connector consent. The Bridge verifies it like every other MCP
+job and answers as the owner, limited to the kinds the consent may read
+(`src/bridge/mcp_recall.odin`, `src/lib/vault/control_recall.odin`). It records no memory or topic
+usage.
+
+Unlike `ham-ctl recall` and the palette, this path is not Hub-blind. An MCP client sends its query to
+the Hub and reads the answer from it, so the query and excerpts pass through Hub memory in plaintext.
+The Hub does not store or log them.
+
 ## Configure a Bridge
 
 Embeddings are off by default. In Home → Fleet, expand an online Bridge and
