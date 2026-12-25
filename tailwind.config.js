@@ -18,14 +18,8 @@
 // deliberate migration step for later per-component tasks. The token values remain
 // available today via the CSS vars (`rounded-[var(--radius-md)]`, etc.).
 
-// The dev-only Apps & Scripts mock must not change production CSS.
-const appsMockFiles =
-  process.env.NODE_ENV === 'production' && !process.env.HEIMDALL_APPS_DEMO
-    ? ['!./src/ui/dev/appsMock/**/*', '!./src/ui/dev/appsDemo*']
-    : [];
-
 export default {
-  content: ['./index.html', './src/ui/**/*.{ts,tsx}', ...appsMockFiles],
+  content: ['./index.html', './src/ui/**/*.{ts,tsx}'],
   theme: {
     extend: {
       spacing: {

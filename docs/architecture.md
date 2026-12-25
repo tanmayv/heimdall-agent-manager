@@ -344,7 +344,7 @@ The bridge is a flat Odin package (`package main`, [src/bridge](../src/bridge));
 
 ### 5.2 Task System v2 lifecycle
 
-Design record: [plans/task-system-v2.md](plans/task-system-v2.md) and [fsm_task_chain_engine.md](fsm_task_chain_engine.md).
+Design record: [plans/task-system-v2.md](plans/task-system-v2.md).
 Engine: [src/hub/service/taskv2](../src/hub/service/taskv2).
 
 - **State is a fold of events.** [fold.odin](../src/hub/service/taskv2/fold.odin) `fold_task` is a pure function from a task's ordered
@@ -521,7 +521,7 @@ PASSIVE checkpoints every two seconds and attempts a no-wait truncate above
   [migrations/](../src/hub/repository/sqlite/migrations), tracked per version (`migration_applied`, `mark_migration_applied`), with a few Odin-side upgrades
   in `migrations.odin`. Reads and writes go through the `iface` repositories; writes that must be atomic use the unit of work
   (`tx.odin`, `tx_mutex`). OIDC identities live on a second connection (`oidc_identity_db` in `App_Graph`; see `native_oidc_schema.odin`).
-  Design notes: [plans/sqlite-reader-pool.md](plans/sqlite-reader-pool.md), [reference/db-telemetry.md](reference/db-telemetry.md).
+  Design notes: [reference/db-telemetry.md](reference/db-telemetry.md).
 - **Bootstrap blobs.** Rendered bootstrap files are content-addressed: the hub serves a manifest with hashes, the bridge fetches blobs by hash and stores
   them in a size-bounded LRU directory cache (`bootstrap_cache_put`, `bootstrap_cache_evict_lru_locked`, hash verified by `bootstrap_cache_verify_hash`).
   Manifests are kept per agent/role/provider/project so the conditional request can answer 304.

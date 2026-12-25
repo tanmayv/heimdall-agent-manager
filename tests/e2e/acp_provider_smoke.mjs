@@ -1,6 +1,7 @@
 // Opt-in, authenticated ACP smoke for a System (detect-only) provider such as
 // copilot or antigravity, against a NAMED local Hub/Bridge; never production.
-// Generalises tests/e2e/codex_app_server_smoke.mjs. See docs/acp-system-providers-smoke.md.
+// Generalises tests/e2e/codex_app_server_smoke.mjs. Its setup doc
+// (docs/acp-system-providers-smoke.md) was removed; git history at 0b3302289.
 //
 // Environment (all required unless a default is shown):
 //   ACP_SMOKE_NAME      local-hub.sh / local-bridge.sh instance name (e.g. t3-acp)

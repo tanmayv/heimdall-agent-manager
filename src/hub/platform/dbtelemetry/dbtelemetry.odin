@@ -7,8 +7,7 @@ import metrics "odin_test:lib/metrics"
 import fairlock "odin_test:lib/fairlock"
 import budget "odin_test:lib/budget"
 
-// DB latency and lock-contention telemetry (docs/reference/db-telemetry.md,
-// plan docs/plans/db-latency-telemetry.md §2).
+// DB latency and lock-contention telemetry (docs/reference/db-telemetry.md).
 //
 // Leaf package: service packages time their DB-guarding mutexes through
 // timed_lock / timed_unlock without importing repository/sqlite, and the

@@ -1,9 +1,8 @@
 # PTY streaming: binary wire format and network optimizations (as implemented)
 
 Status: **implemented** on `feat/pty-stream-opt` (hub↔bridge protocol 2). Supersedes
-[pane-streaming-network-and-compression-plan.md](pane-streaming-network-and-compression-plan.md),
-which is kept as the pre-change audit; its compression phase was dropped by decision
-(see §7).
+the earlier pane streaming network and compression plan (since removed); its compression
+phase was dropped by decision (see §7).
 
 ## 1. What changed, in one table
 

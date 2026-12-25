@@ -1112,7 +1112,7 @@ create_task_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Conte
 		if !dup do append(&listed, id)
 	}
 	has_listed := len(input.reviewer_agent_ids) > 0
-	// M2: legacy verify keys are accepted and dropped (the handler warns).
+	// M2: legacy verify keys are accepted and silently dropped.
 	brief, _ := taskv2.strip_removed_verify_keys(input.brief_json)
 	if serr := validate_brief_schema(brief); serr.code != .None do return domain.Task{}, false, serr
 	if strings.trim_space(brief) == "" || strings.trim_space(brief) == "{}" {
@@ -1305,7 +1305,7 @@ update_task_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Conte
 	}
 
 	changed := make([dynamic]string, context.temp_allocator)
-	// M2: legacy verify keys are accepted and dropped (the handler warns). A
+	// M2: legacy verify keys are accepted and silently dropped. A
 	// brief that carried nothing else (`task update --verify …` from an old
 	// ham-ctl) is no brief edit at all — never a replacement with "{}".
 	incoming_brief, dropped := taskv2.strip_removed_verify_keys(input.brief_json)

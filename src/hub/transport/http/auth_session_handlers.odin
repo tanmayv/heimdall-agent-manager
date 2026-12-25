@@ -8,7 +8,7 @@ import domain "odin_test:hub/domain"
 import auth_service "odin_test:hub/service/auth"
 import device_auth "odin_test:hub/service/device_auth"
 
-// Browser login routes (docs/plans/oidc-only-auth.md, "Browser session flow").
+// Browser login routes (docs/auth-oidc.md, "Browser login, sessions and cookies").
 // All are public. Cookies use the __Host- prefix (Secure, Path=/, no Domain) so
 // no sibling origin -- including the preview origin -- can set or read them.
 

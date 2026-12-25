@@ -1,7 +1,7 @@
 /**
  * MemoryFormPage — `/memory/new` and `/memory/:id/edit`.
  * ------------------------------------------------------------------
- * One page serves create and edit (REQ-UI-9). Spec: `docs/ui-rebuild/memory.md` §7,
+ * One page serves create and edit (REQ-UI-9). Spec: the retired Memory UI plan §7,
  * as amended by A1.1 — a memory the USER writes is born `active`, so nothing here
  * says "starts as a proposal", and "Save & approve" appears only when editing an
  * existing `pending` proposal an AGENT raised.

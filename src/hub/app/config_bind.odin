@@ -42,7 +42,7 @@ Hub_Config :: struct {
 	mcp_oauth_spike: bool,
 	// U1 delegated OAuth: explicit opt-in with stable deployment envelope keys.
 	mcp_oauth_key_file: string,
-	// OIDC provider settings (docs/plans/oidc-only-auth.md). Explicit endpoints, no
+	// OIDC provider settings (docs/auth-oidc.md, "Configuration"). Explicit endpoints, no
 	// discovery fetch at startup. Setting oidc_issuer enables OIDC bearer
 	// authentication for native clients; see validate_oidc_config.
 	oidc_issuer: string, // exact `iss`, trailing slash preserved

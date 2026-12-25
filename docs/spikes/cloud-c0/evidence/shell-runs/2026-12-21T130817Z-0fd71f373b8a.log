@@ -1,7 +1,0 @@
-# run run_18ef88801525dbe1_0fd71f373b8a
-# start 2026-12-21T13:08:17Z status exited exit 0 ms 4917
-$ node c0-agent-probe2.tmp.mjs brg_18f346b72e3c2160 agt_18f345407dababd0 claude sonnet 2>&1 | grep -v "^GET\|^POST /api/v1/bridges" | tail -40
-
-provider [{"state":"present","enabled":true,"version":"2.1.353 (Claude Code)","profile":"claude","models":["claude-opus-5","claude-opus-5-5","claude-sonnet-4-8","claude-sonnet-5-5","claude-fable-5"]}]
-POST /api/v1/agent-instances 422 {"error":{"code":"unprocessable_entity","message":"model is unknown or deprecated for provider","class":"fatal","details":{}},"meta":{"request_id":"req_local"}}
-instance undefined

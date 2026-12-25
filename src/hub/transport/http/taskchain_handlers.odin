@@ -1825,7 +1825,7 @@ create_task_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	chain_deps, _ := taskchain_service.list_chain_dependencies(h.taskchains, auth_ctx, domain.Task_Chain_ID(chain_id))
 	b := strings.builder_make()
 	write_task_detail_json(&b, h, auth_ctx, task, chain_deps)
-	return respond_success(with_verify_removed_warnings(strings.to_string(b), brief_verify_removed_fields(req.body)), req.request_id, auth_ctx_server_time(req), 201)
+	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 201)
 }
 
 patch_task_handler :: proc(ctx: rawptr, req: Request) -> Response {
@@ -1868,11 +1868,8 @@ patch_task_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	publish_chain_changed(h, string(task.owner_user_id), string(task.chain_id), "updated")
 	b := strings.builder_make(); write_task_json(&b, task)
 	// F5: an edit to a done/cancelled task is saved but never runs; say so.
-	// M2: removed verify keys in the brief were dropped; say so too.
 	done_warning := `"task_done_edit_has_no_effect"` if domain.task_state_is_terminal(task.state) else ""
-	verify_warning := taskv2.verify_removed_warnings_json(brief_verify_removed_fields(req.body))
-	if verify_warning != "" do verify_warning = verify_warning[1:len(verify_warning) - 1]
-	body := with_response_warnings(strings.to_string(b), done_warning, verify_warning)
+	body := with_response_warnings(strings.to_string(b), done_warning)
 	return respond_success(body, req.request_id, auth_ctx_server_time(req))
 }
 
@@ -3295,7 +3292,7 @@ propose_task_chain_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	prop_json := taskv2.chain_proposal_json(updated)
 	if prop_json == "" do prop_json = "{}"
 	pub_state := "published" if updated.publish_state == .Published else "draft"
-	body := with_verify_removed_warnings(fmt.tprintf("{{\"chain_id\":\"%s\",\"publish_state\":\"%s\",\"proposal\":%s,\"task_ids_by_key\":%s}}", updated.chain_id, pub_state, prop_json, task_ids_by_key), task_specs_verify_removed_fields(tasks_json))
+	body := fmt.tprintf("{{\"chain_id\":\"%s\",\"publish_state\":\"%s\",\"proposal\":%s,\"task_ids_by_key\":%s}}", updated.chain_id, pub_state, prop_json, task_ids_by_key)
 	return respond_success(body, req.request_id, auth_ctx_server_time(req))
 }
 
@@ -3455,7 +3452,7 @@ workflow_define_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	strings.write_string(&b, `","spec":`)
 	strings.write_string(&b, def.body_json)
 	strings.write_byte(&b, '}')
-	return respond_success(with_verify_removed_warnings(strings.to_string(b), workflow_spec_verify_removed_fields(spec_json)), req.request_id, auth_ctx_server_time(req), 201)
+	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 201)
 }
 
 // Cancellation retains task history and exposes operational cleanup.

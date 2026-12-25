@@ -2,8 +2,8 @@
  * MemoryViewPage — `/memory/:id` as a standalone page.
  * ------------------------------------------------------------------
  * Read-only (REQ-UI-11): every mutation is a verb in the header, the mobile action
- * bar, or a trip to `/memory/:id/edit`. Spec: `docs/ui-rebuild/memory-redesign-spec.md`
- * › DETAIL VIEW.
+ * bar, or a trip to `/memory/:id/edit`. Spec: the retired Memory redesign
+ * spec › DETAIL VIEW.
  *
  * This file is only the PAGE FRAME. Everything that draws a memory lives in
  * `MemoryDetail.tsx`. It renders the same at every width.

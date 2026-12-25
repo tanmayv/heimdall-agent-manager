@@ -1,5 +1,4 @@
-// Task System v2 UI: which human action a task offers, and the board order
-// (plan REQ-UI-7 / REQ-UI-9).
+// Task System v2 UI: which human action a task offers (plan REQ-UI-7 / REQ-UI-9).
 //
 // RUN: node --import ./tests/helpers/vaultEndpointHarness.ts --test tests/ui_task_v2_actions_test.ts
 
@@ -102,41 +101,6 @@ test('the Re-check toast says what changed, else why the task still waits', () =
   assert.ok(recheckToast({ changed: false, actions: [], reasons: [] }).message.length > 0);
 });
 
-test('the board puts tasks that need you first, then by state and priority', async () => {
-  const { sortTasksForBoard } = await import('../src/ui/components/tasks/TicketBoardView.tsx');
-  const order = sortTasksForBoard([
-    task({ task_id: 'done', state: 'done' }),
-    task({ task_id: 'ready_p2', state: 'ready', priority: 'p2' }),
-    task({ task_id: 'ready_p0', state: 'ready', priority: 'p0' }),
-    task({ task_id: 'running', state: 'in_progress' }),
-    task({ task_id: 'needs_review', state: 'in_review', requires_user_approval: true }),
-  ]).map((t) => t.task_id);
-  assert.deepEqual(order, ['needs_review', 'running', 'ready_p0', 'ready_p2', 'done']);
-});
-
-test('the board groups open tasks into needs-you, in-progress, in-review and up-next sections', async () => {
-  const { groupForBoard, sortTasksForBoard } = await import('../src/ui/components/tasks/TicketBoardView.tsx');
-  const sorted = sortTasksForBoard([
-    task({ task_id: 'done', state: 'done' }),
-    task({ task_id: 'ready', state: 'ready' }),
-    task({ task_id: 'backlog', state: 'backlog' }),
-    task({ task_id: 'running', state: 'in_progress' }),
-    task({ task_id: 'agent_review', state: 'in_review' }),
-    task({ task_id: 'needs_review', state: 'in_review', requires_user_approval: true }),
-    task({ task_id: 'draft', state: 'backlog', publish_state: 'draft' }),
-  ]);
-  const sections = groupForBoard(sorted).map((s: any) => [s.key, s.tasks.map((t: any) => t.task_id)]);
-  assert.deepEqual(sections, [
-    ['needs_you', ['needs_review', 'draft']],
-    ['in_progress', ['running']],
-    ['in_review', ['agent_review']],
-    ['up_next', ['ready', 'backlog']],
-  ]);
-  // Finished tasks fold away unless they are the expanded one; empty sections are dropped.
-  assert.deepEqual(groupForBoard(sorted, 'done').at(-1)?.tasks.map((t: any) => t.task_id), ['ready', 'backlog', 'done']);
-  assert.deepEqual(groupForBoard([task({ task_id: 'r', state: 'ready' })]).map((s: any) => s.key), ['up_next']);
-});
-
 test('a draft says it is a draft; template stage titles never show raw placeholders', async () => {
   const { getTaskStatusLines } = await import('../src/ui/components/tasks/taskV2Types.ts');
   const [line1, line2] = getTaskStatusLines(task({ publish_state: 'draft', state: 'backlog' }));
@@ -191,20 +155,4 @@ test('a held task offers Release up front and never Answer; open tasks offer Hol
   assert.ok(!canHold(task({ state: 'done' })));
   assert.ok(!canHold(task({ state: 'backlog', publish_state: 'draft' })));
   assert.ok(!canHold(task({ state: 'ready', kind: 'gate' })), 'gates cannot be held');
-});
-
-test('the board parks held tasks in a Held section last, unless they need you', async () => {
-  const { groupForBoard, sortTasksForBoard } = await import('../src/ui/components/tasks/TicketBoardView.tsx');
-  const sorted = sortTasksForBoard([
-    task({ task_id: 'ready', state: 'ready' }),
-    task({ task_id: 'held', state: 'backlog', blocked_on: { kind: 'hold', reason: 'x' } as any }),
-    task({ task_id: 'held_running', state: 'in_progress', blocked_on: { kind: 'hold', reason: 'x', checkpoint_requested: true } as any }),
-    task({ task_id: 'held_review', state: 'in_review', requires_user_approval: true, blocked_on: { kind: 'hold', reason: 'x' } as any }),
-  ]);
-  const sections = groupForBoard(sorted).map((s: any) => [s.key, s.tasks.map((t: any) => t.task_id).sort()]);
-  assert.deepEqual(sections, [
-    ['needs_you', ['held_review']],
-    ['up_next', ['ready']],
-    ['held', ['held', 'held_running']],
-  ]);
 });

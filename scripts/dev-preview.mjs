@@ -75,7 +75,7 @@ function proxyApi(req, res, targetPath) {
 
 // Two URL traps the preview prefix creates (from preview-server.mjs / ham-ctl-reference):
 // 1. TRAILING SLASH: /api/v1/preview/<sid> must have trailing slash. A path whose last
-//    segment has a file extension (e.g. the dev-only composer-demo.html) is left
+//    segment has a file extension (e.g. /favicon.svg or /index.html) is left
 //    alone entirely: a slash would make Vite's SPA fallback serve index.html instead.
 // 2. EMPTY HASH: Routing is hash-based; with no hash getRoutePathname() falls back to
 //    window.location.pathname (/api/v1/preview/<sid>/) which matches no route.

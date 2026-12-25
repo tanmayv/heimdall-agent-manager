@@ -142,7 +142,7 @@ main :: proc() {
 		case "bridge", "bridges", "agents", "task-chain", "task-chains",
 		     "task", "tasks", "events", "channel", "channels", "chat", "chats", "artifact", "artifacts",
 		     "automations", "memory", "skill", "skills", "topic", "cards", "card", "action", "actions", "context", "search", "shell",
-		     "issue", "issues", "project", "projects", "lease", "review", "verify",
+		     "issue", "issues", "project", "projects", "lease", "review",
 		     "workflow", "workflows", "app", "apps", "voice", "repos", "delivery":
 			ctl_agent_mode(cmd[:], os.args)
 			return
@@ -153,7 +153,7 @@ main :: proc() {
 	// context (so `ham-ctl task --help` documents the agent surface).
 	if has_flag(os.args, "--help") || has_flag(os.args, "-h") {
 		switch cmd[0] {
-		case "bridge", "bridges", "agents", "task-chain", "task-chains", "task", "tasks", "events", "channel", "channels", "chat", "chats", "artifact", "artifacts", "automations", "memory", "topic", "cards", "card", "action", "actions", "shell", "issue", "issues", "project", "projects", "lease", "review", "verify", "workflow", "workflows", "app", "apps", "voice", "repos", "delivery":
+		case "bridge", "bridges", "agents", "task-chain", "task-chains", "task", "tasks", "events", "channel", "channels", "chat", "chats", "artifact", "artifacts", "automations", "memory", "topic", "cards", "card", "action", "actions", "shell", "issue", "issues", "project", "projects", "lease", "review", "workflow", "workflows", "app", "apps", "voice", "repos", "delivery":
 			print_agent_help(cmd[:]); return
 		}
 	}

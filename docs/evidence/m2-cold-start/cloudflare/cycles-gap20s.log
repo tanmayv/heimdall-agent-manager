@@ -1,5 +1,0 @@
-cycle=1 start_resp_ms=1263 first_state_call_ms=1189 resp={"state":"running","start_id":"…","boot_verifier":"…"}
-cycle=2 start_resp_ms=1226 first_state_call_ms=1068 resp={"state":"running","start_id":"…","boot_verifier":"…"}
-cycle=3 start_resp_ms=1320 first_state_call_ms=1099 resp={"state":"running","start_id":"…","boot_verifier":"…"}
-cycle=4 start_resp_ms=1106 first_state_call_ms=969 resp={"state":"running","start_id":"…","boot_verifier":"…"}
-cycle=5 start_resp_ms=1191 first_state_call_ms=981 resp={"state":"running","start_id":"…","boot_verifier":"…"}

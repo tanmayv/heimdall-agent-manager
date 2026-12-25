@@ -1,6 +1,6 @@
 # ham-sandbox image
 
-The image a bridge's sandbox launcher runs agents in. See `docs/specs/sandboxed-agents.md` §5.9 (REQ-SBX-9) and `docs/spikes/s1-findings.md`.
+The image a bridge's sandbox launcher runs agents in. See `docs/specs/sandboxed-agents.md` §5.9 (REQ-SBX-9).
 
 | | |
 |---|---|

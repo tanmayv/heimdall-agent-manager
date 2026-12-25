@@ -61,7 +61,7 @@ extensions/             claude-code, codex, antigravity provider hooks
 tests/                  package-level Odin suites, ui_*_test.ts, python/shell tests, e2e/
 scripts/                dev-preview, install, release, check-http-boundary.sh, check-provider-branches.sh, windows/, lib/
 nix/                    libcurl.nix + libcurl-pin.json, home-manager.nix
-docs/                   architecture, guides, designs, audits (indexed in docs/README.md)
+docs/                   architecture, guides, specs, runbooks (indexed in docs/README.md)
 .agents/skills/         repo-local skills for working on this codebase
 ```
 
@@ -275,5 +275,3 @@ provider, so preserve the native-prompt fallback when a permission hook cannot d
 - [README.md](README.md), [SELF_HOSTING.md](SELF_HOSTING.md) (operator setup), [DESIGN.md](DESIGN.md),
   [REVIEW_GUIDELINES.md](REVIEW_GUIDELINES.md), [SECURITY.md](SECURITY.md)
 - [.agents/skills](.agents/skills): repo-local skills (git hygiene, contracts-first, testing, review)
-- Historical: [docs/fsm_task_chain_engine.md](docs/fsm_task_chain_engine.md) is an earlier proposal, not
-  the current task engine reference.

@@ -131,7 +131,7 @@ continues refusing excluded-to-chain promotion.
 ## Apply, status and retry (REQ-FLEET-3, 4, 6, 7)
 
 Wire shapes live in `src/contracts/fleet_settings.odin` with the TypeScript mirror
-in `src/ui/api/fleetSettings.ts`. `Fleet_Settings_Draft` has
+in `src/ui/api/endpoints/bridgeFleet.ts`. `Fleet_Settings_Draft` has
 `expected_revision`, `default_runtime`, and the complete `overrides` array. Reads
 return `Fleet_Settings` with `bridge_id` and `revision`.
 
@@ -323,7 +323,5 @@ legacy/catalog precedence, manual/task promotion and non-task exclusions. Existi
 suites run only through the chain's designated Test Runner; task comments and
 handoffs record the exact committed SHA, commands and results.
 
-The [integrated verification map](fleet-management-verification.md) ties each
-requirement to executable coverage and records the retained compatibility
-boundaries, browser evidence and limits. Synthetic transports prove Hub command
+Synthetic transports prove Hub command
 ordering and persistence; they do not prove physical provider execution.

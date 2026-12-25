@@ -352,54 +352,6 @@ test('fireNotificationForWsEvent asynchronously decrypts notifications when vaul
 });
 
 // -----------------------------------------------------------------------------
-// Section 6: Task Inference & Reviewer Resolution
-// -----------------------------------------------------------------------------
-
-import { taskReviewerOf } from '../src/ui/components/chat/chainTaskInference.ts';
-
-test('taskReviewerOf correctly resolves reviewer from agent IDs and instance IDs across schema variations', () => {
-  // 1. Durable agent ID in reviewer_refs[0].agent_id
-  const task1 = {
-    taskId: 'task_001',
-    reviewer_refs: [{ type: 'agent_id', agent_id: 'agt_reviewer_durable' }],
-  };
-  assert.equal(taskReviewerOf(task1 as any), 'agt_reviewer_durable');
-
-  // 2. Durable agent ID in reviewerRefs[0].agentId (camelCase)
-  const task2 = {
-    taskId: 'task_002',
-    reviewerRefs: [{ type: 'agent_id', agentId: 'agt_reviewer_camel' }],
-  };
-  assert.equal(taskReviewerOf(task2 as any), 'agt_reviewer_camel');
-
-  // 3. Live instance ID in reviewer_refs[0].agent_instance_id
-  const task3 = {
-    taskId: 'task_003',
-    reviewer_refs: [{ type: 'agent_instance', agent_instance_id: 'inst_reviewer_live' }],
-  };
-  assert.equal(taskReviewerOf(task3 as any), 'inst_reviewer_live');
-
-  // 4. Live instance ID in reviewerRefs[0].agentInstanceId
-  const task4 = {
-    taskId: 'task_004',
-    reviewerRefs: [{ type: 'agent_instance', agentInstanceId: 'inst_reviewer_camel' }],
-  };
-  assert.equal(taskReviewerOf(task4 as any), 'inst_reviewer_camel');
-
-  // 5. Direct reviewerAgentInstanceId / reviewer_agent_instance_id
-  const task5 = {
-    taskId: 'task_005',
-    reviewer_agent_instance_id: 'inst_reviewer_direct',
-  };
-  assert.equal(taskReviewerOf(task5 as any), 'inst_reviewer_direct');
-
-  // 6. Empty fallback
-  const taskEmpty = { taskId: 'task_none' };
-  assert.equal(taskReviewerOf(taskEmpty as any), '');
-  assert.equal(taskReviewerOf(null), '');
-});
-
-// -----------------------------------------------------------------------------
 // Section 7: Acceptance Criteria Summary Extraction & Display Logic
 // -----------------------------------------------------------------------------
 

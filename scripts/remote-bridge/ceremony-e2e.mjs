@@ -13,7 +13,7 @@
 //
 // Run by `scripts/remote-bridge/local-run.sh ceremony`, which starts and stops the hub and
 // the Worker and passes C62_* below. Writes .run/ceremony-states.json (the panel states
-// seen, for panel-shots.mjs) and .run/ceremony-results.json.
+// seen) and .run/ceremony-results.json.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

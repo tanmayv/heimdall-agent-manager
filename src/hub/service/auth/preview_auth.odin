@@ -10,7 +10,7 @@ import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import user_service "odin_test:hub/service/user"
 
-// Preview-origin authentication (docs/plans/oidc-only-auth.md, phase 3).
+// Preview-origin authentication (docs/auth-oidc.md, "Preview origin").
 //
 // The dedicated preview origin is a different site-local host, so the Hub
 // session cookie (__Host-, host-only) never reaches it. Instead the preview host
