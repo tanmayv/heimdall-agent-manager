@@ -1082,6 +1082,8 @@ MIGRATION_396_EXTENSION_VERSION_SYNC :: #load("migrations/396_extension_version_
 
 MIGRATION_397_EXTENSION_VERSION_SYNC :: #load("migrations/397_extension_version_sync_0_5_170.sql", string)
 
+MIGRATION_398_EXTENSION_VERSION_SYNC :: #load("migrations/398_extension_version_sync_0_5_171.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1566,6 +1568,7 @@ migration_order :: [?]string {
 	"remote_bridge_009_switch.sql",
 	"agent_sleep_001_wake.sql",
 	"397_extension_version_sync_0_5_170.sql",
+	"398_extension_version_sync_0_5_171.sql",
 }
 
 // Test hubs on the sandboxed-agents line applied these under their old numbered
@@ -2311,6 +2314,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "398_extension_version_sync_0_5_171.sql" do return strings.clone(MIGRATION_398_EXTENSION_VERSION_SYNC)
 	if name == "397_extension_version_sync_0_5_170.sql" do return strings.clone(MIGRATION_397_EXTENSION_VERSION_SYNC)
 	if name == "396_extension_version_sync_0_5_169.sql" do return strings.clone(MIGRATION_396_EXTENSION_VERSION_SYNC)
 	if name == "395_extension_version_sync_0_5_168.sql" do return strings.clone(MIGRATION_395_EXTENSION_VERSION_SYNC)
