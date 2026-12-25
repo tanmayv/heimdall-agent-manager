@@ -7,8 +7,9 @@ import { AGENT_RUN_STALE_MS, agentRunOutcome, type AgentRunActivityState, type A
 
 export const formatToolDuration = (ms: number) => {
   ms = Math.max(0, ms);
-  if (ms < 1000) return Math.round(ms) + ' ms';
-  if (ms < 60_000) return (ms / 1000).toFixed(1) + ' s';
+  // Floor, never round: 59.95 s must not read "60.0 s" just before "1m 0s".
+  if (ms < 1000) return Math.floor(ms) + ' ms';
+  if (ms < 60_000) return (Math.floor(ms / 100) / 10).toFixed(1) + ' s';
   return Math.floor(ms / 60_000) + 'm ' + Math.floor(ms % 60_000 / 1000) + 's';
 };
 const colors = [
