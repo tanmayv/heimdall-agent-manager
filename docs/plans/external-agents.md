@@ -176,8 +176,8 @@ mcp_connection_id})`
    `activity_status='unknown'`, `display_name=label`, `run_count=0`, new `inst_` and `chat_` ids.
 4. `externals.create` (X3, X4).
 5. Ensure the conversation (same helper bridge instances use), so the agent has an inbox.
-6. Save the chain member with `member_role` (`worker` by default; `coordinator` only through the
-   takeover path in phase 5).
+6. Save the chain member with `member_role` (`worker` by default; `coordinator` only when the chain
+   has none, or its external coordinator was detached).
 
 ### 6.2 Refusals and inert paths (X2)
 
@@ -735,7 +735,8 @@ to that session.
   does not offer join codes.
 - F4 re-attach by conversation link, R6 provider session id and run keys: resume by
   `agent_instance_id` covers the scheduled-run case.
-- F6 lease verbs for external instances over MCP, F7 `launch: none`, F10 coordinator-less chains
-  created over MCP: `work.start` already opens coordinator-less record chains.
+- F6 lease verbs for external instances over MCP: `work.start` and `work.finish` cover it.
+- F7 and F10 are done as `runner: external` on `chains.create`, `tasks.create` and `tasks.update`
+  ([mcp-capabilities.md](../mcp-capabilities.md#who-does-the-work-runner)).
 - F8 / R9 quiet sessions, F6a to F6d wakes and automations, F11 cloud merge-back, F12 hand-back
   from an external session to a Bridge agent (the user can switch the row back and reassign).

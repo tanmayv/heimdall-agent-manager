@@ -4,6 +4,7 @@ package http
 import "core:encoding/json"
 import "core:strings"
 import "core:testing"
+import mcp "odin_test:hub/service/mcp"
 
 MCP_ARGUMENT_SECRET :: "Private caller text"
 MCP_Tool_Schema :: struct {name,description:string,inputSchema:struct {required:[]string,properties:json.Object}}
@@ -20,13 +21,15 @@ mcp_argument_sample :: proc(tool,field:string)->json.Value {
 	case "overrides":return json.Array{}
 	}
 	if tool=="topics.read" && field=="topic_id" do return json.String("ktop_a")
-	if mcp_topic_tool(tool) do switch field {
+	if mcp_topic_tool(tool) || tool=="topics.update" do switch field {
 	case "expected_revision": return json.Integer(1)
 	case "key_tag": return json.String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	case "topic_id": return json.String("ktop_a")
 	case "sections": return json.Array{json.String(mq_http_seal("sample section"))}
 	case "header", "review_text", "sealed_key", "freshness": return json.String(mq_http_seal("sample token"))
 	}
+	if tool=="records.archive" do switch field {case "type":return json.String("memory");case "id":return json.String("mem_a")}
+	if tool=="records.delete" do switch field {case "type":return json.String("issue");case "id":return json.String("iss_a")}
 	if tool=="instances.attach_external" || tool=="instances.update_external" || tool=="instances.detach_external" || tool=="work.start" do switch field {
 	case "expected_revision":return json.Integer(1)
 	case "kind":return json.String("claude_cloud")
@@ -53,6 +56,10 @@ mcp_argument_sample :: proc(tool,field:string)->json.Value {
 	case "action":
 		if tool=="apps.configure" do return json.String("check")
 		if tool=="apps.control" do return json.String("stop")
+		if tool=="instances.external" do return json.String("get")
+		if tool=="instances.control" do return json.String("start")
+		if tool=="artifacts.comment" do return json.String("create")
+		if tool=="topics.update" do return json.String("pin")
 		return json.String("recheck") if tool=="tasks.control" else json.String("caps")
 	case "manifest_path":return json.String(".ninjy/apps/a.json")
 	case "scope_kind":return json.String("global")
@@ -78,11 +85,27 @@ mcp_argument_minimum :: proc(tool:MCP_Tool_Schema)->json.Object {
 	// provider, provider_profile and model, unless provider_group_id stands in.
 	case "instances.create","instances.reconfigure":extra=[]string{"provider","provider_profile","model"}
 	case "work.start":extra=[]string{"title","goal"} // or task_id
+	case "chains.create":extra=[]string{"coordinator_agent_id","bridge_id"}
+	case "tasks.create":extra=[]string{"assignee_agent_id"}
+	case "instances.external":extra=[]string{"agent_instance_id"}
+	case "artifacts.comment":extra=[]string{"body"}
+	case "topics.update":extra=[]string{"header","review_text"}
 	case "artifacts.create":extra=[]string{"content","content_type"}
 	case "apps.runs":extra=[]string{"run_id"}
 	}
 	for field in extra do args[field]=mcp_argument_sample(tool.name,field)
 	return args
+}
+// Arguments as a tools/call reads them: the operation the call names, then its own.
+mcp_call_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Arguments,bool) {
+	operation,arguments,refusal:=mcp_tool_route(tool,value)
+	if refusal!="" do return {refusal=refusal},false
+	return mcp_arguments(operation,arguments)
+}
+// A tool of several operations: a field may belong to another of them.
+mcp_argument_grouped :: proc(tool:string)->bool {
+	for group in mcp.TOOL_GROUPS do if group.name==tool do return true
+	return tool=="chains.create"
 }
 mcp_argument_copy :: proc(args:json.Object)->json.Object {
 	out:=make(json.Object)
@@ -90,7 +113,7 @@ mcp_argument_copy :: proc(args:json.Object)->json.Object {
 	return out
 }
 mcp_argument_refused :: proc(t:^testing.T,tool:string,args:json.Object,want:string,loc:=#caller_location) {
-	parsed,ok:=mcp_arguments(tool,args)
+	parsed,ok:=mcp_call_arguments(tool,args)
 	testing.expectf(t,!ok && parsed.refusal==want,"%s: want %q, got ok=%v %q",tool,want,ok,parsed.refusal,loc=loc)
 }
 
@@ -101,17 +124,22 @@ test_mcp_argument_refusals_name_the_schema_field :: proc(t:^testing.T) {
 	context.allocator=context.temp_allocator
 	for tool in mcp_argument_tools(t) {
 		minimum:=mcp_argument_minimum(tool)
-		parsed,ok:=mcp_arguments(tool.name,minimum)
+		parsed,ok:=mcp_call_arguments(tool.name,minimum)
 		testing.expectf(t,ok,"%s minimum: %s",tool.name,parsed.refusal)
 		for field in tool.inputSchema.required {
-			// The mutation itself answers assignee_required (REQ-SCHED-3).
-			if tool.name=="tasks.create" && field=="assignee_agent_id" do continue
 			args:=mcp_argument_copy(minimum);delete_key(&args,field)
 			mcp_argument_refused(t,tool.name,args,strings.concatenate({"invalid_arguments: ",field," is required"}))
 		}
 		for field in tool.inputSchema.properties {
 			args:=mcp_argument_copy(minimum)
 			args[field]=json.Array{json.Object{MCP_ARGUMENT_SECRET=json.String(MCP_ARGUMENT_SECRET)}}
+			if mcp_argument_grouped(tool.name) {
+				refused,refused_ok:=mcp_call_arguments(tool.name,args)
+				own:=refused.refusal==strings.concatenate({"invalid_arguments: ",field," is invalid"})
+				other:=refused.refusal==strings.concatenate({"invalid_arguments: ",field," is not accepted"})
+				testing.expectf(t,!refused_ok && (own || other),"%s %s: %q",tool.name,field,refused.refusal)
+				continue
+			}
 			mcp_argument_refused(t,tool.name,args,strings.concatenate({"invalid_arguments: ",field," is invalid"}))
 		}
 		args:=mcp_argument_copy(minimum);args[MCP_ARGUMENT_SECRET]=json.String(MCP_ARGUMENT_SECRET)
@@ -121,7 +149,7 @@ test_mcp_argument_refusals_name_the_schema_field :: proc(t:^testing.T) {
 			extra:=mcp_argument_copy(minimum);extra[other]=json.String(MCP_ARGUMENT_SECRET)
 			mcp_argument_refused(t,tool.name,extra,strings.concatenate({"invalid_arguments: ",other," is not accepted"}))
 		}
-		text,_:=mcp_arguments(tool.name,json.String(MCP_ARGUMENT_SECRET))
+		text,_:=mcp_call_arguments(tool.name,json.String(MCP_ARGUMENT_SECRET))
 		testing.expect_value(t,text.refusal,"invalid_arguments: arguments must be an object")
 	}
 }
@@ -162,7 +190,23 @@ test_mcp_argument_refusals_for_combinations_and_wire :: proc(t:^testing.T) {
 		{"instances.reconfigure",strings.concatenate({move,`,"retry_request_id":"old"`}),"expected_operation_revision is required"},
 		{"instances.reconfigure",strings.concatenate({move,`,"expected_operation_revision":2`}),"retry_request_id is required"},
 		{"instances.reconfigure",strings.concatenate({move,`,"retry_request_id":"r","expected_operation_revision":2`}),"retry_request_id is invalid"},
-		{"fleet.read",`"bridge_id":"brg_a","application_id":"fleet_apply_a"`,"application_id is not accepted"},
+		{"fleet.read",`"bridge_id":"brg_a","application_id":5`,"application_id is invalid"},
+		{"chains.create",`"title":"t","runner":"cloud"`,"runner is invalid"},
+		{"chains.create",`"title":"t","runner":"external"`,"request_id is required"},
+		{"chains.create",`"title":"t","runner":"bridge"`,"coordinator_agent_id is required"},
+		{"chains.create",`"title":"t","runner":"external","request_id":"r","kind":"mcp_client","label":"l","conversation_url":"https://a.example/x","bridge_id":"brg_a"`,"bridge_id is not accepted"},
+		{"tasks.create",`"chain_id":"chain_a","request_id":"r","title":"t","goal":"g","acceptance":["a"],"runner":"external","bridge_id":"brg_a"`,"bridge_id is not accepted"},
+		{"tasks.create",`"chain_id":"chain_a","request_id":"r","title":"t","goal":"g","acceptance":["a"],"runner":"cloud"`,"runner is invalid"},
+		{"tasks.update",strings.concatenate({task,`,"runner":"external","bridge_id":"brg_a"`}),"bridge_id is not accepted"},
+		{"work.start",`"request_id":"r","kind":"mcp_client","label":"l","conversation_url":"https://a.example/x","title":"t","goal":"g","chain_id":"chain_a","project_id":"proj_a"`,"project_id is not accepted"},
+		{"work.start",`"request_id":"r","kind":"mcp_client","label":"l","conversation_url":"https://a.example/x","task_id":"task_a","chain_id":"chain_a"`,"chain_id is not accepted"},
+		{"instances.external",`"agent_instance_id":"inst_a"`,"action is required"},
+		{"instances.external",`"action":"attach","request_id":"r","agent_id":"agt_a","chain_id":"chain_a","kind":"mcp_client","label":"l","conversation_url":"https://a.example/x","member_role":"coordinator"`,"agent_id is not accepted"},
+		{"instances.external",`"action":"detach","request_id":"r","agent_instance_id":"inst_a","expected_revision":1,"label":"l"`,"label is not accepted"},
+		{"records.archive",strings.concatenate({`"type":"issue","id":"iss_a","request_id":"r",`,revision}),"type is invalid"},
+		{"records.delete",strings.concatenate({`"type":"artifact","id":"iss_a","request_id":"r",`,revision}),"id is invalid"},
+		{"records.delete",strings.concatenate({`"type":"issue","request_id":"r",`,revision}),"id is required"},
+		{"records.delete",strings.concatenate({`"type":"issue","id":"iss_a","issue_id":"iss_b","request_id":"r",`,revision}),"issue_id is not accepted"},
 		{"skills.install",`"slug":"notes","scope_kind":"project"`,"scope_id is required"},
 		{"skills.install",`"slug":"notes","scope_kind":"global","scope_id":"proj_a"`,"scope_id is not accepted"},
 		{"skills.install",`"slug":"notes","scope_kind":"everyone"`,"scope_kind is invalid"},
@@ -227,8 +271,11 @@ test_mcp_dispatching_tools_send_self_logging_to_work_records :: proc(t:^testing.
 	want:=[?][2]string{
 		{"tasks.create","Not for logging work you are doing yourself, because the assignee would be launched to do it again; use work.start"},
 		{"chains.create","Not for logging work you are doing yourself, because the coordinator starts running at once; use work.start"},
+		{"chains.create","runner external makes you, an agent running outside Ninjy, the coordinator of a live chain, and launches nothing"},
+		{"tasks.create","runner external gives it to an external agent, such as you"},
+		{"tasks.update","To move a task made for the wrong kind of agent, send runner"},
 		{"tasks.comment","it starts no agent"},
-		{"instances.attach_external","to record your own work use work.start"},
+		{"instances.external","to record your own work use work.start"},
 		{"work.start","It launches no Ninjy agent"},
 		{"work.finish","not checked by Ninjy"},
 		// Moving work to another provider: what is written must stand on its own.

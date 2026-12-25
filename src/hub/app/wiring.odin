@@ -294,6 +294,8 @@ task_engine_on_start_success :: proc(ctx: rawptr, inst: domain.Agent_Instance) {
 task_engine_wake_coordinator :: proc(ctx: rawptr, owner, instance_id: string, now_ms: i64) -> taskv2.Coordinator_Wake_Reply {
 	graph := (^App_Graph)(ctx)
 	if graph == nil do return {settled = true}
+	// An external coordinator pulls; there is nothing to start (X2).
+	if agent_service.instance_is_external(&graph.agents, instance_id) do return {settled = true}
 	_, reply := http.coordinator_wake_after_task_notice(&graph.agent_action_handlers, owner, instance_id, now_ms)
 	return reply
 }

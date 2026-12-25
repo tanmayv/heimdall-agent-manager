@@ -218,6 +218,37 @@ mcp_task_target :: proc(g:^App_Graph,owner:domain.User_ID,chain:domain.Task_Chai
 	return "placement_configuration_required"
 }
 
+// Who works one task, as the caller's runner asks. external: an external agent
+// (the one named, else the task's own when it already is one, else "External
+// agent"), staffed as such with no bridge. bridge: the named agent on a bridge,
+// staffed there when the bridge has Fleet settings. It moves only this task: an
+// agent already staffed the other way in the chain is refused by name.
+mcp_task_runner :: proc(g:^App_Graph,chains:^tc.Taskchain_Service,principal:contracts.Auth_Context,chain:domain.Task_Chain,runner,named,stored,bridge_id:string)->(agent_id,code:string) {
+	rows,err:=iface.taskchain_list_fleets_by_chain(&g.repos.taskchains,chain.chain_id,chain.owner_user_id)
+	if err.code!=.None do return "","request_failed"
+	external_row,bridge_row:=false,false
+	agent_id=named if named!="" else stored
+	for row in rows do if row.agent_id==agent_id {external_row=domain.fleet_is_external(row);bridge_row=!external_row}
+	if runner==domain.FLEET_RUNNER_EXTERNAL {
+		if named=="" && !external_row do agent_id=""
+		agent_id,code=mcp_work_agent(g,principal,agent_id)
+		if code=="not_found" do code=mcp.not_found("assignee_agent_id","agents.list")
+		if code!="" do return "",code
+		return agent_id,mcp_external_staff(g,chain,agent_id)
+	}
+	if agent_id=="" do return "","assignee_required"
+	if external_row {
+		if named=="" do return "","assignee_required: runner bridge needs the assignee_agent_id of the Ninjy agent that takes the task over"
+		return "",MCP_RUNNER_IS_EXTERNAL
+	}
+	if bridge_id=="" do return "","placement_required"
+	if !bridge_row {
+		bridge:=bridge_id
+		if code=mcp_configure_fleet(g,chains,principal,chain,{chain_id=chain.chain_id,agent_id=agent_id,bridge_id=&bridge,capacity=1});code!="" do return "",code
+	}
+	return agent_id,""
+}
+
 mcp_task_stored_target :: proc(g:^App_Graph,task:domain.Task)->string {
 	if task.workflow_run_id!="" do return "" // engine-managed placement
 	value,err:=json.parse_string(task.brief_json if task.brief_json!="" else "{}",parse_integers=true,allocator=context.temp_allocator)
@@ -280,8 +311,14 @@ mcp_mutate_task :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,command:mcp.C
 	outcome:=mcp.Control_Mutation_Result{changed=true,applied_fields=command.applied_fields}
 	switch command.tool {
 	case "tasks.create":
-		if code:=mcp_task_target(g,chain.owner_user_id,chain_id,command.create.assignee_agent_id,command.create.bridge_id);code!="" do return "",code
-		created,created_ok,create_err:=tc.create_task(&chains,principal,command.create)
+		create_input:=command.create
+		if command.runner!="" {
+			code:string
+			create_input.assignee_agent_id,code=mcp_task_runner(g,&chains,principal,chain,command.runner,command.create.assignee_agent_id,"",command.create.bridge_id)
+			if code!="" do return "",code
+		}
+		if code:=mcp_task_target(g,chain.owner_user_id,chain_id,create_input.assignee_agent_id,create_input.bridge_id);code!="" do return "",code
+		created,created_ok,create_err:=tc.create_task(&chains,principal,create_input)
 		id=string(created.task_id);ok=created_ok;operation_err=create_err
 	case "tasks.update":
         // The mandatory whole-record revision was checked in this transaction.
@@ -292,12 +329,22 @@ mcp_mutate_task :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,command:mcp.C
         update_input:=command.update
         update_input.expected_requirements_revision=req_state.revision
         update_input.require_requirements_context=true
-		if command.update.has_assignee || command.update.bridge_id!=nil {
+		no_bridge:=""
+		if command.runner!="" {
+			if task.workflow_run_id!="" do return "","conflict: workflow_task_managed"
+			if command.runner==domain.FLEET_RUNNER_EXTERNAL && task.bridge_id!="" do update_input.bridge_id=&no_bridge
+			bridge:=update_input.bridge_id^ if update_input.bridge_id!=nil else task.bridge_id
+			stored:=tv2.brief_assignee(task.brief_json)
+			assignee,code:=mcp_task_runner(g,&chains,principal,chain,command.runner,command.update.assignee_agent_id,stored,bridge)
+			if code!="" do return "",code
+			if assignee!=stored {update_input.assignee_agent_id=assignee;update_input.has_assignee=true}
+		}
+		if update_input.has_assignee || update_input.bridge_id!=nil {
 			brief,_:=json.parse_string(task.brief_json,parse_integers=true,allocator=context.temp_allocator)
 			obj,_:=brief.(json.Object);assignee,_:=obj["assignee"].(json.String)
 			a:=string(assignee);b:=task.bridge_id
-			if command.update.has_assignee do a=command.update.assignee_agent_id
-			if command.update.bridge_id!=nil do b=command.update.bridge_id^
+			if update_input.has_assignee do a=update_input.assignee_agent_id
+			if update_input.bridge_id!=nil do b=update_input.bridge_id^
 			if code:=mcp_task_target(g,chain.owner_user_id,chain_id,a,b);code!="" do return "",code
 		}
 		updated,updated_ok,update_err:=tc.update_task(&chains,principal,task.task_id,update_input)
@@ -379,6 +426,11 @@ mcp_mutate_task :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,command:mcp.C
 		outcome.task_id=id;outcome.state=domain.task_state_string(fresh.state);outcome.publish_state=mcp.control_publish_state(fresh.publish_state)
 		outcome.blocked=strings.trim_space(fresh.blocked_on_json)!=""
 		outcome.revision,ok=mcp.control_task_revision(&service,fresh)
+		outcome.assignee_agent_id=tv2.brief_assignee(fresh.brief_json)
+		rows,ferr2:=iface.taskchain_list_fleets_by_chain(&g.repos.taskchains,chain_id,fresh.owner_user_id)
+		if ferr2.code!=.None do return "","request_failed"
+		outcome.runner=domain.FLEET_RUNNER_BRIDGE
+		for row in rows do if row.agent_id==outcome.assignee_agent_id && domain.fleet_is_external(row) do outcome.runner=domain.FLEET_RUNNER_EXTERNAL
 	}
 	if !ok do return "","request_failed"
 	encoded,eerr:=json.marshal(outcome,allocator=context.temp_allocator)

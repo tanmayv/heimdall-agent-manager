@@ -16,8 +16,8 @@ test_mcp_chain_create_required_coordinator_schema_and_runtime :: proc(t:^testing
 	for tool in tools do if tool.name=="chains.create" {
 		seen=true
 		for name in ([]string{"title","coordinator_agent_id","bridge_id"}) {
-			required:=false;for key in tool.inputSchema.required do if key==name do required=true
-			testing.expectf(t,required,"%s must be required",name)
+			// Which of the others are required depends on runner; the parser says so.
+			if name=="title" do testing.expect(t,len(tool.inputSchema.required)==1 && tool.inputSchema.required[0]==name)
 			prop,_:=tool.inputSchema.properties[name].(json.Object)
 			testing.expect(t,prop["type"].(json.String)=="string")
 		}

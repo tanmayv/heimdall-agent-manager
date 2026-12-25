@@ -5,7 +5,8 @@
 task, agent, instance, memory, project, issue, artifact or apps permissions through a
 refresh, deployment or hosted-decryption opt-in. `chains.message` sends to a chain's
 coordinator and has its own scope, `mcp:chains:message`. `chains.create` needs
-`mcp:instances:control`, because it launches a coordinator. An external agent can
+`mcp:instances:control`, because it launches a coordinator; with `runner: external` the caller
+coordinates and it needs `mcp:claims` and `mcp:tasks:write` instead. An external agent can
 hold a task only through `work.start` ([Work records](#work-records)).
 
 The catalog is filtered by the connection's signed permissions. Task read adds
@@ -62,6 +63,22 @@ an explicit token-endpoint scope must match the existing credential after
 canonicalization. Narrowing or broadening a family requires fresh consent rather
 than silently changing that family's rights. Revocation and current-directory
 checks remain in force. Device versus hosted decryption is an independent choice.
+
+## Tools that cover several operations
+
+These tools pick an operation by one argument. The operation names below are what the rest of
+this document and the receipts use. Each call is authorized as its operation, so listing a tool
+grants none of its others, and a client that still holds an earlier tool list can call the operation by its own name.
+
+| Tool | Argument | Operations |
+| --- | --- | --- |
+| `instances.external` | `action` `attach`, `update`, `detach`, `get` | `instances.attach_external`, `instances.update_external`, `instances.detach_external`, `instances.get_external` |
+| `instances.control` | `action` `start`, `stop` | `instances.start`, `instances.stop` |
+| `artifacts.comment` | `action` `create`, `resolve` | `artifacts.comments.create`, `artifacts.comments.resolve` |
+| `topics.update` | `action` `append`, `edit`, `pin` | `topics.append`, `topics.edit`, `topics.pin` |
+| `records.archive` | `type` `agent`, `project`, `memory`; `id` | `agents.archive`, `projects.archive`, `memories.archive` |
+| `records.delete` | `type` `issue`, `artifact`; `id` | `issues.delete`, `artifacts.delete` |
+| `fleet.read` | `application_id` | `fleet.status` |
 
 ## Errors
 
@@ -946,13 +963,43 @@ hosted decryption. Both permissions are appended after `mcp:claims`, so existing
 them; reconnect and tick them. Update bridges first. An older bridge or browser does not know the new
 permissions and refuses every job of a connection that has them.
 
+## Who does the work: `runner`
+
+`runner` is `bridge` (a Ninjy agent launched on a bridge) or `external` (an agent outside Ninjy,
+never launched).
+
+- `chains.create` with `runner: external` opens a live chain that the calling agent coordinates.
+  It takes `request_id`, `title`, `kind`, `label` and `conversation_url`, and optionally `description` and
+  `project_id`. The coordinator is the owner's "External coordinator" (slug `external-coordinator`,
+  created on first use). It is separate from "External agent" because one session per agent can be attached to a
+  chain. Omitted or `bridge`, `chains.create` launches a coordinator as before.
+- `tasks.create` with `runner: external` needs no `bridge_id`, and no `assignee_agent_id` either:
+  the default is "External agent". The task waits for `work.start`. With `runner: bridge` an agent not yet
+  in the chain is staffed on `bridge_id` when that bridge has Fleet settings, else the call answers
+  `placement_configuration_required`.
+- `tasks.update` with `runner` moves one task to the other kind of agent. Moving to `bridge` needs
+  `assignee_agent_id` and `bridge_id`. A task an agent holds answers `conflict: task_leased`.
+- The kind belongs to the agent's row in the chain. Naming an agent whose row is the other kind answers
+  `conflict: runner_mismatch`, because changing the row would move its other tasks too;
+  `chains.configure` action `fleet` does that on purpose.
+- Results of the task tools carry `assignee_agent_id` and `runner`.
+
+`instances.external` action `attach` with `member_role: coordinator` lets a new session take over a chain whose
+external coordinator was detached. While the chain has a live coordinator it answers
+`conflict: coordinator_present`.
+
+A project can be named for both kinds of chain with `project_id`, and for a single record with
+`work.start`. In a project that runs work in a sandbox, `work.start` answers `sandbox_required`.
+
 ## Work records
 
 `work.start` and `work.finish` let an agent that Ninjy did not launch record its own work.
 Both need `mcp:claims` and `mcp:tasks:write`, so a grant signed for only one of them gains
 nothing. Neither launches an agent.
 
-- `work.start` with `title` and `goal` opens a chain without a coordinator, with one task. The
+- `work.start` with `title` and `goal` opens a chain without a coordinator, with one task, under
+  `project_id` if sent. With `chain_id` it adds the task to that live chain instead, and finishing it
+  leaves the chain open. The
   task's agent is `agent_id`, or the owner's "External agent" (slug `external-agent`, created on
   first use), and it is paused in that chain, so the matcher never starts it. With `task_id` it
   takes an existing published, ready task that nobody holds. With `task_id` and `take_over: true` it

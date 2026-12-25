@@ -39,6 +39,32 @@ supported_scopes :: proc()->[]string {
 supported_scope_string :: proc()->string {
 	return strings.join(supported_scopes()," ",context.temp_allocator)
 }
+// A tool that covers several operations is listed when the connection may do any
+// of them; each call is still checked as the operation it names.
+scope_lists_tool :: proc(scope,tool:string)->bool {
+	for group in TOOL_GROUPS do if group.name==tool {
+		for operation in group.operations do if scope_allows_tool(scope,operation.tool) do return true
+		return false
+	}
+	if tool=="chains.create" && scope_allows_tool(scope,WORK_CHAIN_CREATE) do return true
+	return scope_allows_tool(scope,tool)
+}
+
+// One listed tool for several operations, picked by one argument. Each
+// operation keeps its own name for permissions, receipts and sealing, and
+// clients that still hold the earlier tool list can call it by that name.
+Tool_Operation :: struct {value,tool,id_field,id_prefix:string}
+Tool_Group :: struct {name,selector:string,operations:[]Tool_Operation}
+// With id_field the group's own argument is `id`; it carries that operation's id.
+TOOL_GROUPS := [?]Tool_Group{
+	{"instances.external","action",{{"attach","instances.attach_external","",""},{"update","instances.update_external","",""},{"detach","instances.detach_external","",""},{"get","instances.get_external","",""}}},
+	{"instances.control","action",{{"start","instances.start","",""},{"stop","instances.stop","",""}}},
+	{"artifacts.comment","action",{{"create","artifacts.comments.create","",""},{"resolve","artifacts.comments.resolve","",""}}},
+	{"topics.update","action",{{"append","topics.append","",""},{"edit","topics.edit","",""},{"pin","topics.pin","",""}}},
+	{"records.archive","type",{{"agent","agents.archive","agent_id","agt_"},{"project","projects.archive","project_id","proj_"},{"memory","memories.archive","memory_id","mem_"}}},
+	{"records.delete","type",{{"issue","issues.delete","issue_id","iss_"},{"artifact","artifacts.delete","artifact_id","art_"}}},
+}
+
 // Authorization is independent of the tool catalog: defining a capability
 // never advertises or activates an unimplemented operation.
 scope_allows_tool :: proc(scope,tool:string)->bool {
@@ -50,7 +76,7 @@ scope_allows_tool :: proc(scope,tool:string)->bool {
 	case "instances.attach_external","instances.update_external","instances.detach_external","instances.get_external","inbox.read","inbox.send":capability="mcp:claims"
 	// A record is a task written as an external agent, so it needs both: a
 	// grant signed for one of them gains nothing new.
-	case "work.start","work.finish":return vault.control_scope_has(scope,"mcp:claims") && vault.control_scope_has(scope,"mcp:tasks:write")
+	case "work.start","work.finish",WORK_CHAIN_CREATE:return vault.control_scope_has(scope,"mcp:claims") && vault.control_scope_has(scope,"mcp:tasks:write")
 	case "tasks.list","tasks.get","work.pending","recall.search":capability="mcp:tasks:read"
 	case "tasks.create","tasks.update","tasks.comment","tasks.control","chains.configure","chains.update":capability="mcp:tasks:write"
 	case "agents.list","agents.get":capability="mcp:agents:read"

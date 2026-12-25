@@ -37,7 +37,7 @@ The first two are closed: comments show the external agent, and new records need
 | A Ninjy agent already works on the task | `work.start` refuses with `task_in_progress`; while the outside agent holds a task, the matcher does not launch its assignee | None |
 | A Ninjy-launched agent also has the MCP connector and records twice | Instructions send it to `ham-ctl` | Nothing in the hub detects it |
 | Trivial asks fill the log | Instructions define substantial work | None |
-| Several tasks fit, or none | Ask if several fit; otherwise `work.start` opens a new record | Placing a record under a project |
+| Several tasks fit, or none | Ask if several fit; otherwise `work.start` opens a new record | None |
 | A retry or a second session records the same work | `request_id` deduplicates within one connection only | See the limits in section 4 |
 | The session ends halfway | The task stays in progress and its timeline shows it as quiet, never done | A reminder to the user |
 | The agent says done without proof | The submit and the stored report say an external agent reported it and Ninjy did not check it; `checked` and `not_checked` are separate | None |
@@ -88,7 +88,7 @@ Limits:
   without that: the earlier session loses its claim and is detached (`takeover`). The hub cannot check
   that the user asked for it, so the descriptions forbid it on the agent's own initiative and in
   scheduled runs. A Ninjy agent on a bridge is never taken over this way. `stopped` closes a record for good.
-- New records are not placed under a project, and `work.start` cannot add a task to an existing chain.
+- One external session per agent works in a chain at a time. Agents working in parallel need different durable agents.
 
 This reopens a decision in [external-agents.md](external-agents.md) section 11.3, which dropped MCP
 claim tools in favour of `ham-ctl` direct mode. Direct mode still suits agents that can run a command.

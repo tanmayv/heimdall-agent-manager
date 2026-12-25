@@ -20,7 +20,8 @@ Task_Tool_Arguments :: struct {
 	provider_group_id:string `json:"provider_group_id,omitempty"`,
 	provider_group_strategy:string `json:"provider_group_strategy,omitempty"`,
 	// chains.configure (12.7 R1): bridge or external. An external row is never
-	// launched; sent without bridge_id it changes only the runner.
+	// launched; sent without bridge_id it changes only the runner. On
+	// tasks.create/update: who works this one task.
 	runner:string `json:"runner,omitempty"`,
 }
 task_argument_present :: proc(args:Task_Tool_Arguments,key:string)->bool {

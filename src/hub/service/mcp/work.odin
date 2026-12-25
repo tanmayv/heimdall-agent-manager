@@ -22,6 +22,12 @@ WORK_FAILED :: "failed"
 // provider to continue with work.start.
 WORK_HANDOFF :: "handoff"
 
+// WORK_CHAIN_CREATE is chains.create with runner external: the caller becomes
+// the coordinator of a new live chain, and nothing is launched. It shares
+// work.start's permissions and sealed fields (its description seals as goal),
+// so devices and bridges released before it can serve it.
+WORK_CHAIN_CREATE :: "chains.create.external"
+
 Work_Arguments :: struct {
 	request_id, task_id, agent_id, kind, outcome: string,
 	// work.start with task_id: the session an earlier work.start returned;
@@ -34,6 +40,10 @@ Work_Arguments :: struct {
 	// work.start with task_id: continue a task another external session holds.
 	// That session loses its claim and is detached.
 	take_over: bool,
+	// work.start: chain_id adds the new record to a live chain as a task;
+	// project_id places a record's own new chain (or an external coordinator's)
+	// under a project. One or the other.
+	chain_id, project_id: string,
 	// work.finish: the edited revision the caller has read; 0 when not sent.
 	requirements_revision: i64,
 	// fields: the plaintext to seal. work.start: label, conversation_url and,
@@ -45,7 +55,15 @@ Work_Command :: struct {tool, digest: string, args: Work_Arguments, sealed: json
 // Returns the tool result JSON, or a code ("receipt_missing" from a replay_only probe).
 Work_Write_Proc :: proc(ctx: rawptr, raw: string, view: Access_View, command: Work_Command) -> (string, string)
 
-work_tool :: proc(tool: string) -> bool {return tool == "work.start" || tool == "work.finish"}
+work_tool :: proc(tool: string) -> bool {return tool == "work.start" || tool == "work.finish" || tool == WORK_CHAIN_CREATE}
+
+// The tool whose fields the decrypting party seals for a work call.
+work_seal_tool :: proc(tool: string) -> string {return "work.start" if tool == WORK_CHAIN_CREATE else tool}
+
+// The result of chains.create with runner external, in chains.create's words.
+Work_Chain_Result :: struct {
+	chain_id, status, publish_state, runner, project_id, coordinator_agent_id, coordinator_agent_instance_id, conversation_id: string,
+}
 
 Work_Result :: struct {
 	task_id, chain_id, agent_id, agent_instance_id: string,
@@ -77,6 +95,12 @@ work_digest :: proc(tool: string, a: Work_Arguments) -> string {
 		resumed, _ := json.marshal(struct {v: int, tool, task_id, agent_instance_id, kind, label, conversation_url: string}{
 			2, tool, a.task_id, a.agent_instance_id, a.kind, resource_text(a.fields, "label"), resource_text(a.fields, "conversation_url")}, allocator = context.temp_allocator)
 		return auth.sha256_hex(string(resumed))
+	}
+	if a.chain_id != "" || a.project_id != "" || tool == WORK_CHAIN_CREATE {
+		placed, _ := json.marshal(struct {v: int, tool, chain_id, project_id, agent_id, kind: string, user_review: bool, title, goal, label, conversation_url: string}{
+			5, tool, a.chain_id, a.project_id, a.agent_id, a.kind, a.user_review, resource_text(a.fields, "title"), resource_text(a.fields, "goal"),
+			resource_text(a.fields, "label"), resource_text(a.fields, "conversation_url")}, allocator = context.temp_allocator)
+		return auth.sha256_hex(string(placed))
 	}
 	if a.take_over {
 		taken, _ := json.marshal(struct {v: int, tool, task_id: string, take_over: bool, kind, label, conversation_url: string}{

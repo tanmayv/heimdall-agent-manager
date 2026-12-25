@@ -30,7 +30,7 @@ mcp_external_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Han
 	call :: proc(h: ^http.MCP_Control_Handlers, headers: []contracts.HTTP_Header, tool: string, args: json.Object) -> http.Response {return mcp_task_test_call(h, headers, tool, args)}
 
 	listed := http.mcp_control_handler(h, {method = "POST", path = "/api/v1/mcp", headers = headers, body = strings.clone(`{"jsonrpc":"2.0","id":71,"method":"tools/list"}`, context.temp_allocator)})
-	for tool in ([]string{"instances.attach_external", "instances.update_external", "instances.detach_external"}) do testing.expect(t, strings.contains(listed.body, strings.concatenate({`"`, tool, `"`}, context.temp_allocator)), tool)
+	testing.expect(t, strings.contains(listed.body, `"instances.external"`) && !strings.contains(listed.body, `"instances.attach_external"`), "one tool is listed; its earlier names still work")
 
 	attach := json.Object{"request_id" = json.String("attach_1"), "agent_id" = json.String("agt_placement"), "chain_id" = json.String("chain_comment"),
 		"kind" = json.String("claude_cloud"), "label" = json.String("Private cloud label"), "conversation_url" = json.String("https://claude.ai/code/session_private")}
@@ -40,9 +40,9 @@ mcp_external_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Han
 	bad["conversation_url"] = json.String("http://claude.ai/x")
 	refused := call(h, headers, "instances.attach_external", bad)
 	testing.expectf(t, strings.contains(refused.body, "conversation_url"), "bad link refused: %s", refused.body)
-	bad["conversation_url"] = attach["conversation_url"];bad["member_role"] = json.String("coordinator")
+	bad["conversation_url"] = attach["conversation_url"];bad["member_role"] = json.String("owner")
 	refused = call(h, headers, "instances.attach_external", bad)
-	testing.expectf(t, strings.contains(refused.body, "member_role"), "coordinator refused: %s", refused.body)
+	testing.expectf(t, strings.contains(refused.body, "member_role"), "unknown role refused: %s", refused.body)
 
 	created := call(h, headers, "instances.attach_external", attach)
 	testing.expectf(t, !strings.contains(created.body, "Private cloud label") && !strings.contains(created.body, "session_private"), "nothing sealed is echoed: %s", created.body)
@@ -89,7 +89,7 @@ mcp_external_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Han
 	if len(links) == 2 do testing.expect_value(t, links[0].changed_by, fmt.tprintf("mcp:%s", view.grant))
 
 	// The plain read carries the revision for the next write, and no sealed text.
-	read := call(h, headers, "instances.get_external", json.Object{"agent_instance_id" = json.String(instance_id)})
+	read := call(h, headers, "instances.external", json.Object{"action" = json.String("get"), "agent_instance_id" = json.String(instance_id)})
 	testing.expectf(t, !strings.contains(read.body, "vault:v2:") && !strings.contains(read.body, "Day two"), "read seals nothing: %s", read.body)
 	got := mcp_task_test_output(t, read)
 	if got != nil {

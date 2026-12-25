@@ -31,6 +31,7 @@ EXTERNAL_ERR_ALREADY_ATTACHED :: `{"code":"external_already_attached"}`
 EXTERNAL_ERR_DETACHED         :: `{"code":"external_detached"}`
 EXTERNAL_ERR_HOLDS_TASK       :: `{"code":"external_holds_task"}`
 EXTERNAL_ERR_REVISION         :: `{"code":"revision_conflict"}`
+EXTERNAL_ERR_COORDINATOR      :: `{"code":"coordinator_present"}`
 
 // Agent_Instance_External is the side record of an external instance.
 Agent_Instance_External :: struct {

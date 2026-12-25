@@ -188,6 +188,8 @@ mcp_work_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Handler
 	mcp_work_takeover_test(&w)
 	mcp_work_move_provider_test(&w)
 	mcp_work_revoked_connection_test(&w)
+	mcp_work_own_chain_test(&w)
+	mcp_task_runner_test(&w)
 }
 
 // Moving a record to another provider: its MCP connection is another grant.
@@ -640,4 +642,123 @@ pending_detail_now :: proc(w: ^Work_Test, chain: domain.Task_Chain, task: domain
 	detail := work_call(w, "tasks.get", json.Object{"chain_id" = json.String(string(chain.chain_id)), "task_id" = json.String(string(task.task_id))})
 	items, _ := detail["tasks"].(json.Array);if len(items) != 1 do return nil
 	got, _ := items[0].(json.Object);return got
+}
+
+@(private = "file")
+chain_row :: proc(w: ^Work_Test, chain_id: string) -> json.Object {
+	got := work_call(w, "chains.get", json.Object{"chain_id" = json.String(chain_id)})
+	row, _ := got["chain"].(json.Object)
+	return row
+}
+
+// chains.create with runner external: the caller coordinates a live chain, in a
+// project when it names one, and nothing is launched. Its own work and other
+// external work then go into that chain.
+@(private = "file")
+mcp_work_own_chain_test :: proc(w: ^Work_Test) {
+	t := w.t;g := w.g;owner := domain.User_ID(w.view.owner);now := mcp_task_test_now(nil)
+	for p in ([]domain.Project{{project_id = "proj_own", owner_user_id = owner, state = .Active}, {project_id = "proj_old", owner_user_id = owner, state = .Archived}, {project_id = "proj_foreign", owner_user_id = "someone_else", state = .Active}}) {
+		row := p;row.name = string(p.project_id);row.slug = string(p.project_id);row.created_at = now;row.updated_at = now
+		_, ok, err := iface.project_save(&g.repos.projects, row);testing.expectf(t, ok, "project: %v", err)
+	}
+	args := work_start_args("own_1");delete_key(&args, "goal")
+	args["runner"] = json.String("external");args["description"] = json.String("Private chain description")
+	for bad in ([][2]string{{"proj_old", "project_archived"}, {"proj_foreign", "not_found"}, {"proj_none", "not_found"}}) {
+		args["project_id"] = json.String(bad[0])
+		refused := work_refusal(w, "chains.create", args)
+		testing.expectf(t, strings.contains(refused, bad[1]), "%s: %s", bad[0], refused)
+	}
+	args["project_id"] = json.String("proj_own")
+	response := mcp_task_test_call(w.h, w.headers, "chains.create", args)
+	testing.expectf(t, !strings.contains(response.body, "Private"), "no plaintext is echoed: %s", response.body)
+	created := mcp_task_test_output(t, response);if created == nil do return
+	chain_id := work_text(created, "chain_id")
+	testing.expect_value(t, work_text(created, "publish_state"), "published")
+	testing.expect_value(t, work_text(created, "runner"), "external")
+	chain := work_chain(w, chain_id)
+	testing.expect(t, domain.is_vault_armored(chain.title) && domain.is_vault_armored(chain.description), "sealed")
+	testing.expect_value(t, chain.coordinator_agent_instance_id, work_text(created, "coordinator_agent_instance_id"))
+	testing.expect_value(t, work_text(chain_row(w, chain_id), "project_id"), "proj_own")
+	work_only_external(w, chain_id, 1)
+	testing.expect_value(t, work_text(work_call(w, "chains.create", args), "chain_id"), chain_id) // replayed
+	args["title"] = json.String("Other");testing.expect(t, strings.contains(work_refusal(w, "chains.create", args), "idempotency_conflict"))
+
+	// Its own work, as a new task of that chain; finishing it leaves the chain open.
+	mine := work_start_args("own_2");mine["chain_id"] = json.String(chain_id)
+	started := work_call(w, "work.start", mine);if started == nil do return
+	testing.expect_value(t, work_text(started, "chain_id"), chain_id)
+	is_record, _ := started["new_record"].(json.Boolean);testing.expect(t, !bool(is_record))
+	done := work_call(w, "work.finish", work_finish_args("own_3", work_text(started, "task_id"), "done"));if done == nil do return
+	testing.expect_value(t, work_text(done, "task_state"), "done")
+	testing.expect_value(t, work_text(done, "chain_status"), "active")
+
+	// A task for an external agent waits, unlaunched, until it is started.
+	task := work_call(w, "tasks.create", json.Object{"chain_id" = json.String(chain_id), "request_id" = json.String("own_4"), "title" = json.String("Private task"), "goal" = json.String("Private goal"),
+		"acceptance" = json.Array{json.String("Private item")}, "runner" = json.String("external")});if task == nil do return
+	testing.expect_value(t, work_text(task, "runner"), "external")
+	testing.expect_value(t, work_text(task, "assignee_agent_id"), work_text(started, "agent_id"))
+	testing.expect_value(t, work_text(task, "state"), "ready")
+	work_only_external(w, chain_id, 2)
+	take := work_take_args("own_5", work_task(w, work_text(task, "task_id")))
+	testing.expect_value(t, work_text(work_call(w, "work.start", take), "task_state"), "in_progress")
+	if work_call(w, "work.finish", work_finish_args("own_6", work_text(task, "task_id"), "done")) == nil do return
+
+	// The coordinator's own agent takes no tasks: its session holds the one seat.
+	self := json.Object{"chain_id" = json.String(chain_id), "request_id" = json.String("own_7"), "title" = json.String("t"), "goal" = json.String("g"),
+		"acceptance" = json.Array{json.String("a")}, "runner" = json.String("external"), "assignee_agent_id" = created["coordinator_agent_id"]}
+	testing.expect(t, strings.contains(work_refusal(w, "tasks.create", self), "coordinator_agent"))
+
+	// It closes the chain itself.
+	row := chain_row(w, chain_id)
+	closed := work_call(w, "chains.update", json.Object{"chain_id" = json.String(chain_id), "request_id" = json.String("own_8"), "expected_revision" = row["configuration_revision"],
+		"action" = json.String("complete"), "work_revision" = row["work_revision"], "summary" = json.String("Private summary")});if closed == nil do return
+	testing.expect_value(t, work_text(closed, "state"), "completed")
+
+	// A single record can be placed under a project too, though it has no coordinator.
+	record := work_start_args("own_9");record["project_id"] = json.String("proj_own")
+	placed := work_call(w, "work.start", record);if placed == nil do return
+	testing.expect_value(t, work_text(chain_row(w, work_text(placed, "chain_id")), "project_id"), "proj_own")
+	if work_call(w, "work.finish", work_finish_args("own_10", work_text(placed, "task_id"), "done")) == nil do return
+
+	// A draft chain, and one that is closed, take no new work.
+	mine["request_id"] = json.String("own_11")
+	testing.expect(t, strings.contains(work_refusal(w, "work.start", mine), "chain_inactive"))
+	mine["chain_id"] = json.String("chain_comment")
+	draft := work_refusal(w, "work.start", mine);testing.expectf(t, strings.contains(draft, "chain_draft"), "%s", draft)
+}
+
+// tasks.update runner moves one task between a bridge agent and an external
+// one, and never the agent's other tasks.
+@(private = "file")
+mcp_task_runner_test :: proc(w: ^Work_Test) {
+	t := w.t;chain_id := "chain_placement"
+	create := json.Object{"chain_id" = json.String(chain_id), "request_id" = json.String("run_1"), "title" = json.String("t"), "goal" = json.String("g"), "acceptance" = json.Array{json.String("a")},
+		"runner" = json.String("bridge"), "assignee_agent_id" = json.String("agt_placement"), "bridge_id" = json.String("brg_placement_a")}
+	made := work_call(w, "tasks.create", create);if made == nil do return
+	testing.expect_value(t, work_text(made, "runner"), "bridge")
+	task_id := work_text(made, "task_id")
+	move :: proc(id: string, task_id: string, revision: json.Value, runner: string) -> json.Object {
+		return json.Object{"chain_id" = json.String("chain_placement"), "request_id" = json.String(id), "task_id" = json.String(task_id), "expected_revision" = revision, "runner" = json.String(runner)}
+	}
+	// Naming an agent staffed the other way is refused; it would move its other tasks.
+	wrong := move("run_2", task_id, made["revision"], "external");wrong["assignee_agent_id"] = json.String("agt_placement")
+	refused := work_refusal(w, "tasks.update", wrong);testing.expectf(t, strings.contains(refused, "runner_mismatch"), "%s", refused)
+
+	out := work_call(w, "tasks.update", move("run_3", task_id, made["revision"], "external"));if out == nil do return
+	testing.expect_value(t, work_text(out, "runner"), "external")
+	stored := work_task(w, task_id)
+	testing.expect_value(t, stored.bridge_id, "")
+	testing.expect(t, tv2.brief_assignee(stored.brief_json) != "agt_placement")
+	fleets, _ := iface.taskchain_list_fleets_by_chain(&w.g.repos.taskchains, "chain_placement", domain.User_ID(w.view.owner))
+	for f in fleets do if f.agent_id == "agt_placement" do testing.expect(t, !domain.fleet_is_external(f), "the bridge agent's own row is untouched")
+
+	back := move("run_4", task_id, out["revision"], "bridge")
+	refused = work_refusal(w, "tasks.update", back);testing.expectf(t, strings.contains(refused, "assignee_required"), "%s", refused)
+	back["assignee_agent_id"] = json.String("agt_placement")
+	refused = work_refusal(w, "tasks.update", back);testing.expectf(t, strings.contains(refused, "placement_required"), "%s", refused)
+	back["bridge_id"] = json.String("brg_placement_a")
+	home := work_call(w, "tasks.update", back);if home == nil do return
+	testing.expect_value(t, work_text(home, "runner"), "bridge")
+	testing.expect_value(t, work_text(home, "assignee_agent_id"), "agt_placement")
+	testing.expect_value(t, work_task(w, task_id).bridge_id, "brg_placement_a")
 }

@@ -35,7 +35,16 @@ control_chain :: proc(c:domain.Task_Chain,project_id:string="")->json.Object {
 // A chain's project is the project of its coordinator instance, the same
 // derivation the HTTP chain list and UI project grouping use. "" = no project.
 control_chain_project :: proc(s:^Control_Service,c:domain.Task_Chain)->string {
-	if s==nil || s.agents==nil || c.coordinator_agent_instance_id=="" do return ""
+	if s==nil || s.agents==nil do return ""
+	// A chain with no coordinator (a work.start record) is under the project its
+	// session was placed in.
+	if c.coordinator_agent_instance_id=="" {
+		context.allocator=context.temp_allocator
+		rows,rerr:=iface.agent_list_instances_by_chain(s.agents.agents,c.owner_user_id,string(c.chain_id))
+		if rerr.code!=.None do return ""
+		for row in rows do if row.owner_user_id==c.owner_user_id && domain.agent_instance_is_external(row) && row.project_id!="" do return string(row.project_id)
+		return ""
+	}
 	inst,found,err:=iface.agent_get_instance(s.agents.agents,c.coordinator_agent_instance_id)
 	if !found || err.code!=.None || inst.owner_user_id!=c.owner_user_id || inst.chain_id!=string(c.chain_id) do return ""
 	return string(inst.project_id)
