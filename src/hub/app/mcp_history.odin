@@ -67,7 +67,7 @@ mcp_messages_read :: proc(g: ^App_Graph, view: mcp.Access_View, args: mcp.Histor
 	if args.message_id != "" {
 		at, at_found, at_err := iface.content_get_message(&g.repos.content, args.message_id)
 		if at_err.code != .None && at_err.code != .Not_Found do return {}, "request_failed"
-		if !at_found || at.owner_user_id != owner || at.conversation_id != chat.conversation_id || !history_message_ok(at) do return {}, "not_found"
+		if !at_found || at.owner_user_id != owner || at.conversation_id != chat.conversation_id || at.direction == "agent_to_agent" do return {}, "not_found"
 		// Up to half the page follows the message: an answer usually comes after it.
 		rows, rows_err := iface.content_list_agent_inbox_messages(&g.repos.content, chat.conversation_id, owner, chat.agent_instance_id, false, false, true, false, HISTORY_SCAN_ROWS, at.created_at, true)
 		if rows_err.code != .None do return {}, "request_failed"

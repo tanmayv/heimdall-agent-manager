@@ -19,6 +19,7 @@ mcp_argument_sample :: proc(tool,field:string)->json.Value {
 	case "default_runtime":return runtime
 	case "overrides":return json.Array{}
 	}
+	if tool=="topics.read" && field=="topic_id" do return json.String("ktop_a")
 	if mcp_topic_tool(tool) do switch field {
 	case "expected_revision": return json.Integer(1)
 	case "key_tag": return json.String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
