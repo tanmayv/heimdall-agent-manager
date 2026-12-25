@@ -80,7 +80,7 @@ export function McpConnectInstructions({ url, initialClient = 'claude' }: { url:
         </ol>
       </TabsPanel>)}
     </Tabs>
-    <Text as="p" role="caption" tone="muted">Extra permissions start unchecked on the consent page. Results stay end-to-end encrypted unless you allow hosted decryption for a connection.</Text>
+    <Text as="p" role="caption" tone="muted">The consent page starts at read-only access; you choose what else to allow. Results stay end-to-end encrypted unless you allow hosted decryption for a connection.</Text>
   </Panel>;
 }
 
@@ -123,7 +123,7 @@ export function McpConnectionsView(p: McpConnectionsViewProps) {
       <Button data-debug-id={`settings-mcp-disconnect-${row.grant}`} variant="danger" loading={p.busy === row.grant} disabled={!!p.busy} onClick={() => p.onDisconnect(row.grant)}>Disconnect</Button>
     </Panel>)}
     {!active.length && <Text as="p" role="body-sm">No active connections.</Text>}
-    {active.length > 0 && <Text as="p" role="caption" tone="muted" data-debug-id="settings-mcp-permissions-hint">To add permissions, Disconnect and reconnect the connector, then tick them on the consent page (extra permissions start unchecked).</Text>}
+    {active.length > 0 && <Text as="p" role="caption" tone="muted" data-debug-id="settings-mcp-permissions-hint">To add permissions, Disconnect and reconnect the connector, then choose them on the consent page.</Text>}
     {active.some((r) => r.mode === 'hosted') && <Button data-debug-id="settings-mcp-deliver-keys" variant="secondary" disabled={!!p.busy} onClick={p.onRefreshKeys}>Refresh decryption keys</Button>}
     {p.deliveryError && <Alert tone="warning" title="Key delivery needed">{p.deliveryError}</Alert>}
     {p.error && <Alert tone="danger" title="Connection unavailable">{p.error}</Alert>}

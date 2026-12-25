@@ -233,7 +233,8 @@ The web app no longer installs provider extensions; `ham-bridge setup` / `ham-br
 
 | Component | Debug IDs |
 | --- | --- |
-| `McpConsentPage` | `mcp-consent-page`, `mcp-consent-hosted`, `mcp-consent-capability-${scope-with-colons-replaced-by-hyphens}`, `mcp-consent-approve`, `mcp-consent-cancel` |
+| `McpConsentPage` | `mcp-consent-page`, `mcp-consent-hosted`, `mcp-consent-details`, `mcp-consent-approve`, `mcp-consent-cancel` |
+| `McpConsentAccess` | `mcp-consent-access`, `mcp-consent-access-${read\|write\|custom}`, `mcp-consent-areas`, `mcp-consent-area-${all\|area}-${off\|read\|write}`, `mcp-consent-claims` |
 | `McpConnections` | `settings-mcp-connections`, `settings-mcp-disconnect-${grantId}`, `settings-mcp-deliver-keys`, `settings-mcp-worker` |
 
 When adding any new interactive element to the UI:
