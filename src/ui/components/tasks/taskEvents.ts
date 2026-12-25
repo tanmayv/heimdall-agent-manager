@@ -48,10 +48,11 @@ export const EXPIRE_REASON_TEXT: Record<string, string> = {
 /** What stopped the holder, when the hub recorded more than the reason. */
 const STOP_CAUSE_TEXT: Record<string, string> = {
   connection_revoked: 'its MCP connection was removed',
+  external_takeover: 'an external agent took the ticket over',
 };
 
 function stopReasonText(p: any): string {
-  const cause = STOP_CAUSE_TEXT[s(p?.cause)];
+  const cause = STOP_CAUSE_TEXT[s(p?.cause)] || STOP_CAUSE_TEXT[s(p?.administrative_reason)];
   if (cause) return cause;
   return EXPIRE_REASON_TEXT[s(p?.reason)] || (s(p?.reason) ? s(p.reason).replace(/_/g, ' ') : '');
 }

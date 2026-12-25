@@ -174,6 +174,13 @@ detach_revoked_connection_instance :: proc(service: ^Agent_Service, owner: domai
 	return detach_external_with_reason(service, auth, instance_id, expected_revision, domain.EXTERNAL_DETACH_CONNECTION_REVOKED)
 }
 
+// detach_taken_over_instance is the hub's own detach when another session
+// continues the instance's task (work.start take_over). As above, the caller
+// releases the claim first.
+detach_taken_over_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, expected_revision: int) -> (External_Instance, bool, domain.Domain_Error) {
+	return detach_external_with_reason(service, auth, instance_id, expected_revision, domain.EXTERNAL_DETACH_TAKEOVER)
+}
+
 @(private = "file")
 detach_external_with_reason :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, expected_revision: int, reason: string) -> (External_Instance, bool, domain.Domain_Error) {
 	current, ok, err := get_external_instance(service, auth, instance_id)

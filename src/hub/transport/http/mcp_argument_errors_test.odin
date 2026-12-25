@@ -230,6 +230,16 @@ test_mcp_dispatching_tools_send_self_logging_to_work_records :: proc(t:^testing.
 		{"instances.attach_external","to record your own work use work.start"},
 		{"work.start","It launches no Ninjy agent"},
 		{"work.finish","not checked by Ninjy"},
+		// Moving work to another provider: what is written must stand on its own.
+		{"work.start","an agent without this chat could do the work"},
+		{"work.start","pass task_id with take_over true"},
+		{"work.start","Never take over on your own"},
+		{"work.finish","use handoff when the work goes on in another conversation or provider"},
+		{"work.finish","another provider can continue from it alone"},
+		{"tasks.comment","never only a local path"},
+		{"tasks.get","set include_comments true"},
+		{"chains.list","began in another AI tool"},
+		{"artifacts.create","any provider can open it later"},
 	}
 	for pair in want {
 		found:=false

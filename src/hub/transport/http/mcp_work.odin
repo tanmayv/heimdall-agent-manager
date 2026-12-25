@@ -9,7 +9,7 @@ import mcp "odin_test:hub/service/mcp"
 import vault "odin_test:lib/vault"
 
 // work.start and work.finish (docs/plans/mcp-work-recording.md), scope mcp:claims.
-// work.start request_id, kind, label, conversation_url, and task_id or title and goal [agent_id, user_review].
+// work.start request_id, kind, label, conversation_url, and task_id [take_over, agent_instance_id] or title and goal [agent_id, user_review].
 // work.finish request_id, task_id, outcome, summary [checked, not_checked, links, requirements_revision].
 // The plaintext is checked here, then sealed by the device or hosted keyring
 // before the Hub stores it; a reused request_id replays first.
@@ -22,7 +22,7 @@ mcp_work_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_Argu
 		allowed = []string{"request_id", "task_id", "outcome", "summary", "checked", "not_checked", "links", "requirements_revision", "agent_instance_id"}
 		required = []string{"request_id", "task_id", "outcome", "summary"}
 	} else {
-		allowed = []string{"request_id", "kind", "label", "conversation_url", "task_id", "title", "goal", "agent_id", "user_review", "agent_instance_id"}
+		allowed = []string{"request_id", "kind", "label", "conversation_url", "task_id", "title", "goal", "agent_id", "user_review", "agent_instance_id", "take_over"}
 		required = []string{"request_id", "kind", "label", "conversation_url", "title", "goal"}
 		if existing do required = []string{"request_id", "kind", "label", "conversation_url", "task_id"}
 	}
@@ -35,6 +35,10 @@ mcp_work_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_Argu
 		if key == "user_review" {
 			b, ok := v.(json.Boolean);if !ok do return mcp_bad_field(key)
 			a.user_review = bool(b);continue
+		}
+		if key == "take_over" {
+			b, ok := v.(json.Boolean);if !ok do return mcp_bad_field(key)
+			a.take_over = bool(b);continue
 		}
 		if key == "requirements_revision" {
 			n, ok := v.(json.Integer);if !ok || n < 1 || n > 2147483647 do return mcp_bad_field(key)
@@ -57,7 +61,7 @@ mcp_work_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_Argu
 		case "agent_id": if !mcp_runtime_id(s, "agt_") do return mcp_bad_field(key);a.agent_id = s
 		case "agent_instance_id": if !mcp_runtime_id(s, "inst_") do return mcp_bad_field(key);a.agent_instance_id = s
 		case "kind": if !domain.external_kind_valid(s) do return mcp_bad_field(key);a.kind = s
-		case "outcome": if s != mcp.WORK_DONE && s != mcp.WORK_STOPPED && s != mcp.WORK_FAILED do return mcp_bad_field(key);a.outcome = s
+		case "outcome": if s != mcp.WORK_DONE && s != mcp.WORK_STOPPED && s != mcp.WORK_FAILED && s != mcp.WORK_HANDOFF do return mcp_bad_field(key);a.outcome = s
 		case "label": if !domain.external_label_valid(s) do return mcp_bad_field(key);a.fields[key] = json.String(s)
 		case "conversation_url": if !domain.external_url_valid(s) do return mcp_bad_field(key);a.fields[key] = json.String(s)
 		case "title": if !filled || len(s) > 500 do return mcp_bad_field(key);a.fields[key] = json.String(s)
@@ -69,6 +73,9 @@ mcp_work_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_Argu
 	}
 	for field in required do if _, present := obj[field]; !present do return mcp_need_field(obj, field)
 	if a.agent_instance_id != "" && !existing do return mcp_need_field(obj, "task_id")
+	if a.take_over && !existing do return mcp_need_field(obj, "task_id")
+	// Resuming a session and taking over from one are different requests.
+	if a.take_over && a.agent_instance_id != "" do return mcp_extra_field("agent_instance_id")
 	// An existing task keeps its own title, goal, assignee and reviewers.
 	if tool == "work.start" && existing do for key in ([]string{"title", "goal", "agent_id", "user_review"}) do if _, sent := obj[key]; sent do return mcp_extra_field(key)
 	if tool == "work.finish" do a.fields["summary"] = json.String(mcp.work_report(a.outcome, summary, checked, not_checked, links[:]))

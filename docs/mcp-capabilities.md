@@ -915,15 +915,17 @@ nothing. Neither launches an agent.
 - `work.start` with `title` and `goal` opens a chain without a coordinator, with one task. The
   task's agent is `agent_id`, or the owner's "External agent" (slug `external-agent`, created on
   first use), and it is paused in that chain, so the matcher never starts it. With `task_id` it
-  takes an existing published, ready task that nobody holds. Either way the caller is attached as an
+  takes an existing published, ready task that nobody holds. With `task_id` and `take_over: true` it
+  also takes a task another external session holds, of any connection: that session's claim ends, it is
+  detached with reason `takeover`, and `taken_over_agent_instance_id` names it. Either way the caller is attached as an
   external instance and holds the task's work claim.
 - `tasks.comment` on a task this connection holds is stored as the external instance's comment
   (`author_kind: external_agent`).
 - `work.finish` with `outcome: done` submits through the task's review gate. The submitted event
   carries `reported_by: external_agent`. A record that finishes `done`
   without a user review completes its own chain; after a later approval the user completes it.
-  `stopped` and `failed` store the report as the attempt's handoff; a record is then cancelled, and
-  an existing task is ready for its assigned agent again. The external instance is always detached.
+  `handoff`, `stopped` and `failed` store the report as the attempt's handoff. `handoff` leaves a record
+  open and ready for any external agent; the other two cancel it. An existing task is ready for its assigned agent again. The external instance is always detached.
 
 If the task's goal or acceptance is edited while the agent works, `outcome: done` answers
 `conflict: requirements_changed` with the new revision, and succeeds once the call carries it as

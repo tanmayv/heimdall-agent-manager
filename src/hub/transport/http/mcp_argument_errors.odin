@@ -24,7 +24,7 @@ MCP_FIELD_NAMES := [?]string{
 	"text_quote","prefix","suffix",
 	"source","installed","revision","scope_kind","scope_id","enabled","pinned_revision","from","to","group_by","events",
 	"kind","label","conversation_url","member_role","unread_only","unclaimed_only","runner",
-	"user_review","outcome","checked","not_checked","links","requirements_revision",
+	"user_review","take_over","outcome","checked","not_checked","links","requirements_revision",
 }
 mcp_refuse :: proc(refusal:string)->(mcp.Control_Arguments,bool) {
 	return {refusal=strings.concatenate({MCP_INVALID_ARGUMENTS,": ",refusal},context.temp_allocator)},false

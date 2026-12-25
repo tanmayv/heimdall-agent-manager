@@ -83,6 +83,11 @@ Limits:
   another conversation of the same connection can comment on or finish an open record.
 - A session that ends without `work.finish` leaves its task in progress. The timeline shows it as quiet
   after about 40 minutes; the user can cancel the task.
+- A record moves to another provider in two ways. `work.finish` with `handoff` leaves it open and ready, so
+  any external agent can start it. `work.start` with `take_over: true` continues one whose session ended
+  without that: the earlier session loses its claim and is detached (`takeover`). The hub cannot check
+  that the user asked for it, so the descriptions forbid it on the agent's own initiative and in
+  scheduled runs. A Ninjy agent on a bridge is never taken over this way. `stopped` closes a record for good.
 - New records are not placed under a project, and `work.start` cannot add a task to an existing chain.
 
 This reopens a decision in [external-agents.md](external-agents.md) section 11.3, which dropped MCP
