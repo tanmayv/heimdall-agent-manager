@@ -84,7 +84,7 @@ mcp_device_transform :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View,op:^mc
 	if job.request_id=="" || job.generation=="" do return {error="decryption_unavailable"}
 	encoded:[]byte
 	err:json.Marshal_Error
-	if op.resource_fields!=nil {job.operation="seal_resource";encoded,err=json.marshal(op.resource_fields,allocator=context.temp_allocator)} else if op.agent_fields!=nil {job.operation="seal_agent";encoded,err=json.marshal(op.agent_fields,allocator=context.temp_allocator)} else if op.task_fields!=nil {job.operation="seal_task";encoded,err=json.marshal(op.task_fields,allocator=context.temp_allocator)} else if op.tool=="tasks.comment" || op.tool=="chains.message" || op.tool=="inbox.send" {job.operation="seal_comment";if op.tool!="tasks.comment" do job.operation="seal_message";encoded,err=json.marshal(struct {body:string}{op.body},allocator=context.temp_allocator)} else if op.seal {job.operation="seal";encoded,err=json.marshal(struct {title,description:string}{op.title,op.description},allocator=context.temp_allocator)} else {encoded,err=json.marshal(op.data,allocator=context.temp_allocator)}
+	if op.recall!=nil {job.operation=vault.CONTROL_RECALL_OPERATION;encoded,err=json.marshal(op.recall^,allocator=context.temp_allocator)} else if op.resource_fields!=nil {job.operation="seal_resource";encoded,err=json.marshal(op.resource_fields,allocator=context.temp_allocator)} else if op.agent_fields!=nil {job.operation="seal_agent";encoded,err=json.marshal(op.agent_fields,allocator=context.temp_allocator)} else if op.task_fields!=nil {job.operation="seal_task";encoded,err=json.marshal(op.task_fields,allocator=context.temp_allocator)} else if op.tool=="tasks.comment" || op.tool=="chains.message" || op.tool=="inbox.send" {job.operation="seal_comment";if op.tool!="tasks.comment" do job.operation="seal_message";encoded,err=json.marshal(struct {body:string}{op.body},allocator=context.temp_allocator)} else if op.seal {job.operation="seal";encoded,err=json.marshal(struct {title,description:string}{op.title,op.description},allocator=context.temp_allocator)} else {encoded,err=json.marshal(op.data,allocator=context.temp_allocator)}
 	defer if len(encoded)>0 do crypto.zero_explicit(raw_data(encoded),len(encoded))
 	if err!=nil || len(encoded)>vault.control_job_payload_max(job.operation,job.tool) do return {error="result_too_large"}
 	// Bundle jobs (html-bundle seal or download) get a longer, still bounded
@@ -112,7 +112,9 @@ mcp_device_transform :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View,op:^mc
 	if mcp.request_cancelled(&h.requests,handle) || time.tick_since(started)>=29*time.Second do return {error="cancelled"}
 	// Only a bounded hint is broadcast. The approved device fetches the bound job
 	// using its normal session/OIDC + approved-device request proof.
-	events.publish_mcp_worker_hint(h.bus,view.owner)
+	// A browser holds no recall index, so a recall waits only for a waking bridge.
+	browser_can:=job.operation!=vault.CONTROL_RECALL_OPERATION
+	if browser_can do events.publish_mcp_worker_hint(h.bus,view.owner)
 	// Wake (P-cloud4 M0, REQ-CLD-20): when the cloud bridge is starting (or connected
 	// but not yet eligible), wait for it until MCP_WAKE_WAIT into the request. The job
 	// above stays open to the browser for its own window; once the bridge is eligible a
@@ -125,7 +127,7 @@ mcp_device_transform :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View,op:^mc
 		if mcp.request_cancelled(&h.requests,handle) do return {error="cancelled"}
 		now,clock_ok=auth.now_unix_ms(h.delegation.auth)
 		if !clock_ok do return {error="decryption_unavailable"}
-		browser_open:=now<job.deadline_ms && time.tick_since(device_started)<time.Duration(window)*time.Millisecond
+		browser_open:=browser_can && now<job.deadline_ms && time.tick_since(device_started)<time.Duration(window)*time.Millisecond
 		if waiting && time.tick_since(started)>=mcp_wake_wait do waiting=false
 		if (!browser_open && !waiting) || time.tick_since(started)>=29*time.Second {
 			// The cloud bridge's hint (C7b), only once the device fallback also failed.

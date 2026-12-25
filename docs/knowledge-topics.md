@@ -68,6 +68,8 @@ changing how topics are persisted.
 
 Connections need explicit `mcp:topics:read` or `mcp:topics:write` consent.
 The named capabilities are independent and do not grant card approval.
+`topics.read` returns a topic as text and needs its own consent, `mcp:topics:open`
+([details](mcp-capabilities.md#reading-chats-and-topics)).
 `topics.list` and `topics.get` return ciphertext. A vault-capable client opens
 those values on its own device. `topics.create`, `topics.append`, `topics.edit`
 and `topics.pin` accept complete vault v2 tokens from the calling device. The

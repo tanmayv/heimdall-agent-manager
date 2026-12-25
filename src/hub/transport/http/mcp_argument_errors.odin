@@ -23,7 +23,7 @@ MCP_FIELD_NAMES := [?]string{
 	"base_version","change_summary","thread_id","artifact_version","anchor_kind","anchor","mentions","resolved_in_version","reopen",
 	"text_quote","prefix","suffix",
 	"source","installed","revision","scope_kind","scope_id","enabled","pinned_revision","from","to","group_by","events",
-	"kind","label","conversation_url","member_role","unread_only","unclaimed_only","runner",
+	"kind","label","conversation_url","member_role","unread_only","unclaimed_only","runner","query","kinds","conversation_id","message_id",
 	"user_review","take_over","outcome","checked","not_checked","links","requirements_revision",
 }
 mcp_refuse :: proc(refusal:string)->(mcp.Control_Arguments,bool) {

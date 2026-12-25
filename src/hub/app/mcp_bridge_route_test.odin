@@ -94,9 +94,10 @@ route_env_destroy :: proc(e: ^Route_Env) {
 
 // route_bridge saves a bridge row; live gives it a runtime connection and identity.
 @(private = "file")
-route_bridge :: proc(e: ^Route_Env, id, key: string, online, live: bool, feature := true) {
+route_bridge :: proc(e: ^Route_Env, id, key: string, online, live: bool, feature := true, recall := false) {
 	now := platform.clock_now(&e.g.clock)
 	caps := `{"features":["mcp_transform_v1"]}` if feature else `{"features":[]}`
+	if recall do caps = `{"features":["mcp_transform_v1","mcp_recall_v1"]}`
 	_, _, _ = iface.bridge_save_bridge(&e.g.repos.bridges, domain.Bridge{bridge_id = id, owner_user_id = ROUTE_OWNER, label = id, status = .Online if online else .Offline, capabilities_json = caps, created_at = now, updated_at = now})
 	if live {
 		_, _, _ = project.bridge_runtime_registry_accept_live(&e.g.bridge_runtime_registry, id, false, "", ROUTE_OWNER)
@@ -380,4 +381,22 @@ test_c7b_free_plan_is_refused_with_the_plan_hint_and_no_start :: proc(t: ^testin
 	testing.expect_value(t, e.kicks, 0)
 	testing.expect(t, strings.contains(MCP_HINT_PLAN_REQUIRED, "Hobbyist"))
 	testing.expect_value(t, mcp_bridge_hint(.Refused, "limit_reached"), MCP_HINT_REFUSED)
+}
+
+// A recall job passes over a bridge that cannot search, so a newer one answers.
+@(test)
+test_mcp_recall_job_goes_to_a_bridge_that_can_search :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator // repository rows are cloned per read
+	e := route_env(t); defer route_env_destroy(e)
+	route_bridge(e, "brg_l", KEY_L, true, true)
+	route_remote(e, "brg_r", "connected")
+	job := route_job(e)
+	job.operation = vault.CONTROL_RECALL_OPERATION
+	_, ok, _ := mcp_bridge_transform(e.g, job)
+	testing.expect(t, !ok && route_dispatches == 0, "an old bridge is not asked")
+	route_bridge(e, "brg_r", KEY_R, true, true, recall = true)
+	_, ok, _ = mcp_bridge_transform(e.g, job)
+	testing.expect(t, ok && route_dispatched == "brg_r", route_dispatched)
+	_, ok, _ = route(e)
+	testing.expect(t, ok && route_dispatched == "brg_l", "other jobs still go to the own bridge first")
 }

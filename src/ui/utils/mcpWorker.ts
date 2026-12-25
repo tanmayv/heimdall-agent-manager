@@ -49,6 +49,9 @@ export function mcpJobScopeAllowed(scope: string, tool: string | undefined, oper
   if (tool === 'inbox.read') return operation === 'read' && scope.split(' ').includes('mcp:claims');
   // Work waiting for an external agent is a task read (vault.control_job_scope_ok).
   if (tool === 'work.pending') return operation === 'read' && scope.split(' ').includes('mcp:tasks:read');
+  // Chats and knowledge topics opened as text (vault.control_job_scope_ok). recall.search never reaches a browser: only a bridge holds the index.
+  if (tool === 'messages.read') return operation === 'read' && scope.split(' ').includes('mcp:messages:read');
+  if (tool === 'topics.read') return operation === 'read' && scope.split(' ').includes('mcp:topics:open');
   if (tool === 'inbox.send') return operation === 'seal_message' && scope.split(' ').includes('mcp:claims');
   if (['agents.list', 'agents.get'].includes(tool)) return operation === 'read' && scope.split(' ').includes('mcp:agents:read');
   if (['bridges.list', 'providers.list', 'instances.list', 'instances.get'].includes(tool)) return operation === 'read' && scope.split(' ').includes('mcp:instances:read');
@@ -91,9 +94,11 @@ const catalogFields: Record<string, { fields: string[]; text: string[] }> = {
   inbox_message: { fields: ['message_id', 'conversation_id', 'direction', 'sender_agent_instance_id', 'body', 'message_type', 'options', 'created_at', 'read_at'], text: ['body'] },
   // work.pending (external agents): task and chain titles and the holding session's label and link are sealed (vault CONTROL_FIELDS_PENDING_WORK).
   pending_work: { fields: ['task_id', 'chain_id', 'chain_title', 'project_id', 'title', 'state', 'status', 'assignee_agent_id', 'holder_agent_instance_id', 'holder_label', 'holder_conversation_url', 'rework', 'attempt_no', 'requirements_revision', 'updated_at'], text: ['title', 'chain_title', 'holder_label', 'holder_conversation_url'] },
+  // topics.read: the header and each section are sealed JSON text (vault CONTROL_FIELDS_TOPIC).
+  topic: { fields: ['topic_id', 'project_id', 'revision', 'header'], text: ['header'] },
   provider: { fields: ['bridge_id', 'provider', 'provider_profile', 'display_name', 'label', 'enabled', 'profile_state', 'detection_state', 'models_state', 'models_source', 'models_checked_at', 'eligible', 'models', 'models_next_cursor'], text: ['display_name', 'label'] },
 };
-const catalogToolKinds: Record<string, string> = { ...resourceToolKinds, 'agents.list': 'agent', 'agents.get': 'agent', 'instances.list': 'instance', 'instances.get': 'instance', 'bridges.list': 'bridge', 'providers.list': 'provider', 'apps.list': 'app', 'apps.get': 'app', 'skills.list': 'skill', 'skills.get': 'skill', 'inbox.read': 'inbox_message', 'work.pending': 'pending_work' };
+const catalogToolKinds: Record<string, string> = { ...resourceToolKinds, 'agents.list': 'agent', 'agents.get': 'agent', 'instances.list': 'instance', 'instances.get': 'instance', 'bridges.list': 'bridge', 'providers.list': 'provider', 'apps.list': 'app', 'apps.get': 'app', 'skills.list': 'skill', 'skills.get': 'skill', 'inbox.read': 'inbox_message', 'messages.read': 'inbox_message', 'topics.read': 'topic', 'work.pending': 'pending_work' };
 async function readable(raw: Record<string, unknown>, fields: string[], textFields: string[], keyring: VaultKeyring, owner: string, allowSystem = false): Promise<Record<string, unknown>> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || (raw.owner_user_id !== undefined && raw.owner_user_id !== owner && !(allowSystem && raw.owner_user_id === 'system' && raw.read_only === true))) throw new Error('MCP record owner mismatch');
   const out: Record<string, unknown> = {};
@@ -172,6 +177,13 @@ export async function transformMcpWorkerJob(job: McpWorkerJob, keyring: VaultKey
     out.records = await Promise.all((input.records || []).map(async (record: Record<string, unknown>) => {
       const source = expectedKind === 'provider' ? { ...record, models: undefined } : expectedKind === 'issue' || expectedKind === 'artifact_thread' ? { ...record, comments: undefined } :expectedKind === 'artifact' ? { ...record, content_base64: undefined } : record;
       const row = await readable(source, spec.fields, spec.text, keyring, job.owner, expectedKind === 'memory');
+      if (expectedKind === 'topic') {
+        if (!Array.isArray(record.sections)) throw new Error('Invalid topic sections');
+        row.sections = await Promise.all(record.sections.map(async (body) => {
+          if (typeof body !== 'string') throw new Error('Invalid topic section');
+          return (await readable({ body }, commentFields, ['body'], keyring, job.owner)).body;
+        }));
+      }
       if (expectedKind === 'artifact' && record.content_base64 !== undefined) {
         if (record.content !== undefined || job.tool !== 'artifacts.get') throw new Error('Invalid artifact bundle');
         row.content_base64 = await openArtifactBundle(record.kind, record.content_base64, keyring);

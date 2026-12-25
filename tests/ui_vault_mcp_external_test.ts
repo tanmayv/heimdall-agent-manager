@@ -117,4 +117,24 @@ test('work waiting for an external agent is opened under mcp:tasks:read', async 
   assert.equal(mcpJobScopeAllowed(read, 'work.pending', 'read'), true);
   assert.equal(mcpJobScopeAllowed('mcp:chains mcp:claims', 'work.pending', 'read'), false);
   assert.equal(mcpJobScopeAllowed(read, 'work.pending', 'seal_resource'), false);
+  // recall.search is answered only by a bridge, which holds the index (vault/control_recall.odin).
+  assert.equal(mcpJobScopeAllowed(read, 'recall.search', 'recall'), false);
+});
+
+// messages.read and topics.read open chats and topics only under their own consents.
+test('chats and knowledge topics are opened only under mcp:messages:read and mcp:topics:open', async () => {
+  const both = 'mcp:chains mcp:messages:read mcp:topics:open';
+  const f = await mcpWorkerFixture(Date.now(), both);
+  const run = async (tool: string, records_kind: string, record: Record<string, unknown>) => {
+    const job = { ...f.job, operation: 'read' as const, tool, payload: JSON.stringify({ records_kind, records: [{ owner_user_id: f.job.owner, ...record }] }) };
+    job.digest = await mcpJobDigest(job);
+    await verifyMcpWorkerJob(job, f.identity, f.chain, job.resource, f.now);
+    return JSON.parse(await transformMcpWorkerJob(job, f.keyring)).records[0];
+  };
+  const message = await run('messages.read', 'inbox_message', { message_id: 'msg_a', conversation_id: 'chat_a', direction: 'user_to_agent', body: await encryptVaultText('Reject it', f.keyring) });
+  assert.equal(message.body, 'Reject it');
+  const topic = await run('topics.read', 'topic', { topic_id: 'ktop_a', project_id: '', revision: 3, header: await encryptVaultText('{"title":"Deploy?"}', f.keyring), sections: [await encryptVaultText('{"title":"Rollout"}', f.keyring)] });
+  assert.deepEqual(topic, { topic_id: 'ktop_a', project_id: '', revision: 3, header: '{"title":"Deploy?"}', sections: ['{"title":"Rollout"}'] });
+  assert.equal(mcpJobScopeAllowed('mcp:chains mcp:claims', 'messages.read', 'read'), false);
+  assert.equal(mcpJobScopeAllowed('mcp:chains mcp:topics:read', 'topics.read', 'read'), false);
 });

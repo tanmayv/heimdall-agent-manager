@@ -133,8 +133,10 @@ mcp_bridge_hint :: proc(kind:remote_bridge_service.Start_Status_Kind, failure :=
 mcp_bridge_eligible :: proc(g:^App_Graph,job:vault.Control_Job,b:domain.Bridge)->(device:string,generation:int,ok:bool) {
 	if b.status!=.Online || b.plan_disabled_at!="" || b.enrollment_pending_until!="" do return "",0,false
 	features:=jsonx.extract_string_array(b.capabilities_json,"features")
+	// A bridge without recall is passed over, so a newer one can still answer.
+	needed:=contracts.BRIDGE_FEATURE_MCP_RECALL_V1 if job.operation==vault.CONTROL_RECALL_OPERATION else "mcp_transform_v1"
 	supported:=false
-	for f in features do if f=="mcp_transform_v1" do supported=true
+	for f in features do if f==needed do supported=true
 	for f in features do delete(f)
 	delete(features)
 	if !supported do return "",0,false
@@ -171,9 +173,10 @@ mcp_bridge_dispatch :: proc(g:^App_Graph,job:vault.Control_Job,b:domain.Bridge,d
 	if !sent do return "",false
 	started:=time.tick_now()
 	// Bundle jobs move ~21 MiB each way, so they may use the job deadline;
-	// small jobs keep 1.5 s and leave the rest for an unlocked browser.
+	// small jobs keep 1.5 s and leave the rest for an unlocked browser. No browser
+	// can answer a recall, which may also have to embed its query first.
 	wait:=1500*time.Millisecond
-	if mcp_bridge_command_max(job)>MCP_BRIDGE_COMMAND_MAX {if remaining:=job.deadline_ms-time.to_unix_nanoseconds(time.now())/1_000_000;remaining>0 do wait=time.Duration(remaining)*time.Millisecond}
+	if mcp_bridge_command_max(job)>MCP_BRIDGE_COMMAND_MAX || job.operation==vault.CONTROL_RECALL_OPERATION {if remaining:=job.deadline_ms-time.to_unix_nanoseconds(time.now())/1_000_000;remaining>0 do wait=time.Duration(remaining)*time.Millisecond}
 	for time.tick_since(started)<wait {
 		if project.bridge_runtime_registry_generation(&g.bridge_runtime_registry,b.bridge_id)!=generation do return "",false
 		result,done:=mcp.worker_result(&g.mcp_control_handlers.workers,job.request_id,job.generation)
