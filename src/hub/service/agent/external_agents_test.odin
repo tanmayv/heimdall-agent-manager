@@ -80,9 +80,8 @@ test_external_attach_validates_before_writing :: proc(t: ^testing.T) {
 		_, ok, err = attach_external_instance(&h.service, start_test_auth(), bad)
 		testing.expect_value(t, err.details_json, domain.EXTERNAL_ERR_REF_INVALID)
 
-		// The coordinator role moves only by takeover.
 		bad = external_test_input()
-		bad.member_role = "coordinator"
+		bad.member_role = "owner"
 		_, ok, err = attach_external_instance(&h.service, start_test_auth(), bad)
 		testing.expect_value(t, err.code, domain.Error_Code.Validation_Failed)
 
@@ -333,5 +332,47 @@ test_external_seat_join_verify_reissue_and_detach :: proc(t: ^testing.T) {
 		testing.expect_value(t, gone.revoked_reason, domain.SEAT_REVOKE_DETACHED)
 		_, detached_code_ok, _ := issue_external_join_code(&h.service, start_test_auth(), id)
 		testing.expect(t, !detached_code_ok, "a detached instance gets no new code")
+	})
+}
+
+// An external session coordinates a chain that has no coordinator, never one
+// that still has: only a detached external coordinator is replaced.
+@(test)
+test_external_coordinator_takes_only_a_free_chain :: proc(t: ^testing.T) {
+	start_test_run(t, proc(t: ^testing.T, h: ^Start_Test) {
+		x: External_Test
+		if !external_test_setup(t, h, &x) do return
+		counter := 0
+		h.service.ids = &platform.ID_Generator{ctx = &counter, generate = proc(ctx: rawptr, prefix: string) -> string {
+			n := (^int)(ctx); n^ += 1
+			return fmt.tprintf("%s%d", prefix, n^)
+		}}
+		input := external_test_input()
+		input.member_role = "coordinator";input.project_id = "proj_1"
+		first, ok, err := attach_external_instance(&h.service, start_test_auth(), input)
+		if !testing.expect(t, ok, err.message) do return
+		defer domain.agent_instance_destroy(&first.instance)
+		testing.expect_value(t, first.instance.project_id, domain.Project_ID("proj_1"))
+		conv, found, _ := iface.content_conversation_by_instance(&h.cr, "owner", first.instance.agent_instance_id)
+		testing.expect(t, found && conv.project_id == "proj_1", "its conversation is in the project")
+		chain, _, _ := iface.taskchain_get_chain(&h.tr, "chain_1")
+		testing.expect_value(t, chain.coordinator_agent_instance_id, first.instance.agent_instance_id)
+
+		_, ok, err = attach_external_instance(&h.service, start_test_auth(), input)
+		testing.expect(t, !ok)
+		testing.expect_value(t, err.details_json, domain.EXTERNAL_ERR_COORDINATOR)
+
+		gone, detached, derr := detach_external_instance(&h.service, start_test_auth(), first.instance.agent_instance_id, first.external.revision, domain.EXTERNAL_DETACH_USER)
+		if !testing.expect(t, detached, derr.message) do return
+		domain.agent_instance_destroy(&gone.instance)
+		second, again, aerr := attach_external_instance(&h.service, start_test_auth(), input)
+		if !testing.expect(t, again, aerr.message) do return
+		defer domain.agent_instance_destroy(&second.instance)
+		chain, _, _ = iface.taskchain_get_chain(&h.tr, "chain_1")
+		testing.expect_value(t, chain.coordinator_agent_instance_id, second.instance.agent_instance_id)
+		members, _ := iface.taskchain_list_members_by_chain(&h.tr, "chain_1", "owner")
+		coordinators := 0
+		for m in members do if m.role == "coordinator" {coordinators += 1;testing.expect_value(t, m.agent_instance_id, second.instance.agent_instance_id)}
+		testing.expect_value(t, coordinators, 1)
 	})
 }

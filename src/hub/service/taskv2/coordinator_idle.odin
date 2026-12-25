@@ -64,7 +64,9 @@ coordinator_idle_enabled :: proc(svc: ^Service) -> bool {
 }
 
 // coordinated_chains: the chains whose coordinator member is this instance.
+// An external coordinator has none here: it has no process to stop (X2).
 coordinated_chains :: proc(svc: ^Service, inst: domain.Agent_Instance) -> []domain.Task_Chain {
+	if domain.agent_instance_is_external(inst) do return nil
 	chains, err := iface.taskchain_list_chains_by_coordinator(svc.repo, inst.agent_instance_id, inst.owner_user_id)
 	if err.code != .None do return nil
 	return chains

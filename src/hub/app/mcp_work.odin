@@ -29,6 +29,13 @@ WORK_AGENT_SLUG :: "external-agent"
 WORK_AGENT_NAME :: "External agent"
 WORK_AGENT_INSTRUCTIONS :: "Stands for AI agents that run outside Ninjy and record their own work over MCP."
 
+// The durable agent of external coordinators. It is not the workers' agent: one
+// attached session per agent and chain, so a coordinator sharing theirs would
+// keep every work.start out of its own chain.
+COORDINATOR_AGENT_SLUG :: "external-coordinator"
+COORDINATOR_AGENT_NAME :: "External coordinator"
+COORDINATOR_AGENT_INSTRUCTIONS :: "Stands for AI agents that run outside Ninjy and coordinate a chain over MCP."
+
 @(private = "file")
 mcp_work_text :: proc(sealed: json.Object, key: string) -> string {
 	text, _ := sealed[key].(json.String)
@@ -55,6 +62,19 @@ mcp_work_write :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, command:
 	if command.replay_only do return "", "receipt_missing"
 	chains := g.taskchains
 	chains.attention = nil // refresh cards after commit, never under the outer UOW
+	if command.tool == mcp.WORK_CHAIN_CREATE {
+		created, inst_id, code := mcp_work_chain_create(g, &chains, view, command);if code != "" do return "", code
+		encoded, merr := json.marshal(created, allocator = context.temp_allocator);if merr != nil do return "", "request_failed"
+		if perr := sqlite.mcp_receipt_put(&g.db, view.owner, view.grant, command.tool, command.args.request_id, command.digest, created.chain_id, string(encoded));perr.code != .None do return "", "request_failed"
+		committed, commit_err := iface.unit_of_work_commit(&uow);finished = true
+		if !committed || commit_err.code != .None do return "", "request_failed"
+		if inst, found, _ := iface.agent_get_instance(&g.repos.agents, inst_id); found {
+			http.publish_instance_created(&g.event_bus, inst)
+			domain.agent_instance_destroy(&inst)
+		}
+		http.publish_chain_event(&g.event_bus, view.owner, created.chain_id, "created")
+		return string(encoded), ""
+	}
 	result: mcp.Work_Result;code: string
 	switch command.tool {
 	case "work.start": result, code = mcp_work_start(g, &chains, view, command)
@@ -122,9 +142,20 @@ mcp_work_start :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.A
 	a := command.args;principal := mcp.control_auth(view.owner)
 	agent_id, chain_id: string
 	task: domain.Task
-	new_record := a.task_id == ""
+	new_record := a.task_id == "" && a.chain_id == ""
 	taken_from: string
-	if new_record {
+	if code := mcp_external_project(g, view.owner, a.project_id);code != "" do return {}, code
+	if a.chain_id != "" {
+		chain, owned, cerr := tc.get_chain_for_read(chains, principal, domain.Task_Chain_ID(a.chain_id))
+		if !owned || cerr.code != .None do return {}, mcp.not_found("chain_id", "chains.list")
+		if chain.status != .Active do return {}, "conflict: chain_inactive"
+		if chain.publish_state != .Published do return {}, "conflict: chain_draft"
+		code: string
+		agent_id, code = mcp_work_agent(g, principal, a.agent_id);if code != "" do return {}, code
+		if code = mcp_external_staff(g, chain, agent_id);code != "" do return {}, code
+		chain_id = string(chain.chain_id)
+		task, code = mcp_work_new_task(chains, principal, chain.chain_id, agent_id, command);if code != "" do return {}, code
+	} else if new_record {
 		code: string
 		agent_id, code = mcp_work_agent(g, principal, a.agent_id);if code != "" do return {}, code
 		chain, created, cerr := tc.create_chain(chains, principal, {title = mcp_work_text(command.sealed, "title")})
@@ -135,14 +166,8 @@ mcp_work_start :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.A
 		// Saved before the task, so create_task keeps it: an external-runner row
 		// (12.7 R1) is never launched and raises no "start agent" card. Switching
 		// it to "Run on a bridge" is the user's way to hand the record to a Ninjy agent.
-		now := g.clock.now(g.clock.ctx)
-		if ferr := iface.taskchain_ensure_fleet(&g.repos.taskchains, {task_chain_id = chain.chain_id, agent_id = agent_id, capacity = 1, idle_ttl_seconds = 600, runner = domain.FLEET_RUNNER_EXTERNAL, created_at = now, updated_at = now});ferr.code != .None do return {}, "request_failed"
-		goal := mcp_work_text(command.sealed, "goal")
-		brief, berr := json.marshal(struct {goal: string, acceptance: []string, assignee: string}{goal, {goal}, agent_id}, allocator = context.temp_allocator)
-		if berr != nil do return {}, "request_failed"
-		ok: bool;terr: domain.Domain_Error
-		task, ok, terr = tc.create_task(chains, principal, {chain_id = chain.chain_id, title = mcp_work_text(command.sealed, "title"), brief_json = string(brief), requires_user_approval = a.user_review, has_requires_user_approval = true})
-		if !ok || terr.code != .None do return {}, mcp_work_error(terr)
+		if code = mcp_external_staff(g, chain, agent_id);code != "" do return {}, code
+		task, code = mcp_work_new_task(chains, principal, chain.chain_id, agent_id, command);if code != "" do return {}, code
 		if _, published, perr := tc.publish_chain(chains, principal, chain.chain_id);!published || perr.code != .None do return {}, mcp_work_error(perr)
 	} else {
 		owned: bool;terr: domain.Domain_Error
@@ -181,7 +206,7 @@ mcp_work_start :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.A
 	out, attached, aerr := agent.attach_external_instance(&g.agents, principal, {
 		agent_id = agent_id, chain_id = chain_id, kind = a.kind, member_role = "worker",
 		label = mcp_work_text(command.sealed, "label"), conversation_url = mcp_work_text(command.sealed, "conversation_url"),
-		mcp_connection_id = view.grant,
+		mcp_connection_id = view.grant, project_id = domain.Project_ID(a.project_id),
 	})
 	if !attached do return {}, mcp_work_error(aerr)
 	defer domain.agent_instance_destroy(&out.instance)
@@ -202,6 +227,81 @@ mcp_work_start :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.A
 	revision, code := mcp_work_acknowledge(g, view.owner, claim.task, claim.lease);if code != "" do return {}, code
 	return {task_id = string(task.task_id), chain_id = chain_id, agent_id = agent_id, agent_instance_id = instance_id, new_record = new_record, taken_over_agent_instance_id = taken_from, requirements_revision = revision}, ""
 }
+
+// mcp_work_new_task creates the caller's own task: its goal is its acceptance.
+@(private = "file")
+mcp_work_new_task :: proc(chains: ^tc.Taskchain_Service, principal: contracts.Auth_Context, chain_id: domain.Task_Chain_ID, agent_id: string, command: mcp.Work_Command) -> (domain.Task, string) {
+	goal := mcp_work_text(command.sealed, "goal")
+	brief, berr := json.marshal(struct {goal: string, acceptance: []string, assignee: string}{goal, {goal}, agent_id}, allocator = context.temp_allocator)
+	if berr != nil do return {}, "request_failed"
+	task, ok, err := tc.create_task(chains, principal, {chain_id = chain_id, title = mcp_work_text(command.sealed, "title"), brief_json = string(brief), requires_user_approval = command.args.user_review, has_requires_user_approval = true})
+	if !ok || err.code != .None do return {}, mcp_work_error(err)
+	return task, ""
+}
+
+// chains.create with runner external: a live chain the caller coordinates. It is
+// published at once, because a chain with no task dispatches nothing, and tasks
+// added to it are then ready for whoever they are for.
+@(private = "file")
+mcp_work_chain_create :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.Access_View, command: mcp.Work_Command) -> (mcp.Work_Chain_Result, string, string) {
+	a := command.args;principal := mcp.control_auth(view.owner)
+	if code := mcp_external_project(g, view.owner, a.project_id);code != "" do return {}, "", code
+	agent_id, code := mcp_coordinator_agent(g, principal);if code != "" do return {}, "", code
+	chain, created, cerr := tc.create_chain(chains, principal, {title = mcp_work_text(command.sealed, "title"), description = mcp_work_text(command.sealed, "goal")})
+	if !created || cerr.code != .None do return {}, "", mcp_work_error(cerr)
+	chain.title_source = "user" // the caller named it; never ask for a rename
+	if _, stamped, serr := iface.taskchain_save_chain(&g.repos.taskchains, chain);!stamped || serr.code != .None do return {}, "", "request_failed"
+	if _, published, perr := tc.publish_chain(chains, principal, chain.chain_id);!published || perr.code != .None do return {}, "", mcp_work_error(perr)
+	out, attached, aerr := agent.attach_external_instance(&g.agents, principal, {
+		agent_id = agent_id, chain_id = string(chain.chain_id), kind = a.kind, member_role = "coordinator",
+		label = mcp_work_text(command.sealed, "label"), conversation_url = mcp_work_text(command.sealed, "conversation_url"),
+		mcp_connection_id = view.grant, project_id = domain.Project_ID(a.project_id),
+	})
+	if !attached do return {}, "", mcp_work_error(aerr)
+	defer domain.agent_instance_destroy(&out.instance)
+	saved, found, rerr := iface.taskchain_get_chain(&g.repos.taskchains, chain.chain_id)
+	if !found || rerr.code != .None || saved.coordinator_agent_instance_id != out.instance.agent_instance_id do return {}, "", "request_failed"
+	instance_id := strings.clone(out.instance.agent_instance_id, context.temp_allocator)
+	return {
+		chain_id = string(chain.chain_id), status = mcp.control_chain_status(saved), publish_state = mcp.control_publish_state(saved.publish_state),
+		runner = domain.FLEET_RUNNER_EXTERNAL, project_id = a.project_id, coordinator_agent_id = agent_id,
+		coordinator_agent_instance_id = instance_id, conversation_id = strings.clone(out.instance.conversation_id, context.temp_allocator),
+	}, instance_id, ""
+}
+
+// An external session needs no folder, so its project only has to be the
+// owner's and active.
+mcp_external_project :: proc(g: ^App_Graph, owner, project_id: string) -> string {
+	if project_id == "" do return ""
+	project, found, err := iface.project_get(&g.repos.projects, domain.Project_ID(project_id))
+	if !found && err.code != .None && err.code != .Not_Found do return "request_failed"
+	if !found || string(project.owner_user_id) != owner do return mcp.not_found("project_id", "projects.list")
+	if project.state != .Active do return "conflict: project_archived: choose an active project_id"
+	return ""
+}
+
+// mcp_external_staff makes agent_id an external worker of the chain. It never
+// changes a row that runs on a bridge: that would move the agent's other tasks.
+mcp_external_staff :: proc(g: ^App_Graph, chain: domain.Task_Chain, agent_id: string) -> string {
+	if chain.coordinator_agent_instance_id != "" {
+		coord, found, _ := iface.agent_get_instance(&g.repos.agents, chain.coordinator_agent_instance_id)
+		if found {
+			defer domain.agent_instance_destroy(&coord)
+			if coord.agent_id == agent_id do return "conflict: coordinator_agent: this agent coordinates the chain; omit the agent to use External agent, or name another one"
+		}
+	}
+	rows, err := iface.taskchain_list_fleets_by_chain(&g.repos.taskchains, chain.chain_id, chain.owner_user_id)
+	if err.code != .None do return "request_failed"
+	for row in rows do if row.agent_id == agent_id {
+		return "" if domain.fleet_is_external(row) else MCP_RUNNER_IS_BRIDGE
+	}
+	now := g.clock.now(g.clock.ctx)
+	ferr := iface.taskchain_ensure_fleet(&g.repos.taskchains, {task_chain_id = chain.chain_id, agent_id = agent_id, capacity = 1, idle_ttl_seconds = 600, runner = domain.FLEET_RUNNER_EXTERNAL, created_at = now, updated_at = now})
+	return "" if ferr.code == .None else "request_failed"
+}
+
+MCP_RUNNER_IS_BRIDGE :: "conflict: runner_mismatch: this agent works on a bridge in this chain; name another agent, or move the agent and all its tasks here with chains.configure (action fleet, runner external)"
+MCP_RUNNER_IS_EXTERNAL :: "conflict: runner_mismatch: this agent works only as an external agent in this chain; name another agent, or move the agent and all its tasks here with chains.configure (action fleet, runner bridge, bridge_id)"
 
 // The attached external instance, of any connection, that holds the task's
 // active work claim.
@@ -279,7 +379,6 @@ mcp_work_startable :: proc(task: domain.Task) -> string {
 
 // mcp_work_agent resolves the durable agent of a new record: the named one, or
 // the owner's "External agent", created on first use.
-@(private = "file")
 mcp_work_agent :: proc(g: ^App_Graph, principal: contracts.Auth_Context, agent_id: string) -> (string, string) {
 	if agent_id != "" {
 		found, ok, _ := agent.get_agent(&g.agents, principal, agent_id)
@@ -287,18 +386,28 @@ mcp_work_agent :: proc(g: ^App_Graph, principal: contracts.Auth_Context, agent_i
 		if found.state != .Active do return "", "agent_archived"
 		return agent_id, ""
 	}
+	return mcp_named_agent(g, principal, WORK_AGENT_SLUG, WORK_AGENT_NAME, WORK_AGENT_INSTRUCTIONS)
+}
+
+mcp_coordinator_agent :: proc(g: ^App_Graph, principal: contracts.Auth_Context) -> (string, string) {
+	return mcp_named_agent(g, principal, COORDINATOR_AGENT_SLUG, COORDINATOR_AGENT_NAME, COORDINATOR_AGENT_INSTRUCTIONS)
+}
+
+// The owner's agent with this slug, created on first use.
+@(private = "file")
+mcp_named_agent :: proc(g: ^App_Graph, principal: contracts.Auth_Context, slug, name, instructions: string) -> (string, string) {
 	cursor := ""
 	for {
 		page, err := agent.list_agents(&g.agents, principal, 100, cursor)
 		if err.code != .None do return "", "request_failed"
-		for row in page do if row.slug == WORK_AGENT_SLUG {
+		for row in page do if row.slug == slug {
 			if row.state != .Active do return "", "agent_archived: pass the agent_id of an active agent"
 			return strings.clone(row.agent_id, context.temp_allocator), ""
 		}
 		if len(page) < 100 || page[len(page) - 1].created_at == cursor do break
 		cursor = strings.clone(page[len(page) - 1].created_at, context.temp_allocator)
 	}
-	created, ok, err := agent.create_agent(&g.agents, principal, {name = WORK_AGENT_NAME, slug = WORK_AGENT_SLUG, instructions = WORK_AGENT_INSTRUCTIONS})
+	created, ok, err := agent.create_agent(&g.agents, principal, {name = name, slug = slug, instructions = instructions})
 	if !ok || err.code != .None do return "", "request_failed"
 	return strings.clone(created.agent_id, context.temp_allocator), ""
 }

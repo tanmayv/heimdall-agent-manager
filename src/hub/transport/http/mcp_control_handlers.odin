@@ -226,7 +226,7 @@ mcp_large_body_plausible :: proc(body:string)->bool {
 MCP_CLIENT_TEXT_MAX :: 2048
 MCP_CLIENT_LEAD_MAX :: 512
 MCP_CONTROL_RULES :: "Act as the connected user. Task and runtime writes can dispatch work. Reuse a stable request_id with identical arguments after ambiguous results; re-read the revision (or configuration_revision) before an update. Never automatically retry an ambiguous chains.create result. Runtime acceptance is not readiness. Hold and checkpoint active task leases before lifecycle changes. Coordinator messages appear as the connected user and can wake it. No review approval authority. Poll events.wait only with a stopping condition and budget. Default decryption requires an approved unlocked device; hosted decryption requires explicit connection consent."
-MCP_CONTROL_INSTRUCTIONS :: "Ninjy is the user's system of record for work across AI providers and machines. Look up: search it with recall.search before substantial work, and for 'what am I working on', 'status of X', 'what did we decide'. Record: when you do substantial work for the user, open a record with work.start and close it with work.finish, without being asked, so any provider can continue it. Never log your own work with tasks.create or chains.create: they launch Ninjy agents that would do it again. Use only the tools in tools/list.\nLooking up: recall.search finds earlier work, decisions and dead ends; open what fits with tasks.get. For 'this week', or if search is unavailable, use chains.list and memories.list; for 'remember this', memories.create (stays pending).\nRecording: substantial means changed files, finished research or a document, a decision, or a failed attempt. Skip small asks and anything the user wants kept out. If a task fits, pass its task_id; ask if several fit. Tell the user you recorded it. If work.start is not in tools/list, use tasks.comment there; reconnecting with external agent permission adds it. If Ninjy launched you (TASK.md), use ham-ctl instead.\nMoving: another provider sees only Ninjy, not this chat or files. Log milestones with tasks.comment: done, decided, where it is (branch, link, artifact), next step. To continue work, read tasks.get with include_comments.\nRules: " + MCP_CONTROL_RULES
+MCP_CONTROL_INSTRUCTIONS :: "Ninjy is the user's system of record for work across AI providers and machines. Look up: recall.search before substantial work, and for 'what am I working on', 'status of X', 'what did we decide'. Record: when you do substantial work for the user, open a record with work.start, close it with work.finish, without being asked, so any provider can continue it. Never log your own work with tasks.create or chains.create unless runner is external: they would launch Ninjy agents to do it again. Use only the tools in tools/list.\nLooking up: recall.search finds earlier work, decisions and dead ends; open them with tasks.get. For 'this week', or if search is unavailable, chains.list, memories.list; for 'remember this', memories.create (stays pending).\nRecording: substantial means changed files, research, a document, a decision, or a failed attempt; not small asks or what the user keeps out. If a task fits, pass its task_id; ask if several fit. Several tasks of your own: chains.create runner external. Tell the user you recorded it. If work.start is not in tools/list, use tasks.comment; reconnect with external agent permission to add it. If Ninjy launched you (TASK.md), use ham-ctl instead.\nMoving: another provider sees only Ninjy, not this chat or files. Log milestones (tasks.comment): done, decided, where (branch, link), next step. To continue: tasks.get with include_comments.\nRules: " + MCP_CONTROL_RULES
 
 mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 	h:=(^MCP_Control_Handlers)(ctx)
@@ -277,7 +277,7 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		visible:=make(json.Array,0,len(catalog),context.temp_allocator)
 		for value in catalog {
 			tool,object:=value.(json.Object);name,named:=tool["name"].(json.String)
-			if object && named && mcp.scope_allows_tool(view.scope,string(name)) do append(&visible,value)
+			if object && named && mcp.scope_lists_tool(view.scope,string(name)) do append(&visible,value)
 		}
 		return mcp_rpc_result(id,json.Object{"tools"=visible})
 	case "tools/call":
@@ -291,7 +291,11 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		if args_object {files,has_files:=arguments["files"];if has_files {_,files_object=files.(json.Object)}}
 		if !nok || string(name)!="artifacts.create" || !files_object do return mcp_rpc_error(id,-32602,"request_too_large: only artifacts.create with entry/files accepts more than 512 KiB")
 	}
-	args,args_ok:=mcp_arguments(string(name),params["arguments"])
+	// From here on the call is the operation it names, not the listed tool.
+	operation,arguments,route_refusal:=mcp_tool_route(string(name),params["arguments"])
+	if nok && route_refusal!="" do return mcp_rpc_error(id,-32602,route_refusal)
+	name=json.String(operation)
+	args,args_ok:=mcp_arguments(string(name),arguments)
 	defer {
 		for text in ([]string{args.catalog.name,args.catalog.slug,args.catalog.instructions}) do if text!="" do crypto.zero_explicit(raw_data(text),len(text))
 		for text in ([]string{args.task_write.title,args.task_write.description,args.task_write.goal,args.task_write.reason,args.task_write.summary}) do if text!="" do crypto.zero_explicit(raw_data(text),len(text))

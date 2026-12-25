@@ -8,7 +8,8 @@ import mcp "odin_test:hub/service/mcp"
 import vault "odin_test:lib/vault"
 
 // External agents (docs/plans/external-agents.md 6.3), scope mcp:claims.
-// instances.attach_external request_id, agent_id, chain_id, kind, label, conversation_url [member_role].
+// instances.attach_external request_id, agent_id, chain_id, kind, label, conversation_url [member_role, project_id];
+// member_role coordinator takes no agent_id.
 // instances.update_external request_id, agent_instance_id, expected_revision, label, conversation_url.
 // instances.detach_external request_id, agent_instance_id, expected_revision [reason].
 // The plaintext label and link are checked here, then sealed by the device or
@@ -19,7 +20,7 @@ mcp_external_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_
 	allowed, required: []string
 	switch tool {
 	case "instances.attach_external":
-		allowed = []string{"request_id", "agent_id", "chain_id", "kind", "label", "conversation_url", "member_role"}
+		allowed = []string{"request_id", "agent_id", "chain_id", "kind", "label", "conversation_url", "member_role", "project_id"}
 		required = []string{"request_id", "agent_id", "chain_id", "kind", "label", "conversation_url"}
 	case "instances.update_external":
 		allowed = []string{"request_id", "agent_instance_id", "expected_revision", "label", "conversation_url"}
@@ -46,8 +47,9 @@ mcp_external_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_
 		case "agent_id": if !mcp_runtime_id(s, "agt_") do return mcp_bad_field(key);a.agent_id = s
 		case "agent_instance_id": if !mcp_runtime_id(s, "inst_") do return mcp_bad_field(key);a.agent_instance_id = s
 		case "chain_id": if !mcp.control_id_ok(s) do return mcp_bad_field(key);a.chain_id = s
+		case "project_id": if !mcp_runtime_id(s, "proj_") do return mcp_bad_field(key);a.project_id = s
 		case "kind": if !domain.external_kind_valid(s) do return mcp_bad_field(key);a.kind = s
-		case "member_role": if s != "worker" && s != "reviewer" do return mcp_bad_field(key);a.member_role = s
+		case "member_role": if s != "worker" && s != "reviewer" && s != "coordinator" do return mcp_bad_field(key);a.member_role = s
 		// A caller detaches only for itself; takeover and revocation are the Hub's.
 		case "reason": if s != domain.EXTERNAL_DETACH_CLIENT && s != domain.EXTERNAL_DETACH_USER do return mcp_bad_field(key);a.reason = s
 		case "label":
@@ -60,7 +62,9 @@ mcp_external_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_
 			a.fields[key] = json.String(s)
 		}
 	}
-	for field in required do if _, present := obj[field]; !present do return mcp_need_field(obj, field)
+	// A coordinator session is always the owner's "External coordinator".
+	if a.member_role == "coordinator" && a.agent_id != "" do return mcp_extra_field("agent_id")
+	for field in required do if _, present := obj[field]; !present && !(field == "agent_id" && a.member_role == "coordinator") do return mcp_need_field(obj, field)
 	if tool == "instances.detach_external" && a.reason == "" do a.reason = domain.EXTERNAL_DETACH_CLIENT
 	return args, true
 }

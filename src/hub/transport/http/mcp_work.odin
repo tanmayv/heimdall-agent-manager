@@ -9,7 +9,8 @@ import mcp "odin_test:hub/service/mcp"
 import vault "odin_test:lib/vault"
 
 // work.start and work.finish (docs/plans/mcp-work-recording.md), scope mcp:claims.
-// work.start request_id, kind, label, conversation_url, and task_id [take_over, agent_instance_id] or title and goal [agent_id, user_review].
+// work.start request_id, kind, label, conversation_url, and task_id [take_over, agent_instance_id] or title and goal [agent_id, user_review, chain_id or project_id].
+// chains.create with runner external: request_id, kind, label, conversation_url, title [description, project_id].
 // work.finish request_id, task_id, outcome, summary [checked, not_checked, links, requirements_revision].
 // The plaintext is checked here, then sealed by the device or hosted keyring
 // before the Hub stores it; a reused request_id replays first.
@@ -21,8 +22,11 @@ mcp_work_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_Argu
 	if tool == "work.finish" {
 		allowed = []string{"request_id", "task_id", "outcome", "summary", "checked", "not_checked", "links", "requirements_revision", "agent_instance_id"}
 		required = []string{"request_id", "task_id", "outcome", "summary"}
+	} else if tool == mcp.WORK_CHAIN_CREATE {
+		allowed = []string{"request_id", "kind", "label", "conversation_url", "title", "description", "project_id"}
+		required = []string{"title", "request_id", "kind", "label", "conversation_url"}
 	} else {
-		allowed = []string{"request_id", "kind", "label", "conversation_url", "task_id", "title", "goal", "agent_id", "user_review", "agent_instance_id", "take_over"}
+		allowed = []string{"request_id", "kind", "label", "conversation_url", "task_id", "title", "goal", "agent_id", "user_review", "agent_instance_id", "take_over", "chain_id", "project_id"}
 		required = []string{"request_id", "kind", "label", "conversation_url", "title", "goal"}
 		if existing do required = []string{"request_id", "kind", "label", "conversation_url", "task_id"}
 	}
@@ -58,6 +62,10 @@ mcp_work_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_Argu
 		switch key {
 		case "request_id": if len(s) < 1 || len(s) > 128 || !vault.valid_id_value(s) do return mcp_bad_field(key);a.request_id = s
 		case "task_id": if !mcp_runtime_id(s, "task_") do return mcp_bad_field(key);a.task_id = s
+		case "chain_id": if !mcp.control_id_ok(s) do return mcp_bad_field(key);a.chain_id = s
+		case "project_id": if !mcp_runtime_id(s, "proj_") do return mcp_bad_field(key);a.project_id = s
+		// Sealed as the goal: that is the long text field of this seal.
+		case "description": if len(s) > 20000 do return mcp_bad_field(key);if filled do a.fields["goal"] = json.String(s)
 		case "agent_id": if !mcp_runtime_id(s, "agt_") do return mcp_bad_field(key);a.agent_id = s
 		case "agent_instance_id": if !mcp_runtime_id(s, "inst_") do return mcp_bad_field(key);a.agent_instance_id = s
 		case "kind": if !domain.external_kind_valid(s) do return mcp_bad_field(key);a.kind = s
@@ -77,7 +85,9 @@ mcp_work_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_Argu
 	// Resuming a session and taking over from one are different requests.
 	if a.take_over && a.agent_instance_id != "" do return mcp_extra_field("agent_instance_id")
 	// An existing task keeps its own title, goal, assignee and reviewers.
-	if tool == "work.start" && existing do for key in ([]string{"title", "goal", "agent_id", "user_review"}) do if _, sent := obj[key]; sent do return mcp_extra_field(key)
+	if tool == "work.start" && existing do for key in ([]string{"title", "goal", "agent_id", "user_review", "chain_id", "project_id"}) do if _, sent := obj[key]; sent do return mcp_extra_field(key)
+	// The chain already has its project.
+	if a.chain_id != "" && a.project_id != "" do return mcp_extra_field("project_id")
 	if tool == "work.finish" do a.fields["summary"] = json.String(mcp.work_report(a.outcome, summary, checked, not_checked, links[:]))
 	return args, true
 }
@@ -89,7 +99,7 @@ mcp_work_call :: proc(h: ^MCP_Control_Handlers, id: json.Value, raw: string, vie
 	if prior_code == "invalid_token" do return mcp_unauthorized(h)
 	if prior_code == "" do return mcp_tool_result(id, prior, false)
 	if prior_code != "receipt_missing" do return mcp_tool_error(id, tool, prior_code)
-	op := mcp.Control_Transform{tool = tool, resource_fields = a.fields};sealing: mcp.Delegation_Result
+	op := mcp.Control_Transform{tool = mcp.work_seal_tool(tool), resource_fields = a.fields};sealing: mcp.Delegation_Result
 	if view.mode == "hosted" {sealing = mcp.hosted_with_access(h.delegation.service, h.delegation.grant_directory, raw, view.client, mcp.control_hosted_transform, &op)} else {sealing = mcp_device_transform(h, view, &op, handle, started)}
 	defer if sealing.response != "" do crypto.zero_explicit(raw_data(sealing.response), len(sealing.response))
 	if sealing.error == "invalid_token" do return mcp_unauthorized(h)

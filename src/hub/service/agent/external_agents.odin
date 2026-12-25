@@ -18,10 +18,12 @@ Attach_External_Input :: struct {
 	kind:              string,
 	label:             string,
 	conversation_url:  string,
-	// "worker" (default) or "reviewer". The coordinator role is only taken
-	// through takeover, which demotes the previous coordinator in the same
-	// unit of work (phase 5).
+	// "worker" (default), "reviewer" or "coordinator". The coordinator role is
+	// free only when the chain has no coordinator, or its coordinator is an
+	// external instance that was detached; a live one is never displaced here.
 	member_role:       string,
+	// The project the session works in; "" for none. The caller checked it.
+	project_id:        domain.Project_ID,
 	// The MCP connection that attached it; "" for the UI.
 	mcp_connection_id: string,
 }
@@ -64,7 +66,7 @@ attach_external_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_C
 	if e := domain.external_ref_validate(input.kind, label, url); e.code != .None do return {}, false, e
 	role := input.member_role
 	if role == "" do role = "worker"
-	if role != "worker" && role != "reviewer" do return {}, false, domain.domain_error(.Validation_Failed, "member_role must be worker or reviewer; the coordinator role moves only by takeover")
+	if role != "worker" && role != "reviewer" && role != "coordinator" do return {}, false, domain.domain_error(.Validation_Failed, "member_role must be worker, reviewer or coordinator")
 
 	agent, agent_ok, agent_err := get_agent(service, auth, input.agent_id)
 	if !agent_ok do return {}, false, agent_err
@@ -80,13 +82,14 @@ attach_external_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_C
 	}
 	if chain.owner_user_id != owner do return {}, false, domain.domain_error(.Not_Found, "chain not found")
 	if chain.status != .Active do return {}, false, domain.domain_error(.Conflict, "the chain is not active")
+	if role == "coordinator" do if e := external_coordinator_free(service, repo, chain); e.code != .None do return {}, false, e
 
 	now := platform.clock_now(service.clock)
 	instance_id := platform.generate_id(service.ids, "inst_")
 	conversation_id := platform.generate_id(service.ids, "chat_")
 	inst := domain.Agent_Instance{
 		agent_instance_id = instance_id, owner_user_id = owner, agent_id = agent.agent_id, bridge_id = "",
-		display_name = label, chain_id = chain_id, conversation_id = conversation_id,
+		display_name = label, project_id = input.project_id, chain_id = chain_id, conversation_id = conversation_id,
 		runtime_status = domain.RUNTIME_STATUS_EXTERNAL, startup_status = domain.RUNTIME_STATUS_EXTERNAL,
 		activity_status = "unknown", created_at = now, updated_at = now, last_seen_at = now, kind = "agent",
 	}
@@ -115,7 +118,48 @@ attach_external_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_C
 		external_attach_rollback(service, repo, &saved, saved_ext)
 		return {}, false, member_err
 	}
+	if role == "coordinator" {
+		if e := external_coordinator_take(service, chain, instance_id, now); e.code != .None {
+			external_attach_rollback(service, repo, &saved, saved_ext)
+			return {}, false, e
+		}
+	}
 	return External_Instance{instance = saved, external = saved_ext}, true, {}
+}
+
+// external_coordinator_free refuses while the chain has a coordinator that can
+// still act: any bridge instance, or an external one that is attached.
+@(private = "file")
+external_coordinator_free :: proc(service: ^Agent_Service, repo: ^iface.External_Agent_Repository, chain: domain.Task_Chain) -> domain.Domain_Error {
+	members, err := iface.taskchain_list_members_by_chain(service.taskchains, chain.chain_id, chain.owner_user_id)
+	if err.code != .None do return err
+	check :: proc(repo: ^iface.External_Agent_Repository, owner: domain.User_ID, instance_id: string) -> domain.Domain_Error {
+		ext, found, err := repo.get(repo.ctx, string(owner), instance_id)
+		if err.code != .None && err.code != .Not_Found do return err
+		if found && ext.state == domain.EXTERNAL_STATE_DETACHED do return {}
+		return domain.domain_error(.Conflict, "the chain already has a coordinator", domain.EXTERNAL_ERR_COORDINATOR)
+	}
+	if id := chain.coordinator_agent_instance_id; id != "" do if e := check(repo, chain.owner_user_id, id); e.code != .None do return e
+	for m in members do if m.role == "coordinator" && m.agent_instance_id != chain.coordinator_agent_instance_id {
+		if e := check(repo, chain.owner_user_id, m.agent_instance_id); e.code != .None do return e
+	}
+	return {}
+}
+
+// external_coordinator_take leaves instance_id as the chain's one coordinator
+// member and stamps the chain's derived mirror of it.
+@(private = "file")
+external_coordinator_take :: proc(service: ^Agent_Service, chain: domain.Task_Chain, instance_id, now: string) -> domain.Domain_Error {
+	members, err := iface.taskchain_list_members_by_chain(service.taskchains, chain.chain_id, chain.owner_user_id)
+	if err.code != .None do return err
+	for m in members do if m.role == "coordinator" && m.agent_instance_id != instance_id {
+		demoted := m;demoted.role = "member"
+		if _, ok, derr := iface.taskchain_save_member(service.taskchains, demoted); !ok do return derr
+	}
+	updated := chain
+	updated.coordinator_agent_instance_id = instance_id;updated.updated_at = now
+	_, ok, serr := iface.taskchain_save_chain(service.taskchains, updated)
+	return {} if ok else serr
 }
 
 @(private = "file")

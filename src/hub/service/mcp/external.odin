@@ -10,7 +10,7 @@ import auth "odin_test:hub/service/auth"
 // stores them (vault.CONTROL_SEAL_EXTERNAL), as an app's name is.
 
 External_Arguments :: struct {
-	request_id, agent_id, chain_id, kind, member_role, agent_instance_id, reason: string,
+	request_id, agent_id, chain_id, project_id, kind, member_role, agent_instance_id, reason: string,
 	expected_revision: int,
 	// fields: the plaintext label/conversation_url to seal, only those sent.
 	fields: json.Object,
@@ -46,6 +46,11 @@ External_Write_Result :: struct {
 // request_id with different arguments is an idempotency_conflict. Plaintext
 // label and link are hashed, never stored.
 external_write_digest :: proc(tool: string, a: External_Arguments) -> string {
+	if a.project_id != "" {
+		placed, _ := json.marshal(struct {v: int, tool, agent_id, chain_id, project_id, kind, member_role, label, conversation_url: string}{
+			2, tool, a.agent_id, a.chain_id, a.project_id, a.kind, a.member_role, resource_text(a.fields, "label"), resource_text(a.fields, "conversation_url")}, allocator = context.temp_allocator)
+		return auth.sha256_hex(string(placed))
+	}
 	_, has_label := a.fields["label"]
 	_, has_url := a.fields["conversation_url"]
 	encoded, _ := json.marshal(struct {

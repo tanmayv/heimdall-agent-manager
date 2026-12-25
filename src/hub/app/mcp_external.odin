@@ -25,6 +25,7 @@ mcp_external_error :: proc(err: domain.Domain_Error) -> string {
 	case domain.EXTERNAL_ERR_DETACHED: return "conflict: external_detached"
 	case domain.EXTERNAL_ERR_HOLDS_TASK: return "conflict: external_holds_task: close the task with work.finish, which detaches this agent"
 	case domain.EXTERNAL_ERR_REVISION: return "revision_conflict"
+	case domain.EXTERNAL_ERR_COORDINATOR: return "conflict: coordinator_present: this chain already has a coordinator; an external one must be detached first, by the user or its own session"
 	case domain.EXTERNAL_ERR_REF_INVALID: return "invalid_arguments"
 	}
 	#partial switch err.code {
@@ -97,8 +98,14 @@ mcp_external_write :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, comm
 	switch command.tool {
 	case "instances.attach_external":
 		if member_role == "" do member_role = "worker"
+		if code := mcp_external_project(g, view.owner, a.project_id);code != "" do return "", code
+		agent_id := a.agent_id
+		if member_role == "coordinator" {
+			code: string
+			agent_id, code = mcp_coordinator_agent(g, principal);if code != "" do return "", code
+		}
 		out, ok, werr = agent.attach_external_instance(&g.agents, principal, {
-			agent_id = a.agent_id, chain_id = a.chain_id, kind = a.kind, member_role = member_role,
+			agent_id = agent_id, chain_id = a.chain_id, project_id = domain.Project_ID(a.project_id), kind = a.kind, member_role = member_role,
 			label = mcp_external_sealed(command.sealed, "label"), conversation_url = mcp_external_sealed(command.sealed, "conversation_url"),
 			mcp_connection_id = view.grant,
 		})

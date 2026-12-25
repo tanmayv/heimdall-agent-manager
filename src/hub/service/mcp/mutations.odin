@@ -27,6 +27,7 @@ Control_Comment_Proc :: proc(ctx:rawptr,raw:string,view:Access_View,chain_id,tas
 
 Control_Task_Command :: struct {
 	tool,request_id,digest,expected_revision,action,reason:string,
+	runner:string, // tasks.create/update: bridge, external or "" (the assignee's row decides)
 	chain_id:domain.Task_Chain_ID,
 	task_id:domain.Task_ID,
 	create:tc.Create_Task_Input,
@@ -46,6 +47,10 @@ Control_Mutation_Result :: struct {
 	resource_id,chain_id,task_id,state,publish_state,revision,status:string,
 	changed,checkpoint_requested,blocked:bool,
 	applied_fields,actions,reasons:[]string,
+	// Task tools: who works the task now, and whether a bridge runs that agent
+	// or an external agent does the work.
+	assignee_agent_id:string `json:"assignee_agent_id,omitempty"`,
+	runner:string `json:"runner,omitempty"`,
 }
 
 // What one task waits for. Workflow stages keep their edges in the legacy table;

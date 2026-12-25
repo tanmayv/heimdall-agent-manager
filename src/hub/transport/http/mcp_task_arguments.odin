@@ -11,8 +11,8 @@ mcp_task_write_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Arg
 	if !typed do return mcp_not_object()
 	allowed:[]string
 	switch tool {
-	case "tasks.create":allowed=[]string{"chain_id","request_id","title","description","goal","acceptance","assignee_agent_id","bridge_id","reviewers","depends_on","requires_user_approval","priority"}
-	case "tasks.update":allowed=[]string{"chain_id","task_id","request_id","expected_revision","reason","title","description","goal","acceptance","assignee_agent_id","bridge_id","reviewers","depends_on","requires_user_approval","priority"}
+	case "tasks.create":allowed=[]string{"chain_id","request_id","title","description","goal","acceptance","assignee_agent_id","bridge_id","reviewers","depends_on","requires_user_approval","priority","runner"}
+	case "tasks.update":allowed=[]string{"chain_id","task_id","request_id","expected_revision","reason","title","description","goal","acceptance","assignee_agent_id","bridge_id","reviewers","depends_on","requires_user_approval","priority","runner"}
 	case "tasks.control":allowed=[]string{"chain_id","task_id","request_id","expected_revision","action","reason"}
 	case "chains.configure":allowed=[]string{"chain_id","request_id","expected_revision","action","agent_id","bridge_id","provider","model","provider_profile","provider_group_id","provider_group_strategy","roles","capacity","paused","max_parallel","review_reserve","runner"}
 	case "chains.update":allowed=[]string{"chain_id","request_id","expected_revision","title","description","action","work_revision","summary"}
@@ -61,6 +61,9 @@ mcp_task_write_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Arg
 	if !mcp.control_id_ok(args.chain_id) do return mcp_need_field(obj,"chain_id")
 	if tool=="tasks.update" || tool=="tasks.control" {if len(args.task_id)<=5 || !strings.has_prefix(args.task_id,"task_") || !vault.valid_id_value(args.task_id) do return mcp_need_field(obj,"task_id")}
 	if tool!="tasks.create" && (len(args.expected_revision)!=64 || !vault.is_lower_hex(args.expected_revision)) do return mcp_need_field(obj,"expected_revision")
+	if mcp.task_argument_present(args,"runner") && args.runner!="bridge" && args.runner!="external" do return mcp_bad_field("runner")
+	// An external agent works from anywhere: it has no bridge to pin.
+	if (tool=="tasks.create" || tool=="tasks.update") && args.runner=="external" && mcp.task_argument_present(args,"bridge_id") do return mcp_extra_field("bridge_id")
 	if tool=="tasks.create" {if field,missing:=mcp_missing_field(obj,"title","goal","acceptance");missing do return mcp_need_field(obj,field)}
 	if tool=="tasks.update" && len(obj)<5 do return mcp_no_change()
     if tool=="tasks.update" && (mcp.task_argument_present(args,"goal") || mcp.task_argument_present(args,"acceptance")) && args.reason=="" do return mcp_need_field(obj,"reason")
@@ -81,7 +84,6 @@ mcp_task_write_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Arg
 		// Whether provider/model are required or refused depends on the bridge's
 		// Fleet settings, which the mutation reads in its transaction.
 		if args.action=="fleet" && args.agent_id=="" do return mcp_need_field(obj,"agent_id")
-		if mcp.task_argument_present(args,"runner") && args.runner!="bridge" && args.runner!="external" do return mcp_bad_field("runner")
 		if args.action!="fleet" && mcp.task_argument_present(args,"runner") do return mcp_extra_field("runner")
 		// An external row needs no bridge: runner external alone switches it.
 		if args.action=="fleet" && args.bridge_id=="" && args.runner!="external" do return mcp_need_field(obj,"bridge_id")
