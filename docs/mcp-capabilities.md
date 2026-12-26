@@ -37,7 +37,10 @@ An OAuth authorization request names `mcp:chains` and any additional permissions
 the connector requests. A request without a scope asks for every supported
 permission, `mcp:chains` first; consent still decides what is granted.
 OAuth request order is normalized, but unknown/duplicate scopes are rejected.
-The consent page starts all additional permissions unchecked and can select only
+The consent page starts at "Read everything": every read permission the connector
+requested and no write. The user can switch to read and write, or set Off, Read or
+Write for each area ("Choose by area"), where Write also grants the area's read
+permissions. Nothing is granted until the user allows it, and the page can select only
 a subset of the request. A client that requests only the legacy scope cannot
 receive broader rights: it must start a new authorization requesting them.
 Settings → Devices → AI connections lists each connection's granted permissions
