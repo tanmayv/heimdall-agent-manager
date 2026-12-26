@@ -119,6 +119,7 @@ It finds the successful image build for the tag's commit, downloads it into a te
 - `--hub-key-file` defaults to `~/heimdall-secrets/prod/hub.key` (used only for the probe). `--confirm <account id>` skips the typed confirmation for unattended runs.
 - **Rollback:** run it again with the previous version. Old tags stay in the registry, but the build artifact expires after 30 days; re-run the workflow on the tag (`gh workflow run remote-bridge-image.yml --ref vX.Y.Z`) if it has gone.
 - Running cloud bridges keep their old image until their next start.
+- **From Heimdall:** the `Cloud bridge` package (`.ninjy/apps/cloud-bridge.json`) has an `update-image` script with inputs `version`, `account`, `probe_owner`, `worker_name` and `dry_run` (default on). It runs `app-update-image.sh`, which takes the hub key from the stored secret `CLOUD_BRIDGE_HUB_KEY`. The granted machine needs `gh`, `podman` or `docker`, and a wrangler login for the account.
 - Every check runs before the push; any failure stops before the Worker changes. A changed `DRAIN_DEADLINE_MS` is refused (deploy.sh takes it from `wrangler.jsonc`).
 
 ## Tear down
