@@ -481,3 +481,94 @@ artifact_comment_run :: proc(endpoint, token: string, tokens, args: []string) ->
 	if len(mentions) > 0 do append(&out, json_kv_raw("mentions", artifact_mentions_json(mentions)), json_kv_raw("deliveries", deliveries), json_kv_raw("wakes", int_raw(wakes)))
 	return Artifact_Run_Result{out = json_object_from_slice(out[:]), code = 0}
 }
+
+// ── `artifact mentions` ─────────────────────────────────────────────────────
+
+// artifact_mentions_run: `artifact mentions [--status open|resolved|any]
+// [--since <ts>] [--limit N] [--cursor C] [--with-comments]` (REQ-AML-4).
+// Lists the threads on any of the owner's artifacts that mention this
+// instance (or its agent on artifacts of its chain/project), newest mention
+// first. Each row carries the resolve/reopen command (REQ-AML-5 reuses the
+// per-thread status change); --with-comments opens the sealed comments here.
+artifact_mentions_run :: proc(endpoint, token: string, tokens, args: []string) -> Artifact_Run_Result {
+	context.allocator = context.temp_allocator
+	usage :: "usage: ham-ctl artifact mentions [--status open|resolved|any] [--since <ts>] [--limit N] [--cursor C] [--with-comments]"
+	if has_flag(args, "--help") do return run_error(usage, 2)
+	status := option_value(args, "--status", "open")
+	if has_flag(args, "--open-only") {
+		if status != "open" do return run_error("--open-only conflicts with --status", 2)
+	}
+	if status != "open" && status != "resolved" && status != "any" do return run_error("--status must be open, resolved or any", 2)
+	with_comments := has_flag(args, "--with-comments")
+	fields := make([dynamic]string, context.temp_allocator)
+	append(&fields, json_kv("status", status))
+	if v := option_value(args, "--since", ""); v != "" do append(&fields, json_kv("since", v))
+	if v := option_value(args, "--cursor", ""); v != "" do append(&fields, json_kv("cursor", v))
+	if raw := option_value(args, "--limit", ""); raw != "" {
+		n, ok := artifact_version_arg(raw)
+		if !ok || n > 200 do return run_error("--limit must be 1-200", 2)
+		append(&fields, json_kv_raw("limit", int_raw(n)))
+	}
+	if with_comments do append(&fields, json_kv_raw("include_comments", "true"))
+	response, ok := ctl_agent_local_call(endpoint, token, "agent.artifact.threads.mentions", json_object_from_slice(fields[:]))
+	if !ok do return run_error("local Bridge endpoint is not reachable")
+	if !strings.contains(response, `"ok":true`) do return artifact_hub_failure(response, "", 0)
+	root, parsed := jsonx.parse_body(response, context.temp_allocator)
+	if !parsed do return run_error("mentions response is not valid JSON")
+	rows_v, _ := jsonx.find_value(root, "threads")
+	rows, _ := rows_v.(json.Array)
+	next_cursor := ""
+	if nc, has := jsonx.find_value(root, "next_cursor"); has {
+		if s, is_str := nc.(json.String); is_str do next_cursor = string(s)
+	}
+
+	keyring: ^vault.Vault_Keyring
+	key_ok := false
+	if with_comments do keyring, key_ok = ctl_read_vault_keyring(args, context.temp_allocator)
+
+	out := make([dynamic]string, context.temp_allocator)
+	open_count := 0
+	for rv in rows {
+		row, is_obj := rv.(json.Object)
+		if !is_obj do continue
+		t, _ := row["thread"].(json.Object)
+		art := obj_str(t, "artifact_id")
+		tid := obj_str(t, "thread_id")
+		st := obj_str(t, "status")
+		if st == "open" do open_count += 1
+		kind := obj_str(t, "anchor_kind")
+		tf := make([dynamic]string, context.temp_allocator)
+		append(&tf, json_kv("artifact_id", art), json_kv("thread_id", tid), json_kv("status", st),
+			json_kv_raw("version", int_raw(obj_int(t, "artifact_version"))), json_kv("anchor_kind", kind),
+			json_kv("mentioned_as", obj_str(row, "mentioned_as")), json_kv("last_mentioned_at", obj_str(row, "last_mentioned_at")),
+			json_kv_raw("comment_count", int_raw(obj_int(t, "comment_count"))))
+		if ids, has := row["mentioning_comment_ids"].(json.Array); has {
+			encoded, merr := json.marshal(row["mentioning_comment_ids"], allocator = context.temp_allocator)
+			if merr == nil && len(ids) > 0 do append(&tf, json_kv_raw("mentioning_comment_ids", string(encoded)))
+		}
+		if rv := obj_int(t, "resolved_in_version"); rv > 0 do append(&tf, json_kv_raw("resolved_in_version", int_raw(rv)))
+		if with_comments {
+			anchor, _ := t["anchor"].(json.Object)
+			if kind != "general" && len(anchor) > 0 do append(&tf, json_kv_raw("anchor", thread_anchor_json(anchor, keyring, key_ok)))
+			comments := make([dynamic]string, context.temp_allocator)
+			if cs, has := t["comments"].(json.Array); has {
+				for cv in cs {
+					if c, c_ok := cv.(json.Object); c_ok do append(&comments, comment_json(c, keyring, key_ok))
+				}
+			}
+			append(&tf, json_kv_raw("comments", strings.concatenate({"[", strings.join(comments[:], ",", context.temp_allocator), "]"}, context.temp_allocator)))
+		}
+		append(&tf, json_kv("read", fmt.tprintf("ham-ctl artifact comments %s --open-only --with-context", art)))
+		if st == "open" {
+			append(&tf, json_kv("resolve", fmt.tprintf("ham-ctl artifact comment %s --thread %s --resolve", art, tid)))
+		} else {
+			append(&tf, json_kv("reopen", fmt.tprintf("ham-ctl artifact comment %s --thread %s --reopen", art, tid)))
+		}
+		append(&out, json_object_from_slice(tf[:]))
+	}
+	result := make([dynamic]string, context.temp_allocator)
+	append(&result, json_kv_raw("ok", "true"), json_kv("status", status), json_kv_raw("count", int_raw(len(out))), json_kv_raw("open_count", int_raw(open_count)))
+	if next_cursor != "" do append(&result, json_kv("next_cursor", next_cursor))
+	append(&result, json_kv_raw("threads", strings.concatenate({"[", strings.join(out[:], ",", context.temp_allocator), "]"}, context.temp_allocator)))
+	return Artifact_Run_Result{out = json_object_from_slice(result[:]), code = 0}
+}

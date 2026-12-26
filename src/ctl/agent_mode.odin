@@ -1007,6 +1007,8 @@ ctl_agentmode_artifacts_v2 :: proc(endpoint, token, verb: string, tokens, args: 
 		artifact_run_exit(artifact_comments_run(endpoint, token, tokens, args))
 	case "comment", "reply":
 		artifact_run_exit(artifact_comment_run(endpoint, token, tokens, args))
+	case "mentions", "inbox":
+		artifact_run_exit(artifact_mentions_run(endpoint, token, tokens, args))
 	case "download":
 		artifact_id := pos(tokens, 1)
 		if artifact_id == "" do artifact_id = option_value(args, "--artifact-id", option_value(args, "--artifact", option_value(args, "--id", "")))
@@ -2618,6 +2620,12 @@ print_help_artifact :: proc() {
 	fmt.println("       (a status change alone needs no --body). --mention takes inst_..., agt_... or")
 	fmt.println("       kind:id (user:<id>); @inst_.../@agt_... in the body are mentions too. Mentioned")
 	fmt.println("       agents get one wake notice; the ids travel in plaintext, the prose never does.")
+	fmt.println("  mentions [--status open|resolved|any] [--since <ts>] [--limit 50] [--cursor <c>]")
+	fmt.println("       [--with-comments]")
+	fmt.println("       Threads on ANY artifact that @mention you (this instance, or your agent on")
+	fmt.println("       artifacts of your chain/project), newest first; default open only. Use it to")
+	fmt.println("       catch up on mentions you may have missed. Each row carries the ready-to-run")
+	fmt.println("       resolve/reopen command; --with-comments decrypts the comments too.")
 	fmt.println("")
 	fmt.println("EXAMPLES")
 	fmt.println("  ham-ctl artifact list --limit 10")
@@ -2633,6 +2641,7 @@ print_help_artifact :: proc() {
 	fmt.println("  ham-ctl artifact patch art_123 --base-version 3 --summary 'fix typo' --replace 'teh' --with 'the'")
 	fmt.println("  ham-ctl artifact comments art_123 --open-only --with-context --context-lines 5")
 	fmt.println("  ham-ctl artifact comment art_123 --thread ath_9 --body 'Fixed in v4' --addressed-in-version 4")
+	fmt.println("  ham-ctl artifact mentions --with-comments")
 	fmt.println("  ham-ctl artifact patch art_site --base-version 1 --summary 'new hero' --file index.html --element-id hero --with-file hero.html")
 	fmt.println("  ham-ctl artifact update art_123 --base-version 4 --summary 'rewrite' --file report.md")
 	fmt.println("  ham-ctl artifact rollback art_123 --to-version 2 --base-version 5 --summary 'restore v2'")

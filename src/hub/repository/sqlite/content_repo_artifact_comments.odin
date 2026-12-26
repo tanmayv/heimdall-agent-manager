@@ -359,3 +359,98 @@ content_delete_artifact_comment_sqlite :: proc(ctx: rawptr, artifact_id, thread_
 	committed = true
 	return n > 0, {}
 }
+
+// ---- Threads that mention me (REQ-AML-1..3) ----------------------------------
+
+ARTIFACT_MENTION_THREADS_DEFAULT :: 50
+
+// ACMT_MENTION_MATCH selects the caller's mention rows (alias m) on live
+// artifacts (alias a): ?1 owner, ?2 instance, ?3 agent ('' = none), ?4 chain,
+// ?5 project. An agent-kind mention counts only on an artifact of the caller's
+// chain, or of its project when the artifact has no chain (the wake's scope,
+// content.artifact_mention_agent_instance), so sibling instances of the same
+// agent on other chains do not see each other's work.
+@(private = "file")
+ACMT_MENTION_MATCH :: " m.owner_user_id = ?1 AND ((m.mention_kind = 'instance' AND m.mention_id = ?2) OR (?3 <> '' AND m.mention_kind = 'agent' AND m.mention_id = ?3 AND ((?4 <> '' AND COALESCE(a.chain_id, '') = ?4) OR (COALESCE(a.chain_id, '') = '' AND ?5 <> '' AND COALESCE(a.project_id, '') = ?5))))"
+
+// content_list_artifact_mention_threads_sqlite answers one row per matching
+// thread with its latest matching mention time and the mentioning comment ids,
+// newest first, keyset-paged by (last_mentioned_at, thread_id). It runs one
+// aggregate statement over the artifact_comment_mentions_target index; with
+// include_comments each returned thread's comments are loaded as for a
+// per-artifact list.
+content_list_artifact_mention_threads_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, filter: domain.Artifact_Mention_Thread_Filter) -> ([]domain.Artifact_Mention_Thread, domain.Domain_Error) {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	conn := (^Content_Repo_SQLite)(ctx).conn
+	if filter.instance_id == "" do return nil, domain.domain_error(.Validation_Failed, "instance_id is required")
+	limit := filter.limit
+	if limit <= 0 do limit = ARTIFACT_MENTION_THREADS_DEFAULT
+	if limit > ARTIFACT_THREADS_LIST_MAX do limit = ARTIFACT_THREADS_LIST_MAX
+	q := strings.concatenate({
+		"SELECT ", ARTIFACT_THREAD_FIELDS, ", MAX(m.created_at), GROUP_CONCAT(DISTINCT m.comment_id), MIN(CASE m.mention_kind WHEN 'instance' THEN 0 ELSE 1 END)",
+		" FROM artifact_comment_mentions m",
+		" JOIN artifact_comment_threads t ON t.thread_id = m.thread_id AND t.owner_user_id = m.owner_user_id",
+		" JOIN artifacts a ON a.artifact_id = t.artifact_id AND a.owner_user_id = t.owner_user_id AND COALESCE(a.deleted_at, '') = ''",
+		" WHERE", ACMT_MENTION_MATCH, " AND (?6 = '' OR t.status = ?6)",
+		" GROUP BY t.thread_id",
+		" HAVING (?7 = '' OR MAX(m.created_at) >= ?7) AND (?8 = '' OR MAX(m.created_at) < ?8 OR (MAX(m.created_at) = ?8 AND t.thread_id < ?9))",
+		" ORDER BY MAX(m.created_at) DESC, t.thread_id DESC LIMIT ?10;",
+	}, context.temp_allocator)
+	stmt, ok := acmt_prepare(conn, q)
+	if !ok do return nil, acmt_db_error("artifact mention thread list failed")
+	for v, i in ([]string{string(owner), filter.instance_id, filter.agent_id, filter.chain_id, filter.project_id, filter.status, filter.since, filter.cursor_at, filter.cursor_thread_id}) {
+		bind_text(stmt, i + 1, v)
+	}
+	sqlite3_bind_int64(stmt, 10, i64(limit))
+	rows := make([dynamic]domain.Artifact_Mention_Thread)
+	rc := sqlite3_step(stmt)
+	for ; rc == SQLITE_ROW; rc = sqlite3_step(stmt) {
+		row := domain.Artifact_Mention_Thread{
+			thread            = acmt_thread_from_stmt(stmt),
+			last_mentioned_at = column_text(stmt, 16),
+			mentioned_as      = strings.clone(domain.ARTIFACT_MENTION_INSTANCE if sqlite3_column_int64(stmt, 18) == 0 else domain.ARTIFACT_MENTION_AGENT),
+		}
+		ids := strings.split(column_text_unowned(stmt, 17), ",", context.temp_allocator)
+		list := make([dynamic]string)
+		for id in ids do if id != "" do append(&list, strings.clone(id))
+		row.mentioning_comment_ids = list[:]
+		append(&rows, row)
+	}
+	sqlite3_finalize(stmt)
+	if rc != SQLITE_DONE {
+		domain.artifact_mention_threads_destroy(rows[:])
+		return nil, acmt_db_error("artifact mention thread list failed")
+	}
+	if filter.include_comments {
+		for &row in rows {
+			loaded, err := acmt_load_threads(conn, row.thread.artifact_id, owner, "", row.thread.thread_id, 0, 1)
+			if err.code != .None {
+				domain.artifact_mention_threads_destroy(rows[:])
+				return nil, err
+			}
+			if len(loaded) == 1 {
+				domain.artifact_comment_thread_destroy(&row.thread)
+				row.thread = loaded[0]
+				delete(loaded)
+			} else {
+				domain.artifact_comment_threads_destroy(loaded)
+			}
+		}
+	} else {
+		// comment_count without loading bodies.
+		cstmt, cok := acmt_prepare(conn, "SELECT COUNT(*) FROM artifact_comments WHERE thread_id = ?1 AND owner_user_id = ?2;")
+		if !cok {
+			domain.artifact_mention_threads_destroy(rows[:])
+			return nil, acmt_db_error("artifact comment count failed")
+		}
+		defer sqlite3_finalize(cstmt)
+		for &row in rows {
+			_ = sqlite3_reset(cstmt)
+			bind_text(cstmt, 1, row.thread.thread_id)
+			bind_text(cstmt, 2, string(owner))
+			if sqlite3_step(cstmt) == SQLITE_ROW do row.thread.comment_count = int(sqlite3_column_int64(cstmt, 0))
+		}
+	}
+	return rows[:], {}
+}

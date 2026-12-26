@@ -643,6 +643,45 @@ get_artifact_thread :: proc(s: ^Content_Service, auth: contracts.Auth_Context, a
 	return iface.content_get_artifact_thread(s.content, artifact_id, thread_id, owner)
 }
 
+// ARTIFACT_MENTION_CURSOR_SEP joins the keyset of a mentions page cursor
+// (last_mentioned_at, thread_id); both halves are plaintext ids/timestamps.
+ARTIFACT_MENTION_CURSOR_SEP :: "|"
+
+// artifact_mention_cursor encodes the keyset after row r (opaque to callers).
+artifact_mention_cursor :: proc(r: domain.Artifact_Mention_Thread, allocator := context.allocator) -> string {
+	return strings.concatenate({r.last_mentioned_at, ARTIFACT_MENTION_CURSOR_SEP, r.thread.thread_id}, allocator)
+}
+
+// list_artifact_mention_threads answers the threads, across all of the owner's
+// live artifacts, that mention the calling instance or (scoped to its chain,
+// else project) its durable agent (REQ-AML-1..3). status: "open" (default),
+// "resolved" or "any". The caller is the authenticated instance; nothing here
+// widens what it may read beyond its owner.
+list_artifact_mention_threads :: proc(s: ^Content_Service, auth: contracts.Auth_Context, inst: domain.Agent_Instance, status, since, cursor: string, limit: int, include_comments: bool) -> ([]domain.Artifact_Mention_Thread, domain.Domain_Error) {
+	owner, ok, err := ownership.owner_from_auth(auth)
+	if !ok do return nil, err
+	if inst.agent_instance_id == "" || inst.owner_user_id != owner do return nil, domain.domain_error(.Forbidden, "an agent instance token is required")
+	filter := domain.Artifact_Mention_Thread_Filter{
+		instance_id = inst.agent_instance_id, agent_id = inst.agent_id,
+		chain_id = inst.chain_id, project_id = string(inst.project_id),
+		since = strings.trim_space(since), limit = limit, include_comments = include_comments,
+	}
+	switch strings.trim_space(status) {
+	case "", domain.ARTIFACT_THREAD_STATUS_OPEN: filter.status = domain.ARTIFACT_THREAD_STATUS_OPEN
+	case domain.ARTIFACT_THREAD_STATUS_RESOLVED: filter.status = domain.ARTIFACT_THREAD_STATUS_RESOLVED
+	case "any": filter.status = ""
+	case: return nil, domain.domain_error(.Validation_Failed, "status must be open, resolved or any")
+	}
+	if limit < 0 do return nil, domain.domain_error(.Validation_Failed, "limit must be a positive number")
+	if c := strings.trim_space(cursor); c != "" {
+		at, _, thread_id := strings.partition(c, ARTIFACT_MENTION_CURSOR_SEP)
+		if at == "" || thread_id == "" do return nil, domain.domain_error(.Validation_Failed, "cursor is not a mentions cursor")
+		filter.cursor_at = at
+		filter.cursor_thread_id = thread_id
+	}
+	return iface.content_list_artifact_mention_threads(s.content, owner, filter)
+}
+
 // set_artifact_thread_status resolves (recording resolved_in_version, 0 =
 // the current version, and who resolved it) or reopens a thread.
 set_artifact_thread_status :: proc(s: ^Content_Service, auth: contracts.Auth_Context, artifact_id, thread_id, status: string, resolved_in_version: int, author: Artifact_Author) -> domain.Domain_Error {

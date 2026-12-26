@@ -1569,6 +1569,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/artifacts/threads/create", rawptr(&graph.agent_action_handlers), http.agent_action_artifact_threads_create_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/artifacts/threads/reply", rawptr(&graph.agent_action_handlers), http.agent_action_artifact_threads_reply_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/artifacts/threads/resolve", rawptr(&graph.agent_action_handlers), http.agent_action_artifact_threads_resolve_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/artifacts/threads/mentions", rawptr(&graph.agent_action_handlers), http.agent_action_artifact_threads_mentions_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/search", rawptr(&graph.agent_action_handlers), http.agent_action_search_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/memory/propose", rawptr(&graph.agent_action_handlers), http.agent_action_memory_propose_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/memory/list", rawptr(&graph.agent_action_handlers), http.agent_action_memory_list_handler)

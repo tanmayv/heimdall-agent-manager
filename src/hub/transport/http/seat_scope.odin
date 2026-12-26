@@ -24,7 +24,7 @@ import domain "odin_test:hub/domain"
 SEAT_AGENT_ACTIONS := [?]string{
 	"agents/live",
 	"artifacts/content", "artifacts/create", "artifacts/list", "artifacts/rollback", "artifacts/show",
-	"artifacts/threads/create", "artifacts/threads/list", "artifacts/threads/reply", "artifacts/threads/resolve",
+	"artifacts/threads/create", "artifacts/threads/list", "artifacts/threads/mentions", "artifacts/threads/reply", "artifacts/threads/resolve",
 	"artifacts/update", "artifacts/versions",
 	"cards/create", "cards/list", "cards/show",
 	"chain/knowledge-check", "chain/show", "chain/summary/get",

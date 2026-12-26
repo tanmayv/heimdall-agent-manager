@@ -427,3 +427,39 @@ test_artifact_comment_validates_before_calling :: proc(t: ^testing.T) {
 	r = artifact_comments_run("127.0.0.1:1", "tok", []string{"comments", "art_1"}, kargs("--status", "closed"))
 	testing.expect_value(t, r.code, 2)
 }
+
+// REQ-AML-4: `artifact mentions` calls the cross-artifact lookup, opens the
+// sealed comments only with --with-comments, and prints ready-to-run
+// resolve / reopen commands for each thread.
+@(test)
+test_artifact_mentions_lists_with_resolve_commands :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	open_t := thread_json(t, "ath_1", "general", "{}", 1, "please look @inst_me")
+	resolved_t := strings.concatenate({`{"thread_id":"ath_2","artifact_id":"art_b","status":"resolved","anchor_kind":"general","artifact_version":2,"resolved_in_version":2,"comment_count":3,"comments":[]}`})
+	open_t = strings.concatenate({`{"artifact_id":"art_a",`, open_t[1:]})
+	rows := strings.concatenate({`[{"mentioned_as":"instance","last_mentioned_at":"2026-12-26T10:00:00Z","mentioning_comment_ids":["acmt_1"],"thread":`, open_t, `},`,
+		`{"mentioned_as":"agent","last_mentioned_at":"2026-12-26T09:00:00Z","mentioning_comment_ids":["acmt_7"],"thread":`, resolved_t, `}]`})
+	resp := envelope(strings.concatenate({`{"threads":`, rows, `,"count":2,"open_count":1,"next_cursor":"2026-12-26T09:00:00Z|ath_2"}`}))
+	fb := fake_bridge_start(t, []string{resp})
+	if fb == nil do return
+	defer fake_bridge_stop(fb)
+	r := artifact_mentions_run(fb.endpoint, "tok", []string{"mentions"}, kargs("--status", "any", "--limit", "2", "--with-comments"))
+	testing.expect_value(t, r.code, 0)
+	req := fake_bridge_request(fb, 0)
+	testing.expect_value(t, req_string(req, "method"), "agent.artifact.threads.mentions")
+	testing.expect_value(t, req_string(req, "status"), "any")
+	lim, _ := req_value(req, "limit").(json.Integer)
+	testing.expect_value(t, int(lim), 2)
+	inc, _ := req_value(req, "include_comments").(json.Boolean)
+	testing.expect(t, bool(inc))
+	testing.expect(t, strings.contains(r.out, `"resolve":"ham-ctl artifact comment art_a --thread ath_1 --resolve"`), r.out)
+	testing.expect(t, strings.contains(r.out, `"reopen":"ham-ctl artifact comment art_b --thread ath_2 --reopen"`), r.out)
+	testing.expect(t, strings.contains(r.out, `"body":"please look @inst_me"`), "comments are opened locally")
+	testing.expect(t, strings.contains(r.out, `"next_cursor":"2026-12-26T09:00:00Z|ath_2"`), r.out)
+	testing.expect(t, strings.contains(r.out, `"open_count":1`), r.out)
+
+	for bad in ([][]string{{"--status", "closed"}, {"--limit", "0"}, {"--limit", "500"}}) {
+		br := artifact_mentions_run("127.0.0.1:1", "tok", []string{"mentions"}, kargs(..bad))
+		testing.expect_value(t, br.code, 2)
+	}
+}
