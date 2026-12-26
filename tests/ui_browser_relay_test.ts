@@ -829,7 +829,8 @@ test('bridge link: a failed relay registration logs the endpoint and reason in m
   const devToken = 'c'.repeat(64);
   const { link, replies } = fakeLink({ log: (message: string) => logs.push(message) });
   replies['desktop.browser.register'] = { ok: false, error: { code: 'unavailable', message: `connect EACCES (sent ${devToken})` } };
-  same(await link.connect('brg_dev'), { ok: false, code: 'unavailable', error: `connect EACCES (sent ${devToken})` });
+  // The renderer gets the reason with the token redacted too.
+  same(await link.connect('brg_dev'), { ok: false, code: 'unavailable', error: 'connect EACCES (sent <token>)' });
   assert.equal(logs.length, 1, logs.join('\n'));
   assert.match(logs[0], /bridge brg_dev: relay registration failed at tcp:127\.0\.0\.1:7002 \(unavailable: connect EACCES/);
   assert.ok(!logs[0].includes(devToken), logs[0]);

@@ -144,11 +144,16 @@ interface BridgeLinkDeps {
   platform?: string;
 }
 
+// The control token never leaves the main process: not in a log line, nor in
+// an error returned to the renderer.
+function redactToken(message: string, token: string): string {
+  return token ? message.split(token).join('<token>') : message;
+}
+
 // A reply's error for the main-process log: code and message, never the token.
 function describeFailure(reply: any, token: string): string {
   const code = String(reply?.error?.code || 'unavailable');
-  let message = String(reply?.error?.message || 'no reply');
-  if (token) message = message.split(token).join('<token>');
+  const message = redactToken(String(reply?.error?.message || 'no reply'), token);
   return `${code}: ${message.slice(0, 300)}`;
 }
 
@@ -215,7 +220,9 @@ function createBridgeLink(deps: BridgeLinkDeps) {
     return [...new Set((await controls()).map((control) => control.bridgeId))];
   }
 
-  const failure = (reply: any, fallback: string) => ({ ok: false, code: String(reply?.error?.code || 'unavailable'), error: String(reply?.error?.message || fallback) });
+  const failure = (reply: any, fallback: string, token = '') => ({
+    ok: false, code: String(reply?.error?.code || 'unavailable'), error: redactToken(String(reply?.error?.message || fallback), token),
+  });
 
   // Registers the relay with the bridge. Called before every desktop open: a
   // repeat is a no-op on the bridge, and it re-registers after the bridge
@@ -238,7 +245,7 @@ function createBridgeLink(deps: BridgeLinkDeps) {
     if (!reply?.ok) {
       registered.delete(bridgeId);
       log(`bridge ${bridgeId}: relay registration failed at ${control.endpoint} (${describeFailure(reply, control.token)}); its browser tabs stay streamed`);
-      return failure(reply, 'The bridge refused the desktop browser.');
+      return failure(reply, 'The bridge refused the desktop browser.', control.token);
     }
     registered.set(bridgeId, { token: control.token, relay, pid: control.pid, endpoint: control.endpoint });
     return { ok: true, control };
@@ -248,7 +255,7 @@ function createBridgeLink(deps: BridgeLinkDeps) {
     const control = validBridgeId(bridgeId) ? await find(bridgeId) : null;
     if (!control) return { ok: false, code: 'not_local', error: 'That bridge is not running on this computer.' };
     const reply = await call(control, 'desktop.browser.bind', { session_id: sessionId, target_id: targetId });
-    return reply?.ok ? { ok: true } : failure(reply, 'The bridge could not attach the browser tab.');
+    return reply?.ok ? { ok: true } : failure(reply, 'The bridge could not attach the browser tab.', control.token);
   }
 
   // A person's native input in a session's view: a take on the bridge.
@@ -259,7 +266,7 @@ function createBridgeLink(deps: BridgeLinkDeps) {
     if (viewer) params.viewer = viewer;
     const reply = await call(control, 'desktop.browser.input', params);
     if (!reply?.ok) log(`bridge ${bridgeId}: native input not reported (${reply?.error?.code || 'unavailable'})`);
-    return reply?.ok ? { ok: true } : failure(reply, 'The bridge did not take the input.');
+    return reply?.ok ? { ok: true } : failure(reply, 'The bridge did not take the input.', control.token);
   }
 
   // The app is closing: each bridge ends this relay's sessions now instead of
