@@ -48,9 +48,11 @@ bridge_local_endpoint_config_default :: proc(run_dir: string, loopback_port: u16
 	}
 }
 
-bridge_local_endpoint_env_value :: proc(config: Bridge_Local_Endpoint_Config, prefer_unix := true) -> string {
-	if prefer_unix && strings.trim_space(config.unix_socket_path) != "" do return strings.concatenate({"unix:", config.unix_socket_path})
-	return fmt.tprintf("tcp:%s:%d", config.loopback_host, config.loopback_port)
+// Both descriptor forms are allocated with `allocator` (the tcp form used to be
+// temp-allocated while the unix form was not, so a caller could not own either).
+bridge_local_endpoint_env_value :: proc(config: Bridge_Local_Endpoint_Config, prefer_unix := true, allocator := context.allocator) -> string {
+	if prefer_unix && strings.trim_space(config.unix_socket_path) != "" do return strings.concatenate({"unix:", config.unix_socket_path}, allocator)
+	return fmt.aprintf("tcp:%s:%d", config.loopback_host, config.loopback_port, allocator = allocator)
 }
 
 bridge_local_endpoint_prepare_unix_socket_path :: proc(config: Bridge_Local_Endpoint_Config) -> bool {

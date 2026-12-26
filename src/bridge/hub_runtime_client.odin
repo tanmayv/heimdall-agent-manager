@@ -3509,9 +3509,17 @@ bridge_runtime_ensure_local_endpoint :: proc() -> (string, bool) {
 			if !bridge_supervisor_control_publish(bridge_config.local_endpoint_run_dir, bridge_runtime_local_endpoint_descriptor) {
 				fmt.println("bridge supervisor gate: cannot write", SUPERVISOR_CONTROL_FILE, "in", bridge_config.local_endpoint_run_dir)
 			}
-			// The desktop app registers its browser relay through this endpoint.
-			if dir := bridge_desktop_control_dir(); dir != "" && !bridge_desktop_control_publish(dir, bridge_runtime_local_endpoint_descriptor) {
-				fmt.println("bridge browser: cannot write", DESKTOP_CONTROL_FILE, "in", dir)
+			// The desktop app registers its browser relay through this endpoint,
+			// which may differ from the supervisor/agent one (see
+			// bridge_desktop_control_endpoint_select).
+			if dir := bridge_desktop_control_dir(); dir != "" {
+				desktop_endpoint := bridge_desktop_control_endpoint_select(local_config, bridge_runtime_local_endpoint_unix_started, bridge_runtime_local_endpoint_loopback_started)
+				if desktop_endpoint == "" {
+					fmt.println("bridge browser: no endpoint the desktop app can dial (loopback tcp did not start); not publishing", DESKTOP_CONTROL_FILE, "in", dir)
+					bridge_desktop_control_unpublish(dir)
+				} else if !bridge_desktop_control_publish(dir, desktop_endpoint) {
+					fmt.println("bridge browser: cannot write", DESKTOP_CONTROL_FILE, "in", dir)
+				}
 			}
 		}
 	}
@@ -3520,12 +3528,32 @@ bridge_runtime_ensure_local_endpoint :: proc() -> (string, bool) {
 	return bridge_runtime_local_endpoint_descriptor, bridge_runtime_local_endpoint_descriptor != ""
 }
 
+// The supervisor/agent descriptor, stored in the process-lifetime global
+// bridge_runtime_local_endpoint_descriptor, so it is heap-allocated.
 bridge_runtime_select_endpoint :: proc(local_config: Bridge_Local_Endpoint_Config) -> string {
-	// §12.0.2 contract: Unix-domain socket 0600 is primary; loopback TCP is fallback.
-	// Only return a descriptor for a transport that actually started listening.
-	if bridge_runtime_local_endpoint_unix_started do return bridge_local_endpoint_env_value(local_config, true)
-	if bridge_runtime_local_endpoint_loopback_started do return bridge_local_endpoint_env_value(local_config, false)
+	return bridge_local_endpoint_select(local_config, bridge_runtime_local_endpoint_unix_started, bridge_runtime_local_endpoint_loopback_started, runtime.heap_allocator())
+}
+
+// §12.0.2 contract: Unix-domain socket 0600 is primary; loopback TCP is fallback.
+// Only returns a descriptor for a transport that actually started listening.
+// Odin clients (supervisor, ham-ctl, wrappers) dial AF_UNIX on every OS.
+bridge_local_endpoint_select :: proc(local_config: Bridge_Local_Endpoint_Config, unix_started, loopback_started: bool, allocator := context.temp_allocator) -> string {
+	if unix_started do return bridge_local_endpoint_env_value(local_config, true, allocator)
+	if loopback_started do return bridge_local_endpoint_env_value(local_config, false, allocator)
 	return ""
+}
+
+// The endpoint published to the desktop app in desktop-browser.json. Node and
+// Electron on Windows dial a `{path}` as a named pipe, never a Winsock AF_UNIX
+// socket (connect fails with EACCES), so on Windows the app gets the loopback
+// tcp endpoint, or nothing when loopback did not start. Elsewhere it is the
+// same choice as the supervisor/agent endpoint.
+bridge_desktop_control_endpoint_select :: proc(local_config: Bridge_Local_Endpoint_Config, unix_started, loopback_started: bool, windows := ODIN_OS == .Windows, allocator := context.temp_allocator) -> string {
+	if windows {
+		if loopback_started do return bridge_local_endpoint_env_value(local_config, false, allocator)
+		return ""
+	}
+	return bridge_local_endpoint_select(local_config, unix_started, loopback_started, allocator)
 }
 
 bridge_runtime_provider_model :: proc(command_json: string) -> (string, string) {

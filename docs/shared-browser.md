@@ -900,7 +900,16 @@ agent access, cursor events, end reasons) works the same for both.
   to its config: `{v, endpoint, token, pid, bridge_id}`, a per-start desktop
   control token separate from agent tokens and the supervisor token. The desktop
   app sends JSONL requests on that local endpoint (unix socket or loopback TCP)
-  with that token:
+  with that token. On macOS and Linux the endpoint is the same one the
+  supervisor and agents get (the unix socket, loopback TCP only when the
+  socket did not start). On Windows it is always the loopback
+  `tcp:127.0.0.1:<port>` endpoint: Node and Electron dial a `{path}` there as a
+  named pipe, never a Winsock AF_UNIX socket (the connect fails with
+  `EACCES`), while the supervisor and agents keep the unix socket. A Windows
+  bridge whose loopback listener did not start writes no file (and removes an
+  earlier run's), so its tabs stay streamed
+  (`bridge_desktop_control_endpoint_select` in
+  `src/bridge/hub_runtime_client.odin`). The methods:
 
   | Method | Params | Result |
   | --- | --- | --- |
@@ -962,7 +971,8 @@ phones, older desktop apps and bridges on other computers keep the stream.
   bridges that are not installed profiles). A file counts only when it is a
   regular file of this OS user that nobody else can read or write (not
   checked on Windows), parses (`v` 1, a token, a `unix:` path or a loopback
-  `tcp:` endpoint), and its `pid` is alive. The renderer only gets the bridge
+  `tcp:` endpoint; on Windows only `tcp:`, and a `unix:` file from an older
+  bridge is logged once as unusable), and its `pid` is alive. The renderer only gets the bridge
   ids (`browserViews.localBridges()`, cached 10 s); tokens never leave the
   main process.
 - **Choosing the backing.** The picker opens a page as `desktop` when the
@@ -972,7 +982,9 @@ phones, older desktop apps and bridges on other computers keep the stream.
   calls `connectBridge` (`desktop.browser.register` with the relay; repeated
   before every desktop open, a no-op on the bridge), then posts the session
   with `"backing":"desktop"`. If either step fails (older bridge or Hub, the
-  bridge restarted) the page opens as a stream instead. Local bridges show a
+  bridge restarted) the page opens as a stream instead; a failed registration
+  is logged in the main process with the endpoint and the reason (never the
+  token). Local bridges show a
   "This computer" badge in the picker.
 - **Attaching.** A desktop session answers `live` on the Hub's hello (no
   frames). The tab calls `attach(sessionId, bridgeId, url)`: the main process
@@ -1080,7 +1092,10 @@ Desktop-backed sessions: `contracts.test_browser_backing_on_the_wire`,
 `main.test_browser_desktop_session_through_relay` (a fake desktop relay over
 real sockets: register, open, bind, the relay's chunked `json/version`
 arriving unchunked with a length, agent input through the `/desktop/`
-proxy route, native-input take and refusal, relay loss), plus
+proxy route, native-input take and refusal, relay loss),
+`main.test_browser_desktop_control_endpoint_per_os` and
+`main.test_browser_desktop_control_publish_and_unpublish` (the Windows tcp
+endpoint choice), plus
 `browser.test_browser_sessions_backing` and
 `http.test_browser_session_api_desktop_backing` (Hub).
 

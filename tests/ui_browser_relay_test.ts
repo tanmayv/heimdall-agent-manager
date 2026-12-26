@@ -791,6 +791,60 @@ test('bridge link: control files are parsed strictly and must be private and loo
   same(extraControlFiles({ HEIMDALL_DESKTOP_BROWSER_CONTROL: ' /a/desktop-browser.json:relative.json: ' }), ['/a/desktop-browser.json']);
 });
 
+test('bridge link: on Windows a unix: endpoint is refused (Node dials it as a named pipe); tcp loopback is used', async () => {
+  const { endpointAddress, parseControl, callEndpoint } = linkModule;
+  same(endpointAddress('unix:/run/a.sock', 'linux'), { path: '/run/a.sock' });
+  same(endpointAddress('unix:/run/a.sock', 'darwin'), { path: '/run/a.sock' });
+  assert.equal(endpointAddress('unix:/run/a.sock', 'win32'), null);
+  assert.equal(endpointAddress('unix:C:\\Users\\u\\AppData\\Local\\heimdall\\run\\bridge.sock', 'win32'), null);
+  same(endpointAddress('tcp:127.0.0.1:49324', 'win32'), { host: '127.0.0.1', port: 49324 });
+  assert.equal(endpointAddress('tcp:10.0.0.5:49324', 'win32'), null, 'still loopback only');
+  const control = { v: 1, endpoint: 'unix:/run/a.sock', token: HEX_TOKEN, pid: 7, bridge_id: 'brg_win' };
+  assert.equal(parseControl(JSON.stringify(control), 'f', 'win32'), null);
+  assert.equal(parseControl(JSON.stringify({ ...control, endpoint: 'tcp:127.0.0.1:49324' }), 'f', 'win32')?.endpoint, 'tcp:127.0.0.1:49324');
+  // callEndpoint never dials a unix: endpoint on Windows.
+  let dialed = false;
+  const reply = await callEndpoint({ bridgeId: 'brg_win', endpoint: 'unix:/run/a.sock', token: HEX_TOKEN, pid: 7, file: '' }, 'desktop.browser.register', {},
+    { platform: 'win32', connect: () => { dialed = true; throw new Error('dialed'); } });
+  assert.equal(dialed, false);
+  assert.equal(reply.error.code, 'invalid');
+});
+
+test('bridge link: on Windows an older bridge\'s unix: control file is not local, and the reason is logged once', async () => {
+  const logs: string[] = [];
+  const { link } = fakeLink({ platform: 'win32', log: (message: string) => logs.push(message) });
+  // brg_local publishes unix:; brg_dev publishes tcp:. The loose (0644) file is
+  // trusted on Windows, where the state dir is per-user.
+  same((await link.localBridges()).sort(), ['brg_dev', 'brg_loose']);
+  await link.localBridges();
+  const unusable = logs.filter((m) => m.includes('cannot be dialed on Windows'));
+  assert.equal(unusable.length, 1, logs.join('\n'));
+  assert.match(unusable[0], /\/state\/default\/desktop-browser\.json/);
+  same(await link.connect('brg_local'), { ok: false, code: 'not_local', error: 'That bridge is not running on this computer.' });
+  for (const message of logs) assert.ok(!message.includes(HEX_TOKEN), 'the token is never logged');
+});
+
+test('bridge link: a failed relay registration logs the endpoint and reason in main, never the token', async () => {
+  const logs: string[] = [];
+  const devToken = 'c'.repeat(64);
+  const { link, replies } = fakeLink({ log: (message: string) => logs.push(message) });
+  replies['desktop.browser.register'] = { ok: false, error: { code: 'unavailable', message: `connect EACCES (sent ${devToken})` } };
+  same(await link.connect('brg_dev'), { ok: false, code: 'unavailable', error: `connect EACCES (sent ${devToken})` });
+  assert.equal(logs.length, 1, logs.join('\n'));
+  assert.match(logs[0], /bridge brg_dev: relay registration failed at tcp:127\.0\.0\.1:7002 \(unavailable: connect EACCES/);
+  assert.ok(!logs[0].includes(devToken), logs[0]);
+  assert.match(logs[0], /<token>/);
+
+  // A throwing transport or relay is reported, not swallowed.
+  const thrown: string[] = [];
+  const { link: throwing } = fakeLink({
+    log: (message: string) => thrown.push(message),
+    call: async () => { throw new Error('socket hang up'); },
+  });
+  same(await throwing.connect('brg_dev'), { ok: false, code: 'unavailable', error: 'socket hang up' });
+  assert.match(thrown.join('\n'), /relay registration failed at tcp:127\.0\.0\.1:7002 \(unavailable: socket hang up\)/);
+});
+
 function fakeLink(overrides: Record<string, any> = {}) {
   const files: Record<string, any> = {
     '/state/default/desktop-browser.json': { v: 1, endpoint: 'unix:/run/a.sock', token: HEX_TOKEN, pid: 11, bridge_id: 'brg_local' },

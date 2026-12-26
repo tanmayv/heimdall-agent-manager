@@ -45,9 +45,12 @@ function validBridgeId(value: unknown): value is string {
 
 // unix:<path> or tcp:<loopback host>:<port>; anything else is refused, so a
 // tampered file cannot point the app (and its token) at another machine.
-function endpointAddress(endpoint: unknown): EndpointAddress | null {
+// unix: is refused on Windows: Node's net dials a {path} there as a named pipe,
+// never a Winsock AF_UNIX socket (EACCES), so Windows bridges publish tcp.
+function endpointAddress(endpoint: unknown, platform: string = process.platform): EndpointAddress | null {
   const text = typeof endpoint === 'string' ? endpoint : '';
   if (text.startsWith('unix:')) {
+    if (platform === 'win32') return null;
     const socketPath = text.slice(5);
     return socketPath && path.isAbsolute(socketPath) ? { path: socketPath } : null;
   }
@@ -65,12 +68,12 @@ function endpointAddress(endpoint: unknown): EndpointAddress | null {
   return null;
 }
 
-function parseControl(raw: string, file: string): DesktopControl | null {
+function parseControl(raw: string, file: string, platform: string = process.platform): DesktopControl | null {
   let value: any;
   try { value = JSON.parse(raw); } catch { return null; }
   if (!value || typeof value !== 'object' || value.v !== 1) return null;
   if (!validBridgeId(value.bridge_id) || typeof value.token !== 'string' || !TOKEN_PATTERN.test(value.token)) return null;
-  if (!endpointAddress(value.endpoint)) return null;
+  if (!endpointAddress(value.endpoint, platform)) return null;
   const pid = Number(value.pid);
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
   return { bridgeId: value.bridge_id, endpoint: value.endpoint, token: value.token, pid, file };
@@ -83,7 +86,7 @@ function processAlive(pid: number): boolean {
 // The control file must be a regular file of this OS user that no one else
 // can read or write (the bridge writes it 0600). Not checked on Windows,
 // where the bridge state dir is already per-user.
-function controlFileTrusted(stat: any, platform = process.platform, uid = typeof process.getuid === 'function' ? process.getuid() : -1): boolean {
+function controlFileTrusted(stat: any, platform: string = process.platform, uid = typeof process.getuid === 'function' ? process.getuid() : -1): boolean {
   if (!stat?.isFile?.()) return false;
   if (platform === 'win32') return true;
   return (stat.mode & 0o077) === 0 && (uid < 0 || stat.uid === uid);
@@ -92,9 +95,9 @@ function controlFileTrusted(stat: any, platform = process.platform, uid = typeof
 // One JSONL request on the bridge's local endpoint; resolves with the parsed
 // reply ({ok, data} or {ok:false, error:{code,message}}), never rejects.
 function callEndpoint(control: DesktopControl, method: string, params: Record<string, unknown>,
-  { connect = net.createConnection, timeoutMs = CALL_TIMEOUT_MS }: { connect?: any; timeoutMs?: number } = {}): Promise<any> {
-  const address = endpointAddress(control.endpoint);
-  if (!address) return Promise.resolve({ ok: false, error: { code: 'invalid', message: 'bridge endpoint is not local' } });
+  { connect = net.createConnection, timeoutMs = CALL_TIMEOUT_MS, platform = process.platform }: { connect?: any; timeoutMs?: number; platform?: string } = {}): Promise<any> {
+  const address = endpointAddress(control.endpoint, platform);
+  if (!address) return Promise.resolve({ ok: false, error: { code: 'invalid', message: 'bridge endpoint is not local or not usable on this OS' } });
   const id = `desk_${crypto.randomBytes(6).toString('hex')}`;
   const line = `${JSON.stringify({ v: 1, id, token: control.token, method, params })}\n`;
   return new Promise((resolve) => {
@@ -138,6 +141,15 @@ interface BridgeLinkDeps {
   call?: (control: DesktopControl, method: string, params: Record<string, unknown>) => Promise<any>;
   now?: () => number;
   log?: (message: string) => void;
+  platform?: string;
+}
+
+// A reply's error for the main-process log: code and message, never the token.
+function describeFailure(reply: any, token: string): string {
+  const code = String(reply?.error?.code || 'unavailable');
+  let message = String(reply?.error?.message || 'no reply');
+  if (token) message = message.split(token).join('<token>');
+  return `${code}: ${message.slice(0, 300)}`;
 }
 
 function createBridgeLink(deps: BridgeLinkDeps) {
@@ -152,9 +164,12 @@ function createBridgeLink(deps: BridgeLinkDeps) {
   });
   const statFile = deps.statFile || ((file: string) => fs.statSync(file));
   const alive = deps.alive || processAlive;
-  const call = deps.call || ((control: DesktopControl, method: string, params: Record<string, unknown>) => callEndpoint(control, method, params));
+  const platform = deps.platform || process.platform;
+  const call = deps.call || ((control: DesktopControl, method: string, params: Record<string, unknown>) => callEndpoint(control, method, params, { platform }));
   const now = deps.now || Date.now;
   let dirs: { at: number; value: Promise<string[]> } | null = null;
+  // Control files already reported as unusable, so the log is not repeated on every poll.
+  const reportedUnusable = new Set<string>();
   // bridge id -> the control token and relay it was registered with.
   const registered = new Map<string, { token: string; relay: string; pid: number; endpoint: string }>();
 
@@ -174,9 +189,19 @@ function createBridgeLink(deps: BridgeLinkDeps) {
     const found: DesktopControl[] = [];
     for (const file of [...new Set(files)]) {
       try {
-        if (!controlFileTrusted(statFile(file))) continue;
-        const control = parseControl(readFile(file), file);
-        if (control && alive(control.pid)) found.push(control);
+        if (!controlFileTrusted(statFile(file), platform)) continue;
+        const raw = readFile(file);
+        const control = parseControl(raw, file, platform);
+        if (!control) {
+          // An older Windows bridge publishes unix:, which this OS cannot dial:
+          // say why that bridge keeps the streamed browser.
+          if (platform === 'win32' && !reportedUnusable.has(file) && /"endpoint"\s*:\s*"unix:/.test(raw)) {
+            reportedUnusable.add(file);
+            log(`${file}: the bridge's unix: endpoint cannot be dialed on Windows; update the bridge so it publishes tcp loopback (its browser tabs stay streamed)`);
+          }
+          continue;
+        }
+        if (alive(control.pid)) found.push(control);
       } catch { /* no bridge running there */ }
     }
     return found;
@@ -202,11 +227,17 @@ function createBridgeLink(deps: BridgeLinkDeps) {
       registered.delete(bridgeId);
       return { ok: false, code: 'not_local', error: 'That bridge is not running on this computer.' };
     }
-    const relay = await deps.relayEndpoint();
-    const reply = await call(control, 'desktop.browser.register', { relay });
+    let relay = '';
+    let reply: any;
+    try {
+      relay = await deps.relayEndpoint();
+      reply = await call(control, 'desktop.browser.register', { relay });
+    } catch (error: any) {
+      reply = { ok: false, error: { code: 'unavailable', message: String(error?.message || error) } };
+    }
     if (!reply?.ok) {
       registered.delete(bridgeId);
-      log(`bridge ${bridgeId}: relay registration refused (${reply?.error?.code || 'unavailable'})`);
+      log(`bridge ${bridgeId}: relay registration failed at ${control.endpoint} (${describeFailure(reply, control.token)}); its browser tabs stay streamed`);
       return failure(reply, 'The bridge refused the desktop browser.');
     }
     registered.set(bridgeId, { token: control.token, relay, pid: control.pid, endpoint: control.endpoint });

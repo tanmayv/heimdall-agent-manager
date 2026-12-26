@@ -8,6 +8,7 @@ import "core:encoding/base64"
 import "core:encoding/json"
 import "core:fmt"
 import "core:net"
+import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -165,6 +166,63 @@ test_browser_desktop_relay_url_and_auth :: proc(t: ^testing.T) {
 	_, code := browser_desktop_register("http://127.0.0.1:41234/" + DESKTOP_TEST_TOKEN + "/", desktop_test_probe_down)
 	testing.expect_value(t, code, "unavailable")
 	testing.expect_value(t, browser_desktop_relay.port, u16(0))
+}
+
+// Windows: the desktop app (Node net) cannot dial a Winsock AF_UNIX path, so
+// desktop-browser.json carries the loopback tcp endpoint, or is not written.
+// Elsewhere, and for the supervisor/agent endpoint everywhere, unix stays primary.
+@(test)
+test_browser_desktop_control_endpoint_per_os :: proc(t: ^testing.T) {
+	cfg := Bridge_Local_Endpoint_Config{unix_socket_path = `C:\Users\u\AppData\Local\heimdall\run\bridge.sock`, loopback_host = "127.0.0.1", loopback_port = 49324}
+	Case :: struct { windows, unix_started, loopback_started: bool, want: string }
+	for c in ([?]Case{
+		{true, true, true, "tcp:127.0.0.1:49324"},
+		{true, false, true, "tcp:127.0.0.1:49324"},
+		{true, true, false, ""}, // never an unusable unix: endpoint
+		{true, false, false, ""},
+		{false, true, true, `unix:C:\Users\u\AppData\Local\heimdall\run\bridge.sock`},
+		{false, false, true, "tcp:127.0.0.1:49324"},
+		{false, true, false, `unix:C:\Users\u\AppData\Local\heimdall\run\bridge.sock`},
+		{false, false, false, ""},
+	}) {
+		got := bridge_desktop_control_endpoint_select(cfg, c.unix_started, c.loopback_started, windows = c.windows)
+		testing.expectf(t, got == c.want, "windows=%v unix=%v loopback=%v: got %q want %q", c.windows, c.unix_started, c.loopback_started, got, c.want)
+	}
+	// The supervisor/agent selection does not depend on the OS: unix first.
+	testing.expect_value(t, bridge_local_endpoint_select(cfg, true, true), `unix:C:\Users\u\AppData\Local\heimdall\run\bridge.sock`)
+	testing.expect_value(t, bridge_local_endpoint_select(cfg, false, true), "tcp:127.0.0.1:49324")
+	testing.expect_value(t, bridge_local_endpoint_select(cfg, false, false), "")
+	// The default follows the build target.
+	when ODIN_OS == .Windows {
+		testing.expect_value(t, bridge_desktop_control_endpoint_select(cfg, true, true), "tcp:127.0.0.1:49324")
+	} else {
+		testing.expect_value(t, bridge_desktop_control_endpoint_select(cfg, true, true), `unix:C:\Users\u\AppData\Local\heimdall\run\bridge.sock`)
+	}
+	// Both descriptor forms honour the allocator, so a caller can own either.
+	for prefer_unix in ([?]bool{true, false}) {
+		owned := bridge_local_endpoint_env_value(cfg, prefer_unix, context.allocator)
+		testing.expect(t, owned != "")
+		delete(owned)
+	}
+}
+
+// A run with no dialable desktop endpoint removes an earlier run's file.
+@(test)
+test_browser_desktop_control_publish_and_unpublish :: proc(t: ^testing.T) {
+	// Publish mints the shared control token; serialize with the other desktop tests.
+	sync.mutex_lock(&browser_test_registry_mu)
+	defer sync.mutex_unlock(&browser_test_registry_mu)
+	dir := fmt.tprintf("%s/desktop-control-%d", os.temp_dir(context.temp_allocator), time.to_unix_nanoseconds(time.now()))
+	testing.expect(t, os.make_directory(dir) == nil)
+	defer os.remove_all(dir)
+	testing.expect(t, bridge_desktop_control_publish(dir, "tcp:127.0.0.1:49324"))
+	path := bridge_desktop_control_path(dir)
+	data, rerr := os.read_entire_file(path, context.temp_allocator)
+	testing.expect(t, rerr == nil)
+	testing.expect(t, strings.contains(string(data), `"endpoint":"tcp:127.0.0.1:49324"`), string(data))
+	bridge_desktop_control_unpublish(dir)
+	testing.expect(t, !os.exists(path), "unpublish removes the control file")
+	bridge_desktop_control_unpublish(dir) // a missing file is fine
 }
 
 @(test)

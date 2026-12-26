@@ -284,8 +284,18 @@ bridge_desktop_control_publish :: proc(dir, endpoint: string) -> bool {
 	fmt.sbprintf(&b, `","pid":%d,"bridge_id":"`, os.get_pid())
 	bridge_local_write_json_string(&b, strings.trim_space(bridge_config.daemon_id))
 	strings.write_string(&b, "\"}\n")
-	path := strings.concatenate({strings.trim_right(dir, "/\\"), "/", DESKTOP_CONTROL_FILE}, context.temp_allocator)
-	return bridge_supervisor_write_private(path, transmute([]byte)strings.to_string(b))
+	return bridge_supervisor_write_private(bridge_desktop_control_path(dir), transmute([]byte)strings.to_string(b))
+}
+
+// Removes a desktop-browser.json left by an earlier run, so the app does not
+// dial a stale or unusable endpoint. A missing file is fine.
+bridge_desktop_control_unpublish :: proc(dir: string) {
+	path := bridge_desktop_control_path(dir)
+	if os.exists(path) do _ = os.remove(path)
+}
+
+bridge_desktop_control_path :: proc(dir: string) -> string {
+	return strings.concatenate({strings.trim_right(dir, "/\\"), "/", DESKTOP_CONTROL_FILE}, context.temp_allocator)
 }
 
 bridge_desktop_token_ok :: proc(token: string) -> bool {
