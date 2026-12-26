@@ -1090,6 +1090,8 @@ MIGRATION_400_EXTENSION_VERSION_SYNC :: #load("migrations/400_extension_version_
 
 MIGRATION_401_EXTENSION_VERSION_SYNC :: #load("migrations/401_extension_version_sync_0_5_174.sql", string)
 
+MIGRATION_402_EXTENSION_VERSION_SYNC :: #load("migrations/402_extension_version_sync_0_5_175.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1578,6 +1580,7 @@ migration_order :: [?]string {
 	"399_extension_version_sync_0_5_172.sql",
 	"400_extension_version_sync_0_5_173.sql",
 	"401_extension_version_sync_0_5_174.sql",
+	"402_extension_version_sync_0_5_175.sql",
 }
 
 // Test hubs on the sandboxed-agents line applied these under their old numbered
@@ -2323,6 +2326,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "402_extension_version_sync_0_5_175.sql" do return strings.clone(MIGRATION_402_EXTENSION_VERSION_SYNC)
 	if name == "401_extension_version_sync_0_5_174.sql" do return strings.clone(MIGRATION_401_EXTENSION_VERSION_SYNC)
 	if name == "400_extension_version_sync_0_5_173.sql" do return strings.clone(MIGRATION_400_EXTENSION_VERSION_SYNC)
 	if name == "399_extension_version_sync_0_5_172.sql" do return strings.clone(MIGRATION_399_EXTENSION_VERSION_SYNC)
