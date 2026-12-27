@@ -1,7 +1,7 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Alert, Button, Panel, Toggle } from '@ui';
-import { apiErrorText } from '../../api/cookieFetch';
-import { SettingsRow } from './SettingsRow';
+import { SETTINGS_TAP_TARGET, SettingsRow } from './SettingsRow';
+import { settingsErrorText } from './settingsErrorText';
 import {
   useFetchExperimentsQuery,
   useFetchTelemetryDefaultEnabledQuery,
@@ -62,8 +62,8 @@ function ProductAnalyticsRow({ platform: forced }: { platform?: AnalyticsPlatfor
     try {
       await setExperiment({ key: PRODUCT_ANALYTICS_FLAG_KEY, enabled }).unwrap();
       if (enabled && desktop) setInstallConsent(userId, true);
-    } catch (err: any) {
-      setError(apiErrorText(err, 'Could not change product analytics. Try again.'));
+    } catch (err) {
+      setError(settingsErrorText(err, 'Could not change product analytics. Check your connection, then try again.'));
     }
   }
 
@@ -75,34 +75,43 @@ function ProductAnalyticsRow({ platform: forced }: { platform?: AnalyticsPlatfor
   );
 }
 
+const BRIDGE_TOGGLE_ID = 'settings-telemetry-bridges-toggle';
+
 function BridgeTelemetryRow() {
   const query = useFetchTelemetryDefaultEnabledQuery();
   const [save, saving] = useSaveTelemetryDefaultEnabledMutation();
   const [error, setError] = useState('');
   // Turning off deletes stored metrics, so it asks first (inline, like other destructive settings).
   const [confirmOff, setConfirmOff] = useState(false);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  // Keyboard and screen-reader users land on the confirmation, and go back to the switch after it.
+  useEffect(() => { if (confirmOff) cancelRef.current?.focus(); }, [confirmOff]);
+  function closeConfirm() {
+    setConfirmOff(false);
+    document.getElementById(BRIDGE_TOGGLE_ID)?.focus();
+  }
   async function apply(enabled: boolean) {
     setError('');
-    setConfirmOff(false);
+    if (confirmOff) closeConfirm();
     try {
       await save({ enabled, confirmDelete: !enabled }).unwrap();
-    } catch (err: any) {
-      setError(apiErrorText(err, 'Could not change bridge telemetry. Try again.'));
+    } catch (err) {
+      setError(settingsErrorText(err, 'Could not change bridge telemetry. Check your connection, then try again.'));
     }
   }
   return (
     <TelemetryRow id="bridges" label="Bridge telemetry" help={BRIDGE_TELEMETRY_HELP}
       checked={query.data?.enabled ?? false} error={error}
-      onChange={(next) => { if (next) void apply(true); else setConfirmOff(true); }}
-      disabled={!query.data || query.isError || saving.isLoading || confirmOff}
+      onChange={(next) => { if (next) void apply(true); else if (confirmOff) closeConfirm(); else setConfirmOff(true); }}
+      disabled={!query.data || query.isError || saving.isLoading}
       loadError={query.isError ? 'Could not load this setting. Reopen Settings to try again.' : ''}>
       {confirmOff ? (
         <div className="mt-3" data-debug-id="settings-telemetry-bridges-confirm">
           <Alert tone="warning" title="Turn off bridge telemetry?">
             The metrics stored for all your bridges are deleted.
             <div className="mt-2 flex flex-wrap gap-2">
-              <Button size="sm" variant="danger" data-debug-id="settings-telemetry-bridges-confirm-btn" onClick={() => void apply(false)}>Turn off and delete</Button>
-              <Button size="sm" variant="ghost" data-debug-id="settings-telemetry-bridges-cancel-btn" onClick={() => setConfirmOff(false)}>Cancel</Button>
+              <Button size="sm" variant="danger" className={SETTINGS_TAP_TARGET} data-debug-id="settings-telemetry-bridges-confirm-btn" onClick={() => void apply(false)}>Turn off and delete</Button>
+              <Button ref={cancelRef} size="sm" variant="ghost" className={SETTINGS_TAP_TARGET}data-debug-id="settings-telemetry-bridges-cancel-btn" onClick={closeConfirm}>Cancel</Button>
             </div>
           </Alert>
         </div>

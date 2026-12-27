@@ -14,6 +14,8 @@ import { buildDeviceRows, FIRST_DEVICE_LABEL, splitDeviceRows, type DeviceRow } 
 import { cancelVaultReset, denyPendingDevice, fetchVerifiedChain, revokeDevice } from '../../services/deviceVault';
 import { buildRouteHash, getRouteSearch } from '../../utils/appLocation';
 import { RecoveryKeySection } from './RecoveryKeySection';
+import { SETTINGS_TAP_TARGET } from './SettingsRow';
+import { isAppWrittenError, settingsErrorText } from './settingsErrorText';
 
 const KIND_LABEL: Record<string, string> = { browser: 'Browser', recovery: 'Recovery key' };
 const STATUS_TONE = { approved: 'success', pending: 'warning', revoked: 'neutral', untrusted: 'danger' } as const;
@@ -62,12 +64,12 @@ export function DevicesList({ rows, busyId, confirmRevokeId, onRevoke, onConfirm
             {r.canDeny && onDeny ? (
               <>
                 <Link variant="standalone" data-debug-id={`settings-device-approve-link-${r.deviceId}`} href={buildRouteHash('/device/add', '')}>Approve with its code</Link>
-                <Button size="sm" variant="danger" data-debug-id={`settings-device-deny-btn-${r.deviceId}`} loading={busyId === r.deviceId} onClick={() => onDeny(r.deviceId)}>Deny</Button>
+                <Button size="sm" className={SETTINGS_TAP_TARGET}variant="danger" data-debug-id={`settings-device-deny-btn-${r.deviceId}`} loading={busyId === r.deviceId} onClick={() => onDeny(r.deviceId)}>Deny</Button>
               </>
             ) : null}
             {r.status === 'approved' && !r.isCurrent ? (
               confirmRevokeId === r.deviceId ? null : r.canRevoke ? (
-                <Button size="sm" variant="danger" data-debug-id={`settings-device-revoke-btn-${r.deviceId}`} onClick={() => onRevoke?.(r.deviceId)}>Revoke</Button>
+                <Button size="sm" className={SETTINGS_TAP_TARGET}variant="danger" data-debug-id={`settings-device-revoke-btn-${r.deviceId}`} onClick={() => onRevoke?.(r.deviceId)}>Revoke</Button>
               ) : (
                 // A faded disabled button read as broken (FTF W07); say why instead.
                 <Text as="span" role="caption" tone="muted" className="max-w-[220px] text-right" data-debug-id={`settings-device-revoke-blocked-${r.deviceId}`}>Can't revoke. {r.revokeBlockedReason.replace(/^Only other approver: /, 'It is your only other approver: ')}.</Text>
@@ -85,8 +87,8 @@ export function DevicesList({ rows, busyId, confirmRevokeId, onRevoke, onConfirm
                 ) : null}
                 {r.leavesSingleApprover ? <span className="mt-1 block font-medium" data-debug-id={`settings-device-revoke-single-approver-${r.deviceId}`}>This is your only other device that can approve. After revoking it, this device is the only one left that can add devices.</span> : null}
                 <span className="mt-2 flex flex-wrap gap-2">
-                  <Button size="sm" variant="danger" data-debug-id={`settings-device-revoke-confirm-btn-${r.deviceId}`} loading={busyId === r.deviceId} onClick={() => onConfirmRevoke?.(r.deviceId)}>Revoke and rotate keys</Button>
-                  <Button size="sm" variant="ghost" data-debug-id={`settings-device-revoke-cancel-btn-${r.deviceId}`} onClick={() => onCancelRevoke?.()}>Cancel</Button>
+                  <Button size="sm" className={SETTINGS_TAP_TARGET}variant="danger" data-debug-id={`settings-device-revoke-confirm-btn-${r.deviceId}`} loading={busyId === r.deviceId} onClick={() => onConfirmRevoke?.(r.deviceId)}>Revoke and rotate keys</Button>
+                  <Button size="sm" className={SETTINGS_TAP_TARGET}variant="ghost" data-debug-id={`settings-device-revoke-cancel-btn-${r.deviceId}`} onClick={() => onCancelRevoke?.()}>Cancel</Button>
                 </span>
               </Alert>
             </div>
@@ -156,7 +158,8 @@ export default function DevicesPanel() {
     try {
       setNotice(await fn());
     } catch (err) {
-      setError(String((err as Error)?.message || err));
+      // Vault refusals are written for people ("This device cannot revoke itself"); fetch and hub errors are not.
+      setError(settingsErrorText(err, 'Could not finish that. Check your connection, then try again.', isAppWrittenError));
     } finally {
       setBusyId('');
       setConfirmRevokeId('');
@@ -188,7 +191,7 @@ export default function DevicesPanel() {
         <div data-debug-id="settings-devices-reset-alert">
           <Alert tone="warning" title="Vault reset scheduled">
             The vault will be reset on {when(state.reset.effectiveAt)}.
-            <span className="mt-2 block"><Button size="sm" variant="primary" data-debug-id="settings-devices-reset-cancel-btn" loading={busyId === 'reset'} onClick={() => void act('reset', async () => { await cancelVaultReset(); return 'Reset cancelled.'; })}>Cancel the reset</Button></span>
+            <span className="mt-2 block"><Button size="sm" className={SETTINGS_TAP_TARGET}variant="primary" data-debug-id="settings-devices-reset-cancel-btn" loading={busyId === 'reset'} onClick={() => void act('reset', async () => { await cancelVaultReset(); return 'Reset cancelled.'; })}>Cancel the reset</Button></span>
           </Alert>
         </div>
       ) : null}
@@ -204,7 +207,7 @@ export default function DevicesPanel() {
       />
       <Panel>
         <SectionHeader title="Your devices" className="mb-3"
-          actions={<ButtonLink size="sm" variant="secondary" data-debug-id="settings-devices-add-link" href={buildRouteHash('/device/add', '')}>Add a device</ButtonLink>} />
+          actions={<ButtonLink size="sm" className={SETTINGS_TAP_TARGET}variant="secondary" data-debug-id="settings-devices-add-link" href={buildRouteHash('/device/add', '')}>Add a device</ButtonLink>} />
         <DevicesList rows={sections.devices} emptyText={loaded ? 'No devices yet.' : 'Loading your devices…'} {...listActions} />
         {sections.bridges.length ? <Text role="body-sm" tone="muted" className="mt-3 border-t border-subtle pt-3">
           {sections.bridges.length} {sections.bridges.length === 1 ? 'bridge also holds' : 'bridges also hold'} your keys.{' '}

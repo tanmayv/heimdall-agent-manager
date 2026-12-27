@@ -29,7 +29,7 @@ import {
 } from '../../services/pushSubscriptionService';
 import { showToast } from '../../store/toastSlice';
 import { Button, IconButton, Panel, SectionHeader, Select, StatusPill, Text, Toggle } from '@ui';
-import { SettingsRow } from './SettingsRow';
+import { SETTINGS_TAP_TARGET, SettingsRow } from './SettingsRow';
 import { isUiSoundChoice, UI_SOUND_EVENTS, UI_SOUND_LABELS, type UiSoundEvent } from '../../services/uiSounds/preferences';
 import { previewUiSound, previewVoiceCommandCue } from '../../services/uiSounds/playback';
 
@@ -249,6 +249,7 @@ export default function NotificationsPanel() {
             checked={state.enabled}
             onChange={onMasterToggle}
             disabled={masterDisabled}
+            mobileTouchTarget
             data-debug-id="settings-notifications-master-toggle"
             aria-label={electron ? 'Enable desktop notifications' : 'Enable browser notifications'}
           />}
@@ -260,6 +261,7 @@ export default function NotificationsPanel() {
           control={<Button
             variant="secondary"
             size="sm"
+            className={SETTINGS_TAP_TARGET}
             data-debug-id="settings-notifications-test-btn"
             onClick={() => void onSendTest()}
           >
@@ -280,6 +282,7 @@ export default function NotificationsPanel() {
                 checked={categoryEnabled(state, cat.key)}
                 onChange={(next) => dispatch(notificationCategorySet({ category: cat.key, enabled: next }))}
                 disabled={!state.enabled}
+                mobileTouchTarget
                 data-debug-id={`settings-notifications-category-${cat.key}`}
                 aria-label={cat.label}
               />}
@@ -296,6 +299,7 @@ export default function NotificationsPanel() {
             checked={state.sounds.enabled}
             onChange={(enabled) => dispatch(uiSoundsEnabledSet(enabled))}
             aria-label="Enable app sounds"
+            mobileTouchTarget
           />}
         />
         <div className="mt-4 grid gap-3">
@@ -335,6 +339,7 @@ export default function NotificationsPanel() {
                 checked={state.sounds.voiceCommandEnabled}
                 onChange={enabled => dispatch(voiceCommandSoundEnabledSet(enabled))}
                 aria-label="Voice command sound"
+                mobileTouchTarget
                 data-debug-id="settings-notifications-toggle-voice-command"
               />
               <IconButton
@@ -356,6 +361,7 @@ export default function NotificationsPanel() {
           actions={pushDiagAvailable ? <Button
             variant="secondary"
             size="sm"
+            className={SETTINGS_TAP_TARGET}
             data-debug-id="settings-push-resubscribe-btn"
             onClick={() => void onResubscribe()}
             loading={resubscribing}

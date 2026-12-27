@@ -95,15 +95,15 @@ export const SETTINGS_CATEGORIES: SettingsCategory[] = [
   },
   {
     id: 'lsp',
-    label: 'Language Servers',
-    title: 'Language Servers (LSP)',
-    description: 'Configure Language Server Protocol servers and diagnostics.',
+    label: 'Language servers',
+    title: 'Language servers',
+    description: 'Code diagnostics and completions in the editor, per language.',
   },
   {
     id: 'templates',
     label: 'Templates',
     title: 'Templates',
-    description: 'Manage agent templates and reusable personas.',
+    description: "Personas and instructions to start agents with. Built-in templates can't be changed.",
   },
   {
     id: 'experimental',

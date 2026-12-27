@@ -4,10 +4,14 @@ import { Alert, Avatar, Badge, Button, Panel, ProgressBar, SectionHeader, Spinne
 import type { SettingsUser } from './SettingsModal';
 import { describeEntitlements, describeUsage } from '../../utils/accountEntitlements';
 import { accountBillingApi, useCreateAccountCheckoutMutation, useCreateAccountPortalMutation } from '../../api/endpoints/accountBilling';
-import { apiErrorText } from '../../api/cookieFetch';
 import { redirectToCheckout, validatePortalUrl } from '../../services/paddleCheckout';
 import { desktopCapabilities } from '../../bridge/desktopBridge';
 import { useAuthAccounts } from '../auth/AuthUserContext';
+import { SETTINGS_TAP_TARGET } from './SettingsRow';
+import { settingsErrorText } from './settingsErrorText';
+
+const POPUP_BLOCKED = 'Allow pop-ups to open subscription management.';
+const isPopupBlocked = (err: unknown) => err instanceof Error && err.message === POPUP_BLOCKED;
 
 // Warn from 80%, full at 100% (budgets Q6).
 const USAGE_TONES = {
@@ -51,7 +55,7 @@ export default function AccountPanel({ user }: { user: SettingsUser | null }) {
       window.sessionStorage.setItem('heimdall:checkout-user', owner || '');
       redirectToCheckout(result);
       leaving = true;
-    } catch (err) { if (!signal.aborted && activeUser.current === owner) setError(apiErrorText(err, 'Could not open checkout.')); }
+    } catch (err) { if (!signal.aborted && activeUser.current === owner) setError(settingsErrorText(err, 'Could not open checkout. Check your connection, then try again.')); }
     finally { if (!leaving && activeUser.current === owner) setBusy(false); }
   }
 
@@ -63,13 +67,13 @@ export default function AccountPanel({ user }: { user: SettingsUser | null }) {
     const tab = openExternal ? null : window.open('about:blank', '_blank');
     if (tab) tab.opener = null;
     try {
-      if (!openExternal && !tab) throw new Error('Allow pop-ups to open subscription management.');
+      if (!openExternal && !tab) throw new Error(POPUP_BLOCKED);
       const result = await createPortal().unwrap();
       if (activeUser.current !== owner) { tab?.close(); return; }
       const url = validatePortalUrl(result.url);
       if (openExternal) await openExternal(url);
       else if (tab) tab.location.href = url;
-    } catch (err) { tab?.close(); if (activeUser.current === owner) setError(apiErrorText(err, 'Could not open subscription management.')); }
+    } catch (err) { tab?.close(); if (activeUser.current === owner) setError(settingsErrorText(err, 'Could not open subscription management. Check your connection, then try again.', isPopupBlocked)); }
     finally { if (activeUser.current === owner) setBusy(false); }
   }
   // The local session list is the source of truth; until it loads, show the signed-in user
@@ -82,7 +86,7 @@ export default function AccountPanel({ user }: { user: SettingsUser | null }) {
     <div data-debug-id="account-panel" className="space-y-6 text-left">
       <Panel data-debug-id="account-panel-sessions">
         <SectionHeader title="Signed-in accounts" className="mb-3"
-          actions={<Button data-debug-id="account-panel-add-account" variant="secondary" size="sm" onClick={addAccount}>Add account</Button>} />
+          actions={<Button data-debug-id="account-panel-add-account" variant="secondary" size="sm" className={SETTINGS_TAP_TARGET} onClick={addAccount}>Add account</Button>} />
         <ul className="divide-y divide-subtle">
           {rows.map(account => {
             const name = account.display_name || account.name || account.user_id;
@@ -98,14 +102,14 @@ export default function AccountPanel({ user }: { user: SettingsUser | null }) {
                 </div>
               </div>
               {sessionsKnown && <div className="flex gap-2">
-                {!account.active && <Button data-debug-id={`account-panel-switch-${account.user_id}`} variant="secondary" size="sm" onClick={() => void switchAccount(account.user_id)}>Switch</Button>}
-                <Button data-debug-id={`account-panel-logout-${account.user_id}`} variant="ghost" size="sm" onClick={() => void signOutAccount({ userId: account.user_id })}>Sign out</Button>
+                {!account.active && <Button data-debug-id={`account-panel-switch-${account.user_id}`} variant="secondary" size="sm" className={SETTINGS_TAP_TARGET} onClick={() => void switchAccount(account.user_id)}>Switch</Button>}
+                <Button data-debug-id={`account-panel-logout-${account.user_id}`} variant="ghost" size="sm" className={SETTINGS_TAP_TARGET} onClick={() => void signOutAccount({ userId: account.user_id })}>Sign out</Button>
               </div>}
             </li>;
           })}
         </ul>
         {accounts.length > 1 && <div className="mt-3 border-t border-subtle pt-3">
-          <Button data-debug-id="account-panel-logout-all" variant="ghost" size="sm" onClick={() => void signOutAccount({ all: true })}>Sign out of all accounts</Button>
+          <Button data-debug-id="account-panel-logout-all" variant="ghost" size="sm" className={SETTINGS_TAP_TARGET} onClick={() => void signOutAccount({ all: true })}>Sign out of all accounts</Button>
         </div>}
         <dl className="mt-4 space-y-2 border-t border-subtle pt-4">
           <div className="flex flex-wrap justify-between gap-2">
@@ -124,8 +128,8 @@ export default function AccountPanel({ user }: { user: SettingsUser | null }) {
           actions={subscription?.environment === 'sandbox' ? <Badge>Sandbox</Badge> : undefined} />
         {billingQuery.isLoading && <div role="status" className="flex items-center gap-2"><Spinner size="sm" /><Text as="span" role="body-sm" tone="muted">Loading your plan…</Text></div>}
         {billingQuery.isError && <Alert tone="danger" title="Could not load your plan">
-          {apiErrorText(billingQuery.error, 'Check your connection, then try again.')}
-          <div className="mt-2"><Button data-debug-id="account-billing-retry" variant="secondary" size="sm" onClick={() => dispatch(accountBillingApi.util.invalidateTags(['planLimitReached']))}>Try again</Button></div>
+          Check your connection, then try again.
+          <div className="mt-2"><Button data-debug-id="account-billing-retry" variant="secondary" size="sm" className={SETTINGS_TAP_TARGET} onClick={() => dispatch(accountBillingApi.util.invalidateTags(['planLimitReached']))}>Try again</Button></div>
         </Alert>}
         {subscription && <>
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -133,7 +137,7 @@ export default function AccountPanel({ user }: { user: SettingsUser | null }) {
               <Text as="p" role="title">{subscription.plan_label}</Text>
               <Text as="p" role="body-sm" tone="muted" className="mt-0.5">{describeEntitlements(subscription.entitlements)}</Text>
             </div>
-            {subscription.manage_subscription_enabled && <Button data-debug-id="account-manage-subscription" variant="secondary" size="sm" disabled={busy} onClick={() => void manageSubscription()}>Manage subscription</Button>}
+            {subscription.manage_subscription_enabled && <Button data-debug-id="account-manage-subscription" variant="secondary" size="sm" className={SETTINGS_TAP_TARGET} disabled={busy} onClick={() => void manageSubscription()}>Manage subscription</Button>}
           </div>
           {subscription.renews_at && !subscription.cancels_at && subscription.status !== 'canceled' && subscription.status !== 'paused' && <Text as="p" role="body-sm" tone="muted" className="mt-3">Renews {new Date(subscription.renews_at).toLocaleDateString()}</Text>}
           {subscription.cancels_at && <Text as="p" role="body-sm" tone="muted" className="mt-3">Cancels {new Date(subscription.cancels_at).toLocaleDateString()}</Text>}
@@ -146,7 +150,7 @@ export default function AccountPanel({ user }: { user: SettingsUser | null }) {
               <Text as="h3" role="body" className="font-medium">{offer.plan_label}</Text>
               <Text as="p" role="body-sm" tone="muted" className="mt-0.5">{describeEntitlements(offer.entitlements)}</Text>
             </div>
-            <Button data-debug-id={`account-upgrade-${offer.offer_id}`} variant="primary" size="sm" loading={busy} disabled={!subscription.checkout_enabled} onClick={() => void upgrade(offer.offer_id)}>{`Upgrade to ${offer.plan_label}`}</Button>
+            <Button data-debug-id={`account-upgrade-${offer.offer_id}`} variant="primary" size="sm" className={SETTINGS_TAP_TARGET} loading={busy} disabled={!subscription.checkout_enabled} onClick={() => void upgrade(offer.offer_id)}>{`Upgrade to ${offer.plan_label}`}</Button>
           </div>)}
         </>}
         {error && <div className="mt-3"><Alert tone="danger">{error}</Alert></div>}

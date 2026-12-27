@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import { useFetchExperimentsQuery, useSetExperimentMutation } from '../../api/endpoints/settings';
-import { apiErrorText } from '../../api/cookieFetch';
 import { EXPERIMENTAL_FLAGS } from './experimentFlags';
 import { Alert, Button, EmptyState, Panel, Spinner, Text, Toggle } from '@ui';
-import { SettingsRow } from './SettingsRow';
+import { SETTINGS_TAP_TARGET, SettingsRow } from './SettingsRow';
+import { settingsErrorText } from './settingsErrorText';
 
 // REQ-EXP-2: Experimental flags panel. Absent key from the API means disabled —
 // we never treat absence as indeterminate or as an error. Default-on flags (today:
@@ -26,8 +26,8 @@ export default function ExperimentalPanel() {
     setToggleError(null);
     try {
       await setExperiment({ key, enabled: next }).unwrap();
-    } catch (err: any) {
-      setToggleError(apiErrorText(err, 'Could not save the change. Try again.'));
+    } catch (err) {
+      setToggleError(settingsErrorText(err, 'Could not save the change. Check your connection, then try again.'));
     }
   }
 
@@ -41,7 +41,7 @@ export default function ExperimentalPanel() {
         <div data-debug-id="settings-experimental-error">
           <Alert tone="danger" title="Could not load experimental features">
             Check your connection, then try again.
-            <div className="mt-2"><Button size="sm" variant="secondary" data-debug-id="settings-experimental-retry" onClick={() => void refetch()}>Try again</Button></div>
+            <div className="mt-2"><Button size="sm" variant="secondary" className={SETTINGS_TAP_TARGET} data-debug-id="settings-experimental-retry" onClick={() => void refetch()}>Try again</Button></div>
           </Alert>
         </div>
       ) : KNOWN_FLAGS.length === 0 ? (
@@ -63,6 +63,7 @@ export default function ExperimentalPanel() {
                     onChange={(next) => void onToggle(flag.key, next)}
                     data-debug-id={`settings-experimental-toggle-${flag.key}`}
                     aria-label={flag.label}
+                    mobileTouchTarget
                   />}
                 />
               ))}

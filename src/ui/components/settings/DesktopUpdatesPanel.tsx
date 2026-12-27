@@ -43,7 +43,10 @@ export default function DesktopUpdatesPanel() {
   // The settings modal owns the page title and description.
   return <Panel data-debug-id="desktop-updates-panel" className="space-y-3">
     <div className="flex flex-wrap items-baseline justify-between gap-2">
-      <Text as="p" role="title" data-debug-id="desktop-updates-current-version">Version {state?.currentVersion || 'unknown'}</Text>
+      <div className="min-w-0">
+        <Text as="p" role="title">Desktop app</Text>
+        {state?.currentVersion ? <Text as="p" role="body-sm" tone="muted" data-debug-id="desktop-updates-current-version">Version {state.currentVersion}</Text> : null}
+      </div>
       <Badge>Stable channel</Badge>
     </div>
     <div role="status" aria-live="polite" data-debug-id="desktop-updates-status">
@@ -65,6 +68,8 @@ export default function DesktopUpdatesPanel() {
       <Button variant="secondary" data-debug-id="desktop-updates-check" loading={pending} disabled={busy || state.phase === 'downloaded'} onClick={() => void run('check')}>Check for updates</Button>
       {state.retryable && <Button variant="secondary" data-debug-id="desktop-updates-retry" disabled={busy} onClick={() => void run('retry')}>Try again</Button>}
     </div>}
-    <Link variant="standalone" data-debug-id="desktop-updates-release-link" href="https://github.com/tanmayv/heimdall-agent-manager/releases" target="_blank" rel="noreferrer">Official releases and manual installers</Link>
+    <Text as="p" role="body-sm">
+      <Link variant="inline" data-debug-id="desktop-updates-release-link" href="https://github.com/tanmayv/heimdall-agent-manager/releases" target="_blank" rel="noreferrer">Official releases and manual installers</Link>
+    </Text>
   </Panel>;
 }

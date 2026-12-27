@@ -5,6 +5,12 @@
 import type { ReactNode } from 'react';
 import { Text } from '@ui';
 
+/**
+ * Add to every `size="sm"` Button on a settings page: at phone width the button is at
+ * least 44px tall (WCAG 2.5.5), like the settings nav. Toggles use `mobileTouchTarget`.
+ */
+export const SETTINGS_TAP_TARGET = 'max-md:min-h-11';
+
 export interface SettingsRowProps {
   /** `id` of the control, so the label names it. */
   controlId?: string;
