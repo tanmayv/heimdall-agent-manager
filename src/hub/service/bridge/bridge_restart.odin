@@ -18,9 +18,10 @@ import project_service "odin_test:hub/service/project"
 // (stop the PTY host with per-agent stop reports, then a detached service
 // restart); its next hello resets the bridge_restarting status to idle.
 //
-// Idempotent: while a restart dispatched by this Hub is in flight (the row says
-// bridge_restarting and it was sent less than BRIDGE_RESTART_JOIN_WINDOW_MS ago),
-// another request joins it instead of sending a second frame.
+// Idempotent: while a restart dispatched by this Hub is in flight (it was sent
+// less than BRIDGE_RESTART_JOIN_WINDOW_MS ago and neither the bridge's next hello
+// nor its restart_failed report has arrived), another request joins it instead of
+// sending a second frame.
 
 Bridge_Restart_Inflight :: struct {
 	command_id: string, // heap-owned
@@ -33,6 +34,23 @@ Bridge_Restart_Inflight :: struct {
 bridge_restart_mutex: sync.Mutex
 @(private = "file")
 bridge_restart_inflight: map[string]Bridge_Restart_Inflight
+
+// bridge_restart_allocator owns the in-flight map, its keys and command ids.
+// Process-lifetime state: the heap by default, never a request arena. Tests set a
+// tracking allocator here (with the map empty) to prove nothing leaks.
+bridge_restart_allocator: runtime.Allocator
+
+@(private = "file")
+bridge_restart_alloc :: proc() -> runtime.Allocator {
+	return bridge_restart_allocator if bridge_restart_allocator.procedure != nil else runtime.heap_allocator()
+}
+
+// bridge_restart_inflight_count is the number of restarts this Hub holds as in flight.
+bridge_restart_inflight_count :: proc() -> int {
+	sync.mutex_lock(&bridge_restart_mutex)
+	defer sync.mutex_unlock(&bridge_restart_mutex)
+	return len(bridge_restart_inflight)
+}
 
 // bridge_restart_audit_hook, when non-nil, receives each audit event instead of
 // the stdout logger (tests assert on it).
@@ -130,10 +148,14 @@ send_bridge_restart :: proc(
 	defer sync.mutex_unlock(&bridge_restart_mutex)
 	now_ms, _ := platform.rfc3339_to_unix_ms(platform.clock_now(service.clock))
 	bridge_restart_inflight_prune(now_ms)
-	restarting := bridge.update_status == contracts.BRIDGE_RESTART_STATUS_RESTARTING
-	if entry, has := bridge_restart_inflight[bridge.bridge_id]; has && restarting {
+	// The in-flight entry, read under the lock, is the authority: the row above was
+	// read before the lock, so a concurrent request may not see the restart yet.
+	// An entry ends on the bridge's next hello, its restart_failed report or the
+	// join window, so a live entry always means a restart is still under way.
+	if entry, has := bridge_restart_inflight[bridge.bridge_id]; has {
 		return strings.clone(entry.command_id), true, true, {}
 	}
+	restarting := bridge.update_status == contracts.BRIDGE_RESTART_STATUS_RESTARTING
 	if !restarting && bridge_update_status_active(bridge.update_status) {
 		return "", false, false, domain.domain_error(.Conflict, BRIDGE_RESTART_UPDATING_MESSAGE)
 	}
@@ -170,9 +192,11 @@ send_bridge_restart :: proc(
 		// The repository returns the same owned value; the deferred destroy frees it once.
 		bridge = saved
 	}
-	// Process-lifetime state: always the heap, never a request arena.
-	heap := runtime.heap_allocator()
+	heap := bridge_restart_alloc()
 	if bridge_restart_inflight == nil do bridge_restart_inflight = make(map[string]Bridge_Restart_Inflight, heap)
+	// Never overwrite: a map set keeps the old key and drops the old value, which
+	// would leak both heap strings. (Unreachable after the join check; kept as a guard.)
+	bridge_restart_inflight_drop(bridge.bridge_id)
 	bridge_restart_inflight[strings.clone(bridge.bridge_id, heap)] = {command_id = strings.clone(cmd_id, heap), started_ms = now_ms}
 	return cmd_id, false, true, {}
 }
@@ -193,7 +217,7 @@ bridge_restart_inflight_prune :: proc(now_ms: i64) {
 bridge_restart_inflight_drop :: proc(bridge_id: string) {
 	if bridge_id not_in bridge_restart_inflight do return
 	key, entry := delete_key(&bridge_restart_inflight, bridge_id)
-	heap := runtime.heap_allocator()
+	heap := bridge_restart_alloc()
 	delete(key, heap)
 	delete(entry.command_id, heap)
 }

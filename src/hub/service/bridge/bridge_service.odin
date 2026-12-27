@@ -1249,6 +1249,9 @@ record_bridge_update_progress :: proc(service: ^Bridge_Service, bridge_id, stage
 		domain.bridge_destroy(&bridge)
 		return false, domain.domain_error(.Validation_Failed, "invalid bridge update progress stage")
 	}
+	// A failed restart ends its in-flight record, so the owner's retry sends a new
+	// frame instead of joining the one that failed. Taken with no repo lock held.
+	if stage == contracts.BRIDGE_RESTART_STATUS_FAILED do bridge_restart_forget(bridge_id)
 	status := stage
 	if stage == "succeeded" do status = "idle"
 	delete(bridge.update_status)

@@ -1,6 +1,7 @@
 package http
 
 import "core:fmt"
+import "core:mem"
 import "core:mem/virtual"
 import "core:os"
 import "core:net"
@@ -667,12 +668,23 @@ test_bridge_restart_owner_only_idempotent_and_audited :: proc(t: ^testing.T) {
 	now := "2026-12-27T10:00:00Z"
 	f.clock = platform.Clock{ctx = rawptr(&now), now = _test_restart_clock_now}
 	bridge_service.bridge_restart_audit_hook = _test_restart_audit_hook
+	// The in-flight map is process-lifetime heap state that the test runner's own
+	// tracker does not see; track it here so an overwritten key or a forgotten
+	// command id shows up as a leak.
+	bridge_service.bridge_restart_forget_all()
+	inflight_track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&inflight_track, context.allocator)
+	bridge_service.bridge_restart_allocator = mem.tracking_allocator(&inflight_track)
 	defer {
 		bridge_service.bridge_restart_audit_hook = nil
 		for line in g_restart_audit do delete(line)
 		delete(g_restart_audit)
 		g_restart_audit = nil
-		bridge_service.bridge_restart_forget(f.bridge_id)
+		bridge_service.bridge_restart_forget_all()
+		testing.expectf(t, len(inflight_track.allocation_map) == 0, "in-flight map leaked %d allocation(s)", len(inflight_track.allocation_map))
+		testing.expectf(t, len(inflight_track.bad_free_array) == 0, "in-flight map bad frees: %d", len(inflight_track.bad_free_array))
+		bridge_service.bridge_restart_allocator = {}
+		mem.tracking_allocator_destroy(&inflight_track)
 	}
 	path := fmt.tprintf("/api/v1/bridges/%s/restart", f.bridge_id)
 	sealed := `{"sealed_op":"vault:v2:00aa:e1:cmVzdGFydA"}`
@@ -751,6 +763,16 @@ test_bridge_restart_owner_only_idempotent_and_audited :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(resp.body, first_cmd), "joined the same command")
 	testing.expect(t, !f.sink_rec.sent, "a repeat click does not stack restarts")
 
+	// Two requests in a row where the second read the row before the first saved it
+	// (two tabs, a double POST): the in-flight entry, checked under the lock, still
+	// joins it. Simulated by putting the row back to idle while the entry is live.
+	_test_restart_set_bridge(t, f, `"bridge_restart_v1"`, "idle")
+	resp = post(f, path, sealed, "rst_race", f.user_headers)
+	testing.expect_value(t, resp.status, 200)
+	testing.expect(t, strings.contains(resp.body, first_cmd), "the racing request joined the same command")
+	testing.expect(t, !f.sink_rec.sent, "a racing request does not send a second frame")
+	testing.expect_value(t, bridge_service.bridge_restart_inflight_count(), 1)
+
 	// Past the join window a bridge that never came back may be asked again.
 	now = "2026-12-27T10:06:00Z"
 	resp = post(f, path, sealed, "rst_stale", f.user_headers)
@@ -766,10 +788,15 @@ test_bridge_restart_owner_only_idempotent_and_audited :: proc(t: ^testing.T) {
 		testing.expect_value(t, br.update_status, contracts.BRIDGE_RESTART_STATUS_FAILED)
 		testing.expect_value(t, br.update_error, "Couldn't stop the terminal host.")
 	}
+	testing.expect_value(t, bridge_service.bridge_restart_inflight_count(), 0) // the failure ends the in-flight record
+	// Retry within the join window of the failed one: a new frame, no join.
+	now = "2026-12-27T10:07:00Z"
 	_test_restart_reset_sink(f)
 	resp = post(f, path, sealed, "rst_retry", f.user_headers)
 	testing.expect_value(t, resp.status, 202)
 	testing.expect(t, f.sink_rec.sent, "a retry after a failure is a new restart")
+	testing.expect(t, f.sink_rec.sent && f.sink_rec.last_cmd.command_id != first_cmd, "the retry has its own command id")
+	testing.expect_value(t, bridge_service.bridge_restart_inflight_count(), 1)
 
 	// The restarted bridge's hello ends the restart (REQ-BRR-2).
 	connected, connect_ok, _ := bridge_service.bridge_runtime_connect(&f.br_svc, f.bridge_token, "test-box", "linux", "amd64", "")
@@ -780,9 +807,10 @@ test_bridge_restart_owner_only_idempotent_and_audited :: proc(t: ^testing.T) {
 		defer domain.bridge_destroy(&br)
 		testing.expect_value(t, br.update_status, "idle")
 	}
+	testing.expect_value(t, bridge_service.bridge_restart_inflight_count(), 0) // the hello ends the in-flight record
 
 	want := []string{"offline rst_offline", "unsupported rst_old", "unsupported rst_noservice", "denied rst_other", "failed rst_unsealed",
-		"busy rst_updating", "dispatched rst_owner", "joined rst_repeat", "dispatched rst_stale", "dispatched rst_retry"}
+		"busy rst_updating", "dispatched rst_owner", "joined rst_repeat", "joined rst_race", "dispatched rst_stale", "dispatched rst_retry"}
 	testing.expect_value(t, len(g_restart_audit), len(want))
 	for line, i in g_restart_audit {
 		if i < len(want) do testing.expect_value(t, line, want[i])
