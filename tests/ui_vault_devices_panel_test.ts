@@ -96,3 +96,45 @@ test('bridges are split out of the device list and revoked rows are hidden', asy
   assert.match(emptyOut, /settings-devices-empty/);
   assert.match(emptyOut, /No devices yet\./);
 });
+
+test('a device list that fails to load or verify says so and never shows "Loading your devices…"', async () => {
+  const { JSDOM } = await import('jsdom');
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { Provider } = await import('react-redux');
+  const { configureStore } = await import('@reduxjs/toolkit');
+  const deviceVaultReducer = (await import('../src/ui/store/deviceVaultSlice.ts')).default;
+  const dv = await import('../src/ui/services/deviceVault.ts');
+  const { default: DevicesPanel } = await import('../src/ui/components/settings/DevicesPanel.tsx');
+  const dom = new JSDOM('<div id="root"></div>', { url: 'https://hub.example.test/#/settings/devices' });
+  const saved = new Map<string, PropertyDescriptor | undefined>();
+  for (const [key, value] of Object.entries({
+    window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Node: dom.window.Node,
+    localStorage: dom.window.localStorage, IS_REACT_ACT_ENVIRONMENT: true,
+  })) {
+    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { value, writable: true, configurable: true });
+  }
+  const consoleError = console.error;
+  console.error = () => {};
+  // No device vault is running, so fetchVerifiedChain throws: the same path as a directory that does not verify.
+  dv.stopDeviceVault();
+  const root = createRoot(dom.window.document.getElementById('root')!);
+  try {
+    const store = configureStore({ reducer: { deviceVault: deviceVaultReducer } });
+    await act(async () => root.render(React.createElement(Provider, { store }, React.createElement(DevicesPanel))));
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    const doc = dom.window.document;
+    assert.match(doc.querySelector('[data-debug-id="settings-devices-load-error"]')?.textContent || '', /Could not verify your device list/);
+    assert.doesNotMatch(doc.body.textContent || '', /Loading your devices/);
+    assert.equal(doc.querySelector('[data-debug-id="settings-devices-empty"]'), null);
+  } finally {
+    act(() => root.unmount());
+    console.error = consoleError;
+    dom.window.close();
+    for (const [key, desc] of saved) {
+      if (desc) Object.defineProperty(globalThis, key, desc);
+      else delete (globalThis as any)[key];
+    }
+  }
+});

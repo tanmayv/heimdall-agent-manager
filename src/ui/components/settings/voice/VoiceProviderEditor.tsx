@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
-import { Icon, Input, Panel, Text, Textarea } from '@ui';
+import { flushSync } from 'react-dom';
+import { Alert, Icon, Input, Panel, Text, Textarea } from '@ui';
 import { apiErrorText } from '../../../api/cookieFetch';
 import { voiceApi, voiceProtocols, type VoiceConfig, type VoiceKind, type VoiceProvider, type VoiceProtocol } from '../../../api/voice';
-import { VoiceButton, VoiceCheckbox, VoiceChoiceField, VoiceDisclosure, VoiceField, VoiceIssue, VoiceSelect, voiceGrid } from './VoiceFields';
+import { firstEmptyRequiredSelect, VoiceButton, VoiceCheckbox, VoiceChoiceField, VoiceField, VoiceIssue, VoiceSection, VoiceSelect, voiceGrid } from './VoiceFields';
+
+const inRange = (value: number, min: number, max: number) => Number.isFinite(value) && value >= min && value <= max;
 import { VoiceLocationEditor } from './VoiceLocationEditor';
 import { useVoiceChoices } from './useVoiceChoices';
 import { configWarnings, defaultConfig, prepareProvider, requiresSecret, type HeaderRow } from './voiceForm';
@@ -57,6 +60,7 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, dismissEdit
   const [rows, setRows] = useState(() => toRows(initial));
   const nextRow = useRef(rows.length);
   const [replace, setReplace] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [apiKey, setApiKey] = useState('');
   const [issue, setIssue] = useState('');
   const [busy, setBusy] = useState(false);
@@ -97,15 +101,23 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, dismissEdit
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
-    const invalid = event.currentTarget.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
+    const form = event.currentTarget;
+    // Closed sections are not rendered, so their fields cannot be validated: open them first.
+    if (!advancedOpen && !inRange(config.sample_rate, 8000, 192000)) flushSync(() => setAdvancedOpen(true));
+    const invalid = form.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
       'input:invalid, select:invalid, textarea:invalid',
     );
     if (invalid) {
-      const label = invalid.labels?.[0]?.querySelector('span')?.textContent;
+      const label = invalid.labels?.[0]?.textContent?.trim();
       setIssue(label ? label + '. ' + invalid.validationMessage : invalid.validationMessage);
-      const details = invalid.closest('details');
-      if (details) details.open = true;
       invalid.reportValidity();
+      return;
+    }
+    // The DS Select is not a native form control: check required choices here.
+    const empty = firstEmptyRequiredSelect(form);
+    if (empty) {
+      setIssue((empty.label ? empty.label + '. ' : '') + 'Choose an option.');
+      empty.control.focus();
       return;
     }
     void save();
@@ -173,12 +185,12 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, dismissEdit
           onChange={name => edit({ name })} placeholder="e.g. Speaches transcription" data-debug-id="voice-provider-name" /></VoiceField>
         <div className={voiceGrid}>
           <VoiceField label="Kind"><VoiceSelect value={config.kind} disabled={Boolean(provider)} data-debug-id="voice-provider-kind"
-            onChange={e => { const kind = e.target.value as VoiceKind; edit({ kind, protocol: voiceProtocols[kind][0], ...(config.auth_style === 'token' ? { auth_style: 'none' } : {}) }); }}>
+            onChange={value => { const kind = value as VoiceKind; edit({ kind, protocol: voiceProtocols[kind][0], ...(config.auth_style === 'token' ? { auth_style: 'none' } : {}) }); }}>
             <option value="stt">Speech to text (STT)</option><option value="tts">Text to speech (TTS)</option>
           </VoiceSelect></VoiceField>
           <VoiceField label="Protocol"><VoiceSelect value={config.protocol} data-debug-id="voice-provider-protocol"
-            onChange={e => {
-              const protocol = e.target.value as VoiceProtocol;
+            onChange={value => {
+              const protocol = value as VoiceProtocol;
               const vendor = vendorUrl(protocol);
               const location: Partial<VoiceConfig> = vendor ? vendorLocation(config.location, vendor) : {};
               const resetDraftSecrets = vendor !== vendorUrl(config.protocol) || (config.location.kind === 'url' && !!location.location);
@@ -202,16 +214,16 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, dismissEdit
           </VoiceSelect></VoiceField>
         </div>
         <VoiceLocationEditor value={config.location} onChange={location => edit({ location })} />
-        {warnings.length > 0 && <ul className="rounded-[var(--radius-lg)] border border-warning-soft bg-warning-soft p-3 text-body-sm text-warning" data-debug-id="voice-provider-warnings">
-          {warnings.map(({ label, description }) => <li key={label}>{description}</li>)}
-        </ul>}
+        {warnings.length > 0 && <div data-debug-id="voice-provider-warnings"><Alert tone="warning">
+          <ul className="space-y-1">{warnings.map(({ label, description }) => <li key={label}>{description}</li>)}</ul>
+        </Alert></div>}
         <div className="space-y-3 border-t border-subtle pt-3">
           <Text as="h4" role="heading">Connection</Text>
           <div className={voiceGrid}>
             <VoiceField label="Base path"><Input width="full" value={config.base_path} onChange={base_path => edit({ base_path })}
               placeholder="/v1" data-debug-id="voice-provider-base-path" /></VoiceField>
             <VoiceField label="Authentication"><VoiceSelect value={config.auth_style} disabled={scribeRealtime} data-debug-id="voice-provider-auth-style"
-              onChange={e => edit({ auth_style: e.target.value as VoiceConfig['auth_style'] })}>
+              onChange={value => edit({ auth_style: value as VoiceConfig['auth_style'] })}>
               <option value="none">None</option><option value="bearer">Bearer token</option>
               {config.protocol === 'deepgram-live' && <option value="token">Deepgram Token</option>}
               <option value="header">Custom header</option><option value="query">Query parameter</option>
@@ -238,7 +250,7 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, dismissEdit
               'API keys and secret header values are sealed in this browser and stored on the execution bridge.'}
           </Text>
           <fieldset className="min-w-0 space-y-2">
-            <legend className="mb-2 text-label text-primary">Custom headers</legend>
+            <legend className="mb-2"><Text as="span" role="label">Custom headers</Text></legend>
             {rows.map(row => {
               const forced = requiresSecret(config, row.name);
               const secret = row.secret || forced;
@@ -302,13 +314,13 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, dismissEdit
           {elevenLabs && <Text as="p" role="body-sm" tone="muted">
             You can save without a voice ID. Speech needs a default voice ID or a voice set in your voice profile.
           </Text>}
-          <details className="group/voice space-y-3" data-debug-id="voice-provider-advanced">
-            <VoiceDisclosure data-debug-id="voice-provider-advanced-summary">Advanced audio options</VoiceDisclosure>
+          <VoiceSection title="Advanced audio options" debugId="voice-provider-advanced-summary"
+            open={advancedOpen} onOpenChange={setAdvancedOpen}>
             <VoiceField label="Sample rate (Hz)"><Input type="number" width="full" required min={8000} max={192000} value={String(config.sample_rate)}
               onChange={value => edit({ sample_rate: Number(value) })} data-debug-id="voice-provider-sample-rate" /></VoiceField>
             <VoiceField label="Extra request JSON"><Textarea width="full" rows={3} value={config.extra_json}
               onChange={extra_json => edit({ extra_json })} data-debug-id="voice-provider-extra-json" /></VoiceField>
-          </details>
+          </VoiceSection>
         </div>
         {issue && <VoiceIssue>{issue}</VoiceIssue>}
         <VoiceButton type="submit" variant="primary" loading={busy} data-debug-id="voice-provider-save">

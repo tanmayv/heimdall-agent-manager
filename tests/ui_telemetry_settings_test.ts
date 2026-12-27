@@ -302,12 +302,23 @@ test('Telemetry page: exactly two switches, both off on a fresh profile, each sa
     assert.deepEqual(puts[1], { path: '/api/v1/me/telemetry-default', body: { enabled: true, confirm_delete: false } });
     assert.equal(h.query('settings-telemetry-bridges-toggle')!.getAttribute('aria-checked'), 'true');
 
-    // Off asks before deleting stored bridge metrics.
-    let asked = 0;
-    (h.dom.window as any).confirm = () => { asked += 1; return true; };
+    // Off asks (inline) before deleting stored bridge metrics; Cancel keeps it on.
     await act(async () => (h.query('settings-telemetry-bridges-toggle') as HTMLButtonElement).click());
     await settle();
-    assert.equal(asked, 1);
+    assert.equal(puts.length, 2, 'nothing is saved before the confirmation');
+    assert.match(h.query('settings-telemetry-bridges-confirm')!.textContent || '', /metrics stored for all your bridges are deleted/);
+    // Focus moves to the confirmation (the switch stays enabled, so it is never dropped to <body>)…
+    const toggle = h.query('settings-telemetry-bridges-toggle') as HTMLButtonElement;
+    assert.equal(toggle.disabled, false);
+    assert.equal(toggle.ownerDocument.activeElement, h.query('settings-telemetry-bridges-cancel-btn'));
+    await act(async () => (h.query('settings-telemetry-bridges-cancel-btn') as HTMLButtonElement).click());
+    assert.equal(h.query('settings-telemetry-bridges-confirm'), null);
+    // …and back to the switch on Cancel.
+    assert.equal(toggle.ownerDocument.activeElement, h.query('settings-telemetry-bridges-toggle'));
+    assert.equal(puts.length, 2);
+    await act(async () => (h.query('settings-telemetry-bridges-toggle') as HTMLButtonElement).click());
+    await act(async () => (h.query('settings-telemetry-bridges-confirm-btn') as HTMLButtonElement).click());
+    await settle();
     assert.deepEqual(puts[2], { path: '/api/v1/me/telemetry-default', body: { enabled: false, confirm_delete: true } });
   } finally {
     await h.restore();

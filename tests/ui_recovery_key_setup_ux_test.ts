@@ -189,7 +189,9 @@ test('account fingerprint is shown with an explanation, technical detail tucked 
   assert.match(out, /Account fingerprint/);
   assert.match(out, /When you add a device, it shows this code before it gets your keys/);
   assert.match(out, /AAAA-BBBB/);
-  assert.match(out, /<details[^>]*><summary[^>]*>Technical details<\/summary>/);
+  // Tucked behind a collapsed disclosure (the DS Accordion): the header shows, the detail does not.
+  assert.match(out, /<button[^>]*aria-expanded="false"[^>]*>.*Technical details/);
+  assert.doesNotMatch(out, /abc123/);
 });
 
 const exportMod = await import('../src/ui/components/settings/recoveryWordsExport.ts');

@@ -99,7 +99,7 @@ test('list, editor with inline cooldown + Retry now, reorder, and the empty stat
     await settle();
 
     // 1. The list: name, "<pick> · N models", provider badges, the help caption and New group.
-    assert.equal(q('settings-desktop-content')!.querySelector('h2')?.textContent?.trim(), 'Provider groups');
+    assert.equal(q('settings-desktop-content')!.querySelector('h1')?.textContent?.trim(), 'Provider groups');
     assert.ok(q('provider-groups-new'), 'New group sits in the header');
     assert.match(q('provider-group-row-pg_fast')!.textContent!, /Fast codingIn order · 3 models/);
     assert.match(q('provider-group-row-pg_cheap')!.textContent!, /Cheap reviewsTake turns · 2 models/);

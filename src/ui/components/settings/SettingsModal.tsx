@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Icon, Text } from '@ui';
+import { Avatar, Button, Icon, IconButton, Panel, Text } from '@ui';
 import { useDialogA11y } from '../ui/composites/useDialogA11y';
 import { useFetchExperimentsQuery } from '../../api/endpoints/settings';
 import { withApiBase } from '../../api/apiBase';
@@ -37,19 +37,19 @@ export const SETTINGS_CATEGORIES: SettingsCategory[] = [
     id: 'account',
     label: 'Account',
     title: 'Account',
-    description: 'Your profile and subscription.',
+    description: 'Your accounts, plan and usage.',
   },
   {
     id: 'appearance',
     label: 'Appearance',
     title: 'Appearance',
-    description: 'Select a theme to customize the dashboard color palette, syntax highlighting, and terminal colors.',
+    description: 'The theme for the app, code and terminals, and how you type.',
   },
   {
     id: 'notifications',
     label: 'Notifications',
     title: 'Notifications',
-    description: 'Configure desktop notifications, push alerts, and sound preferences.',
+    description: 'Alerts and sounds for events that need you. The conversation you are viewing never alerts while the app is focused.',
   },
   {
     id: 'telemetry',
@@ -61,7 +61,7 @@ export const SETTINGS_CATEGORIES: SettingsCategory[] = [
     id: 'voice',
     label: 'Voice',
     title: 'Voice',
-    description: 'Configure speech providers, test audio, and set your voice profile.',
+    description: 'Speech providers, your voice profile and audio tests.',
   },
   {
     id: 'bridges',
@@ -95,25 +95,25 @@ export const SETTINGS_CATEGORIES: SettingsCategory[] = [
   },
   {
     id: 'lsp',
-    label: 'Language Servers',
-    title: 'Language Servers (LSP)',
-    description: 'Configure Language Server Protocol servers and diagnostics.',
+    label: 'Language servers',
+    title: 'Language servers',
+    description: 'Code diagnostics and completions in the editor, per language.',
   },
   {
     id: 'templates',
     label: 'Templates',
     title: 'Templates',
-    description: 'Manage agent templates and reusable personas.',
+    description: "Personas and instructions to start agents with. Built-in templates can't be changed.",
   },
   {
     id: 'experimental',
     label: 'Experimental',
-    title: 'Experimental Flags',
-    description: 'Preview and enable experimental capabilities, developer tools, and cutting-edge workflows.',
+    title: 'Experimental',
+    description: 'Features still in development. They may change, break or be removed.',
   },
   { id: 'bots', label: 'Bots', title: 'Bots', description: 'Your personal bot on Telegram and WhatsApp.' },
   // Desktop app only, and no longer first (FTF W03): the browser has nothing to update.
-  { id: 'updates', label: 'App updates', title: 'App updates', description: 'Installed desktop version, automatic updates and restart controls.' },
+  { id: 'updates', label: 'App updates', title: 'App updates', description: 'The installed desktop app version and its updates.' },
 ];
 
 export function getVisibleSettingsCategories(lspEnabled: boolean, botsEnabled = false, desktopApp = false): SettingsCategory[] {
@@ -148,6 +148,20 @@ export interface SettingsModalProps {
   initialTab?: string;
   user?: SettingsUser;
   className?: string;
+}
+
+/** The signed-in user, at the foot of the settings navigation (desktop and phone). */
+function SettingsProfileCard({ user, debugId }: { user: SettingsUser | null; debugId: string }) {
+  const name = user?.display_name || user?.name || user?.user_id || 'Current user';
+  return (
+    <Panel padding="sm" data-debug-id={debugId} className="flex items-center gap-3">
+      <Avatar name={name} src={user?.avatar_url} size="sm" />
+      <div className="min-w-0 flex-1">
+        <Text role="label" truncate data-debug-id="settings-user-display-name" className="block">{name}</Text>
+        {user?.email ? <Text role="caption" tone="muted" truncate data-debug-id="settings-user-email" className="block">{user.email}</Text> : null}
+      </div>
+    </Panel>
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -236,11 +250,6 @@ export function SettingsModal({
     };
   }, [user]);
 
-  // User display helpers
-  const userDisplayName = currentUser?.display_name || currentUser?.name || currentUser?.user_id || 'Current user';
-  const userEmail = currentUser?.email || '';
-  const avatarInitial = (userDisplayName || 'U')[0].toUpperCase();
-
   // Find info for current tab
   const currentTabInfo = useMemo(() => {
     const effectiveTab = normalizeSettingsTab(activeTab);
@@ -255,7 +264,6 @@ export function SettingsModal({
     };
   }, [activeTab, categories]);
 
-  const sharedSurfaceTab = ['bridges', 'voice'].includes(normalizeSettingsTab(activeTab));
   const selectCategory = (id: string) => {
     if (normalizeSettingsTab(id) !== 'voice' && dismissVoiceEditor.current?.() === false) return;
     setActiveTab(id);
@@ -272,11 +280,7 @@ export function SettingsModal({
       case 'account':
         return <AccountPanel user={currentUser} />;
       case 'appearance':
-        return (
-          <div className="[&>div>div:first-child]:hidden">
-            <AppearanceSettings />
-          </div>
-        );
+        return <AppearanceSettings />;
       case 'notifications':
         return <NotificationsPanel />;
       case 'telemetry':
@@ -296,26 +300,26 @@ export function SettingsModal({
       case 'devices':
         return <DevicesPanel />;
       case 'lsp':
-        return lspEnabled ? (
-          <LspPanel />
-        ) : (
-          <div className="[&>div>div:first-child]:hidden">
-            <AppearanceSettings />
-          </div>
-        );
+        return lspEnabled ? <LspPanel /> : <AppearanceSettings />;
       case 'templates':
         return <TemplatesPanel />;
       case 'experimental':
       case 'labs':
         return <ExperimentalPanel />;
       default:
-        return (
-          <div className="[&>div>div:first-child]:hidden">
-            <AppearanceSettings />
-          </div>
-        );
+        return <AppearanceSettings />;
     }
   }
+
+  const leaveMobileSection = () => {
+    if (dismissVoiceEditor.current?.() === false) return;
+    setMobileSection(null);
+    // Leaving the mobile Voice detail must unmount an active microphone test.
+    if (headingTab === 'voice') setActiveTab(normalizeSettingsTab());
+  };
+  const backDebugId = headingTab === 'voice' ? 'voice-settings-back' : headingTab === 'bridges' ? 'providers-settings-back' : 'btn-back-mobile-settings';
+  const pageTitle = surfaceHeading?.title || currentTabInfo.title;
+  const pageDescription = surfaceHeading?.description || currentTabInfo.description;
 
   return createPortal(
     <div
@@ -338,83 +342,42 @@ export function SettingsModal({
           className ?? ''
         }`}
       >
-        {/* =============================================================== */}
-        {/* 2. Desktop / Tablet 2-Pane Layout (md:flex)                     */}
-        {/* =============================================================== */}
-        {/* Shared settings use one mounted content tree across breakpoints so resizing
-            never discards a draft or duplicates discovery requests. */}
-        <div className={`${sharedSurfaceTab && mobileSection !== null ? 'flex' : 'hidden md:flex'} flex-row w-full h-full overflow-hidden`}>
-          {/* Left Navigation Pane (w-64 border-r border-subtle bg-surface-raised/40) */}
+        {/* Every section uses one mounted content tree across breakpoints so resizing
+            never discards a draft or duplicates requests. Phones show it once a section
+            is chosen; the category list below is the phone's entry point. */}
+        <div className={`${mobileSection !== null ? 'flex' : 'hidden md:flex'} flex-row w-full h-full overflow-hidden`}>
           <aside
             data-debug-id="settings-desktop-sidebar"
-            className="hidden md:flex w-64 border-r border-subtle flex-col bg-surface-raised/40 shrink-0 h-full overflow-hidden"
+            className="hidden md:flex w-64 border-r border-subtle flex-col bg-canvas shrink-0 h-full overflow-hidden"
             aria-label="Settings sidebar"
           >
-            {/* Header: Settings */}
             <div className="px-5 pt-5 pb-2 shrink-0">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-faint">
-                Settings
-              </div>
+              <Text role="overline" tone="faint">Settings</Text>
             </div>
 
-            {/* Scrollable Categories */}
             <div className="flex-1 overflow-y-auto px-3 py-1">
-              {/* Settings Categories */}
               <nav className="space-y-0.5" aria-label="Settings categories">
                 {categories.map((category) => {
                   const isActive = activeTab === category.id || normalizeSettingsTab(activeTab) === category.id;
                   return (
-                    <button
+                    <Button
                       key={category.id}
-                      type="button"
+                      variant="ghost"
+                      width="full"
                       data-debug-id={`settings-nav-item-${category.id}`}
                       aria-current={isActive ? 'page' : undefined}
                       onClick={() => selectCategory(category.id)}
-                      className={`w-full flex items-center px-3 py-1.5 rounded-lg text-sm text-left transition-colors ${
-                        isActive
-                          ? 'bg-surface-raised text-primary font-medium shadow-sm'
-                          : 'text-muted hover:text-primary hover:bg-surface-raised/60'
-                      }`}
+                      className={isActive ? 'bg-neutral-soft' : undefined}
                     >
-                      <span className="truncate">{category.label}</span>
-                    </button>
+                      <span className="min-w-0 flex-1 truncate text-left">{category.label}</span>
+                    </Button>
                   );
                 })}
               </nav>
             </div>
 
-            {/* User Profile Card */}
-            <div className="shrink-0 border-t border-subtle p-3 space-y-1 bg-surface-raised/30">
-              <div
-                data-debug-id="settings-user-profile-card"
-                className="flex items-center gap-2.5 rounded-xl p-2 bg-surface/60 border border-subtle/60 mt-2"
-              >
-                <div className="h-8 w-8 rounded-full bg-neutral-soft text-primary font-bold text-xs flex items-center justify-center shrink-0 border border-subtle">
-                  {currentUser?.avatar_url ? (
-                    <img
-                      src={currentUser.avatar_url}
-                      alt={userDisplayName}
-                      className="h-full w-full rounded-full object-cover"
-                    />
-                  ) : (
-                    avatarInitial
-                  )}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div
-                    data-debug-id="settings-user-display-name"
-                    className="truncate text-xs font-semibold text-primary"
-                  >
-                    {userDisplayName}
-                  </div>
-                  <div
-                    data-debug-id="settings-user-email"
-                    className="truncate text-[10.5px] text-muted"
-                  >
-                    {userEmail}
-                  </div>
-                </div>
-              </div>
+            <div className="shrink-0 border-t border-subtle p-3">
+              <SettingsProfileCard user={currentUser} debugId="settings-user-profile-card" />
             </div>
           </aside>
 
@@ -423,51 +386,31 @@ export function SettingsModal({
             data-debug-id="settings-desktop-content"
             className="min-w-0 flex-1 flex flex-col overflow-hidden bg-surface h-full"
           >
-            {/* Header: title, description, and Close button (X) */}
+            {/* One page header for every section: title, one description, close. */}
             <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-4 px-4 md:flex md:px-8 pt-4 md:pt-7 pb-4 shrink-0">
-              {sharedSurfaceTab ? <button type="button" data-debug-id={headingTab === 'voice' ? 'voice-settings-back' : 'providers-settings-back'} onClick={() => {
-                if (dismissVoiceEditor.current?.() === false) return;
-                setMobileSection(null);
-                // Leaving the mobile Voice detail must unmount an active microphone test.
-                if (headingTab === 'voice') setActiveTab(normalizeSettingsTab());
-              }} className="mb-2 col-span-2 inline-flex min-h-11 items-center gap-2 self-start justify-self-start rounded-[var(--radius-md)] px-2 text-body-sm text-accent hover:bg-neutral-soft focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus md:hidden"><Icon name="chevron-left" size="sm" /> Settings</button> : null}
-              <div className="min-w-0 flex-1">
-                {sharedSurfaceTab ? (
-                  <div className="space-y-2 break-words">
-                    {surfaceHeading?.breadcrumb ? <Text role="overline" tone="muted">{surfaceHeading.breadcrumb}</Text> : null}
-                    <Text ref={surfaceHeadingRef} as="h1" role="display" tabIndex={-1}>
-                      {surfaceHeading?.title || currentTabInfo.title}
-                    </Text>
-                    <Text role="body" tone="muted">{surfaceHeading?.description || currentTabInfo.description}</Text>
-                  </div>
-                ) : (
-                  <>
-                    <h2 className="text-xl font-semibold text-primary tracking-tight">
-                      {currentTabInfo.title}
-                    </h2>
-                    {currentTabInfo.description && (
-                      <p className="mt-1 text-sm text-muted">
-                        {currentTabInfo.description}
-                      </p>
-                    )}
-                  </>
-                )}
+              <Button variant="ghost" size="sm" data-debug-id={backDebugId} onClick={leaveMobileSection}
+                leading={<Icon name="chevron-left" size="sm" />}
+                className="mb-2 col-span-2 min-h-11 self-start justify-self-start md:hidden">
+                Settings
+              </Button>
+              <div className="min-w-0 flex-1 space-y-2 break-words">
+                {surfaceHeading?.breadcrumb ? <Text role="overline" tone="muted">{surfaceHeading.breadcrumb}</Text> : null}
+                <Text ref={surfaceHeadingRef} as="h1" role="display" tabIndex={-1}>{pageTitle}</Text>
+                {pageDescription ? <Text role="body" tone="muted">{pageDescription}</Text> : null}
               </div>
               {headingTab === 'provider-groups' ? (
                 <div className="hidden shrink-0 md:block md:ml-4">
                   <ProviderGroupsHeaderAction />
                 </div>
               ) : null}
-              <button
-                type="button"
+              <IconButton
+                icon="close"
+                label="Close"
                 onClick={close}
                 data-debug-id="settings-modal-close-button"
                 data-testid="settings-modal-close-button"
-                aria-label="Close"
-                className="inline-flex size-11 shrink-0 items-center justify-center rounded-[var(--radius-md)] text-muted transition-colors hover:bg-neutral-soft hover:text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus md:ml-4 md:size-8"
-              >
-                <Icon name="close" size="md" />
-              </button>
+                className="shrink-0 md:ml-4"
+              />
             </div>
 
             {/* Body: scrollable container rendering the active tab content */}
@@ -477,114 +420,37 @@ export function SettingsModal({
           </main>
         </div>
 
-        {/* =============================================================== */}
-        {/* 3. Mobile Presentation (<768px): Full viewport Master-Detail    */}
-        {/* =============================================================== */}
-        <div className={`${sharedSurfaceTab && mobileSection !== null ? 'hidden' : 'flex md:hidden'} flex-col w-full h-full overflow-hidden`}>
-          {mobileSection === null ? (
-            /* Master View: Full-screen list of all categories and projects */
-            <div
-              data-debug-id="settings-mobile-master-view"
-              className="flex flex-col h-full w-full bg-surface overflow-hidden"
-            >
-              {/* Sticky top header with Settings title and close X button */}
-              <div className="sticky top-0 z-10 flex h-14 items-center justify-between border-b border-subtle bg-surface px-4 shrink-0">
-                <h1 className="text-lg font-semibold text-primary">Settings</h1>
-                <button
-                  type="button"
-                  onClick={close}
-                  data-debug-id="btn-close-mobile-settings-master"
-                  aria-label="Close"
-                  className="flex h-11 w-11 items-center justify-center rounded-lg text-muted hover:bg-surface-raised hover:text-primary focus-visible:outline-none focus-visible:shadow-focus"
-                >
-                  <Icon name="close" size="md" />
-                </button>
-              </div>
-
-              {/* Scrollable list with chevron icons, touch targets >= 44px */}
-              <div className="flex-1 overflow-y-auto px-4 py-3 space-y-4">
-                {/* Categories */}
-                <div className="space-y-1">
-                  {categories.map((category) => (
-                    <button
-                      key={category.id}
-                      type="button"
-                      data-debug-id={`mobile-nav-item-${category.id}`}
-                      onClick={() => {
-                        selectCategory(category.id);
-                      }}
-                      className="flex min-h-[44px] w-full items-center justify-between rounded-xl px-3 py-2.5 text-left text-sm font-medium text-primary hover:bg-surface-raised active:bg-surface-raised transition-colors"
-                    >
-                      <span>{category.label}</span>
-                      <Icon name="chevron-right" size="sm" className="text-muted shrink-0" />
-                    </button>
-                  ))}
-                </div>
-
-                {/* User profile card at bottom */}
-                <div
-                  data-debug-id="mobile-user-profile-card"
-                  className="flex items-center gap-3 rounded-xl p-3 bg-surface-raised/40 border border-subtle mt-4"
-                >
-                  <div className="h-10 w-10 rounded-full bg-neutral-soft text-primary font-bold text-sm flex items-center justify-center shrink-0 border border-subtle">
-                    {currentUser?.avatar_url ? (
-                      <img
-                        src={currentUser.avatar_url}
-                        alt={userDisplayName}
-                        className="h-full w-full rounded-full object-cover"
-                      />
-                    ) : (
-                      avatarInitial
-                    )}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm font-semibold text-primary">
-                      {userDisplayName}
-                    </div>
-                    <div className="truncate text-xs text-muted">
-                      {userEmail}
-                    </div>
-                  </div>
-                </div>
-              </div>
+        {/* Phones (<768px): the category list, until a section is chosen. */}
+        {mobileSection === null ? (
+          <div
+            data-debug-id="settings-mobile-master-view"
+            className="flex md:hidden flex-col h-full w-full bg-surface overflow-hidden"
+          >
+            <div className="sticky top-0 z-10 flex h-14 items-center justify-between border-b border-subtle bg-surface px-4 shrink-0">
+              <Text as="h1" role="heading">Settings</Text>
+              <IconButton icon="close" label="Close" onClick={close} data-debug-id="btn-close-mobile-settings-master" />
             </div>
-          ) : (
-            /* Detail View: Category settings view with sticky top header (< Back, title, close X) */
-            <div
-              data-debug-id="settings-mobile-detail-view"
-              className="flex flex-col h-full w-full bg-surface overflow-hidden"
-            >
-              <div className="sticky top-0 z-10 flex h-14 items-center justify-between border-b border-subtle bg-surface px-3 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setMobileSection(null)}
-                  data-debug-id="btn-back-mobile-settings"
-                  className="flex min-h-[44px] items-center gap-1.5 rounded-lg px-2 text-sm font-medium text-muted hover:text-primary focus-visible:outline-none focus-visible:shadow-focus transition-colors"
-                >
-                  <Icon name="chevron-left" size="md" />
-                  <span>Back</span>
-                </button>
-                <h2 className="text-base font-semibold text-primary truncate max-w-[180px] text-center">
-                  {currentTabInfo.title}
-                </h2>
-                <button
-                  type="button"
-                  onClick={close}
-                  data-debug-id="btn-close-mobile-settings-detail"
-                  aria-label="Close"
-                  className="flex h-11 w-11 items-center justify-center rounded-lg text-muted hover:bg-surface-raised hover:text-primary focus-visible:outline-none focus-visible:shadow-focus"
-                >
-                  <Icon name="close" size="md" />
-                </button>
-              </div>
 
-              {/* Detail Content Body */}
-              <div className="flex-1 overflow-y-auto p-4">
-                {!sharedSurfaceTab ? renderTabContent(mobileSection) : null}
-              </div>
+            <div className="flex-1 overflow-y-auto px-4 py-3 space-y-4">
+              <nav className="space-y-1" aria-label="Settings categories">
+                {categories.map((category) => (
+                  <Button
+                    key={category.id}
+                    variant="ghost"
+                    width="full"
+                    data-debug-id={`mobile-nav-item-${category.id}`}
+                    onClick={() => selectCategory(category.id)}
+                    trailing={<Icon name="chevron-right" size="sm" className="text-muted shrink-0" />}
+                    className="min-h-11"
+                  >
+                    <span className="min-w-0 flex-1 truncate text-left">{category.label}</span>
+                  </Button>
+                ))}
+              </nav>
+              <SettingsProfileCard user={currentUser} debugId="mobile-user-profile-card" />
             </div>
-          )}
-        </div>
+          </div>
+        ) : null}
       </div>
     </div>,
     document.body,

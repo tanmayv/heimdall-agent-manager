@@ -82,7 +82,7 @@ import { setTheme } from '../../store/themeSlice';
 import ProjectLaunchModal from '../projects/ProjectLaunchModal';
 import HomePage from '../home/HomePage';
 import ErrorBoundary from './ErrorBoundary';
-import { resolveSettingsTab } from '../../utils/settingsRouting';
+import { resolveSettingsTab, settingsRouteRedirect } from '../../utils/settingsRouting';
 import { useShortcuts } from '../../services/shortcuts/ShortcutContext';
 import { useRegisterActions } from '../../services/shortcuts/useRegisterActions';
 import {
@@ -412,19 +412,6 @@ function routeBreadcrumbs(path: string, conversations: ConversationSummary[] = [
 function Breadcrumbs({ crumbs }: { crumbs: BreadcrumbCrumb[] }) {
   const linked = crumbs.map((crumb) => ({ ...crumb, href: crumb.href ? shellHash(crumb.href) : undefined }));
   return <UiBreadcrumbs data-debug-id="shell-breadcrumbs" crumbs={linked} />;
-}
-
-function SettingsSubNav({ path }: { path: string }) {
-  const experimentsQuery = useFetchExperimentsQuery();
-  const lspEnabled = Boolean(experimentsQuery.data?.flags?.find((f) => f.key === 'lsp')?.enabled);
-  const nav = lspEnabled
-    ? [...SETTINGS_NAV, { path: '/settings/lsp', label: 'Language Servers' }]
-    : SETTINGS_NAV;
-  return <nav data-debug-id="settings-sub-nav" className="mb-5 -mx-1 flex w-full max-w-full flex-nowrap gap-2 overflow-x-auto overscroll-x-contain rounded-2xl border border-subtle bg-surface p-2 [-webkit-overflow-scrolling:touch] sm:mx-0 sm:flex-wrap">{nav.map((item) => {
-    const active = path === item.path || path.startsWith(`${item.path}/`) || (path === '/settings' && item.path === '/settings/bridges');
-    const debugKey = item.label.toLowerCase().replace(/\s+/g, '-');
-    return <a key={item.path} data-debug-id={`settings-sub-nav-${debugKey}`} href={shellHash(item.path)} className={`inline-flex min-h-[44px] shrink-0 items-center rounded-xl px-4 py-2 text-sm font-semibold ${active ? 'bg-accent text-accent-fg' : 'text-muted hover:bg-surface-raised hover:text-primary'}`}>{item.label}</a>;
-  })}</nav>;
 }
 
 function shellHash(path: string): string {
@@ -1131,7 +1118,7 @@ function RouteOutlet({
     : '';
 
   // REQ-LSP-CFG-2: the LSP route is gated on the 'lsp' experiment flag HERE, not only in
-  // SettingsSubNav — hiding the nav entry does nothing for a direct visit or a bookmark.
+  // the Settings nav — hiding the nav entry does nothing for a direct visit or a bookmark.
   // Nav and route read the same flag so they can never disagree.
   const experimentsQuery = useFetchExperimentsQuery();
   const lspEnabled = Boolean(experimentsQuery.data?.flags?.find((f) => f.key === 'lsp')?.enabled);
@@ -1236,8 +1223,6 @@ function RouteOutlet({
             : 'mx-auto flex min-h-full w-full max-w-6xl min-w-0 flex-col items-start overflow-x-hidden px-0 py-2 sm:px-4 sm:py-4 lg:px-5 lg:py-5 [&>*]:max-w-full'
         }
       >
-        {/* Do not render SettingsSubNav when SettingsModal is active */}
-        {!path.startsWith('/settings') && path.startsWith('/settings') ? <SettingsSubNav path={path} /> : null}
         <ErrorBoundary resetKey={path} label={routeTitle(path)}>
         <Suspense fallback={<p data-debug-id="shell-route-loading" className="text-sm text-muted">Loading…</p>}>
         {lspFlagPending ? (
@@ -1448,7 +1433,7 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
   const attentionUnseen = attentionTotal !== null && attentionTotal > attentionSeenTotal;
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [launchModalProject, setLaunchModalProject] = useState<{ projectId: string; name: string } | null>(null);
-  const [settingsModalOpen, setSettingsModalOpenState] = useState<boolean>(() => routeFromLocation().startsWith('/settings'));
+  const [settingsModalOpen, setSettingsModalOpenState] = useState<boolean>(() => routeFromLocation().startsWith('/settings') && !settingsRouteRedirect(routeFromLocation()));
   // SettingsModal is lazy: mount it on first open, then keep it mounted so closing
   // behaves exactly as before.
   const [settingsModalLoaded, setSettingsModalLoaded] = useState(settingsModalOpen);
@@ -1832,6 +1817,12 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
 
   useEffect(() => {
     const update = () => {
+      const redirect = settingsRouteRedirect(routeFromLocation());
+      if (redirect) {
+        // Replace, not push: Back must not bounce the user into the old route again.
+        window.history.replaceState(window.history.state, '', buildRouteHash(redirect, routeSearchFromLocation()));
+        setSettingsModalOpenState(false);
+      }
       const current = routeFromLocation();
       setPath(current);
       setRouteSearch(routeSearchFromLocation());

@@ -36,6 +36,12 @@ try {
   const url = 'http://127.0.0.1:' + address.port + fixturePath;
   browser = await chromium.launch({ executablePath: CHROMIUM, args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
   const byId = (page, id) => page.locator('[data-debug-id="' + id + '"]');
+  // The voice editors use the DS Select (a combobox button + listbox), not a native <select>.
+  const chooseValue = async (page, id, value) => {
+    await byId(page, id).click();
+    await page.locator('[role="option"][data-value="' + value + '"]').click();
+    assert.equal(await byId(page, id).getAttribute('data-value'), value);
+  };
   const locally = page => page.route('**/*', route => new URL(route.request().url()).origin === new URL(url).origin ? route.continue() : route.abort());
   const assertFits = page => byId(page, 'voice-settings').evaluate(panel => {
     const { clientWidth } = document.documentElement;
@@ -48,7 +54,7 @@ try {
     return bounds.width <= clientWidth && panel.scrollWidth <= panel.clientWidth + 1 && overflow.length === 0;
   });
   async function deepgramTests(page, source, viewport) {
-    await byId(page, 'voice-test-stt-provider').selectOption('vp_deepgram');
+    await chooseValue(page, 'voice-test-stt-provider', 'vp_deepgram');
     let sentClip;
     for (const [button, status] of [
       ['stt', 'Transcription passed.'],
@@ -120,13 +126,13 @@ try {
     await byId(page, 'voice-profile-timing-summary').click();
     await capture('voice-test-panel', 'tests');
     await byId(page, 'voice-provider-add').click();
-    await byId(page, 'voice-provider-kind').selectOption('tts');
-    await byId(page, 'voice-provider-protocol').selectOption('elevenlabs-stream-input');
+    await chooseValue(page, 'voice-provider-kind', 'tts');
+    await chooseValue(page, 'voice-provider-protocol', 'elevenlabs-stream-input');
     await capture('voice-provider-protocol', 'elevenlabs', 'center');
     await respondToDiscard(page, true, () => byId(page, 'voice-provider-editor-close').click());
     await byId(page, 'voice-provider-editor').waitFor({ state: 'detached' });
     await byId(page, 'voice-provider-add').click();
-    await byId(page, 'voice-provider-protocol').selectOption('elevenlabs-realtime-stt');
+    await chooseValue(page, 'voice-provider-protocol', 'elevenlabs-realtime-stt');
     assert.equal(await byId(page, 'voice-provider-model').inputValue(), 'scribe_v2_realtime');
     assert.equal(await byId(page, 'voice-provider-auth-name').inputValue(), 'xi-api-key');
     assert.equal(await byId(page, 'voice-location-url').inputValue(), 'https://api.elevenlabs.io');
@@ -190,13 +196,13 @@ try {
   const profileLanguage = byId(page, 'voice-profile-language-mode');
   assert.ok(await profileLanguage.evaluate(select => {
     const styles = getComputedStyle(select);
-    const color = document.createElement('span');
-    color.style.color = 'var(--color-border-subtle)';
-    select.parentElement.append(color);
-    const expected = getComputedStyle(color).color;
-    color.remove();
+    const surface = document.createElement('span');
+    surface.className = 'bg-surface';
+    select.parentElement.append(surface);
+    const expected = getComputedStyle(surface).backgroundColor;
+    surface.remove();
     return styles.backgroundColor === expected && styles.backgroundColor !== getComputedStyle(select.closest('[data-debug-id="voice-profile"]')).backgroundColor;
-  }), 'Voice fields use the theme’s bg-400 token, separate from the panel');
+  }), 'Voice fields use the DS Select surface token, separate from the panel');
   await byId(page, 'voice-provider-edit-vp_custom').click();
   await byId(page, 'voice-location-url').scrollIntoViewIfNeeded();
   const phoneModel = page.getByRole('combobox', { name: 'Model', exact: true });
@@ -224,7 +230,7 @@ try {
   const mobileRecording = await deepgramTests(page, 'recording', 'mobile');
   assert.ok(!desktopRecording.equals(desktopSample), 'desktop sends the recording instead of the built-in sample');
   assert.ok(!mobileRecording.equals(mobileSample), 'mobile sends the recording instead of the built-in sample');
-  await byId(page, 'voice-test-stt-provider').selectOption('vp_stt');
+  await chooseValue(page, 'voice-test-stt-provider', 'vp_stt');
 
   // Keep coverage for a non-Deepgram provider using the same recorded clip.
   await byId(page, 'voice-test-roundtrip').click();
