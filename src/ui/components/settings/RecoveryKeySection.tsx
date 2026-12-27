@@ -6,7 +6,7 @@
 // (which needs the key), is offered.
 
 import React, { useEffect, useState } from 'react';
-import { Alert, Button, ButtonLink, Icon, Input, Text } from '@ui';
+import { Alert, Button, ButtonLink, Icon, Input, Panel, SectionHeader, Text } from '@ui';
 import { copyRecoveryWords, downloadRecoveryWords, printRecoveryWords } from './recoveryWordsExport';
 import { buildRouteHash } from '../../utils/appLocation';
 import { generate12RecoveryWords, hexToBytes } from '../../utils/vaultCrypto';
@@ -107,19 +107,21 @@ export function RecoveryKeySection({ hasRecoveryKey, onChanged, autoStart = fals
   };
 
   return (
-    <section data-debug-id="settings-recovery-key">
-      <h2 className="text-base font-semibold text-primary">Recovery key</h2>
-      <p data-debug-id="settings-recovery-key-status" className="text-xs text-muted">{recoveryKeyStatusText(hasRecoveryKey, step.kind)}</p>
-      {step.kind === 'idle' ? (
-        <Button size="sm" variant={hasRecoveryKey ? 'secondary' : 'primary'} className="mt-2" data-debug-id={hasRecoveryKey ? 'settings-recovery-key-replace-btn' : 'settings-recovery-key-create-btn'} onClick={start}>
-          {hasRecoveryKey ? 'Replace recovery key' : 'Create recovery key'}
-        </Button>
-      ) : null}
+    <Panel data-debug-id="settings-recovery-key">
+      <SectionHeader
+        title="Recovery key"
+        description={<span data-debug-id="settings-recovery-key-status">{recoveryKeyStatusText(hasRecoveryKey, step.kind)}</span>}
+        actions={step.kind === 'idle' ? (
+          <Button size="sm" variant={hasRecoveryKey ? 'secondary' : 'primary'} data-debug-id={hasRecoveryKey ? 'settings-recovery-key-replace-btn' : 'settings-recovery-key-create-btn'} onClick={start}>
+            {hasRecoveryKey ? 'Replace recovery key' : 'Create recovery key'}
+          </Button>
+        ) : undefined}
+      />
       {step.kind === 'show' ? (
-        <div data-debug-id="settings-recovery-key-words" className="mt-2 flex flex-col gap-2 rounded-lg border border-subtle p-3">
-          <p className="text-xs text-primary">Write these 12 words down, in order. They are shown once and never stored; anyone with them can restore your vault.</p>
-          <ol className="grid grid-cols-3 gap-1 font-mono text-sm text-primary">
-            {step.words.map((w, i) => <li key={i} data-debug-id={`settings-recovery-key-word-${i + 1}`}>{i + 1}. {w}</li>)}
+        <Panel tone="sunken" padding="sm" data-debug-id="settings-recovery-key-words" className="mt-3 flex flex-col gap-3">
+          <Text as="p" role="body-sm">Write these 12 words down, in order. They are shown once and never stored; anyone with them can restore your vault.</Text>
+          <ol className="grid grid-cols-2 gap-1 sm:grid-cols-3">
+            {step.words.map((w, i) => <li key={i} data-debug-id={`settings-recovery-key-word-${i + 1}`}><Text as="code" role="code">{i + 1}. {w}</Text></li>)}
           </ol>
           <div data-debug-id="settings-recovery-key-export" className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="ghost" leading={<Icon name="copy" size="sm" />} data-debug-id="settings-recovery-key-copy-btn" onClick={() => void runExport('Copied to the clipboard.', () => copyRecoveryWords(step.words))}>Copy</Button>
@@ -132,14 +134,14 @@ export function RecoveryKeySection({ hasRecoveryKey, onChanged, autoStart = fals
             <Button size="sm" variant="primary" data-debug-id="settings-recovery-key-written-btn" onClick={() => setStep({ kind: 'confirm', words: step.words, entropyHex: step.entropyHex, positions: pickConfirmPositions() })}>I wrote them down</Button>
             <Button size="sm" variant="ghost" data-debug-id="settings-recovery-key-cancel-btn" onClick={cancel}>Cancel</Button>
           </div>
-        </div>
+        </Panel>
       ) : null}
       {step.kind === 'confirm' ? (
-        <div data-debug-id="settings-recovery-key-confirm" className="mt-2 flex flex-col gap-2 rounded-lg border border-subtle p-3">
-          <p className="text-xs text-primary">Enter these words from your list to confirm.</p>
+        <Panel tone="sunken" padding="sm" data-debug-id="settings-recovery-key-confirm" className="mt-3 flex flex-col gap-2">
+          <Text as="p" role="body-sm">Enter these words from your list to confirm.</Text>
           {step.positions.map((p, i) => (
-            <label key={p} className="flex items-center gap-2 text-xs text-muted">
-              <span data-debug-id={`settings-recovery-key-confirm-label-${i}`} className="w-16 shrink-0 tabular-nums">Word {p + 1}</span>
+            <label key={p} className="flex items-center gap-2">
+              <Text as="span" role="label" tone="muted" data-debug-id={`settings-recovery-key-confirm-label-${i}`} className="w-16 shrink-0 tabular-nums">Word {p + 1}</Text>
               <Input id={`settings-recovery-key-confirm-${i}`} data-debug-id={`settings-recovery-key-confirm-input-${i}`} className="min-w-0 max-w-xs flex-1" value={typed[i]} onChange={(v: string) => setTyped((t) => t.map((x, j) => (j === i ? v : x)))} />
             </label>
           ))}
@@ -147,13 +149,13 @@ export function RecoveryKeySection({ hasRecoveryKey, onChanged, autoStart = fals
             <Button size="sm" variant="primary" data-debug-id="settings-recovery-key-confirm-btn" loading={busy} onClick={() => void finish()}>{hasRecoveryKey ? 'Replace recovery key' : 'Create recovery key'}</Button>
             <Button size="sm" variant="ghost" data-debug-id="settings-recovery-key-confirm-cancel-btn" onClick={cancel}>Cancel</Button>
           </div>
-        </div>
+        </Panel>
       ) : null}
-      {notice ? <div data-debug-id="settings-recovery-key-notice" className="mt-2"><Alert tone="success">
+      {notice ? <div data-debug-id="settings-recovery-key-notice" className="mt-3"><Alert tone="success">
         {notice}
         {created ? <div className="mt-2"><ButtonLink size="sm" variant="primary" href={buildRouteHash('/settings/bridges', '')} data-debug-id="settings-recovery-key-next-bridge">Next: add a bridge</ButtonLink></div> : null}
       </Alert></div> : null}
-      {error ? <div data-debug-id="settings-recovery-key-error" className="mt-2"><Alert tone="danger">{error}</Alert></div> : null}
-    </section>
+      {error ? <div data-debug-id="settings-recovery-key-error" className="mt-3"><Alert tone="danger">{error}</Alert></div> : null}
+    </Panel>
   );
 }

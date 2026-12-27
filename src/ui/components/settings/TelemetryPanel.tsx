@@ -1,5 +1,7 @@
-import { useState } from 'react';
-import { Toggle } from '@ui';
+import { useState, type ReactNode } from 'react';
+import { Alert, Button, Panel, Toggle } from '@ui';
+import { apiErrorText } from '../../api/cookieFetch';
+import { SettingsRow } from './SettingsRow';
 import {
   useFetchExperimentsQuery,
   useFetchTelemetryDefaultEnabledQuery,
@@ -18,10 +20,6 @@ export const PRODUCT_ANALYTICS_HELP = 'Usage events (app opened, sign-in, first 
 export const PRODUCT_ANALYTICS_DESKTOP_HELP = ' On the desktop app this install must be switched on too.';
 export const BRIDGE_TELEMETRY_HELP = 'CPU, memory and disk usage, recall and search counts and timings (never query text) and diagnostic logs, sent from all your bridges to this Hub.';
 
-function errorText(err: any, fallback: string): string {
-  return String(err?.message || err?.data?.error || err?.error || fallback);
-}
-
 interface RowProps {
   id: string;
   label: string;
@@ -31,23 +29,20 @@ interface RowProps {
   error: string;
   loadError?: string;
   onChange: (checked: boolean) => void;
+  children?: ReactNode;
 }
 
-function TelemetryRow({ id, label, help, checked, disabled, error, loadError, onChange }: RowProps) {
+function TelemetryRow({ id, label, help, checked, disabled, error, loadError, onChange, children }: RowProps) {
+  const controlId = `settings-telemetry-${id}-toggle`;
   return (
-    <div data-debug-id={`settings-telemetry-${id}`} className="p-4">
-      <div className="flex items-start justify-between gap-4">
-        <div className="min-w-0">
-          <label htmlFor={`settings-telemetry-${id}-toggle`} className="text-sm font-semibold text-primary">{label}</label>
-          <p id={`settings-telemetry-${id}-help`} className="mt-1 text-xs text-muted">{help}</p>
-        </div>
-        <Toggle id={`settings-telemetry-${id}-toggle`} aria-label={label} aria-describedby={`settings-telemetry-${id}-help`}
-          data-debug-id={`settings-telemetry-${id}-toggle`} className="shrink-0" mobileTouchTarget
-          disabled={disabled} checked={checked} onChange={onChange} />
-      </div>
-      {loadError ? <p role="alert" className="mt-2 text-sm text-danger">{loadError}</p> : null}
-      {error ? <p role="alert" className="mt-2 text-sm text-danger">{error}</p> : null}
-    </div>
+    <SettingsRow data-debug-id={`settings-telemetry-${id}`} controlId={controlId} label={label} description={help}
+      control={<Toggle id={controlId} aria-label={label} aria-describedby={`${controlId}-help`}
+        data-debug-id={controlId} mobileTouchTarget
+        disabled={disabled} checked={checked} onChange={onChange} />}>
+      {loadError ? <div className="mt-2"><Alert tone="danger">{loadError}</Alert></div> : null}
+      {error ? <div className="mt-2"><Alert tone="danger">{error}</Alert></div> : null}
+      {children}
+    </SettingsRow>
   );
 }
 
@@ -68,7 +63,7 @@ function ProductAnalyticsRow({ platform: forced }: { platform?: AnalyticsPlatfor
       await setExperiment({ key: PRODUCT_ANALYTICS_FLAG_KEY, enabled }).unwrap();
       if (enabled && desktop) setInstallConsent(userId, true);
     } catch (err: any) {
-      setError(errorText(err, 'Failed to update product analytics'));
+      setError(apiErrorText(err, 'Could not change product analytics. Try again.'));
     }
   }
 
@@ -76,7 +71,7 @@ function ProductAnalyticsRow({ platform: forced }: { platform?: AnalyticsPlatfor
     <TelemetryRow id="analytics" label="Product analytics" help={PRODUCT_ANALYTICS_HELP + (desktop ? PRODUCT_ANALYTICS_DESKTOP_HELP : '')}
       checked={checked} error={error} onChange={(next) => void toggle(next)}
       disabled={!userId || !experiments.data || experiments.isError || saving.isLoading}
-      loadError={experiments.isError ? 'Unable to load the product analytics setting.' : ''} />
+      loadError={experiments.isError ? 'Could not load this setting. Reopen Settings to try again.' : ''} />
   );
 }
 
@@ -84,29 +79,46 @@ function BridgeTelemetryRow() {
   const query = useFetchTelemetryDefaultEnabledQuery();
   const [save, saving] = useSaveTelemetryDefaultEnabledMutation();
   const [error, setError] = useState('');
-  async function toggle(enabled: boolean) {
-    if (!enabled && !window.confirm('Turn off bridge telemetry and delete the metrics stored for all your bridges?')) return;
+  // Turning off deletes stored metrics, so it asks first (inline, like other destructive settings).
+  const [confirmOff, setConfirmOff] = useState(false);
+  async function apply(enabled: boolean) {
     setError('');
+    setConfirmOff(false);
     try {
       await save({ enabled, confirmDelete: !enabled }).unwrap();
     } catch (err: any) {
-      setError(errorText(err, 'Failed to update bridge telemetry'));
+      setError(apiErrorText(err, 'Could not change bridge telemetry. Try again.'));
     }
   }
   return (
     <TelemetryRow id="bridges" label="Bridge telemetry" help={BRIDGE_TELEMETRY_HELP}
-      checked={query.data?.enabled ?? false} error={error} onChange={(next) => void toggle(next)}
-      disabled={!query.data || query.isError || saving.isLoading}
-      loadError={query.isError ? 'Unable to load the bridge telemetry setting.' : ''} />
+      checked={query.data?.enabled ?? false} error={error}
+      onChange={(next) => { if (next) void apply(true); else setConfirmOff(true); }}
+      disabled={!query.data || query.isError || saving.isLoading || confirmOff}
+      loadError={query.isError ? 'Could not load this setting. Reopen Settings to try again.' : ''}>
+      {confirmOff ? (
+        <div className="mt-3" data-debug-id="settings-telemetry-bridges-confirm">
+          <Alert tone="warning" title="Turn off bridge telemetry?">
+            The metrics stored for all your bridges are deleted.
+            <div className="mt-2 flex flex-wrap gap-2">
+              <Button size="sm" variant="danger" data-debug-id="settings-telemetry-bridges-confirm-btn" onClick={() => void apply(false)}>Turn off and delete</Button>
+              <Button size="sm" variant="ghost" data-debug-id="settings-telemetry-bridges-cancel-btn" onClick={() => setConfirmOff(false)}>Cancel</Button>
+            </div>
+          </Alert>
+        </div>
+      ) : null}
+    </TelemetryRow>
   );
 }
 
 /** Settings → Telemetry: product analytics and bridge telemetry, both off by default. */
 export default function TelemetryPanel({ platform }: { platform?: AnalyticsPlatform } = {}) {
   return (
-    <section data-debug-id="settings-telemetry" className="divide-y divide-subtle rounded-xl border border-subtle bg-surface">
-      <ProductAnalyticsRow platform={platform} />
-      <BridgeTelemetryRow />
-    </section>
+    <Panel data-debug-id="settings-telemetry">
+      <div className="divide-y divide-subtle">
+        <ProductAnalyticsRow platform={platform} />
+        <BridgeTelemetryRow />
+      </div>
+    </Panel>
   );
 }

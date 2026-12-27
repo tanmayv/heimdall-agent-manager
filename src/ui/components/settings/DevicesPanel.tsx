@@ -8,7 +8,7 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import { useSelector } from 'react-redux';
-import { Alert, Button, StatusPill, Text } from '@ui';
+import { Accordion, Alert, Badge, Button, ButtonLink, Link, Panel, SectionHeader, StatusPill, Text } from '@ui';
 import { selectDeviceVault } from '../../store/deviceVaultSlice';
 import { buildDeviceRows, FIRST_DEVICE_LABEL, splitDeviceRows, type DeviceRow } from '../../utils/devicesPanelModel';
 import { cancelVaultReset, denyPendingDevice, fetchVerifiedChain, revokeDevice } from '../../services/deviceVault';
@@ -17,6 +17,7 @@ import { RecoveryKeySection } from './RecoveryKeySection';
 
 const KIND_LABEL: Record<string, string> = { browser: 'Browser', recovery: 'Recovery key' };
 const STATUS_TONE = { approved: 'success', pending: 'warning', revoked: 'neutral', untrusted: 'danger' } as const;
+const STATUS_LABEL: Record<string, string> = { approved: 'Approved', pending: 'Waiting for approval', revoked: 'Revoked', untrusted: 'Not verified, has no keys' };
 
 function when(iso: string): string {
   const t = Date.parse(iso);
@@ -37,49 +38,35 @@ export interface DevicesListProps {
 /** Presentational list. The current device never gets a revoke button. */
 export function DevicesList({ rows, busyId, confirmRevokeId, onRevoke, onConfirmRevoke, onCancelRevoke, onDeny, emptyText = 'No devices.' }: DevicesListProps) {
   const section = 'settings-devices';
-  if (rows.length === 0) return <p data-debug-id={`${section}-empty`} className="text-sm text-muted">{emptyText}</p>;
+  if (rows.length === 0) return <Text as="p" role="body-sm" tone="muted" data-debug-id={`${section}-empty`}>{emptyText}</Text>;
   return (
-    <ul data-debug-id={`${section}-list`} className="divide-y divide-subtle rounded-2xl border border-subtle bg-surface">
+    <ul data-debug-id={`${section}-list`} className="divide-y divide-subtle">
       {rows.map((r) => (
-        <li key={r.deviceId} data-debug-id={`settings-device-row-${r.deviceId}`} className={`flex flex-wrap items-start gap-3 p-3 ${r.isCurrent ? 'border-l-4 border-accent bg-accent-soft' : ''}`}>
+        <li key={r.deviceId} data-debug-id={`settings-device-row-${r.deviceId}`} className="flex flex-wrap items-start gap-3 py-3 first:pt-0 last:pb-0">
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="truncate font-medium text-primary">{r.label}</span>
-              <StatusPill tone="neutral">{KIND_LABEL[r.kind] ?? r.kind}</StatusPill>
-              <StatusPill tone={STATUS_TONE[r.status]}>{r.status === 'untrusted' ? 'unverified — never given keys' : r.status}</StatusPill>
-              {r.isCurrent ? <StatusPill tone="info" data-debug-id="settings-device-current-badge">This device (the one you are using)</StatusPill> : null}
-              {r.retiredHint ? <StatusPill tone="warning" data-debug-id={`settings-device-retired-hint-${r.deviceId}`}>retired — being revoked</StatusPill> : null}
+              <Text as="span" role="body" className="min-w-0 break-words font-medium">{r.label}</Text>
+              {r.isCurrent ? <StatusPill tone="info" data-debug-id="settings-device-current-badge">This device</StatusPill> : null}
+              <Badge>{KIND_LABEL[r.kind] ?? r.kind}</Badge>
+              <StatusPill tone={STATUS_TONE[r.status]}>{STATUS_LABEL[r.status] ?? r.status}</StatusPill>
+              {r.retiredHint ? <StatusPill tone="warning" data-debug-id={`settings-device-retired-hint-${r.deviceId}`}>Being revoked</StatusPill> : null}
             </div>
-            <div className="mt-1 grid gap-x-4 text-xs text-muted sm:grid-cols-2">
-              <span>Fingerprint <code className="font-mono text-primary">{r.fingerprint}</code></span>
-              <span data-debug-id={`settings-device-approved-by-${r.deviceId}`}>{r.approvedByLabel === FIRST_DEVICE_LABEL ? 'First device on this account' : `Approved by ${r.approvedByLabel || '—'}`}</span>
-              <span>Added {when(r.addedAt)}</span>
-              <span>Last seen {when(r.lastSeenAt)}</span>
+            <div className="mt-1 grid gap-x-4 sm:grid-cols-2">
+              <Text as="span" role="body-sm" tone="muted">Fingerprint <Text as="code" role="code-sm">{r.fingerprint}</Text></Text>
+              <Text as="span" role="body-sm" tone="muted" data-debug-id={`settings-device-approved-by-${r.deviceId}`}>{r.approvedByLabel === FIRST_DEVICE_LABEL ? 'First device on this account' : `Approved by ${r.approvedByLabel || 'an unknown device'}`}</Text>
+              <Text as="span" role="body-sm" tone="muted">Added {when(r.addedAt)}</Text>
+              <Text as="span" role="body-sm" tone="muted">Last seen {when(r.lastSeenAt)}</Text>
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {r.canDeny && onDeny ? (
               <>
-                <a data-debug-id={`settings-device-approve-link-${r.deviceId}`} className="text-sm font-medium text-accent hover:underline" href={buildRouteHash('/device/add', '')}>Approve with its code</a>
+                <Link variant="standalone" data-debug-id={`settings-device-approve-link-${r.deviceId}`} href={buildRouteHash('/device/add', '')}>Approve with its code</Link>
                 <Button size="sm" variant="danger" data-debug-id={`settings-device-deny-btn-${r.deviceId}`} loading={busyId === r.deviceId} onClick={() => onDeny(r.deviceId)}>Deny</Button>
               </>
             ) : null}
             {r.status === 'approved' && !r.isCurrent ? (
-              confirmRevokeId === r.deviceId ? (
-                <div data-debug-id={`settings-device-revoke-confirm-${r.deviceId}`} className="flex w-full flex-col gap-2 rounded-lg border border-danger p-2 text-xs text-primary">
-                  <span>Revoke <strong>{r.label}</strong> — fingerprint <code className="font-mono">{r.fingerprint}</code>, added {when(r.addedAt)}, last seen {when(r.lastSeenAt)}. Check this is NOT the device you are using.</span>
-                  {r.approvedDeviceLabels.length > 0 ? (
-                    <span data-debug-id={`settings-device-revoke-approved-${r.deviceId}`}>
-                      It approved: <strong>{r.approvedDeviceLabels.join(', ')}</strong>. Revoking it does NOT revoke them; if this device may be compromised, review and revoke those too.
-                    </span>
-                  ) : null}
-                  {r.leavesSingleApprover ? <span data-debug-id={`settings-device-revoke-single-approver-${r.deviceId}`} className="font-medium text-danger">This is your only other device that can approve. After revoking it, this device is the only one left that can add devices.</span> : null}
-                  <div className="flex flex-wrap gap-2">
-                  <Button size="sm" variant="danger" data-debug-id={`settings-device-revoke-confirm-btn-${r.deviceId}`} loading={busyId === r.deviceId} onClick={() => onConfirmRevoke?.(r.deviceId)}>Revoke and rotate keys</Button>
-                  <Button size="sm" variant="ghost" data-debug-id={`settings-device-revoke-cancel-btn-${r.deviceId}`} onClick={() => onCancelRevoke?.()}>Cancel</Button>
-                  </div>
-                </div>
-              ) : r.canRevoke ? (
+              confirmRevokeId === r.deviceId ? null : r.canRevoke ? (
                 <Button size="sm" variant="danger" data-debug-id={`settings-device-revoke-btn-${r.deviceId}`} onClick={() => onRevoke?.(r.deviceId)}>Revoke</Button>
               ) : (
                 // A faded disabled button read as broken (FTF W07); say why instead.
@@ -87,6 +74,23 @@ export function DevicesList({ rows, busyId, confirmRevokeId, onRevoke, onConfirm
               )
             ) : null}
           </div>
+          {r.status === 'approved' && !r.isCurrent && confirmRevokeId === r.deviceId ? (
+            <div data-debug-id={`settings-device-revoke-confirm-${r.deviceId}`} className="w-full">
+              <Alert tone="danger" title={`Revoke ${r.label}?`}>
+                <span className="block">Fingerprint <Text as="code" role="code-sm">{r.fingerprint}</Text>, added {when(r.addedAt)}, last seen {when(r.lastSeenAt)}. Check this is NOT the device you are using.</span>
+                {r.approvedDeviceLabels.length > 0 ? (
+                  <span className="mt-1 block" data-debug-id={`settings-device-revoke-approved-${r.deviceId}`}>
+                    It approved: <strong>{r.approvedDeviceLabels.join(', ')}</strong>. Revoking it does NOT revoke them; if this device may be compromised, review and revoke those too.
+                  </span>
+                ) : null}
+                {r.leavesSingleApprover ? <span className="mt-1 block font-medium" data-debug-id={`settings-device-revoke-single-approver-${r.deviceId}`}>This is your only other device that can approve. After revoking it, this device is the only one left that can add devices.</span> : null}
+                <span className="mt-2 flex flex-wrap gap-2">
+                  <Button size="sm" variant="danger" data-debug-id={`settings-device-revoke-confirm-btn-${r.deviceId}`} loading={busyId === r.deviceId} onClick={() => onConfirmRevoke?.(r.deviceId)}>Revoke and rotate keys</Button>
+                  <Button size="sm" variant="ghost" data-debug-id={`settings-device-revoke-cancel-btn-${r.deviceId}`} onClick={() => onCancelRevoke?.()}>Cancel</Button>
+                </span>
+              </Alert>
+            </div>
+          ) : null}
         </li>
       ))}
     </ul>
@@ -96,15 +100,15 @@ export function DevicesList({ rows, busyId, confirmRevokeId, onRevoke, onConfirm
 /** The account fingerprint, explained (FTF W04: it was an unexplained, empty-looking collapsed row). */
 export function AccountFingerprintSection({ fingerprint, directoryVersion, headHash }: { fingerprint: string; directoryVersion: number; headHash: string }) {
   return (
-    <section data-debug-id="settings-devices-details" className="rounded-xl border border-subtle bg-surface p-4">
-      <Text as="h2" role="title">Account fingerprint</Text>
-      <Text as="p" role="body-sm" tone="muted" className="mt-1">A short code that identifies your account. When you add a device, it shows this code before it gets your keys: check that the two match.</Text>
-      <code data-debug-id="settings-devices-account-fingerprint" className="mt-2 inline-block rounded bg-neutral-soft px-2 py-1 font-mono tracking-wider text-primary">{fingerprint || 'Loading…'}</code>
-      <details className="mt-3">
-        <summary className="cursor-pointer text-xs text-muted">Technical details</summary>
-        <p data-debug-id="settings-devices-log-head" className="mt-1 text-xs text-muted">Device log head #{directoryVersion} · <code className="font-mono text-primary">{headHash || '…'}</code></p>
-      </details>
-    </section>
+    <Panel data-debug-id="settings-devices-details">
+      <SectionHeader title="Account fingerprint" description="A short code that identifies your account. When you add a device, it shows this code before it gets your keys: check that the two match." />
+      <Text as="code" role="code" data-debug-id="settings-devices-account-fingerprint" className="mt-3 inline-block tracking-wider">{fingerprint || 'Loading…'}</Text>
+      <Accordion className="mt-2">
+        <Accordion.Item value="technical" title={<Text as="span" role="body-sm" tone="muted">Technical details</Text>} debugId="settings-devices-technical-toggle">
+          <Text as="p" role="body-sm" tone="muted" data-debug-id="settings-devices-log-head">Device log head #{directoryVersion} · <Text as="code" role="code-sm">{headHash || '…'}</Text></Text>
+        </Accordion.Item>
+      </Accordion>
+    </Panel>
   );
 }
 
@@ -137,7 +141,9 @@ export default function DevicesPanel() {
       setLoaded(true);
     } catch (err) {
       setRows([]);
-      setError(`The device directory does not verify: ${String((err as Error)?.message || err)}`);
+      // The cause is for diagnostics; the page says what happened and what to do.
+      console.error('Settings › Devices: the device directory does not verify', err);
+      setError('Your device list could not be verified, so it is not shown. Reload the page to try again. If this keeps happening, do not approve new devices until it is fixed.');
     }
   }, [state.deviceId]);
 
@@ -168,8 +174,10 @@ export default function DevicesPanel() {
     onConfirmRevoke: (id) => void act(id, async () => {
       const { outcome, bridges } = await revokeDevice(id);
       if (outcome.kind === 'already-revoked') return 'That device was already revoked.';
-      const failed = bridges.failed.length ? ` ${bridges.failed.length} bridge(s) could not be re-unsealed: ${bridges.failed.map((f) => `${f.bridgeId} (${f.error})`).join('; ')}` : '';
-      return `Revoked. Keys rotated; ${bridges.succeeded.length} bridge(s) re-unsealed.${failed}`;
+      const count = (n: number) => `${n} ${n === 1 ? 'bridge' : 'bridges'}`;
+      if (bridges.failed.length) console.warn('Settings › Devices: bridges not re-unsealed after revoke', bridges.failed);
+      const failed = bridges.failed.length ? ` ${count(bridges.failed.length)} did not get the new keys yet: open Settings › Bridges and send them their key.` : '';
+      return `Revoked, and your keys were rotated. ${count(bridges.succeeded.length)} got the new keys.${failed}`;
     }),
     onDeny: (id) => void act(id, async () => { await denyPendingDevice(id); return 'Denied.'; }),
   };
@@ -179,8 +187,8 @@ export default function DevicesPanel() {
       {state.reset ? (
         <div data-debug-id="settings-devices-reset-alert">
           <Alert tone="warning" title="Vault reset scheduled">
-            The vault will be reset on {when(state.reset.effectiveAt)}.{' '}
-            <Button size="sm" variant="primary" data-debug-id="settings-devices-reset-cancel-btn" loading={busyId === 'reset'} onClick={() => void act('reset', async () => { await cancelVaultReset(); return 'Reset cancelled.'; })}>Cancel the reset</Button>
+            The vault will be reset on {when(state.reset.effectiveAt)}.
+            <span className="mt-2 block"><Button size="sm" variant="primary" data-debug-id="settings-devices-reset-cancel-btn" loading={busyId === 'reset'} onClick={() => void act('reset', async () => { await cancelVaultReset(); return 'Reset cancelled.'; })}>Cancel the reset</Button></span>
           </Alert>
         </div>
       ) : null}
@@ -194,17 +202,15 @@ export default function DevicesPanel() {
           try { window.history.replaceState(window.history.state, '', buildRouteHash('/settings/devices', '')); } catch { /* the param is harmless */ }
         }}
       />
-      <section>
-        <div className="mb-2 flex items-center justify-between">
-          <Text as="h2" role="heading">Your devices</Text>
-          <a data-debug-id="settings-devices-add-link" className="text-sm font-medium text-accent hover:underline" href={buildRouteHash('/device/add', '')}>Add a device</a>
-        </div>
-        <DevicesList rows={sections.devices} {...listActions} />
-        {sections.bridges.length ? <Text role="body-sm" tone="muted" className="mt-2">
+      <Panel>
+        <SectionHeader title="Your devices" className="mb-3"
+          actions={<ButtonLink size="sm" variant="secondary" data-debug-id="settings-devices-add-link" href={buildRouteHash('/device/add', '')}>Add a device</ButtonLink>} />
+        <DevicesList rows={sections.devices} emptyText={loaded ? 'No devices yet.' : 'Loading your devices…'} {...listActions} />
+        {sections.bridges.length ? <Text role="body-sm" tone="muted" className="mt-3 border-t border-subtle pt-3">
           {sections.bridges.length} {sections.bridges.length === 1 ? 'bridge also holds' : 'bridges also hold'} your keys.{' '}
-          <a data-debug-id="settings-devices-bridges-link" className="text-accent hover:underline" href={buildRouteHash('/settings/bridges', '')}>Manage bridges</a>
+          <Link data-debug-id="settings-devices-bridges-link" href={buildRouteHash('/settings/bridges', '')}>Manage bridges</Link>
         </Text> : null}
-      </section>
+      </Panel>
       <AccountFingerprintSection fingerprint={state.accountFingerprint} directoryVersion={state.directoryVersion} headHash={state.headHash} />
       {notice ? <div data-debug-id="settings-devices-notice"><Alert tone="success">{notice}</Alert></div> : null}
       {error ? <div data-debug-id="settings-devices-error"><Alert tone="danger">{error}</Alert></div> : null}

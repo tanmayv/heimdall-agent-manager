@@ -1,6 +1,6 @@
 import type { ComponentProps, ReactNode, SelectHTMLAttributes } from 'react';
 import { useState } from 'react';
-import { Button, Checkbox, Icon, Input, Select, Text } from '@ui';
+import { Alert, Button, Checkbox, Icon, Input, Select, Text } from '@ui';
 
 export const voiceGrid = 'grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2';
 const voiceFocus = 'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus';
@@ -65,5 +65,5 @@ export function VoiceDisclosure({ children, ...props }: ComponentProps<'summary'
 }
 
 export function VoiceIssue({ children }: { children: ReactNode }) {
-  return <p role="alert" className="break-words rounded-[var(--radius-lg)] border border-danger-soft bg-danger-soft px-3 py-2 text-body-sm text-danger">{children}</p>;
+  return <Alert tone="danger" className="break-words">{children}</Alert>;
 }

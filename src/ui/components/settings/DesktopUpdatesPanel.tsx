@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { Badge, Button, Link, Panel, ProgressBar, Text } from '@ui';
 import { desktopCapabilities, type DesktopUpdateState } from '../../bridge/desktopBridge';
 
 const reasons: Record<string, string> = {
@@ -26,7 +27,7 @@ export default function DesktopUpdatesPanel() {
     const accept = (next: DesktopUpdateState) => { if (active && next?.schemaVersion === 1) setState(next); };
     const unsubscribe = api.onState(next => { events++; accept(next); });
     const initial = events;
-    void api.getState().then(next => { if (events === initial) accept(next); }).catch(() => { if (active) setMessage('Unable to read app update status. Reopen settings or use the application menu.'); });
+    void api.getState().then(next => { if (events === initial) accept(next); }).catch(() => { if (active) setMessage('Could not read the update status. Reopen Settings or use the app menu.'); });
     return () => { active = false; unsubscribe(); };
   }, [api]);
   async function run(operation: 'check' | 'retry' | 'restartAndInstall') {
@@ -35,30 +36,35 @@ export default function DesktopUpdatesPanel() {
     try {
       const result = await api[operation]();
       if ('error' in result && result.error) setMessage(result.error);
-    } catch { setMessage('Unable to update. Try again or use the official installer.'); }
+    } catch { setMessage('Could not update. Try again or use the official installer.'); }
     finally { setPending(false); }
   }
   const busy = pending || ['checking', 'available', 'downloading', 'preparing-restart'].includes(state?.phase || '');
-  const buttonClass = 'rounded-md border border-border px-3 py-2 text-body hover:bg-hover disabled:opacity-50';
-  return <section data-debug-id="desktop-updates-panel" className="space-y-4">
-    <div><h3 className="text-body font-medium">App updates</h3><p className="text-caption text-muted">Updates replace Ninjy. Your Bridge services and running agents continue independently.</p></div>
-    <p data-debug-id="desktop-updates-current-version">Installed version: {state?.currentVersion || 'Unavailable'} · Stable channel</p>
-    <p data-debug-id="desktop-updates-status" role="status" aria-live="polite">
-      {message || (!capabilities.desktop ? 'You are using the browser. Update the installed desktop app separately.'
-        : !api ? 'This app needs a manual upgrade before it can manage automatic updates.'
-        : state?.phase === 'disabled' ? reasons[state.reason] || 'Use the official installer to update this installation.'
-        : state?.message || 'Loading app update status…')}
-    </p>
-    {state?.lastCheckedAt && <p className="text-caption text-muted">Last checked: {new Date(state.lastCheckedAt).toLocaleString()}</p>}
-    {state?.phase === 'downloading' && <progress data-debug-id="desktop-updates-progress" aria-label="Downloading Ninjy update" max={100} value={state.percent ?? undefined} />}
+  // The settings modal owns the page title and description.
+  return <Panel data-debug-id="desktop-updates-panel" className="space-y-3">
+    <div className="flex flex-wrap items-baseline justify-between gap-2">
+      <Text as="p" role="title" data-debug-id="desktop-updates-current-version">Version {state?.currentVersion || 'unknown'}</Text>
+      <Badge>Stable channel</Badge>
+    </div>
+    <div role="status" aria-live="polite" data-debug-id="desktop-updates-status">
+      <Text as="p" role="body">
+        {message || (!capabilities.desktop ? 'You are using the browser. Update the installed desktop app separately.'
+          : !api ? 'This app needs a manual upgrade before it can manage automatic updates.'
+          : state?.phase === 'disabled' ? reasons[state.reason] || 'Use the official installer to update this installation.'
+          : state?.message || 'Loading app update status…')}
+      </Text>
+    </div>
+    {state?.lastCheckedAt && <Text as="p" role="body-sm" tone="muted">Last checked {new Date(state.lastCheckedAt).toLocaleString()}</Text>}
+    {state?.phase === 'downloading' && <div data-debug-id="desktop-updates-progress"><ProgressBar label="Downloading Ninjy update" value={state.percent ?? undefined} /></div>}
+    <Text as="p" role="body-sm" tone="muted">Updating replaces the app only. Your bridges and running agents keep going.</Text>
     {api && state?.supported && <div className="flex flex-wrap gap-2">
-      <button data-debug-id="desktop-updates-check" className={buttonClass} disabled={busy || state.phase === 'downloaded'} onClick={() => void run('check')}>Check for updates</button>
-      {state.retryable && <button data-debug-id="desktop-updates-retry" className={buttonClass} disabled={busy} onClick={() => void run('retry')}>Retry</button>}
-      {state.phase === 'downloaded' && <>
-        <button data-debug-id="desktop-updates-restart" className={buttonClass} disabled={busy} onClick={() => void run('restartAndInstall')}>Restart to update</button>
-        <button data-debug-id="desktop-updates-later" className={buttonClass} disabled={busy} onClick={() => setMessage('You can keep using Ninjy. Restart to update when you are ready.')}>Later</button>
-      </>}
+      {state.phase === 'downloaded' ? <>
+        <Button variant="primary" data-debug-id="desktop-updates-restart" disabled={busy} onClick={() => void run('restartAndInstall')}>Restart to update</Button>
+        <Button variant="ghost" data-debug-id="desktop-updates-later" disabled={busy} onClick={() => setMessage('You can keep using Ninjy. Restart to update when you are ready.')}>Later</Button>
+      </> : null}
+      <Button variant="secondary" data-debug-id="desktop-updates-check" loading={pending} disabled={busy || state.phase === 'downloaded'} onClick={() => void run('check')}>Check for updates</Button>
+      {state.retryable && <Button variant="secondary" data-debug-id="desktop-updates-retry" disabled={busy} onClick={() => void run('retry')}>Try again</Button>}
     </div>}
-    <a data-debug-id="desktop-updates-release-link" href="https://github.com/tanmayv/heimdall-agent-manager/releases" target="_blank" rel="noreferrer">Official releases and manual installers</a>
-  </section>;
+    <Link variant="standalone" data-debug-id="desktop-updates-release-link" href="https://github.com/tanmayv/heimdall-agent-manager/releases" target="_blank" rel="noreferrer">Official releases and manual installers</Link>
+  </Panel>;
 }
