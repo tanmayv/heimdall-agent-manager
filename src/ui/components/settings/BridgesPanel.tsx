@@ -26,6 +26,8 @@ import BridgeUpdateSection from './BridgeUpdateSection';
 import BridgeVaultKeyButton from './BridgeVaultKeyButton';
 import { bridgeReady } from './bridgeEnrollment';
 import { formatBridgeVersion, formatLatestVersion, getActiveTaskCount, isBridgeUpdating } from './bridgeUpdate';
+import BridgeRestartSection from './BridgeRestartSection';
+import { BRIDGE_RESTART_FAILED, BRIDGE_RESTARTING } from './bridgeRestart';
 
 const idOf = (bridge: Bridge) => String(bridge?.bridge_id || bridge?.bridgeId || bridge?.id || '');
 const nameOf = (bridge: Bridge) => bridge.label || bridge.machine_hostname || bridge.hostname || idOf(bridge) || 'Bridge';
@@ -35,7 +37,9 @@ const hostOf = (bridge: Bridge) => bridge.machine_hostname || bridge.hostname ||
 function bridgeStatus(bridge: Bridge): { tone: Tone; label: string } {
   if (bridge.plan_disabled_at) return { tone: 'warning', label: 'Over plan limit' };
   if (isBridgeUpdating(bridge)) return { tone: 'info', label: 'Updating' };
+  if (bridge.update_status === BRIDGE_RESTARTING) return { tone: 'info', label: 'Restarting' };
   if (bridge.update_status === 'failed') return { tone: 'danger', label: 'Update failed' };
+  if (bridge.update_status === BRIDGE_RESTART_FAILED && isBridgeConnected(bridge)) return { tone: 'danger', label: 'Restart failed' };
   if (!isBridgeConnected(bridge)) return { tone: 'neutral', label: 'Offline' };
   if (bridge.update_available && bridge.update_artifact_available !== false) return { tone: 'warning', label: 'Update ready' };
   return { tone: 'success', label: 'Online' };
@@ -211,6 +215,8 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
           <Text as="h2" role="heading" id={`bridge-access-${id}`}>Access</Text>
           <BridgeVaultKeyButton bridgeId={id} />
         </section>
+
+        <BridgeRestartSection bridge={bridge} id={id} name={nameOf(bridge)} online={online} />
 
         <details data-debug-id={`settings-bridge-diagnostics-${id}`} className="group rounded-xl border border-subtle bg-surface">
           <summary className="cursor-pointer list-none px-4 py-3 text-sm font-medium text-primary">Diagnostics</summary>
