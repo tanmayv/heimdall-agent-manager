@@ -1681,6 +1681,10 @@ bridge_artifact_mention_notice_line :: proc(artifact_id: string, thread_count: i
 // review batch, only after the Hub committed it. Delivered over the same gated
 // notice path as notify_title_nudge (queue to a live runtime, else wake the
 // local agent); notices for one artifact share a key so they coalesce.
+// A mention is never FYI (REQ-AMN-1): the user's own mention is steered into
+// a busy ACP turn like a chat message (REQ-AMN-2); an agent's mention, or one
+// from a Hub that does not send author_kind (REQ-AMN-3), is a wake that gets
+// its own turn at the next idle.
 bridge_hub_cmd_notify_artifact_mention :: proc(conn: ^ws.Connection, text: string) {
 	command_id := extract_json_string(text, "command_id", "")
 	defer delete(command_id)
@@ -1688,14 +1692,20 @@ bridge_hub_cmd_notify_artifact_mention :: proc(conn: ^ws.Connection, text: strin
 	defer delete(instance_id)
 	artifact_id := extract_json_string(text, "artifact_id", "")
 	defer delete(artifact_id)
+	author_kind := extract_json_string(text, "author_kind", "")
+	defer delete(author_kind)
 	thread_count := extract_json_int(text, "thread_count", 1)
 	ok := false
 	if bridge_artifact_mention_id_ok(instance_id) && bridge_artifact_mention_id_ok(artifact_id) {
 		line := bridge_artifact_mention_notice_line(artifact_id, thread_count)
 		defer delete(line)
 		key := strings.concatenate({"artifact:", artifact_id}, context.temp_allocator)
-		ok = bridge_runtime_notify(instance_id, {kind = .Notification, id = command_id, text = line, key = key, origin = "artifact_mention"})
-		if !ok do fmt.println("bridge notify_artifact_mention pending/no-runtime", instance_id, command_id)
+		steer := author_kind == "user"
+		origin := ARTIFACT_MENTION_USER_ORIGIN if steer else ARTIFACT_MENTION_ORIGIN
+		ok = bridge_runtime_notify(instance_id, {kind = .Notification, id = command_id, text = line, key = key, origin = origin, wake = !steer})
+		// REQ-AMN-4: ids only, never comment text.
+		if ok do fmt.println("bridge notify_artifact_mention accepted", instance_id, command_id, "steer" if steer else "wake")
+		else do fmt.println("bridge notify_artifact_mention pending/no-runtime", instance_id, command_id)
 	} else {
 		fmt.println("bridge notify_artifact_mention rejected: malformed ids", command_id)
 	}

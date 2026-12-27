@@ -18,6 +18,10 @@ import "core:time"
 ACP_Input_Lane :: Bridge_Inbox_Lane
 ACP_BOT_KIND :: "bot"
 ACP_BOT_INPUT_PREFIX :: "bot_"
+// Artifact @mention notices (hub_runtime_client.odin). The user's own
+// mention steers into a busy turn; any other mention is sent as a wake.
+ARTIFACT_MENTION_ORIGIN :: "artifact_mention"
+ARTIFACT_MENTION_USER_ORIGIN :: "artifact_mention_user"
 
 acp_inbox_next_turn_only :: proc(kind: string) -> bool {
     return kind == "append_next_turn" || kind == ACP_BOT_KIND
@@ -33,7 +37,7 @@ acp_inbox_interval :: proc() -> i64 {
 acp_inbox_lane :: proc(kind: string, interrupt := false) -> Bridge_Inbox_Lane {
     if interrupt do return .Steer
     switch kind {
-    case ACP_BOT_KIND: return .Steer
+    case ACP_BOT_KIND, ARTIFACT_MENTION_USER_ORIGIN: return .Steer
     case "review_requested_from_user", "hold_stale", "work_batch_finished", "agent_not_running", "title_nudge": return .Digest
     case: return .Batch
     }
