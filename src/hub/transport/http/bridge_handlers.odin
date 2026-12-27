@@ -3589,6 +3589,61 @@ bridge_uninstall_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 202)
 }
 
+// bridge_restart_handler: POST /api/v1/bridges/{id}/restart {"sealed_op": "..."}
+// (REQ-BRR-1). The owning account asks an ONLINE bridge to restart itself and its
+// PTY host. The user's device seals the request (kind bridge_restart, target =
+// the bridge); the bridge refuses one it cannot open. A second request while a
+// restart is in flight joins it (200, joined=true) instead of restarting again.
+// Every request is audit-logged (bridge_service.log_bridge_restart), refused ones
+// included. Another account's bridge is Not_Found (owner check); an offline,
+// outdated or non-service bridge is 422 and an updating one 409, each with a
+// message the UI shows as it is.
+bridge_restart_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Bridge_Handlers)(ctx)
+	auth_ctx, ok, auth_resp := require_auth(h.auth, req)
+	if !ok do return auth_resp
+	bridge_id := strings.trim_suffix(suffix_after(req.path, "/api/v1/bridges/"), "/restart")
+	user_id := string(auth_ctx.user_id)
+	sealed_op := jsonx.extract_string(req.body, "sealed_op", top_level_only = true)
+	defer delete(sealed_op)
+	cmd_id, joined, sent, err := bridge_service.send_bridge_restart(h.bridges, auth_ctx, bridge_id, h.bridge_runtime_registry, sealed_op = sealed_op)
+	if !sent {
+		outcome := "failed"
+		#partial switch err.code {
+		case .Not_Found, .Forbidden, .Bridge_Revoked: outcome = "denied"
+		case .Bridge_Offline:                         outcome = "offline"
+		case .Unprocessable_Entity:                   outcome = "unsupported"
+		case .Conflict:                               outcome = "busy"
+		}
+		bridge_service.log_bridge_restart(outcome, bridge_id, user_id, "", req.request_id, err.message)
+		if err.code == .Bridge_Offline do return respond_error(domain.domain_error(.Unprocessable_Entity, err.message), req.request_id)
+		return respond_error(err, req.request_id)
+	}
+	defer delete(cmd_id)
+	bridge_service.log_bridge_restart("joined" if joined else "dispatched", bridge_id, user_id, cmd_id, req.request_id, "")
+	if !joined {
+		// The card shows "Restarting" at once, before the bridge's first progress frame.
+		if bridge, found, _ := iface.bridge_get_bridge(h.bridges.repo, bridge_id); found {
+			summary := bridge_update_summary_json(bridge.update_status, bridge.update_message, bridge.update_progress, bridge.update_error)
+			events.publish_resource_changed(h.event_bus, string(bridge.owner_user_id), "bridge", bridge.bridge_id, "update_progress", summary)
+			delete(summary)
+			domain.bridge_destroy(&bridge)
+		}
+	}
+	b := strings.builder_make()
+	defer strings.builder_destroy(&b)
+	strings.write_string(&b, "{\"command_id\":\"")
+	write_handler_json_string(&b, cmd_id)
+	strings.write_string(&b, "\",\"bridge_id\":\"")
+	write_handler_json_string(&b, bridge_id)
+	strings.write_string(&b, "\",\"status\":\"")
+	strings.write_string(&b, "restarting" if joined else "dispatched")
+	strings.write_string(&b, "\",\"joined\":")
+	strings.write_string(&b, "true" if joined else "false")
+	strings.write_string(&b, "}")
+	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 200 if joined else 202)
+}
+
 bridge_update_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Bridge_Handlers)(ctx)
 	auth_ctx, ok, auth_resp := require_auth(h.auth, req)
@@ -3728,7 +3783,9 @@ write_bridge_json :: proc(b: ^strings.Builder, br: domain.Bridge, agents: ^agent
 	strings.write_string(b, ",\"runtime_connected\":"); strings.write_string(b, "true" if connected else "false")
 	strings.write_string(b, ",\"reconfiguration_supported\":"); strings.write_string(b, "true" if agent_service.reconfiguration_bridge_supported(br) else "false")
 	strings.write_string(b, ",\"tool_stream_supported\":"); strings.write_string(b, "true" if agent_service.tool_stream_feature_supported(br) else "false")
-	strings.write_string(b, ",\"active_instance_count\":"); strings.write_string(b, fmt.tprintf("%d", agent_service.active_instance_count_for_bridge(agents, br.bridge_id)))
+	// REQ-BRR-5: supported | not_service | update_required (contracts/bridge_restart.odin).
+	strings.write_string(b, ",\"restart_support\":\""); strings.write_string(b, bridge_service.bridge_restart_support(br)); strings.write_string(b, "\"")
+	strings.write_string(b, ",\"active_instance_count\":");strings.write_string(b, fmt.tprintf("%d", agent_service.active_instance_count_for_bridge(agents, br.bridge_id)))
 	strings.write_string(b, ",\"version\":\""); write_handler_json_string(b, br.version)
 	strings.write_string(b, "\",\"commit_sha\":\""); write_handler_json_string(b, br.commit_sha)
 	strings.write_string(b, "\",\"build_timestamp\":\""); write_handler_json_string(b, br.build_timestamp)

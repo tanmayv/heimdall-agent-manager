@@ -618,6 +618,177 @@ test_bridge_uninstall_owner_only_online_and_audited :: proc(t: ^testing.T) {
 	}
 }
 
+// Restart audit capture; like the uninstall hook it is process-wide, so one test
+// drives every case.
+@(private = "file")
+g_restart_audit: [dynamic]string
+
+@(private = "file")
+_test_restart_audit_hook :: proc(outcome, bridge_id, user_id, command_id, request_id, detail: string) {
+	append(&g_restart_audit, fmt.aprintf("%s %s", outcome, request_id))
+}
+
+@(private = "file")
+_test_restart_clock_now :: proc(ctx: rawptr) -> string { return (^string)(ctx)^ }
+
+@(private = "file")
+_test_restart_reset_sink :: proc(f: ^update_handler_wire_fixture) {
+	if f.sink_rec.sent {
+		delete(f.sink_rec.last_cmd.bridge_id)
+		delete(f.sink_rec.last_cmd.command_id)
+		delete(f.sink_rec.last_cmd.body_json)
+	}
+	f.sink_rec = {}
+}
+
+@(private = "file")
+_test_restart_set_bridge :: proc(t: ^testing.T, f: ^update_handler_wire_fixture, features, update_status: string) {
+	bridge, ok, _ := iface.bridge_get_bridge(&f.br_repo, f.bridge_id)
+	testing.expect(t, ok, "got bridge")
+	bridge.status = .Online
+	delete(bridge.capabilities_json)
+	bridge.capabilities_json = strings.concatenate({`{"capabilities":[],"features":[`, features, `]}`})
+	delete(bridge.update_status)
+	bridge.update_status = strings.clone(update_status)
+	saved, save_ok, _ := iface.bridge_save_bridge(&f.br_repo, bridge)
+	testing.expect(t, save_ok, "saved bridge")
+	if save_ok do domain.bridge_destroy(&saved)
+}
+
+// REQ-BRR-1/4/5/6: POST /api/v1/bridges/{id}/restart. Owner only and sealed;
+// offline, outdated, non-service and updating bridges get specific messages and
+// no frame; the owner's request sends one bridge_restart frame; a repeat while it
+// is in flight joins it; past the join window, or after a failure, a new one is
+// sent; the next hello ends it. Every request is audited.
+@(test)
+test_bridge_restart_owner_only_idempotent_and_audited :: proc(t: ^testing.T) {
+	f := setup_update_test_fixture(t, "restart")
+	defer teardown_update_test_fixture(f)
+	now := "2026-12-27T10:00:00Z"
+	f.clock = platform.Clock{ctx = rawptr(&now), now = _test_restart_clock_now}
+	bridge_service.bridge_restart_audit_hook = _test_restart_audit_hook
+	defer {
+		bridge_service.bridge_restart_audit_hook = nil
+		for line in g_restart_audit do delete(line)
+		delete(g_restart_audit)
+		g_restart_audit = nil
+		bridge_service.bridge_restart_forget(f.bridge_id)
+	}
+	path := fmt.tprintf("/api/v1/bridges/%s/restart", f.bridge_id)
+	sealed := `{"sealed_op":"vault:v2:00aa:e1:cmVzdGFydA"}`
+	post :: proc(f: ^update_handler_wire_fixture, path, body, request_id: string, headers: []contracts.HTTP_Header) -> Response {
+		return bridge_restart_handler(rawptr(&f.bh), Request{method = "POST", path = path, body = body, request_id = request_id, remote_addr = "127.0.0.1:4444", headers = headers})
+	}
+
+	// Offline: 422 with the offline copy; nothing sent.
+	resp := post(f, path, sealed, "rst_offline", f.user_headers)
+	testing.expectf(t, resp.status == 422, "offline: expected 422, got %d (%s)", resp.status, resp.body)
+	testing.expect(t, strings.contains(resp.body, "offline"), "offline copy")
+	testing.expect(t, !f.sink_rec.sent, "nothing sent to an offline bridge")
+
+	_, accept_ok, _ := bridge_runtime_service.runtime_accept_hello(&f.registry, f.bridge_id, bridge_runtime_service.PROTOCOL_VERSION, "")
+	testing.expect(t, accept_ok, "bridge is live")
+
+	// An older bridge (no restart feature): update first.
+	_test_restart_set_bridge(t, f, "", "idle")
+	resp = post(f, path, sealed, "rst_old", f.user_headers)
+	testing.expect_value(t, resp.status, 422)
+	testing.expect(t, strings.contains(resp.body, "Update the bridge"), "update-required copy")
+	// A bridge that is not a registered service (REQ-BRR-5).
+	_test_restart_set_bridge(t, f, `"bridge_restart_unavailable_v1"`, "idle")
+	resp = post(f, path, sealed, "rst_noservice", f.user_headers)
+	testing.expect_value(t, resp.status, 422)
+	testing.expect(t, strings.contains(resp.body, "background service"), "not-service copy")
+	{
+		br, _, _ := iface.bridge_get_bridge(&f.br_repo, f.bridge_id)
+		defer domain.bridge_destroy(&br)
+		b := strings.builder_make(context.temp_allocator)
+		write_bridge_json(&b, br, &f.ag_svc)
+		testing.expect(t, strings.contains(strings.to_string(b), `"restart_support":"not_service"`), "restart_support in the bridge JSON")
+	}
+	testing.expect(t, !f.sink_rec.sent, "unsupported bridges get no frame")
+
+	_test_restart_set_bridge(t, f, `"bridge_restart_v1"`, "idle")
+	// Another account: refused; anonymous: 401; no seal: 400.
+	other := http_test_login(t, &f.auth_svc, "restart_other_account")
+	resp = post(f, path, sealed, "rst_other", other)
+	testing.expectf(t, resp.status == 403 || resp.status == 404, "non-owner: expected 403/404, got %d", resp.status)
+	resp = bridge_restart_handler(rawptr(&f.bh), Request{method = "POST", path = path, body = sealed, request_id = "rst_anon", remote_addr = "192.168.1.1:1234"})
+	testing.expect_value(t, resp.status, 401)
+	resp = post(f, path, `{}`, "rst_unsealed", f.user_headers)
+	testing.expect_value(t, resp.status, 400)
+	testing.expect(t, !f.sink_rec.sent, "refused requests send nothing")
+
+	// An update in progress: 409, no frame.
+	_test_restart_set_bridge(t, f, `"bridge_restart_v1"`, "downloading")
+	resp = post(f, path, sealed, "rst_updating", f.user_headers)
+	testing.expect_value(t, resp.status, 409)
+	testing.expect(t, !f.sink_rec.sent, "no restart during an update")
+
+	// Owner, supported, idle: one sealed bridge_restart frame; the row says restarting.
+	_test_restart_set_bridge(t, f, `"bridge_restart_v1"`, "idle")
+	resp = post(f, path, sealed, "rst_owner", f.user_headers)
+	testing.expectf(t, resp.status == 202, "owner: expected 202, got %d (%s)", resp.status, resp.body)
+	testing.expect(t, f.sink_rec.sent, "frame sent")
+	testing.expect_value(t, f.sink_rec.last_cmd.bridge_id, f.bridge_id)
+	testing.expect(t, strings.contains(f.sink_rec.last_cmd.body_json, `"type":"bridge_restart"`), "bridge_restart frame")
+	testing.expect(t, strings.contains(f.sink_rec.last_cmd.body_json, `"sealed_op":"vault:v2:00aa:e1:cmVzdGFydA"`), "the seal is relayed unchanged")
+	first_cmd := strings.clone(f.sink_rec.last_cmd.command_id, context.temp_allocator)
+	testing.expect(t, strings.has_prefix(first_cmd, "cmd_rst_"), "restart command id")
+	testing.expect(t, strings.contains(resp.body, first_cmd), "response carries the command id")
+	{
+		br, _, _ := iface.bridge_get_bridge(&f.br_repo, f.bridge_id)
+		defer domain.bridge_destroy(&br)
+		testing.expect_value(t, br.update_status, contracts.BRIDGE_RESTART_STATUS_RESTARTING)
+	}
+
+	// A second click while it is in flight joins it: same id, no second frame.
+	_test_restart_reset_sink(f)
+	now = "2026-12-27T10:02:00Z"
+	resp = post(f, path, sealed, "rst_repeat", f.user_headers)
+	testing.expect_value(t, resp.status, 200)
+	testing.expect(t, strings.contains(resp.body, `"joined":true`), "joined")
+	testing.expect(t, strings.contains(resp.body, first_cmd), "joined the same command")
+	testing.expect(t, !f.sink_rec.sent, "a repeat click does not stack restarts")
+
+	// Past the join window a bridge that never came back may be asked again.
+	now = "2026-12-27T10:06:00Z"
+	resp = post(f, path, sealed, "rst_stale", f.user_headers)
+	testing.expect_value(t, resp.status, 202)
+	testing.expect(t, f.sink_rec.sent, "a stale restart is sent again")
+
+	// The bridge's failure report is terminal and shown as is; a retry dispatches.
+	persisted, _ := bridge_service.record_bridge_update_progress(&f.br_svc, f.bridge_id, contracts.BRIDGE_RESTART_STATUS_FAILED, "Couldn't stop the terminal host.", 0)
+	testing.expect(t, persisted, "restart_failed accepted")
+	{
+		br, _, _ := iface.bridge_get_bridge(&f.br_repo, f.bridge_id)
+		defer domain.bridge_destroy(&br)
+		testing.expect_value(t, br.update_status, contracts.BRIDGE_RESTART_STATUS_FAILED)
+		testing.expect_value(t, br.update_error, "Couldn't stop the terminal host.")
+	}
+	_test_restart_reset_sink(f)
+	resp = post(f, path, sealed, "rst_retry", f.user_headers)
+	testing.expect_value(t, resp.status, 202)
+	testing.expect(t, f.sink_rec.sent, "a retry after a failure is a new restart")
+
+	// The restarted bridge's hello ends the restart (REQ-BRR-2).
+	connected, connect_ok, _ := bridge_service.bridge_runtime_connect(&f.br_svc, f.bridge_token, "test-box", "linux", "amd64", "")
+	testing.expect(t, connect_ok, "bridge reconnected")
+	if connect_ok do domain.bridge_destroy(&connected)
+	{
+		br, _, _ := iface.bridge_get_bridge(&f.br_repo, f.bridge_id)
+		defer domain.bridge_destroy(&br)
+		testing.expect_value(t, br.update_status, "idle")
+	}
+
+	want := []string{"offline rst_offline", "unsupported rst_old", "unsupported rst_noservice", "denied rst_other", "failed rst_unsealed",
+		"busy rst_updating", "dispatched rst_owner", "joined rst_repeat", "dispatched rst_stale", "dispatched rst_retry"}
+	testing.expect_value(t, len(g_restart_audit), len(want))
+	for line, i in g_restart_audit {
+		if i < len(want) do testing.expect_value(t, line, want[i])
+	}
+}
+
 @(test)
 test_bridge_auto_update_catalog_auth :: proc(t: ^testing.T) {
     f := setup_update_test_fixture(t, "auto-catalog")

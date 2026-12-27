@@ -284,6 +284,8 @@ bridge_runtime_connect :: proc(service: ^Bridge_Service, token: string, hostname
 	if commit_sha != "" { delete(bridge.commit_sha); bridge.commit_sha = strings.clone(commit_sha) }
 	if build_timestamp != "" { delete(bridge.build_timestamp); bridge.build_timestamp = strings.clone(build_timestamp) }
 	if bridge_update_status_active(bridge.update_status) {
+		// A reconnect ends a requested restart too (REQ-BRR-2): the bridge is back.
+		if bridge.update_status == contracts.BRIDGE_RESTART_STATUS_RESTARTING do bridge_restart_forget(bridge.bridge_id)
 		delete(bridge.update_status)
 		bridge.update_status = strings.clone("idle")
 		delete(bridge.update_message)
@@ -1224,10 +1226,16 @@ send_bridge_update :: proc(
 // `updating` after the command has already failed.
 bridge_update_status_active :: proc(stage: string) -> bool {
 	switch stage {
-	case "updating", "draining", "preparing", "downloading", "downloaded", "validating", "verifying", "verified", "extracting", "preflight", "staged", "stopping_pty_host", "pty_host_stopped", "restarting":
+	case "updating", "draining", "preparing", "downloading", "downloaded", "validating", "verifying", "verified", "extracting", "preflight", "staged", "stopping_pty_host", "pty_host_stopped", "restarting",
+	     contracts.BRIDGE_RESTART_STATUS_RESTARTING:
 		return true
 	}
 	return false
+}
+
+// bridge_update_status_failed: a terminal failure of an update or of a restart.
+bridge_update_status_failed :: proc(stage: string) -> bool {
+	return stage == "failed" || stage == contracts.BRIDGE_RESTART_STATUS_FAILED
 }
 
 record_bridge_update_progress :: proc(service: ^Bridge_Service, bridge_id, stage, message: string, progress_percent: int = 0) -> (bool, domain.Domain_Error) {
@@ -1237,7 +1245,7 @@ record_bridge_update_progress :: proc(service: ^Bridge_Service, bridge_id, stage
 	bridge, found, err := iface.bridge_get_bridge(service.repo, bridge_id)
 	if !found do return false, err
 
-	if !bridge_update_status_active(stage) && stage != "failed" && stage != "succeeded" {
+	if !bridge_update_status_active(stage) && !bridge_update_status_failed(stage) && stage != "succeeded" {
 		domain.bridge_destroy(&bridge)
 		return false, domain.domain_error(.Validation_Failed, "invalid bridge update progress stage")
 	}
@@ -1247,13 +1255,13 @@ record_bridge_update_progress :: proc(service: ^Bridge_Service, bridge_id, stage
 	bridge.update_status = strings.clone(status)
 	delete(bridge.update_message)
 	bridge.update_message = strings.clone(message)
-	if stage != "failed" || progress_percent != 0 {
+	if !bridge_update_status_failed(stage) || progress_percent != 0 {
 		bridge.update_progress = progress_percent
 		if bridge.update_progress < 0 do bridge.update_progress = 0
 		if bridge.update_progress > 100 do bridge.update_progress = 100
 	}
 	delete(bridge.update_error)
-	bridge.update_error = strings.clone(message if stage == "failed" else "")
+	bridge.update_error = strings.clone(message if bridge_update_status_failed(stage) else "")
 	delete(bridge.updated_at)
 	bridge.updated_at = strings.clone(platform.clock_now(service.clock))
 
