@@ -204,7 +204,7 @@ write_artifact_thread_json :: proc(b: ^strings.Builder, t: domain.Artifact_Comme
 	strings.write_string(b, `,"artifact_version":`); strings.write_int(b, t.artifact_version)
 	strings.write_string(b, `,"resolved_in_version":`); strings.write_int(b, t.resolved_in_version)
 	strings.write_string(b, `,"anchor":`); strings.write_string(b, json_or_empty_object(t.anchor_json))
-	strings.write_string(b, `,"comment_count":`); strings.write_int(b, len(t.comments))
+	strings.write_string(b, `,"comment_count":`); strings.write_int(b, len(t.comments) if len(t.comments) > 0 else t.comment_count)
 	strings.write_string(b, `,"comments":[`)
 	for c, i in t.comments {
 		if i > 0 do strings.write_byte(b, ',')
@@ -486,4 +486,59 @@ agent_action_artifact_threads_resolve_handler :: proc(ctx: rawptr, req: Request)
 	publish_agent_action(h, inst, "artifact_thread_resolve", "resolved an artifact comment" if status == domain.ARTIFACT_THREAD_STATUS_RESOLVED else "reopened an artifact comment")
 	publish_artifact_thread_event(h.event_bus, auth.user_id, id, tid, "status_changed", status, "")
 	return acmt_respond_thread(h.content, auth, id, tid, req)
+}
+
+// agent_action_artifact_threads_mentions_handler lists, across all of the
+// owner's artifacts, the threads that mention the calling instance (or its
+// agent, on artifacts of its chain/project), newest mention first (REQ-AML-1..3).
+// params (all optional): status open|resolved|any (default open), since,
+// limit (default 50, max 200), cursor, include_comments. Rows carry ids and
+// numbers; comments (vault-sealed) only with include_comments. Resolve or
+// reopen a row with artifacts/threads/resolve.
+agent_action_artifact_threads_mentions_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Agent_Action_Handlers)(ctx)
+	auth, inst, ok, resp := require_instance_action_auth(h, req)
+	if !ok do return resp
+	params: json.Object
+	if raw := json_object_raw(req.body, "params", context.temp_allocator); raw != "" {
+		obj, perr := acmt_parse_object(raw)
+		if perr.code != .None do return respond_error(perr, req.request_id)
+		params = obj
+	}
+	limit, l_err := acmt_obj_int(params, "limit")
+	if l_err.code != .None do return respond_error(l_err, req.request_id)
+	include_comments := false
+	if v, is_bool := params["include_comments"].(json.Boolean); is_bool do include_comments = bool(v)
+	rows, err := content_service.list_artifact_mention_threads(h.content, auth, inst, acmt_obj_text(params, "status"), acmt_obj_text(params, "since"), acmt_obj_text(params, "cursor"), limit, include_comments)
+	if err.code != .None do return respond_error(err, req.request_id)
+	defer domain.artifact_mention_threads_destroy(rows)
+	publish_agent_action(h, inst, "artifact_threads_mentions", "looked up artifact comments that mention it")
+	effective_limit := limit if limit > 0 else 50
+	b := strings.builder_make()
+	strings.write_string(&b, `{"threads":[`)
+	open := 0
+	for r, i in rows {
+		if i > 0 do strings.write_byte(&b, ',')
+		if r.thread.status == domain.ARTIFACT_THREAD_STATUS_OPEN do open += 1
+		strings.write_string(&b, `{"mentioned_as":`); acmt_qstr(&b, r.mentioned_as)
+		strings.write_string(&b, `,"last_mentioned_at":`); acmt_qstr(&b, r.last_mentioned_at)
+		strings.write_string(&b, `,"mentioning_comment_ids":[`)
+		for id, j in r.mentioning_comment_ids {
+			if j > 0 do strings.write_byte(&b, ',')
+			acmt_qstr(&b, id)
+		}
+		strings.write_string(&b, `],"thread":`)
+		write_artifact_thread_json(&b, r.thread)
+		strings.write_byte(&b, '}')
+	}
+	strings.write_string(&b, `],"count":`); strings.write_int(&b, len(rows))
+	strings.write_string(&b, `,"open_count":`); strings.write_int(&b, open)
+	strings.write_string(&b, `,"next_cursor":`)
+	if len(rows) > 0 && len(rows) >= min(effective_limit, 200) {
+		acmt_qstr(&b, content_service.artifact_mention_cursor(rows[len(rows) - 1], context.temp_allocator))
+	} else {
+		strings.write_string(&b, `""`)
+	}
+	strings.write_byte(&b, '}')
+	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 200)
 }

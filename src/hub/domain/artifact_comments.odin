@@ -91,6 +91,46 @@ Artifact_Thread_Filter :: struct {
 	limit:   int,
 }
 
+// Artifact_Mention_Thread_Filter selects the threads that mention one agent
+// instance across all of the owner's live artifacts (REQ-AML-1..2). A thread
+// matches when one of its comments mentions instance_id (kind=instance), or
+// mentions agent_id (kind=agent) on an artifact of chain_id, or of project_id
+// when the artifact has no chain: the same scope the mention wake routes by.
+// status "" = any. since / cursor_* compare against the thread's latest
+// matching mention; results are newest first.
+Artifact_Mention_Thread_Filter :: struct {
+	instance_id:      string,
+	agent_id:         string,
+	chain_id:         string,
+	project_id:       string,
+	status:           string,
+	since:            string,
+	cursor_at:        string,
+	cursor_thread_id: string,
+	limit:            int,
+	include_comments: bool,
+}
+
+// Artifact_Mention_Thread is one thread that mentions the caller. thread
+// carries comments only when the filter asked for them.
+Artifact_Mention_Thread :: struct {
+	thread:                 Artifact_Comment_Thread,
+	mentioned_as:           string, // instance | agent (instance wins when both)
+	last_mentioned_at:      string,
+	mentioning_comment_ids: []string,
+}
+
+artifact_mention_threads_destroy :: proc(rows: []Artifact_Mention_Thread) {
+	for &r in rows {
+		artifact_comment_thread_destroy(&r.thread)
+		if len(r.mentioned_as) > 0 do delete(r.mentioned_as)
+		if len(r.last_mentioned_at) > 0 do delete(r.last_mentioned_at)
+		for id in r.mentioning_comment_ids do if len(id) > 0 do delete(id)
+		if r.mentioning_comment_ids != nil do delete(r.mentioning_comment_ids)
+	}
+	delete(rows)
+}
+
 // Artifact_Thread_Status_Change is a PATCH of a thread's status.
 Artifact_Thread_Status_Change :: struct {
 	thread_id:           string,

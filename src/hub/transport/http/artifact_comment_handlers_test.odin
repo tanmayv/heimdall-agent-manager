@@ -222,3 +222,69 @@ test_artifact_comment_threads_agent_actions :: proc(t: ^testing.T) {
 	missing := agent_action_artifact_threads_list_handler(&x.f.ah, ac_agent(x, `{}`))
 	testing.expect_value(t, missing.status, 400)
 }
+
+Ac_Mentions_Wire :: struct { data: struct { threads: []struct { mentioned_as, last_mentioned_at: string, mentioning_comment_ids: []string, thread: Ac_Thread_Wire }, count, open_count: int, next_cursor: string } }
+
+// REQ-AML-1..5 over the wire: the user mentions the agent on two artifacts;
+// the agent finds both threads without knowing the artifact ids, resolves one
+// through the existing resolve action, and the open list shrinks.
+@(test)
+test_artifact_comment_threads_agent_mentions_lookup :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	x := ac_setup(t, "artifact-comments-mentions")
+	defer wire_teardown(x.f)
+	ids: [2]string
+	for name, i in ([]string{"a.md", "b.md"}) {
+		created := create_artifact_handler(&x.ch, ac_req(x, "POST", "/api/v1/artifacts", strings.concatenate({`{"name":"`, name, `","kind":"markdown","content_type":"text/markdown","content":"v1"}`})))
+		if !testing.expect_value(t, created.status, 201) do return
+		art: struct { data: struct { artifact_id: string } }
+		testing.expect(t, json.unmarshal_string(created.body, &art, .JSON, context.temp_allocator) == nil)
+		ids[i] = art.data.artifact_id
+		resp := create_artifact_thread_handler(&x.ch, ac_req(x, "POST", strings.concatenate({"/api/v1/artifacts/", ids[i], "/threads"}), `{"body":"vault:v2:B","mentions":[{"kind":"instance","id":"inst_wire_tb2"}]}`))
+		if !testing.expectf(t, resp.status == 201, "create: %d %s", resp.status, resp.body) do return
+	}
+	// A thread that mentions someone else is not mine.
+	_ = create_artifact_thread_handler(&x.ch, ac_req(x, "POST", strings.concatenate({"/api/v1/artifacts/", ids[0], "/threads"}), `{"body":"vault:v2:C","mentions":[{"kind":"instance","id":"inst_peer"}]}`))
+
+	m := agent_action_artifact_threads_mentions_handler(&x.f.ah, ac_agent(x, `{}`))
+	if !testing.expectf(t, m.status == 200, "mentions: %d %s", m.status, m.body) do return
+	mw: Ac_Mentions_Wire
+	testing.expect(t, json.unmarshal_string(m.body, &mw, .JSON, context.temp_allocator) == nil)
+	if !testing.expect_value(t, mw.data.count, 2) do return
+	testing.expect_value(t, mw.data.open_count, 2)
+	testing.expect_value(t, mw.data.threads[0].mentioned_as, "instance")
+	testing.expect_value(t, len(mw.data.threads[0].mentioning_comment_ids), 1)
+	testing.expect_value(t, len(mw.data.threads[0].thread.comments), 0)
+	testing.expect_value(t, mw.data.threads[0].thread.comment_count, 1)
+	testing.expect(t, !strings.contains(m.body, "vault:v2"), "no sealed bodies unless include_comments")
+
+	with := agent_action_artifact_threads_mentions_handler(&x.f.ah, ac_agent(x, `{"include_comments":true,"limit":1}`))
+	ww: Ac_Mentions_Wire
+	testing.expect(t, json.unmarshal_string(with.body, &ww, .JSON, context.temp_allocator) == nil)
+	testing.expect_value(t, ww.data.count, 1)
+	if len(ww.data.threads) == 1 do testing.expect_value(t, ww.data.threads[0].thread.comments[0].body, "vault:v2:B")
+	testing.expect(t, ww.data.next_cursor != "", "a full page carries a cursor")
+	next := agent_action_artifact_threads_mentions_handler(&x.f.ah, ac_agent(x, strings.concatenate({`{"limit":1,"cursor":"`, ww.data.next_cursor, `"}`})))
+	nw: Ac_Mentions_Wire
+	testing.expect(t, json.unmarshal_string(next.body, &nw, .JSON, context.temp_allocator) == nil)
+	testing.expect_value(t, nw.data.count, 1)
+	if len(nw.data.threads) == 1 && len(ww.data.threads) == 1 do testing.expect(t, nw.data.threads[0].thread.thread_id != ww.data.threads[0].thread.thread_id)
+
+	// Resolve one with the existing action; open drops it, any keeps it.
+	first := mw.data.threads[0].thread.thread_id
+	art_of_first := ids[1] // newest first: the second artifact's thread
+	rs := agent_action_artifact_threads_resolve_handler(&x.f.ah, ac_agent(x, strings.concatenate({`{"artifact_id":"`, art_of_first, `","thread_id":"`, first, `"}`})))
+	testing.expectf(t, rs.status == 200, "resolve: %d %s", rs.status, rs.body)
+	open := agent_action_artifact_threads_mentions_handler(&x.f.ah, ac_agent(x, `{}`))
+	ow: Ac_Mentions_Wire
+	testing.expect(t, json.unmarshal_string(open.body, &ow, .JSON, context.temp_allocator) == nil)
+	testing.expect_value(t, ow.data.count, 1)
+	all := agent_action_artifact_threads_mentions_handler(&x.f.ah, ac_agent(x, `{"status":"any"}`))
+	aw: Ac_Mentions_Wire
+	testing.expect(t, json.unmarshal_string(all.body, &aw, .JSON, context.temp_allocator) == nil)
+	testing.expect_value(t, aw.data.count, 2)
+	testing.expect_value(t, aw.data.open_count, 1)
+
+	testing.expect_value(t, agent_action_artifact_threads_mentions_handler(&x.f.ah, ac_agent(x, `{"status":"bogus"}`)).status, 400)
+	testing.expect_value(t, agent_action_artifact_threads_mentions_handler(&x.f.ah, ac_agent(x, `{"cursor":"nope"}`)).status, 400)
+}

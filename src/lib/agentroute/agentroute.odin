@@ -424,6 +424,9 @@ route :: proc(method, params: string) -> Route {
 		return Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "artifacts", "threads", "reply")}
 	case "agent.artifact.threads.resolve":
 		return Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "artifacts", "threads", "resolve")}
+	// Threads that mention the caller across all artifacts (REQ-AML-1).
+	case "agent.artifact.threads.mentions":
+		return Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "artifacts", "threads", "mentions")}
 
 	// ---- cards ------------------------------------------------------------
 	case "agent.cards.create":
@@ -519,7 +522,7 @@ method_allowed :: proc(method: string) -> bool {
 	     "agent.artifact.create", "agent.artifact.list", "agent.artifact.show",
 	     "agent.artifact.content", "agent.artifact.update", "agent.artifact.versions",
 	     "agent.artifact.rollback",
-	     "agent.artifact.threads.list", "agent.artifact.threads.create", "agent.artifact.threads.reply", "agent.artifact.threads.resolve",
+	     "agent.artifact.threads.list", "agent.artifact.threads.create", "agent.artifact.threads.reply", "agent.artifact.threads.resolve", "agent.artifact.threads.mentions",
 	     // automations
          "agent.automations.webhooks.update",
          "agent.automations.webhooks.create",

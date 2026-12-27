@@ -14,6 +14,7 @@ bridge_artifact_thread_methods_route_to_agent_actions :: proc(t: ^testing.T) {
 		{"agent.artifact.threads.create", "/api/v1/agent-actions/artifacts/threads/create"},
 		{"agent.artifact.threads.reply", "/api/v1/agent-actions/artifacts/threads/reply"},
 		{"agent.artifact.threads.resolve", "/api/v1/agent-actions/artifacts/threads/resolve"},
+		{"agent.artifact.threads.mentions", "/api/v1/agent-actions/artifacts/threads/mentions"},
 	}
 	for c in cases {
 		r := bridge_agent_route(c[0], `{"artifact_id":"art_1"}`)
@@ -44,6 +45,7 @@ bridge_artifact_mention_notice_carries_ids_only :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(line, "art_18f1"))
 	testing.expect(t, strings.contains(line, "3 comment threads"))
 	testing.expect(t, strings.contains(line, "ham-ctl artifact comments art_18f1 --open-only --with-context"))
+	testing.expect(t, strings.contains(line, "ham-ctl artifact mentions"), "the notice points at the catch-up lookup (REQ-AML-5)")
 	one := bridge_artifact_mention_notice_line("art_x", 1)
 	defer delete(one)
 	testing.expect(t, strings.contains(one, "a comment thread"))

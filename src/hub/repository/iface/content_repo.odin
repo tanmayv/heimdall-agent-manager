@@ -55,6 +55,10 @@ Content_Save_Artifact_Comments_Proc :: proc(ctx: rawptr, artifact_id: string, ow
 Content_List_Artifact_Threads_Proc :: proc(ctx: rawptr, artifact_id: string, owner: domain.User_ID, filter: domain.Artifact_Thread_Filter) -> ([]domain.Artifact_Comment_Thread, domain.Domain_Error)
 Content_Get_Artifact_Thread_Proc :: proc(ctx: rawptr, artifact_id, thread_id: string, owner: domain.User_ID) -> (domain.Artifact_Comment_Thread, domain.Domain_Error)
 Content_Set_Artifact_Thread_Status_Proc :: proc(ctx: rawptr, change: domain.Artifact_Thread_Status_Change) -> domain.Domain_Error
+// Content_List_Artifact_Mention_Threads_Proc lists the owner's threads that
+// mention one instance (or its agent, scoped to the artifact's chain/project),
+// across live artifacts, newest matching mention first (REQ-AML-1..3).
+Content_List_Artifact_Mention_Threads_Proc :: proc(ctx: rawptr, owner: domain.User_ID, filter: domain.Artifact_Mention_Thread_Filter) -> ([]domain.Artifact_Mention_Thread, domain.Domain_Error)
 // Content_Delete_Artifact_Comment_Proc removes one comment (and its mentions);
 // the thread goes too when it was its last comment.
 Content_Delete_Artifact_Comment_Proc :: proc(ctx: rawptr, artifact_id, thread_id, comment_id: string, owner: domain.User_ID) -> (thread_deleted: bool, err: domain.Domain_Error)
@@ -153,6 +157,7 @@ Content_Repository :: struct {
 	list_artifact_threads: Content_List_Artifact_Threads_Proc,
 	get_artifact_thread: Content_Get_Artifact_Thread_Proc,
 	set_artifact_thread_status: Content_Set_Artifact_Thread_Status_Proc,
+	list_artifact_mention_threads: Content_List_Artifact_Mention_Threads_Proc,
 	delete_artifact_comment: Content_Delete_Artifact_Comment_Proc,
 	save_template: Content_Save_Template_Proc,
 	get_template: Content_Get_Template_Proc,
@@ -213,6 +218,10 @@ content_get_artifact_thread :: proc(r: ^Content_Repository, artifact_id, thread_
 content_set_artifact_thread_status :: proc(r: ^Content_Repository, change: domain.Artifact_Thread_Status_Change) -> domain.Domain_Error {
 	if r == nil || r.set_artifact_thread_status == nil do return domain.domain_error(.Not_Implemented, ARTIFACT_THREADS_UNSUPPORTED)
 	return r.set_artifact_thread_status(r.ctx, change)
+}
+content_list_artifact_mention_threads :: proc(r: ^Content_Repository, owner: domain.User_ID, filter: domain.Artifact_Mention_Thread_Filter) -> ([]domain.Artifact_Mention_Thread, domain.Domain_Error) {
+	if r == nil || r.list_artifact_mention_threads == nil do return nil, domain.domain_error(.Not_Implemented, ARTIFACT_THREADS_UNSUPPORTED)
+	return r.list_artifact_mention_threads(r.ctx, owner, filter)
 }
 content_delete_artifact_comment :: proc(r: ^Content_Repository, artifact_id, thread_id, comment_id: string, owner: domain.User_ID) -> (bool, domain.Domain_Error) {
 	if r == nil || r.delete_artifact_comment == nil do return false, domain.domain_error(.Not_Implemented, ARTIFACT_THREADS_UNSUPPORTED)

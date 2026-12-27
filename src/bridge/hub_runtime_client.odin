@@ -1672,7 +1672,7 @@ bridge_artifact_mention_id_ok :: proc(id: string) -> bool {
 // sealed until the agent reads and decrypts them itself.
 bridge_artifact_mention_notice_line :: proc(artifact_id: string, thread_count: int, allocator := context.allocator) -> string {
 	threads := "a comment thread" if thread_count <= 1 else fmt.tprintf("%d comment threads", thread_count)
-	return fmt.aprintf("Artifact mention: you were mentioned in %s on artifact %s. Read them with: ham-ctl artifact comments %s --open-only --with-context",
+	return fmt.aprintf("Artifact mention: you were mentioned in %s on artifact %s. Read them with: ham-ctl artifact comments %s --open-only --with-context (all threads that mention you: ham-ctl artifact mentions)",
 		threads, artifact_id, artifact_id, allocator = allocator)
 }
 
