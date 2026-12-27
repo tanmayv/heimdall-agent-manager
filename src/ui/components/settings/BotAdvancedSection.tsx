@@ -1,4 +1,4 @@
-import { Alert, Button, Panel, Spinner, Text } from '@ui';
+import { Accordion, Alert, Button, Panel, Spinner, Table, Text } from '@ui';
 import { useDispatch } from 'react-redux';
 import type { BotView } from '../../api/endpoints/bots';
 import { useGetBotDeliveriesQuery } from '../../api/endpoints/bots';
@@ -17,20 +17,38 @@ export default function BotAdvancedSection({ bot, onOpenTerminal }: { bot: BotVi
     window.location.hash = buildRouteHash('/conversations/' + encodeURIComponent(agentInstanceId), '');
     onOpenTerminal?.();
   }
-  return <Panel className="min-w-0"><details>
-    <summary data-debug-id="settings-bots-advanced-toggle" className="cursor-pointer"><Text as="span" role="title">Advanced</Text></summary>
-    <div data-debug-id="settings-bots-advanced-details" className="my-3 space-y-1 break-words">
-      <Text role="body-sm">Machine: {advanced.bridge_label}</Text><Text role="body-sm">Provider: {advanced.provider}</Text><Text role="body-sm">Model: {advanced.model}</Text><Text role="body-sm">Runtime: {advanced.runtime_status}</Text>
-    </div>
-    <Button variant="secondary" type="button" data-debug-id="settings-bots-advanced-terminal-btn" disabled={!advanced.agent_instance_id} title={!advanced.agent_instance_id ? 'Your bot has not started yet.' : undefined} onClick={openTerminal}>Open terminal</Button>
-    {deliveries.isError ? <Alert tone="danger">{apiErrorText(deliveries.error)}</Alert> : null}
-    {deliveries.isLoading ? <div className="flex justify-center py-6"><Spinner /></div> : null}
-    <div className="mt-3 max-w-full overflow-x-auto">
-    <table data-debug-id="settings-bots-advanced-deliveries" className="w-full text-left text-body-sm">
-      <caption className="text-left">Recent deliveries</caption>
-      <thead><tr><th>State</th><th>Round</th><th>Finish reason</th><th>Time</th></tr></thead>
-      <tbody>{deliveries.data?.deliveries.map((delivery) => <tr key={delivery.delivery_id}><td>{delivery.state}</td><td>{delivery.round}</td><td>{delivery.finish_reason}</td><td>{delivery.created_at}</td></tr>)}</tbody>
-    </table>
-    </div>
-  </details></Panel>;
+  const rows = deliveries.data?.deliveries ?? [];
+  // Blank until the bot has been placed and started.
+  const shown = (value: string) => value || 'Not assigned yet';
+  return <Panel padding="sm" className="min-w-0"><Accordion>
+    <Accordion.Item value="advanced" debugId="settings-bots-advanced-toggle" title={<Text as="span" role="title">Advanced</Text>}>
+      <div className="space-y-3">
+        <div data-debug-id="settings-bots-advanced-details" className="space-y-1 break-words">
+          <Text role="body-sm">Machine: {shown(advanced.bridge_label)}</Text><Text role="body-sm">Provider: {shown(advanced.provider)}</Text><Text role="body-sm">Model: {shown(advanced.model)}</Text><Text role="body-sm">Runtime: {shown(advanced.runtime_status)}</Text>
+        </div>
+        <Button variant="secondary" type="button" data-debug-id="settings-bots-advanced-terminal-btn" disabled={!advanced.agent_instance_id} title={!advanced.agent_instance_id ? 'Your bot has not started yet.' : undefined} onClick={openTerminal}>Open terminal</Button>
+        <Text as="h4" role="label">Recent deliveries</Text>
+        {deliveries.isError ? <Alert tone="danger">{apiErrorText(deliveries.error, 'Could not load recent deliveries. Try again later.')}</Alert> : null}
+        {deliveries.isLoading ? <div className="flex justify-center py-6"><Spinner /></div> : null}
+        <div data-debug-id="settings-bots-advanced-deliveries">
+          {rows.length ? <Table
+            caption="Recent deliveries"
+            getRowKey={(delivery) => delivery.delivery_id}
+            rows={rows}
+            columns={[
+              { key: 'state', header: 'State' },
+              { key: 'round', header: 'Round' },
+              { key: 'finish_reason', header: 'Finish reason' },
+              { key: 'created_at', header: 'Time', render: (delivery) => formatTime(delivery.created_at) },
+            ]}
+          /> : !deliveries.isLoading && !deliveries.isError ? <Text role="body-sm" tone="muted">No deliveries yet.</Text> : null}
+        </div>
+      </div>
+    </Accordion.Item>
+  </Accordion></Panel>;
+}
+
+function formatTime(value: string): string {
+  const time = new Date(value);
+  return Number.isNaN(time.getTime()) ? value : time.toLocaleString();
 }

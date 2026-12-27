@@ -7,7 +7,7 @@ import {
   type LspServerConfig,
 } from '../../api/endpoints/settings';
 import { apiErrorText } from '../../api/cookieFetch';
-import { Button, FormField, Icon, Input, PageShell, Text } from '@ui';
+import { Alert, Badge, Button, EmptyState, FormField, Icon, Input, Panel, Select, Spinner, Text } from '@ui';
 
 // REQ-LSP-CFG-2: Settings > LSP panel. Only rendered when the 'lsp' experiment flag is
 // enabled — AppShell gates BOTH the nav entry (SettingsSubNav) and the /settings/lsp
@@ -171,23 +171,20 @@ export default function LspPanel() {
   const languages = Array.from(byLanguage.keys()).sort();
 
   const addForm = (
-    <div data-debug-id="settings-lsp-form" className="mt-3 rounded-2xl border border-info/30 bg-info-soft p-4">
-      <div className="text-sm font-medium text-info">
-        {editing ? 'Edit LSP server config' : 'Add LSP server config'}
+    <Panel data-debug-id="settings-lsp-form" className="space-y-3">
+      <div>
+        <Text as="h3" role="title">{editing ? 'Edit config' : 'Add config'}</Text>
+        {editing && (
+          <Text as="p" role="body-sm" tone="muted" className="mt-1">
+            Language and directory identify this config, so they can't be changed. To use another directory, delete this config and add a new one.
+          </Text>
+        )}
       </div>
-      {editing && (
-        <p className="mt-1 text-xs text-muted">
-          Editing <span className="font-mono text-primary">{editing.language}</span>
-          {editing.dirPrefix ? <> · <span className="font-mono text-primary">{editing.dirPrefix}</span></> : ' (language default)'}.
-          Language and directory identify this config, so both are locked while editing —
-          saving replaces this row. To move an override to a different directory, delete it
-          and add a new one.
-        </p>
-      )}
-      <div className="mt-3 grid gap-3 sm:grid-cols-2">
+      <div className="grid gap-3 sm:grid-cols-2">
         <FormField
-          label="Language *"
-          hint="Comma-separated language IDs (e.g. go, cpp, java, python, proto, typescript) or * for all languages."
+          label="Language"
+          required
+          hint="Comma-separated language IDs, such as go, cpp or typescript. Use * for all languages."
           className="sm:col-span-2"
         >
           <Input
@@ -199,7 +196,7 @@ export default function LspPanel() {
             disabled={Boolean(editing)}
           />
         </FormField>
-        <FormField label="Command *" className="sm:col-span-2">
+        <FormField label="Command" required className="sm:col-span-2">
           <Input
             data-debug-id="settings-lsp-form-cmd"
             value={form.cmd}
@@ -208,7 +205,7 @@ export default function LspPanel() {
             width="full"
           />
         </FormField>
-        <FormField label="Args">
+        <FormField label="Arguments">
           <Input
             data-debug-id="settings-lsp-form-args"
             value={form.args}
@@ -219,7 +216,7 @@ export default function LspPanel() {
         </FormField>
         <FormField
           label="File extensions"
-          hint="Comma-separated extensions (e.g. .go, .cc, .cpp, .java, .proto)"
+          hint="Comma-separated, such as .go, .cc or .java."
         >
           <Input
             data-debug-id="settings-lsp-form-extensions"
@@ -230,13 +227,13 @@ export default function LspPanel() {
           />
         </FormField>
         <FormField
-          label="Directory override (optional)"
+          label="Directory override"
           hint={
             editing
-              ? 'Part of this config’s identity — locked while editing.'
+              ? undefined
               : form.dirPrefix.trim()
-                ? `Will be stored as: ${normalizePrefix(form.dirPrefix.trim()) || '(empty — language default)'}`
-                : 'Leave empty for a language-wide default.'
+                ? (normalizePrefix(form.dirPrefix.trim()) ? `Saved as ${normalizePrefix(form.dirPrefix.trim())}` : 'Saved as the language default.')
+                : 'Leave empty to use this config for the whole language.'
           }
         >
           <Input
@@ -249,8 +246,8 @@ export default function LspPanel() {
           />
         </FormField>
         <FormField
-          label="Directory Pattern (optional)"
-          hint="Glob pattern matching file path with * (non-slash) and ** (recursive), e.g. /google/src/cloud/*/*/google3/**"
+          label="Directory pattern"
+          hint="A glob for file paths: * matches within one folder, ** across folders."
         >
           <Input
             data-debug-id="settings-lsp-form-dir-pattern"
@@ -262,9 +259,9 @@ export default function LspPanel() {
         </FormField>
       </div>
       {formError ? (
-        <p className="mt-2 text-xs text-danger" data-debug-id="settings-lsp-form-error">{formError}</p>
+        <Alert tone="danger" data-debug-id="settings-lsp-form-error">{formError}</Alert>
       ) : null}
-      <div className="mt-3 flex justify-end gap-2">
+      <div className="flex justify-end gap-2">
         <Button variant="secondary" size="sm" data-debug-id="settings-lsp-form-cancel" onClick={closeForm}>
           Cancel
         </Button>
@@ -273,178 +270,126 @@ export default function LspPanel() {
           size="sm"
           data-debug-id="settings-lsp-form-submit"
           onClick={() => void handleSubmit()}
-          disabled={formBusy}
+          loading={formBusy}
         >
-          {formBusy ? 'Saving…' : editing ? 'Save changes' : 'Add config'}
+          {editing ? 'Save changes' : 'Add config'}
         </Button>
       </div>
-    </div>
+    </Panel>
   );
 
+  // A settings page under the modal header (which owns the title and description):
+  // a toolbar row, then the content. No PageShell, so the title is not printed twice.
   return (
-    <PageShell
-      title="Language Servers"
-      description="Configure LSP servers per bridge. Overrides narrow the server to a specific directory tree; the language default catches everything else."
-      actions={
-        bridgeId ? (
-          <Button
-            variant="primary"
-            data-debug-id="settings-lsp-add-btn"
-            onClick={openAdd}
-            leading={<Icon name="plus" size={16} />}
-          >
-            Add config
-          </Button>
-        ) : undefined
-      }
-    >
-      <div data-debug-id="settings-lsp-panel" className="min-w-0">
-        {/* Bridge picker */}
-        {bridges.length > 1 ? (
-          <div data-debug-id="settings-lsp-bridge-picker" className="mb-4">
-            <Text as="div" role="overline" tone="muted" className="mb-2">Bridge</Text>
-            <div className="flex flex-wrap gap-2">
-              {bridges.map((b: any) => {
-                const id = String(b?.bridge_id || b?.id || '');
-                const label = String(b?.label || b?.machine_hostname || b?.hostname || id);
-                const active = id === bridgeId;
+    <div data-debug-id="settings-lsp-panel" className="min-w-0 space-y-4">
+      {bridges.length > 0 ? (
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          {bridges.length > 1 ? (
+            <FormField label="Bridge" className="min-w-0 flex-1 sm:max-w-xs">
+              <Select
+                data-debug-id="settings-lsp-bridge-picker"
+                aria-label="Bridge"
+                width="full"
+                value={bridgeId}
+                onChange={setSelectedBridgeId}
+                options={bridges.map((b: any) => {
+                  const id = String(b?.bridge_id || b?.id || '');
+                  return { value: id, text: String(b?.label || b?.machine_hostname || b?.hostname || id) };
+                })}
+              />
+            </FormField>
+          ) : (
+            <Text as="p" role="body-sm" tone="muted" className="min-w-0">
+              Bridge: <Text as="span" role="body-sm">{String(bridges[0]?.label || bridges[0]?.machine_hostname || bridges[0]?.hostname || bridgeId)}</Text>
+            </Text>
+          )}
+          {/* Hidden while the form is open: its own submit is the one primary action. */}
+          {!formOpen ? (
+            <Button
+              variant="primary"
+              data-debug-id="settings-lsp-add-btn"
+              onClick={openAdd}
+              leading={<Icon name="plus" size={16} />}
+            >
+              Add config
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {bridgesQuery.isFetching && bridges.length === 0 ? (
+        <div className="flex items-center gap-2"><Spinner size="sm" /><Text tone="muted">Loading bridges…</Text></div>
+      ) : bridgesQuery.isError && bridges.length === 0 ? (
+        <Alert tone="danger" title="Could not load your bridges" data-debug-id="settings-lsp-bridges-error">{apiErrorText(bridgesQuery.error, 'Check your connection and try again.')}</Alert>
+      ) : bridges.length === 0 ? (
+        <EmptyState
+          data-debug-id="settings-lsp-no-bridges"
+          description="No bridges connected. Add a bridge in Settings › Bridges first."
+        />
+      ) : (
+        <>
+          {formOpen ? addForm : null}
+          {actionError ? (
+            <Alert tone="danger" data-debug-id="settings-lsp-action-error">{actionError}</Alert>
+          ) : null}
+
+          <Text as="p" role="body-sm" tone="muted" data-debug-id="settings-lsp-resolution-note">
+            When a file opens, the longest matching directory override wins, then a matching directory pattern, then the language default. Each language lists its configs in that order.
+          </Text>
+
+          {configsQuery.isFetching && configs.length === 0 ? (
+            <div className="flex items-center gap-2"><Spinner size="sm" /><Text tone="muted">Loading configs…</Text></div>
+          ) : configsQuery.isError ? (
+            <Alert tone="danger" title="Could not load configs" data-debug-id="settings-lsp-load-error">{apiErrorText(configsQuery.error, 'Check your connection and try again.')}</Alert>
+          ) : configs.length === 0 && !configsQuery.isFetching ? (
+            <EmptyState
+              data-debug-id="settings-lsp-empty"
+              description="No language servers on this bridge yet."
+            />
+          ) : (
+            <div className="space-y-6">
+              {languages.map((lang) => {
+                const { defaults, overrides } = byLanguage.get(lang)!;
+                // Resolution order: overrides are tried longest-prefix-first, then pattern
+                // overrides, and the language default is the fallback, so it renders last.
+                const all = [...overrides, ...defaults];
                 return (
-                  <button
-                    key={id}
-                    data-debug-id={`settings-lsp-bridge-${id}`}
-                    onClick={() => setSelectedBridgeId(id)}
-                    className={`rounded-xl border px-3 py-1.5 text-sm font-medium ${active ? 'border-accent bg-accent text-accent-fg' : 'border-subtle bg-surface-raised/30 text-muted hover:text-primary'}`}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        ) : bridges.length === 1 ? (
-          <div className="mb-4 text-sm text-muted">
-            Bridge: <span className="text-primary">{String(bridges[0]?.label || bridges[0]?.machine_hostname || bridges[0]?.hostname || bridgeId)}</span>
-          </div>
-        ) : null}
-
-        {bridgesQuery.isFetching && bridges.length === 0 ? (
-          <p className="text-sm text-muted">Loading bridges…</p>
-        ) : bridges.length === 0 ? (
-          <div data-debug-id="settings-lsp-no-bridges" className="rounded-xl border border-dashed border-subtle bg-surface-raised/30 p-4 text-center text-sm text-muted">
-            No bridges connected. Add a bridge in the Bridges tab first.
-          </div>
-        ) : (
-          <>
-            {formOpen ? addForm : null}
-            {actionError ? (
-              <p className="mt-2 text-xs text-danger" data-debug-id="settings-lsp-action-error">{actionError}</p>
-            ) : null}
-
-            {/* Resolution rule callout */}
-            <div data-debug-id="settings-lsp-resolution-note" className="mt-4 rounded-xl border border-subtle bg-surface-raised/30 px-3 py-2 text-caption text-muted">
-              <span className="font-medium text-primary">Resolution: </span>
-              longest-prefix &gt; directory pattern &gt; default. When a file is opened, the longest matching directory prefix wins first, followed by matching directory glob patterns, falling back to the language default.
-            </div>
-
-            {/* Config list */}
-            {configsQuery.isFetching && configs.length === 0 ? (
-              <p className="mt-4 text-sm text-muted">Loading configs…</p>
-            ) : configsQuery.isError ? (
-              <p className="mt-4 text-sm text-danger" data-debug-id="settings-lsp-load-error">
-                {apiErrorText(configsQuery.error, 'Unable to load configs. Check your connection and reload.')}
-              </p>
-            ) : configs.length === 0 && !configsQuery.isFetching ? (
-              <div data-debug-id="settings-lsp-empty" className="mt-4 rounded-xl border border-dashed border-subtle bg-surface-raised/30 p-4 text-center text-sm text-muted">
-                No LSP configs yet for this bridge. Add one to get started.
-              </div>
-            ) : (
-              <div className="mt-4 space-y-6">
-                {languages.map((lang) => {
-                  const { defaults, overrides } = byLanguage.get(lang)!;
-                  // Resolution order: overrides are tried longest-prefix-first, then pattern
-                  // overrides, and the language default is the fallback, so it renders last.
-                  const all = [...overrides, ...defaults];
-                  return (
-                    <div key={lang} data-debug-id={`settings-lsp-lang-${lang}`}>
-                      <div className="mb-2 flex flex-wrap items-baseline gap-x-2">
-                        {lang.includes(',') ? (
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {lang.split(',').map((l) => l.trim()).filter(Boolean).map((l) => (
-                              <span
-                                key={l}
-                                data-debug-id={`settings-lsp-lang-tag-${l}`}
-                                className="rounded-md border border-subtle bg-surface-raised px-1.5 py-0.5 text-xs font-mono text-primary"
-                              >
-                                {l}
-                              </span>
-                            ))}
-                          </div>
-                        ) : (
-                          <Text as="div" role="overline" tone="muted">{lang}</Text>
-                        )}
-                        <span
-                          data-debug-id={`settings-lsp-lang-order-note-${lang}`}
-                          className="text-caption text-muted"
-                        >
-                          checked in this order, top to bottom
-                        </span>
+                  <div key={lang} data-debug-id={`settings-lsp-lang-${lang}`} className="space-y-2">
+                    {lang.includes(',') ? (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {lang.split(',').map((l) => l.trim()).filter(Boolean).map((l) => (
+                          <Badge key={l} data-debug-id={`settings-lsp-lang-tag-${l}`}>{l}</Badge>
+                        ))}
                       </div>
-                      <div className="space-y-2">
-                        {all.map((cfg) => {
-                          const isOverride = cfg.dir_prefix !== '';
-                          const pattern = cfg.dir_pattern || cfg.dirPattern || '';
-                          const isDeleting = deleteConfirmId === cfg.config_id;
-                          return (
-                            <div
-                              key={cfg.config_id}
-                              data-debug-id={`settings-lsp-config-${cfg.config_id}`}
-                              className="rounded-xl border border-subtle bg-surface-raised/30 px-3 py-2.5"
-                            >
-                              <div className="flex items-start justify-between gap-2">
-                                <div className="min-w-0">
-                                  <div className="flex flex-wrap items-center gap-2">
-                                    <span className="text-sm font-medium text-primary font-mono">{cfg.cmd}</span>
-                                    {isOverride ? (
-                                      <span
-                                        data-debug-id={`settings-lsp-config-override-badge-${cfg.config_id}`}
-                                        className="rounded-full border border-info/30 bg-info-soft px-2 py-0.5 text-[10px] text-info"
-                                      >
-                                        override
-                                      </span>
-                                    ) : pattern ? (
-                                      <span
-                                        data-debug-id={`settings-lsp-config-pattern-badge-${cfg.config_id}`}
-                                        className="rounded-full border border-accent/30 bg-accent-soft px-2 py-0.5 text-[10px] text-accent"
-                                      >
-                                        pattern
-                                      </span>
-                                    ) : (
-                                      <span
-                                        data-debug-id={`settings-lsp-config-default-badge-${cfg.config_id}`}
-                                        className="rounded-full border border-subtle px-2 py-0.5 text-[10px] text-muted"
-                                      >
-                                        language default
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-caption text-muted">
-                                    {cfg.args ? <span>args: <span className="font-mono text-primary">{cfg.args}</span></span> : null}
-                                    {cfg.file_extensions ? <span>extensions: <span className="font-mono text-primary">{cfg.file_extensions}</span></span> : null}
-                                    {isOverride ? (
-                                      <span>
-                                        prefix:{' '}
-                                        <span className="font-mono text-primary">{cfg.dir_prefix}</span>
-                                      </span>
-                                    ) : null}
-                                    {pattern ? (
-                                      <span>
-                                        pattern:{' '}
-                                        <span className="font-mono text-primary">{pattern}</span>
-                                      </span>
-                                    ) : null}
-                                  </div>
-                                </div>
-                                <div className="flex shrink-0 items-center gap-1">
+                    ) : (
+                      <Text as="h3" role="overline" tone="faint">{lang}</Text>
+                    )}
+                    {all.map((cfg) => {
+                      const isOverride = cfg.dir_prefix !== '';
+                      const pattern = cfg.dir_pattern || cfg.dirPattern || '';
+                      const isDeleting = deleteConfirmId === cfg.config_id;
+                      return (
+                        <Panel key={cfg.config_id} padding="sm" data-debug-id={`settings-lsp-config-${cfg.config_id}`}>
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <Text as="span" role="code" className="break-all">{cfg.cmd}</Text>
+                                {isOverride ? (
+                                  <Badge tone="info" data-debug-id={`settings-lsp-config-override-badge-${cfg.config_id}`}>Override</Badge>
+                                ) : pattern ? (
+                                  <Badge tone="info" data-debug-id={`settings-lsp-config-pattern-badge-${cfg.config_id}`}>Pattern</Badge>
+                                ) : (
+                                  <Badge data-debug-id={`settings-lsp-config-default-badge-${cfg.config_id}`}>Language default</Badge>
+                                )}
+                              </div>
+                              <dl className="mt-1 grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-0.5">
+                                {cfg.args ? <ConfigDetail label="Arguments" value={cfg.args} /> : null}
+                                {cfg.file_extensions ? <ConfigDetail label="Extensions" value={cfg.file_extensions} /> : null}
+                                {isOverride ? <ConfigDetail label="Directory" value={cfg.dir_prefix} /> : null}
+                                {pattern ? <ConfigDetail label="Pattern" value={pattern} /> : null}
+                              </dl>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1">
                                   {isDeleting ? (
                                     <>
                                       <Button
@@ -484,20 +429,25 @@ export default function LspPanel() {
                                       </Button>
                                     </>
                                   )}
-                                </div>
-                              </div>
                             </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </>
-        )}
-      </div>
-    </PageShell>
+                          </div>
+                        </Panel>
+                      );
+                    })}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </>
+      )}
+    </div>
   );
+}
+
+function ConfigDetail({ label, value }: { label: string; value: string }) {
+  return <>
+    <dt><Text as="span" role="caption" tone="muted">{label}</Text></dt>
+    <dd className="min-w-0"><Text as="code" role="code-sm" className="break-all">{value}</Text></dd>
+  </>;
 }

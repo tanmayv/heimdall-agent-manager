@@ -1,4 +1,4 @@
-import { Alert, Button, EmptyState, Modal, PageShell, Panel, Spinner, StatusPill, Text } from '@ui';
+import { Alert, Button, EmptyState, Link, Modal, Panel, Spinner, StatusPill, Text } from '@ui';
 import { useRef, useState } from 'react';
 import { useGetBotQuery, useCreateBotMutation, useDeleteBotMutation, useGetBotWebConversationQuery, usePutBotWebConversationMutation } from '../../api/endpoints/bots';
 import { useFetchExperimentsQuery } from '../../api/endpoints/settings';
@@ -48,8 +48,8 @@ export default function BotsPanel({ onOpenTerminal }: { onOpenTerminal?: () => v
     setError('');
     try { await remove().unwrap(); setConfirm(false); } catch (e) { setError(apiErrorText(e)); } finally { pending.current = false; }
   }
+  // The modal header owns the page title ("Bots"); no PageShell, so it is not printed twice.
   return <div data-debug-id="settings-bots-panel" className="min-w-0">
-    <PageShell title={bot?.display_name ?? 'Bots'} rhythm="banded">
       <div className="min-w-0 space-y-4">
         {query.isLoading ? <div className="flex items-center gap-2 py-6"><Spinner /><Text tone="muted">Loading…</Text></div> : null}
         {query.isError && !absent ? <Alert tone="danger">{apiErrorText(query.error)}</Alert> : null}
@@ -58,9 +58,9 @@ export default function BotsPanel({ onOpenTerminal }: { onOpenTerminal?: () => v
           <Text>{fresh.enabled ? (bot?.telegram.configured ? (bot.telegram.binding ? 'Your bot uses the shared conversation for web and Telegram.' : 'Your bot uses the shared conversation. Pair Telegram again to receive new messages here.') : bot?.whatsapp.configured ? (bot.whatsapp.binding ? 'Your bot uses the shared conversation for web and WhatsApp.' : 'Your bot uses the shared conversation. Pair WhatsApp again to receive new messages here.') : 'Your bot uses the shared web conversation. Mobile channels are not available for this conversation yet.')
             : fresh.generation ? 'Your shared conversation is paused. Its messages are kept.'
             : 'You can choose to start an empty bot conversation in the shared web pane.'}</Text>
-          <a className="text-primary underline" href={buildRouteHash('/bot', '')}>
+          <Link className="block" data-debug-id="settings-bot-web-open" href={buildRouteHash('/bot', '')}>
             {fresh.enabled ? 'Open conversation' : fresh.generation ? 'Resume in Bot' : 'Review fresh start'}
-          </a>
+          </Link>
           {fresh.enabled && <Button type="button" variant="secondary" data-debug-id="settings-bot-web-pause"
             disabled={rollout.isFetching} loading={settingRollout.isLoading} onClick={() => void pause()}>Pause shared conversation</Button>}
         </Panel>}
@@ -72,7 +72,7 @@ export default function BotsPanel({ onOpenTerminal }: { onOpenTerminal?: () => v
           description={<Text data-debug-id="settings-bots-empty" tone="muted">You don't have a bot yet. Your bot runs on your machines and answers you on Telegram or WhatsApp.</Text>}
           action={<Button variant="primary" type="button" data-debug-id="settings-bots-create-btn" loading={creating.isLoading} disabled={deleting.isLoading} onClick={createBot}>Create my bot</Button>}
         /> : bot ? <>
-          <Panel className="min-w-0 space-y-3">
+          <Panel title={bot.display_name} data-debug-id="settings-bots-summary" className="min-w-0 space-y-3">
             <StatusPill data-debug-id="settings-bots-status" tone={bot.status === 'ready' ? 'success' : bot.status === 'working' || bot.status === 'starting' ? 'pending' : bot.status === 'waiting_for_machine' ? 'warning' : 'neutral'} className="max-w-full whitespace-normal leading-normal">{resolveBotStatusLabel(bot.status)}</StatusPill>
             {bot.status_detail ? <Text tone="muted" data-debug-id="settings-bots-status-detail">{BOT_STATUS_DETAILS[bot.status_detail]}</Text> : null}
           </Panel>
@@ -88,6 +88,5 @@ export default function BotsPanel({ onOpenTerminal }: { onOpenTerminal?: () => v
           </Modal.Footer></Modal>
         </> : null}
       </div>
-    </PageShell>
   </div>;
 }

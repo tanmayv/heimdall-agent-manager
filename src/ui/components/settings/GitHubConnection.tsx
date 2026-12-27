@@ -66,20 +66,20 @@ export function GitHubConnection({ navigate }: { navigate?: (url: string) => voi
   const message = result ? RESULT_TEXT[result] : null;
   return <section className="space-y-3" data-debug-id="settings-github">
     <Text as="h2" role="heading">GitHub</Text>
-    <Text as="p" role="body-sm">
-      Connect GitHub so pull requests from task branches join their chains, and a merged pull request lands its tasks. GitHub tells Ninjy when a pull request changes; nothing polls it.
+    <Text as="p" role="body-sm" tone="muted">
+      Connect GitHub so pull requests from task branches join their chains, and merging one lands its tasks.
     </Text>
     {message ? <Alert tone={message.tone} title={message.title} data-debug-id="settings-github-result">{message.body}</Alert> : null}
     {!status.configured ? (
       <Panel data-debug-id="settings-github-unconfigured">
-        <Text as="p" role="body-sm">GitHub is not set up on this hub yet. The hub's operator registers a GitHub App and sets its keys (see SELF_HOSTING.md, "GitHub connection").</Text>
+        <Text as="p" role="body-sm">GitHub is not set up on this hub yet. Ask your hub operator to register a GitHub App (see <Text as="code" role="code-sm">SELF_HOSTING.md</Text>, GitHub connection).</Text>
       </Panel>
     ) : (
       <>
         {status.installations.map(inst => (
           <Panel key={inst.installationId} className="space-y-2" data-debug-id={`settings-github-installation-${inst.installationId}`}>
-            <Text as="p" role="label">{inst.accountLogin || `Installation ${inst.installationId}`}</Text>
-            <Text as="p" role="body-sm">
+            <Text as="h3" role="title">{inst.accountLogin || `Installation ${inst.installationId}`}</Text>
+            <Text as="p" role="body-sm" tone="muted">
               {inst.accountType === 'Organization' ? 'Organization' : 'Personal account'} · {inst.repositorySelection === 'all' ? 'all repositories' : 'selected repositories'}
             </Text>
             <div className="flex flex-wrap gap-2">
@@ -92,7 +92,7 @@ export function GitHubConnection({ navigate }: { navigate?: (url: string) => voi
             </div>
           </Panel>
         ))}
-        {!status.installations.length ? <Text as="p" role="body-sm" data-debug-id="settings-github-empty">Not connected.</Text> : null}
+        {!status.installations.length ? <Text as="p" role="body-sm" tone="muted" data-debug-id="settings-github-empty">Not connected.</Text> : null}
         <div className="flex flex-wrap gap-2">
           <Button data-debug-id="settings-github-connect" variant="primary" loading={busy === 'authorize'} disabled={!!busy}
             onClick={() => connect('authorize')}>{status.installations.length ? 'Refresh from GitHub' : 'Connect GitHub'}</Button>
@@ -101,6 +101,6 @@ export function GitHubConnection({ navigate }: { navigate?: (url: string) => voi
         </div>
       </>
     )}
-    {error ? <Alert tone="danger" title="GitHub unavailable" data-debug-id="settings-github-error">{error}</Alert> : null}
+    {error ? <Alert tone="danger" data-debug-id="settings-github-error">{error}</Alert> : null}
   </section>;
 }
