@@ -174,6 +174,9 @@ test('automatic updates read and persist only the selected bridge, preserving er
   try {
     await act(async () => { root.render(React.createElement(BridgeAutoUpdateToggle, { bridgeId: 'account-a', online: true })); });
     assert.equal(toggle().getAttribute('aria-checked'), 'true');
+    // WCAG 2.5.3: the switch is named by its visible label, nothing else.
+    assert.equal(toggle().hasAttribute('aria-label'), false);
+    assert.equal(dom.window.document.getElementById(toggle().getAttribute('aria-labelledby')!)?.textContent, 'Automatic updates');
     // Locked device: nothing is sent, the user is told to unlock.
     await act(async () => { toggle().click(); });
     assert.equal(toggle().getAttribute('aria-checked'), 'true');
