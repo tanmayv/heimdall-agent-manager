@@ -113,9 +113,9 @@ test('list, editor with inline cooldown + Retry now, reorder, and the empty stat
     assert.ok(q('provider-group-editor'));
     assert.equal(q('provider-groups-new'), null, 'New group leaves the header while editing');
     assert.equal((q('provider-group-editor-name') as HTMLInputElement).value, 'Fast coding');
-    const radios = Array.from(q('provider-group-editor-strategy')!.querySelectorAll('[role="radio"]')) as HTMLElement[];
-    assert.deepEqual(radios.map((r) => r.textContent), ['In order', 'Take turns', 'Least recent', 'Most recent']);
-    assert.equal(radios[0].getAttribute('aria-checked'), 'true');
+    const radios = Array.from(q('provider-group-editor-strategy')!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+    assert.deepEqual(radios.map((r) => r.closest('label')?.textContent), ['In order', 'Take turns', 'Least recent', 'Most recent']);
+    assert.equal(radios[0].checked, true);
     assert.match(q('provider-group-editor-entry-0')!.textContent!, /Claude Code/);
     assert.match(q('provider-group-editor-entry-1-paused')!.textContent!, /Paused: quota·Retry now/);
     assert.equal(q('provider-group-editor-entry-0-paused'), null);

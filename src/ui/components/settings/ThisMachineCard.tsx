@@ -1,6 +1,6 @@
 import { buildRouteHash } from '../../utils/appLocation';
 import { useEffect, useState } from 'react';
-import { Alert, Button, Input, Modal, ModalBody, ModalFooter, Spinner, StatusPill } from '@ui';
+import { Alert, Button, Checkbox, Input, Modal, ModalBody, ModalFooter, Panel, Spinner, StatusPill, Text } from '@ui';
 import type { DesktopBridgeManagerApi } from '../../bridge/desktopBridge';
 import { bridgeProfileLabel, desktopBridgeStatusLabel } from '../../bridge/desktopBridge';
 import { overrideApprovalPageOpener, runDesktopBridgeOperation } from '../../bridge/desktopBridgeSession';
@@ -64,31 +64,32 @@ export default function ThisMachineCard({ manager, onBridgeId, onSetupComplete, 
 
   };
   return (
-    <section data-debug-id="settings-this-machine-card" className="mt-4 min-w-0 rounded-xl border border-subtle bg-surface p-4">
-      <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-        <div className="min-w-0 space-y-2">
-          <h2 className="font-serif text-xl text-primary">This machine</h2>
+    // The bridge's version, ID and Hub status live on its own page (Update opens it);
+    // this card shows what only this computer knows: the local service and profile.
+    <Panel data-debug-id="settings-this-machine-card" className="mt-4 min-w-0">
+      <div className="min-w-0 space-y-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Text as="h2" role="heading">This machine</Text>
           <StatusPill data-debug-id="settings-this-machine-status" tone={label.tone === 'muted' ? 'neutral' : label.tone as 'success' | 'warning' | 'danger'}>{label.label}</StatusPill>
-          {phase === 'present' ? <p className="break-words text-xs text-muted">Profile <span data-debug-id="settings-this-machine-profile" className="font-mono text-primary">{bridgeProfileLabel(status?.profile)}</span> · <span className="font-mono">{bridgeId}</span></p> : null}
-          {phase === 'present' && status?.version ? <p data-debug-id="settings-this-machine-version" className="font-mono text-xs text-muted">v{String(status.version).replace(/^v/, '')}</p> : null}
-          {phase === 'present' && status?.needs_reenrollment ? <p data-debug-id="settings-this-machine-reenroll-hint" className="text-sm text-danger">The Hub no longer accepts this bridge ({status.reenroll_reason || 'revoked'}). Re-enroll it to reconnect.</p> : null}
-          {config ? <p data-debug-id="settings-this-machine-hub" className="break-all font-mono text-xs text-muted">{config.hubUrl}</p> : null}
         </div>
+        {phase === 'present' ? <Text as="p" role="caption" tone="muted" className="break-words">Profile <Text as="span" role="code-sm" tone="primary" data-debug-id="settings-this-machine-profile">{bridgeProfileLabel(status?.profile)}</Text></Text> : null}
+        {phase === 'present' && status?.needs_reenrollment ? <Text as="p" role="body-sm" tone="danger" data-debug-id="settings-this-machine-reenroll-hint">The Hub no longer accepts this bridge ({status.reenroll_reason || 'revoked'}). Re-enroll it to reconnect.</Text> : null}
+        {config ? <Text as="p" role="caption" tone="muted" className="break-all">Hub <Text as="span" role="code-sm" data-debug-id="settings-this-machine-hub">{config.hubUrl}</Text></Text> : null}
       </div>
-      {phase === 'loading' ? <div data-debug-id="settings-this-machine-loading" role="status" className="mt-4 flex items-center gap-2 text-sm text-muted"><Spinner size="sm" />Checking your bridges and this machine...</div> : null}
+      {phase === 'loading' ? <div data-debug-id="settings-this-machine-loading" role="status" className="mt-4 flex items-center gap-2"><Spinner size="sm" /><Text as="span" role="body-sm" tone="muted">Checking your bridges and this machine…</Text></div> : null}
       {detection.accountBridgeIds && (phase === 'present' || phase === 'absent') ? <div className="mt-4"><BridgeProfileInventory profiles={detection.profiles} accountBridgeIds={detection.accountBridgeIds} debugId="settings-detected-profiles" /></div> : null}
       <div className="mt-4" data-debug-id="settings-this-machine-actions">
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 [&>button]:min-w-0 [&>button]:whitespace-normal [&>button]:h-auto [&>button]:min-h-8">
+        <div className="flex flex-wrap gap-2">
           <Button variant="ghost" size="sm" data-debug-id="settings-this-machine-open-setup-btn" disabled={busy || (phase !== 'present' && phase !== 'absent')} onClick={() => { window.location.hash = buildRouteHash('/setup', ''); }}>Open setup wizard</Button>
-          {!flow && resumableSetup ? <Button variant="primary" data-debug-id="settings-this-machine-resume-btn" onClick={() => setFlow(true)}>Resume setup</Button> : null}
-          {phase === 'absent' && !flow && !resumableSetup ? <Button variant="primary" data-debug-id="settings-this-machine-setup-btn" disabled={busy || !hasRecoveryKey} onClick={() => { if (phase === 'absent' && !busy && hasRecoveryKey) window.location.hash = buildRouteHash('/setup', ''); }}>Install bridge on this machine</Button> : null}
+          {!flow && resumableSetup ? <Button variant="primary" size="sm" data-debug-id="settings-this-machine-resume-btn" onClick={() => setFlow(true)}>Resume setup</Button> : null}
+          {phase === 'absent' && !flow && !resumableSetup ? <Button variant="primary" size="sm" data-debug-id="settings-this-machine-setup-btn" disabled={busy || !hasRecoveryKey} onClick={() => { if (phase === 'absent' && !busy && hasRecoveryKey) window.location.hash = buildRouteHash('/setup', ''); }}>Install bridge on this machine</Button> : null}
           {phase === 'present' ? <>
             <Button variant="secondary" size="sm" data-debug-id="settings-this-machine-update-btn" disabled={busy} onClick={() => onUpdate ? onUpdate(bridgeId) : void run('update')}>Update</Button>
             <Button variant="secondary" size="sm" data-debug-id="settings-this-machine-reenroll-btn" disabled={busy || !hasRecoveryKey} title={hasRecoveryKey ? undefined : RECOVERY_KEY_REQUIRED_MESSAGE} onClick={() => setConfirm('reenroll')}>Re-enroll</Button>
             <Button variant="danger" size="sm" data-debug-id="settings-this-machine-uninstall-btn" disabled={busy} onClick={() => setConfirm('uninstall')}>Uninstall</Button>
             <Button variant="secondary" size="sm" data-debug-id="settings-this-machine-manage-btn" onClick={() => { setFlow(true); setStep('detect'); }}>Manage</Button>
           </> : null}
-          {phase === 'error' ? <Button variant="secondary" data-debug-id="settings-this-machine-retry" onClick={() => void refresh()}>Check again</Button> : null}
+          {phase === 'error' ? <Button variant="secondary" size="sm" data-debug-id="settings-this-machine-retry" onClick={() => void refresh()}>Check again</Button> : null}
           {phase === 'absent' && !busy && !flow ? <Button variant="ghost" size="sm" data-debug-id="settings-this-machine-hub-edit" onClick={() => { setHubDraft(config?.hubUrl || ''); setEditingHub(true); }}>Change Hub</Button> : null}
         </div>
       </div>
@@ -115,17 +116,17 @@ export default function ThisMachineCard({ manager, onBridgeId, onSetupComplete, 
         <Button variant="secondary" data-debug-id="settings-this-machine-hub-cancel" onClick={() => setEditingHub(false)}>Cancel</Button>
       </div> : null}
       {confirm ? <Modal open onOpenChange={(next) => { if (!next) setConfirm(''); }} title={confirm === 'uninstall' ? 'Uninstall the bridge from this machine?' : 'Re-enroll this bridge?'} size="sm">
-        <ModalBody className="space-y-3 text-sm text-muted">
+        <ModalBody className="space-y-3">
           {confirm === 'uninstall' ? <>
-            <p>The service and credentials on this machine are removed. The bridge stays offline on the Hub so you can reuse its identity.</p>
-            <label className="flex items-center gap-2"><input type="checkbox" data-debug-id="settings-this-machine-purge" checked={purge} onChange={(e) => setPurge(e.target.checked)} />Also delete logs and agent data</label>
-          </> : <p>The bridge disconnects until you approve its pairing request. Its identity and history are kept.</p>}
+            <Text role="body-sm" tone="muted">The service and credentials on this machine are removed. The bridge stays offline on the Hub so you can reuse its identity.</Text>
+            <Checkbox data-debug-id="settings-this-machine-purge" checked={purge} onChange={setPurge} label="Also delete logs and agent data" />
+          </> : <Text role="body-sm" tone="muted">The bridge disconnects until you approve its pairing request. Its identity and history are kept.</Text>}
         </ModalBody>
         <ModalFooter>
           <Button variant="secondary" data-debug-id="settings-this-machine-confirm-cancel" onClick={() => setConfirm('')}>Cancel</Button>
           <Button variant={confirm === 'uninstall' ? 'danger' : 'primary'} data-debug-id="settings-this-machine-confirm-ok" disabled={confirm === 'reenroll' && !hasRecoveryKey} onClick={() => { const kind = confirm; setConfirm(''); void run(kind); }}>{confirm === 'uninstall' ? 'Uninstall' : 'Re-enroll'}</Button>
         </ModalFooter>
       </Modal> : null}
-    </section>
+    </Panel>
   );
 }

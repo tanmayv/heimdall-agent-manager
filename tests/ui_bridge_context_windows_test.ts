@@ -127,8 +127,9 @@ test('lists each provider/model with its source badge and highlights default (mi
       const gemini = row(dom, 'gemini-3-pro');
       assert.equal(gemini.dataset.source, 'default');
       assert.equal(gemini.querySelector('[data-role="context-window-source"]')!.textContent, 'Default');
-      assert.match(gemini.className, /warning/, 'default entries are highlighted');
-      assert.doesNotMatch(row(dom, 'sonnet').className, /warning/);
+      // Default entries are flagged by a warning-tone source badge (DS: state is a badge, not a tinted card).
+      assert.match(gemini.querySelector('[data-role="context-window-source"]')!.className, /warning/, 'default entries are highlighted');
+      assert.doesNotMatch(row(dom, 'sonnet').querySelector('[data-role="context-window-source"]')!.className, /warning/);
       assert.match(dom.window.document.body.textContent || '', /1 model is not in the shipped config/);
       assert.match(dom.window.document.body.textContent || '', /amber at 40% of the window \(display only; nothing is sent to the agent\), and at 70% the agent rolls over: it restarts with a fresh context/);
       assert.doesNotMatch(dom.window.document.body.textContent || '', /get a warning/);
@@ -192,7 +193,8 @@ test('bridge errors are surfaced and the confirmed value is kept; offline bridge
       await act(async () => { button(row(dom, 'sonnet'), 'Change').click(); });
       await act(async () => { button(row(dom, 'sonnet'), '500K').click(); });
       const alert = dom.window.document.querySelector('[data-role="context-window-save-error"]');
-      assert.match(alert?.textContent || '', /too many context-window overrides.*too_many_overrides/);
+      assert.match(alert?.textContent || '', /too many context-window overrides; clear one first/);
+      assert.doesNotMatch(alert?.textContent || '', /too_many_overrides/, 'the machine code is not shown');
       assert.equal(row(dom, 'sonnet').querySelector('[data-role="context-window-value"]')!.textContent, '200K');
 
       const count = requests.length;

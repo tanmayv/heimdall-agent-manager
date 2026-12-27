@@ -1,5 +1,5 @@
 import { useEffect, useId, useState } from 'react';
-import { Button, Icon, StatusPill, Text } from '@ui';
+import { Button, Icon, Panel, StatusPill, Text } from '@ui';
 import { getBridgeBrowserConfig } from '../browser/browserApi.ts';
 import { BrowserPathField, BrowserSetupSteps } from '../browser/BrowserSetupSteps.tsx';
 import {
@@ -48,7 +48,7 @@ export default function BridgeBrowserSettings({ bridgeId, bridge, online }: {
   const showHelp = helpOpen ?? config?.available === false;
 
   return (
-    <section className="space-y-3 border-t border-subtle pt-4" aria-labelledby={`${ids}-title`} data-debug-id={debug}
+    <section className="space-y-3" aria-labelledby={`${ids}-title`} data-debug-id={debug}
       data-state={status.word.toLowerCase().replace(' ', '-')}>
       <div className="min-w-0 space-y-1">
         <div className="flex flex-wrap items-center gap-2">
@@ -92,9 +92,9 @@ export default function BridgeBrowserSettings({ bridgeId, bridge, online }: {
             Install and find the path ({guide.label})
           </Button>
           {showHelp ? (
-            <div id={`${ids}-help`} className="rounded-xl border border-subtle bg-surface-raised p-4" data-debug-id={`${debug}-help`}>
+            <Panel id={`${ids}-help`} data-debug-id={`${debug}-help`}>
               <BrowserSetupSteps guide={guide} idPrefix={`${debug}-help`} />
-            </div>
+            </Panel>
           ) : null}
         </div>
       ) : null}

@@ -394,9 +394,15 @@ test('web BridgesPanel lists installed bridges with Update and Rename only (no T
       if (id === 'bridge-online') assert.equal((query(`settings-bridge-update-btn-${id}`) as HTMLButtonElement).disabled, false);
       else assert.equal(query(`settings-bridge-update-btn-${id}`), null);
       assert.ok(query(`settings-bridge-rename-btn-${id}`));
-      assert.match(query(`settings-bridge-row-${id}`)!.textContent || '', id === 'bridge-online'
-        ? /Operator pin 0\.4\.31 is older than promoted release 0\.4\.32/
-        : /Release lookup: cannot resolve promoted releases: HTTP 503/);
+      if (id === 'bridge-online') {
+        // The update warning sits with the update, outside the collapsed Diagnostics.
+        assert.match(query(`settings-bridge-update-warning-${id}`)!.textContent || '', /Operator pin 0\.4\.31 is older than promoted release 0\.4\.32/);
+      } else {
+        await act(async () => query(`settings-bridge-diagnostics-toggle-${id}`)!.click());
+        const diagnostics = query(`settings-bridge-diagnostics-${id}`)!;
+        assert.match(diagnostics.textContent || '', /The release list could not be checked/);
+        assert.doesNotMatch(diagnostics.textContent || '', /cannot resolve promoted releases/, 'the raw lookup error is a tooltip, not copy');
+      }
       assert.equal(doc.querySelector('[data-debug-id^="settings-bridge-uninstall-"]'), null, 'no Uninstall / Revoke on the web');
       assert.equal(doc.querySelector('[data-debug-id^="settings-bridge-archive-"]'), null);
       await act(async () => query('settings-bridges-back')!.click());

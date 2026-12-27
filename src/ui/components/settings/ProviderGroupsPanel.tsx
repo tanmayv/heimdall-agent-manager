@@ -13,7 +13,7 @@
  */
 import { isBridgeConnected } from '../../utils/bridgeConnected.ts';
 import React, { useEffect, useId, useMemo, useState } from 'react';
-import { Alert, Button, EmptyState, FormField, Icon, IconButton, Input, Select, Spinner, Text } from '@ui';
+import { Alert, Button, EmptyState, FormField, Icon, IconButton, Input, Panel, Radio, Select, Spinner, Text } from '@ui';
 import { apiErrorText } from '../../api/cookieFetch';
 import { useListBridgesQuery } from '../../api/endpoints/bridgeSupport';
 import {
@@ -28,7 +28,6 @@ import {
   type ProviderGroupSkip,
 } from '../../api/endpoints/providerGroups';
 import { getRouteSearch, navigateTo } from '../../utils/appLocation';
-import { radioGroupKeyDown, radioTabStop } from '../agentSettings/radioGroup';
 import { providerDisplayName } from '../agentSettings/RuntimeSection';
 import { catalogKey, useProviderGroupCatalog, type ProviderGroupCatalogOption } from '../providers/providerGroupCatalog';
 import { ProviderBadge, ProviderGroupStack } from '../providers/ProviderStack';
@@ -90,19 +89,20 @@ export function ProviderGroupsHeaderAction() {
 function GroupRow({ group }: { group: ProviderGroup }) {
   return (
     <li>
-      <button
-        type="button"
+      <Panel
+        padding="none"
         data-debug-id={`provider-group-row-${group.provider_group_id}`}
         onClick={() => navigateTo(providerGroupEditHref(group.provider_group_id))}
-        className="flex min-h-14 w-full min-w-0 items-center gap-3 px-4 py-3 text-left hover:bg-neutral-soft focus-visible:outline-none focus-visible:shadow-focus"
       >
-        <span className="flex min-w-0 flex-1 flex-col">
-          <Text as="span" role="title" className="truncate">{group.name}</Text>
-          <Text as="span" role="body-sm" tone="muted" className="truncate">{providerGroupSummaryLine(group)}</Text>
+        <span className="flex min-h-14 min-w-0 items-center gap-3 px-4 py-3">
+          <span className="flex min-w-0 flex-1 flex-col">
+            <Text as="span" role="title" className="truncate">{group.name}</Text>
+            <Text as="span" role="body-sm" tone="muted" className="truncate">{providerGroupSummaryLine(group)}</Text>
+          </span>
+          <ProviderGroupStack group={group} size={20} data-debug-id={`provider-group-row-${group.provider_group_id}-providers`} />
+          <Icon name="chevron-right" size="sm" className="shrink-0 text-muted" />
         </span>
-        <ProviderGroupStack group={group} size={20} data-debug-id={`provider-group-row-${group.provider_group_id}-providers`} />
-        <Icon name="chevron-right" size="sm" className="shrink-0 text-muted" />
-      </button>
+      </Panel>
     </li>
   );
 }
@@ -110,19 +110,19 @@ function GroupRow({ group }: { group: ProviderGroup }) {
 function GroupList({ groups }: { groups: ProviderGroup[] }) {
   if (!groups.length) {
     return (
-      <div data-debug-id="provider-groups-empty" className="rounded-[var(--radius-lg)] border border-subtle bg-surface-raised">
+      <Panel padding="none" data-debug-id="provider-groups-empty">
         <EmptyState
           icon="layers"
           title="No provider groups yet"
           description="Put a few models in a group, then pick the group anywhere you pick a model. Agents use the first one that's available and move on when a sign-in or quota runs out."
           action={<Button variant="primary" data-debug-id="provider-groups-empty-new" leading={<Icon name="plus" size="sm" />} onClick={() => navigateTo(providerGroupEditHref('new'))}>New group</Button>}
         />
-      </div>
+      </Panel>
     );
   }
   return (
     <div className="flex min-w-0 flex-col gap-3">
-      <ul data-debug-id="provider-groups-list" className="min-w-0 divide-y divide-[var(--color-border-subtle)] overflow-hidden rounded-[var(--radius-lg)] border border-subtle bg-surface-raised">
+      <ul data-debug-id="provider-groups-list" className="flex min-w-0 flex-col gap-2">
         {groups.map((group) => <GroupRow key={group.provider_group_id} group={group} />)}
       </ul>
       <Text role="body-sm" tone="muted" data-debug-id="provider-groups-help">{PROVIDER_GROUPS_HELP}</Text>
@@ -134,42 +134,24 @@ function GroupList({ groups }: { groups: ProviderGroup[] }) {
 
 function StrategyControl({ value, onChange, disabled }: { value: ProviderGroupDraft['strategy']; onChange: (s: ProviderGroupDraft['strategy']) => void; disabled: boolean }) {
   const labelId = useId();
-  const items = PROVIDER_GROUP_STRATEGY_ORDER.map((s) => ({ value: s, disabled }));
-  const tabStop = radioTabStop(items, value);
-  const select = (next: string) => { if (!disabled) onChange(next as ProviderGroupDraft['strategy']); };
+  const name = useId();
   return (
     <div className="flex min-w-0 flex-col gap-1.5">
       <Text as="span" role="label" tone="muted" id={labelId}>Pick</Text>
-      <div
-        role="radiogroup"
-        aria-labelledby={labelId}
-        data-debug-id="provider-group-editor-strategy"
-        onKeyDown={radioGroupKeyDown(items, value, select)}
-        className="grid w-full grid-cols-2 gap-0.5 rounded-[var(--radius-md)] border border-subtle bg-surface-raised p-0.5 sm:inline-grid sm:w-auto sm:grid-cols-4 sm:self-start"
-      >
-        {PROVIDER_GROUP_STRATEGY_ORDER.map((strategy) => {
-          const checked = strategy === value;
-          return (
-            <div
-              key={strategy}
-              role="radio"
-              aria-checked={checked}
-              aria-disabled={disabled || undefined}
-              tabIndex={strategy === tabStop ? 0 : -1}
-              data-radio-value={strategy}
-              data-debug-id={`provider-group-editor-strategy-${strategy}`}
-              onClick={() => select(strategy)}
-              onKeyDown={(event) => { if (event.key === ' ' || event.key === 'Enter') { event.preventDefault(); select(strategy); } }}
-              className={[
-                'flex min-h-8 cursor-pointer items-center justify-center whitespace-nowrap rounded-[var(--radius-sm)] px-3 text-body-sm outline-none focus-visible:shadow-focus',
-                checked ? 'bg-neutral-soft font-medium text-primary' : 'text-muted hover:text-primary',
-                disabled ? 'cursor-not-allowed opacity-[0.45]' : '',
-              ].join(' ')}
-            >
-              {PROVIDER_GROUP_STRATEGY_LABELS[strategy]}
-            </div>
-          );
-        })}
+      {/* Native radios (DS Radio): the browser gives single selection and arrow-key roving. */}
+      <div role="radiogroup" aria-labelledby={labelId} data-debug-id="provider-group-editor-strategy" className="flex flex-wrap gap-x-5 gap-y-2">
+        {PROVIDER_GROUP_STRATEGY_ORDER.map((strategy) => (
+          <Radio
+            key={strategy}
+            name={name}
+            value={strategy}
+            checked={strategy === value}
+            disabled={disabled}
+            data-debug-id={`provider-group-editor-strategy-${strategy}`}
+            onChange={() => onChange(strategy)}
+            label={PROVIDER_GROUP_STRATEGY_LABELS[strategy]}
+          />
+        ))}
       </div>
       <Text role="caption" tone="muted">{PROVIDER_GROUP_STRATEGY_HINTS[value]}</Text>
     </div>
@@ -211,22 +193,22 @@ function EntryRow({ entry, index, count, catalog, state, disabled, retrying, onC
       }}
       className={`grid min-w-0 grid-cols-[auto_auto_minmax(0,1fr)_auto_auto] items-center gap-2 px-2 py-2 sm:gap-3 sm:px-3 ${dragOver ? 'bg-neutral-soft' : ''}`}
     >
-      <button
-        type="button"
+      <IconButton
+        icon="grip"
+        size="sm"
+        variant="ghost"
         draggable={!disabled}
         disabled={disabled}
-        aria-label={`Reorder ${name || 'model'}: position ${index + 1} of ${count}. Use the up and down arrow keys to move it.`}
+        label={`Reorder ${name || 'model'}: position ${index + 1} of ${count}. Use the up and down arrow keys to move it.`}
         data-debug-id={`provider-group-editor-entry-${index}-handle`}
+        className="cursor-grab active:cursor-grabbing"
         onDragStart={(event) => { event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', String(index)); }}
         onKeyDown={(event) => {
           if (event.key === 'ArrowUp' && index > 0) { event.preventDefault(); onMove(-1); }
           if (event.key === 'ArrowDown' && index < count - 1) { event.preventDefault(); onMove(1); }
         }}
-        className="inline-flex h-8 w-6 cursor-grab items-center justify-center rounded-[var(--radius-sm)] text-faint hover:text-primary focus-visible:outline-none focus-visible:shadow-focus active:cursor-grabbing disabled:cursor-not-allowed"
-      >
-        <Icon name="grip" size="sm" />
-      </button>
-      {entry.provider ? <ProviderBadge provider={entry.provider} size={24} /> : <span aria-hidden="true" className="h-6 w-6 rounded-[var(--radius-sm)] border border-dashed border-strong" />}
+      />
+      {entry.provider ? <ProviderBadge provider={entry.provider} size={24} /> : <Icon name="plus" size="md" className="text-faint" />}
       <div className="flex min-w-0 flex-col">
         {entry.provider ? (
           <span className="flex min-w-0 items-center gap-2">
@@ -243,14 +225,14 @@ function EntryRow({ entry, index, count, catalog, state, disabled, retrying, onC
             }} />
         )}
         {paused ? (
-          <span className="flex min-w-0 flex-wrap items-center gap-x-1 text-caption text-warning" data-debug-id={`provider-group-editor-entry-${index}-paused`}>
-            <span>{paused}</span>
+          <span className="flex min-w-0 flex-wrap items-center gap-x-1" data-debug-id={`provider-group-editor-entry-${index}-paused`}>
+            <Text as="span" role="caption" tone="warning">{paused}</Text>
             {onRetry ? <>
-              <span aria-hidden="true">·</span>
-              <button type="button" data-debug-id={`provider-group-editor-entry-${index}-retry`} disabled={retrying}
-                onClick={onRetry} className="rounded-[var(--radius-sm)] font-medium underline-offset-2 hover:underline focus-visible:outline-none focus-visible:shadow-focus disabled:opacity-[0.45]">
-                {retrying ? 'Retrying…' : 'Retry now'}
-              </button>
+              <Text as="span" role="caption" tone="warning" aria-hidden="true">·</Text>
+              <Button variant="ghost" size="sm" data-debug-id={`provider-group-editor-entry-${index}-retry`} disabled={retrying}
+                loading={retrying} onClick={onRetry}>
+                Retry now
+              </Button>
             </> : null}
           </span>
         ) : otherSkip ? (
@@ -334,10 +316,10 @@ function GroupEditor({ group, bridges }: { group: ProviderGroup | null; bridges:
   const retryKey = clearState.isLoading ? JSON.stringify(clearState.originalArgs) : '';
   return (
     <div className="flex min-w-0 flex-col gap-5" data-debug-id="provider-group-editor">
-      <button type="button" data-debug-id="provider-group-editor-back" onClick={backToList}
-        className="inline-flex min-h-8 items-center gap-1 self-start rounded-[var(--radius-md)] pr-2 text-body-sm text-muted hover:text-primary focus-visible:outline-none focus-visible:shadow-focus">
-        <Icon name="chevron-left" size="sm" /> Provider groups
-      </button>
+      <Button variant="ghost" size="sm" className="self-start" data-debug-id="provider-group-editor-back" onClick={backToList}
+        leading={<Icon name="chevron-left" size="sm" />}>
+        Provider groups
+      </Button>
 
       <FormField label="Name" error={touched && problem === 'name_required' ? PROVIDER_GROUP_DRAFT_MESSAGES.name_required : undefined}>
         <Input width="full" value={draft.name} maxLength={80} data-debug-id="provider-group-editor-name" disabled={busy}
@@ -360,7 +342,8 @@ function GroupEditor({ group, bridges }: { group: ProviderGroup | null; bridges:
           ) : catalog.loading ? <Spinner size="sm" /> : null}
         </div>
         {draft.entries.length ? (
-          <ol data-debug-id="provider-group-editor-entries" className="min-w-0 divide-y divide-[var(--color-border-subtle)] rounded-[var(--radius-lg)] border border-subtle bg-surface-raised">
+          <Panel padding="none" className="min-w-0">
+          <ol data-debug-id="provider-group-editor-entries" className="min-w-0 divide-y divide-subtle">
             {draft.entries.map((entry, index) => {
               const state = states.byKey.get(providerGroupEntryKey(entry)) || {};
               const clearArgs = providerGroupClearArgs(bridgeId, entry, state.skip);
@@ -376,10 +359,11 @@ function GroupEditor({ group, bridges }: { group: ProviderGroup | null; bridges:
               );
             })}
           </ol>
+          </Panel>
         ) : (
-          <div className="rounded-[var(--radius-lg)] border border-dashed border-subtle px-4 py-6 text-center">
+          <Panel tone="sunken" padding="lg" data-debug-id="provider-group-editor-no-entries" className="text-center">
             <Text role="body-sm" tone="muted">No models yet. Add the models this group may use, in the order to try them.</Text>
-          </div>
+          </Panel>
         )}
         {states.noValidEntry ? (
           <Text role="caption" tone="danger" data-debug-id="provider-group-editor-no-valid-entry">No model in this group can start on this bridge right now.</Text>
@@ -397,21 +381,22 @@ function GroupEditor({ group, bridges }: { group: ProviderGroup | null; bridges:
           Add model
         </Button>
         {group && !confirmDelete ? (
-          <button type="button" data-debug-id="provider-group-editor-delete" disabled={busy} onClick={() => setConfirmDelete(true)}
-            className="inline-flex min-h-8 items-center rounded-[var(--radius-md)] px-2.5 text-body-sm text-danger hover:bg-danger-soft focus-visible:outline-none focus-visible:shadow-focus disabled:opacity-[0.45]">
+          <Button variant="danger" size="sm" data-debug-id="provider-group-editor-delete" disabled={busy} onClick={() => setConfirmDelete(true)}>
             Delete group
-          </button>
+          </Button>
         ) : null}
       </div>
 
       {group && confirmDelete ? (
-        <div data-debug-id="provider-group-editor-delete-confirm" className="flex min-w-0 flex-col gap-3 rounded-[var(--radius-lg)] border border-danger-soft bg-danger-soft p-4">
-          <Text role="body-sm" className="text-primary">Delete {group.name}? Agents using it keep running, but nothing new can start from it.</Text>
-          <div className="flex flex-wrap justify-end gap-2">
-            <Button variant="secondary" size="sm" disabled={removeState.isLoading} onClick={() => setConfirmDelete(false)}>Keep group</Button>
-            <Button variant="danger" size="sm" loading={removeState.isLoading} data-debug-id="provider-group-editor-delete-confirm-button" onClick={() => void deleteGroup()}>Delete group</Button>
-          </div>
-          {removeState.isError ? <Alert tone="danger">{apiErrorText(removeState.error, 'Could not delete the group.')}</Alert> : null}
+        <div data-debug-id="provider-group-editor-delete-confirm" className="flex min-w-0 flex-col gap-3">
+          <Alert tone="danger" title={`Delete ${group.name}?`}>
+            Agents using it keep running, but nothing new can start from it.
+            <div className="mt-3 flex flex-wrap gap-2">
+              <Button variant="danger" size="sm" loading={removeState.isLoading} data-debug-id="provider-group-editor-delete-confirm-button" onClick={() => void deleteGroup()}>Delete group</Button>
+              <Button variant="ghost" size="sm" data-debug-id="provider-group-editor-delete-cancel" disabled={removeState.isLoading} onClick={() => setConfirmDelete(false)}>Keep group</Button>
+            </div>
+          </Alert>
+          {removeState.isError ? <Alert tone="danger">{apiErrorText(removeState.error, 'Could not delete the group. Try again.')}</Alert> : null}
         </div>
       ) : null}
 

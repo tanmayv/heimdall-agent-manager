@@ -11,7 +11,8 @@ import {
 } from '../../api/endpoints/bridgeSupport';
 import { desktopCapabilities } from '../../bridge/desktopBridge';
 import { buildRouteHash, getRoutePathname, getRouteSearch } from '../../utils/appLocation';
-import { Alert, Button, Icon, Input, PageShell, StatusPill, Text } from '@ui';
+import { Accordion, Alert, Button, Icon, Input, Link, PageShell, Panel, Spinner, StatusPill, Text } from '@ui';
+import { apiErrorText } from '../../api/cookieFetch';
 import type { Tone } from '@ui';
 import ProviderIcon from '../providers/ProviderIcon';
 import ProviderProfilesSurface from '../providers/ProviderProfilesSurface';
@@ -25,7 +26,7 @@ import PendingEnrollmentsCard from './PendingEnrollmentsCard';
 import BridgeUpdateSection from './BridgeUpdateSection';
 import BridgeVaultKeyButton from './BridgeVaultKeyButton';
 import { bridgeReady } from './bridgeEnrollment';
-import { formatBridgeVersion, formatLatestVersion, getActiveTaskCount, isBridgeUpdating } from './bridgeUpdate';
+import { formatLatestVersion, getActiveTaskCount, isBridgeUpdating } from './bridgeUpdate';
 import BridgeRestartSection from './BridgeRestartSection';
 import { BRIDGE_RESTART_FAILED, BRIDGE_RESTARTING } from './bridgeRestart';
 
@@ -122,8 +123,8 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
     try {
       await renameBridge({ bridgeId: id, label }).unwrap();
       setRenaming(false);
-    } catch (err: any) {
-      setActionError(String(err?.message || 'Rename failed'));
+    } catch (err) {
+      setActionError(apiErrorText(err, 'Could not rename the bridge. Try again.'));
     }
   }
 
@@ -134,8 +135,8 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
       if (isBridgeConnected(bridge)) await uninstallBridge({ bridgeId: id, purge: true }).unwrap();
       else await revokeBridge({ bridgeId: id }).unwrap();
       open('');
-    } catch (err: any) {
-      setActionError(String(err?.error || err?.message || 'Could not remove the bridge'));
+    } catch (err) {
+      setActionError(apiErrorText(err, 'Could not remove the bridge. Try again.'));
     }
   }
 
@@ -168,22 +169,25 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
             {bridges.length > 0 ? <Button size="sm" variant="secondary" data-debug-id="settings-bridges-add-btn" aria-expanded={addOpen} onClick={() => setAddOpen((v) => !v)}>{addOpen ? 'Hide' : 'Add a bridge'}</Button> : null}
           </span>
         </div>
-        {bridgesQuery.isFetching && bridges.length === 0 ? <Text role="body-sm" tone="muted">Loading bridges…</Text>
+        {bridgesQuery.isFetching && bridges.length === 0 ? <div role="status" className="flex items-center gap-2"><Spinner size="sm" /><Text as="span" role="body-sm" tone="muted">Loading bridges…</Text></div>
           : bridges.length === 0 ? <div data-debug-id="settings-bridges-empty"><AddBridgeCard /></div>
           : <div className="grid grid-cols-1 gap-2">
             {bridges.map((bridge) => {
               const id = idOf(bridge);
               const status = bridgeStatus(bridge);
-              return <button key={id} type="button" data-debug-id={`settings-bridge-card-${id}`} onClick={() => open(id)}
-                className="flex min-w-0 items-center gap-3 rounded-xl border border-subtle bg-surface px-4 py-3 text-left transition-colors hover:bg-surface-raised focus-visible:outline-none focus-visible:shadow-focus">
-                <span className="min-w-0 flex-1">
-                  <Text as="span" role="title" className="block truncate">{nameOf(bridge)}{localBridgeId === id ? <Text as="span" role="caption" tone="muted"> · this machine</Text> : null}</Text>
-                  <Text as="span" role="code-sm" tone="muted" className="block truncate">{hostOf(bridge)}</Text>
+              // The hostname line is dropped when it repeats the name.
+              const host = hostOf(bridge) !== nameOf(bridge) ? hostOf(bridge) : '';
+              return <Panel key={id} padding="none" data-debug-id={`settings-bridge-card-${id}`} onClick={() => open(id)}>
+                <span className="flex min-w-0 items-center gap-3 px-4 py-3">
+                  <span className="min-w-0 flex-1">
+                    <Text as="span" role="title" className="block truncate">{nameOf(bridge)}{localBridgeId === id ? <Text as="span" role="caption" tone="muted"> · this machine</Text> : null}</Text>
+                    {host ? <Text as="span" role="code-sm" tone="muted" className="block truncate">{host}</Text> : null}
+                  </span>
+                  <span className="hidden sm:flex"><ProviderLogos bridge={bridge} /></span>
+                  <StatusPill tone={status.tone}>{status.label}</StatusPill>
+                  <Icon name="chevron-right" size="sm" className="shrink-0 text-muted" />
                 </span>
-                <ProviderLogos bridge={bridge} />
-                <StatusPill tone={status.tone}>{status.label}</StatusPill>
-                <Icon name="chevron-right" size="sm" className="text-muted" />
-              </button>;
+              </Panel>;
             })}
           </div>}
         {bridges.length > 0 && addOpen ? <div className="mt-3"><AddBridgeCard /></div> : null}
@@ -195,21 +199,32 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
     const id = idOf(bridge);
     const online = isBridgeConnected(bridge);
     const local = id === localBridgeId;
+    const agents = getActiveTaskCount(bridge);
     const facts = [
       [bridge.machine_os || bridge.os, bridge.machine_arch || bridge.arch].filter(Boolean).join(' · '),
       bridge.target ? `target ${bridge.target}` : '',
-      `${getActiveTaskCount(bridge)} active agents`,
+      `${agents} active ${agents === 1 ? 'agent' : 'agents'}`,
       bridge.last_seen_at ? `last seen ${new Date(bridge.last_seen_at).toLocaleString()}` : '',
     ].filter(Boolean);
+    // Settings first (updates, providers, search, browser, access), then the
+    // machine-level actions, then read-only diagnostics. The version is shown once,
+    // in the update panel; the header already carries the status.
     return (
       <div key={id} data-debug-id={`settings-bridge-row-${id}`} className="min-w-0 space-y-8">
-        {bridge.plan_disabled_at ? <Alert tone="warning">This bridge is over your plan's limit. <a href="#/settings/account" data-debug-id={`settings-bridge-plan-upgrade-${id}`} className="underline">Upgrade your plan to enable it</a></Alert> : null}
+        {bridge.plan_disabled_at ? <Alert tone="warning">This bridge is over your plan's limit. <Link href="#/settings/account" data-debug-id={`settings-bridge-plan-upgrade-${id}`}>Upgrade your plan to enable it</Link></Alert> : null}
 
-        <BridgeUpdateSection bridge={bridge} id={id} ready={bridgeReady(bridge)} />
+        <section className="space-y-3" aria-labelledby={`bridge-updates-${id}`} data-debug-id={`settings-bridge-updates-${id}`}>
+          <Text as="h2" role="heading" id={`bridge-updates-${id}`}>Updates</Text>
+          <BridgeUpdateSection bridge={bridge} id={id} ready={bridgeReady(bridge)} />
+          {bridge.update_warning ? <Text role="caption" tone="warning" data-debug-id={`settings-bridge-update-warning-${id}`}>{bridge.update_warning}</Text> : null}
+          <BridgeAutoUpdateToggle bridgeId={id} online={online} />
+        </section>
 
         <ProviderProfilesSurface bridge={bridge} />
 
         <BridgeSemanticSearch bridgeId={id} bridge={bridge} online={online} thisMachine={local} />
+
+        <BridgeBrowserSettings bridgeId={id} bridge={bridge} online={online} />
 
         <section className="space-y-3" aria-labelledby={`bridge-access-${id}`}>
           <Text as="h2" role="heading" id={`bridge-access-${id}`}>Access</Text>
@@ -218,19 +233,19 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
 
         <BridgeRestartSection bridge={bridge} id={id} name={nameOf(bridge)} online={online} />
 
-        <details data-debug-id={`settings-bridge-diagnostics-${id}`} className="group rounded-xl border border-subtle bg-surface">
-          <summary className="cursor-pointer list-none px-4 py-3 text-sm font-medium text-primary">Diagnostics</summary>
-          <div className="space-y-4 border-t border-subtle p-4">
-            <Text role="body-sm" tone="muted">{facts.join(' · ')}</Text>
-            {bridge.latest_version && bridge.latest_source ? <Text role="caption" tone="muted">Catalog: {formatLatestVersion(bridge)} ({bridge.latest_source})</Text> : null}
-            {bridge.update_warning ? <Text role="caption" tone="warning">{bridge.update_warning}</Text> : null}
-            {bridge.update_fallback_reason ? <Text role="caption" tone="muted">Release lookup: {bridge.update_fallback_reason}</Text> : null}
-            <BridgeAutoUpdateToggle bridgeId={id} online={online} />
-            <BridgeBrowserSettings bridgeId={id} bridge={bridge} online={online} />
-            <BridgeRecentErrorsCard bridgeId={id} />
-            <Text role="caption" tone="muted">Bridge {id} · {formatBridgeVersion(bridge) || 'unknown version'}</Text>
-          </div>
-        </details>
+        <Panel padding="sm" data-debug-id={`settings-bridge-diagnostics-${id}`} className="min-w-0">
+          <Accordion>
+            <Accordion.Item value="diagnostics" debugId={`settings-bridge-diagnostics-toggle-${id}`} title={<Text as="span" role="title">Diagnostics</Text>}>
+              <div className="space-y-3">
+                <Text role="body-sm" tone="muted">{facts.join(' · ')}</Text>
+                {bridge.latest_version && bridge.latest_source ? <Text role="caption" tone="muted">Latest release: {formatLatestVersion(bridge)} ({bridge.latest_source})</Text> : null}
+                {bridge.update_fallback_reason ? <Text role="caption" tone="muted" title={bridge.update_fallback_reason}>The release list could not be checked, so updates use the version the Hub knows about.</Text> : null}
+                <BridgeRecentErrorsCard bridgeId={id} />
+                <Text role="caption" tone="muted" data-debug-id={`settings-bridge-id-${id}`}>Bridge ID <Text as="span" role="code-sm">{id}</Text></Text>
+              </div>
+            </Accordion.Item>
+          </Accordion>
+        </Panel>
 
         {confirmRemove ? (
           <Alert tone="danger" title={online ? `Uninstall ${nameOf(bridge)}?` : `Revoke ${nameOf(bridge)}?`}>
@@ -241,11 +256,11 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
             </div>
           </Alert>
         ) : renaming ? (
-          <div className="flex flex-wrap items-center gap-2">
+          <form className="flex flex-wrap items-center gap-2" onSubmit={(event) => { event.preventDefault(); void saveRename(id); }}>
             <Input data-debug-id={`settings-bridge-rename-input-${id}`} value={renameValue} onChange={setRenameValue} size="sm" className="min-w-0 max-w-xs flex-1" autoFocus aria-label="Bridge name" />
-            <Button variant="primary" size="sm" data-debug-id={`settings-bridge-rename-save-${id}`} onClick={() => void saveRename(id)}>Save</Button>
+            <Button type="submit" variant="primary" size="sm" data-debug-id={`settings-bridge-rename-save-${id}`} disabled={!renameValue.trim()}>Save</Button>
             <Button variant="ghost" size="sm" data-debug-id={`settings-bridge-rename-cancel-${id}`} onClick={() => setRenaming(false)}>Cancel</Button>
-          </div>
+          </form>
         ) : (
           <div className="flex flex-wrap gap-2">
             <Button variant="secondary" size="sm" data-debug-id={`settings-bridge-rename-btn-${id}`} onClick={() => { setRenaming(true); setRenameValue(bridge.label || ''); }}>Rename</Button>
@@ -263,7 +278,7 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
       {actionError ? <div data-debug-id="settings-bridges-error" className="mt-3"><Alert tone="danger">{actionError}</Alert></div> : null}
       {thisMachine}
       {selectedId ? <div className="mt-4">
-        {selected ? detail(selected) : bridgesQuery.isFetching ? <Text role="body-sm" tone="muted">Loading bridge…</Text>
+        {selected ? detail(selected) : bridgesQuery.isFetching ? <div role="status" className="flex items-center gap-2"><Spinner size="sm" /><Text as="span" role="body-sm" tone="muted">Loading bridge…</Text></div>
           : <Text role="body" tone="muted">This bridge is no longer available. Choose another bridge.</Text>}
       </div> : list}
     </div>

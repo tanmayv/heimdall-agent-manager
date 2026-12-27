@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Button, StatusPill, Spinner } from '@ui';
+import { Accordion, Badge, Button, Spinner, StatusPill, Text } from '@ui';
 import {
   type BridgeEvent,
   useListBridgeEventsQuery,
@@ -22,9 +22,9 @@ export function BridgeRecentErrorsList({ bridgeId, events, now }: { bridgeId: st
   const nowMs = now ?? Date.now();
   if (events.length === 0) {
     return (
-      <div data-debug-id={`settings-bridge-errors-empty-${bridgeId}`} className="text-xs text-muted">
+      <Text as="p" role="caption" tone="muted" data-debug-id={`settings-bridge-errors-empty-${bridgeId}`}>
         No warnings or errors reported.
-      </div>
+      </Text>
     );
   }
   return (
@@ -33,25 +33,21 @@ export function BridgeRecentErrorsList({ bridgeId, events, now }: { bridgeId: st
         <li
           key={event.id}
           data-debug-id={`settings-bridge-error-${bridgeId}-${event.id}`}
-          className="flex flex-wrap items-center gap-x-2 gap-y-1 py-1.5 text-xs"
+          className="flex flex-wrap items-center gap-x-2 gap-y-1 py-1.5"
           title={formatBridgeEventFields(event.fields)}
         >
           <StatusPill tone={bridgeEventLevelTone(event.level)} data-debug-id={`settings-bridge-error-level-${bridgeId}-${event.id}`}>
             {event.level}
           </StatusPill>
-          <span className="text-primary">{event.message}</span>
-          <span
-            data-debug-id={`settings-bridge-error-code-${bridgeId}-${event.id}`}
-            className="rounded-full border border-subtle bg-surface-raised/40 px-1.5 py-0.5 font-mono text-[10px] text-muted"
-          >
-            {event.code}
-          </span>
+          <Text as="span" role="body-sm" className="min-w-0 break-words">{event.message}</Text>
+          {/* The code is what to quote when reporting the problem. */}
+          <Badge tone="neutral" className="font-mono" data-debug-id={`settings-bridge-error-code-${bridgeId}-${event.id}`}>{event.code}</Badge>
           {event.count > 1 ? (
-            <span data-debug-id={`settings-bridge-error-count-${bridgeId}-${event.id}`} className="text-muted">×{event.count}</span>
+            <Text as="span" role="caption" tone="muted" data-debug-id={`settings-bridge-error-count-${bridgeId}-${event.id}`}>×{event.count}</Text>
           ) : null}
-          <span className="ml-auto text-muted" data-debug-id={`settings-bridge-error-time-${bridgeId}-${event.id}`}>
+          <Text as="span" role="caption" tone="muted" className="ml-auto" data-debug-id={`settings-bridge-error-time-${bridgeId}-${event.id}`}>
             {formatRelativeTime(bridgeEventDisplayTime(event), nowMs)}
-          </span>
+          </Text>
         </li>
       ))}
     </ul>
@@ -59,9 +55,9 @@ export function BridgeRecentErrorsList({ bridgeId, events, now }: { bridgeId: st
 }
 
 /**
- * "Recent errors" card for one bridge in Settings → Bridges. Collapsed by
- * default (no request until opened); the hub renders `message`, so nothing
- * here interprets codes.
+ * "Recent errors" for one bridge, inside its Diagnostics. Collapsed by default
+ * (no request until opened); the hub renders `message`, so nothing here
+ * interprets codes.
  */
 export default function BridgeRecentErrorsCard({ bridgeId }: { bridgeId: string }) {
   const [open, setOpen] = useState(false);
@@ -73,49 +69,39 @@ export default function BridgeRecentErrorsCard({ bridgeId }: { bridgeId: string 
   const events = useMemo(() => data?.events ?? [], [data]);
 
   return (
-    <div data-debug-id={`settings-bridge-errors-${bridgeId}`} className="mt-2 rounded-lg border border-subtle bg-surface-raised/30 px-3 py-2">
-      <div className="flex items-center gap-2">
-        <button
-          type="button"
-          data-debug-id={`settings-bridge-errors-toggle-${bridgeId}`}
-          className="text-xs font-medium text-primary hover:text-accent transition-colors"
-          onClick={() => setOpen((v) => !v)}
-          aria-expanded={open}
-        >
-          {open ? '▾' : '▸'} Recent errors
-        </button>
-        {open && isFetching ? <Spinner size="sm" /> : null}
-        {open ? (
-          <div className="ml-auto flex items-center gap-1">
-            <Button variant="secondary" size="sm" data-debug-id={`settings-bridge-errors-refresh-${bridgeId}`} onClick={() => void refetch()}>
-              Refresh
-            </Button>
-            <Button
-              variant="danger"
-              size="sm"
-              data-debug-id={`settings-bridge-errors-purge-${bridgeId}`}
-              disabled={purging || events.length === 0}
-              onClick={() => void purgeEvents({ bridgeId })}
-            >
-              Purge
-            </Button>
-          </div>
-        ) : null}
-      </div>
-      {open ? (
-        <div className="mt-1.5">
-          {error ? (
-            <div data-debug-id={`settings-bridge-errors-error-${bridgeId}`} className="text-xs text-danger">
-              Could not load events{(error as any)?.error ? `: ${String((error as any).error)}` : ''}
+    <div data-debug-id={`settings-bridge-errors-${bridgeId}`}>
+      <Accordion value={open ? ['errors'] : []} onChange={(next) => setOpen(next.includes('errors'))}>
+        <Accordion.Item value="errors" debugId={`settings-bridge-errors-toggle-${bridgeId}`}
+          title={<span className="inline-flex items-center gap-2"><Text as="span" role="label">Recent errors</Text>{open && isFetching ? <Spinner size="sm" /> : null}</span>}>
+          <div className="space-y-2">
+            {error ? (
+              <div role="alert" data-debug-id={`settings-bridge-errors-error-${bridgeId}`}>
+                <Text as="p" role="caption" tone="danger">Could not load this bridge's recent errors. Select Refresh to try again.</Text>
+              </div>
+            ) : (
+              <BridgeRecentErrorsList bridgeId={bridgeId} events={events} />
+            )}
+            {data?.has_more ? (
+              <Text as="p" role="caption" tone="muted">Showing the newest {events.length}. Older events are kept for 7 days.</Text>
+            ) : null}
+            <div className="flex flex-wrap items-center gap-2">
+              <Button variant="secondary" size="sm" data-debug-id={`settings-bridge-errors-refresh-${bridgeId}`} disabled={isFetching} onClick={() => void refetch()}>
+                Refresh
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                data-debug-id={`settings-bridge-errors-purge-${bridgeId}`}
+                disabled={purging || events.length === 0}
+                loading={purging}
+                onClick={() => void purgeEvents({ bridgeId })}
+              >
+                Clear list
+              </Button>
             </div>
-          ) : (
-            <BridgeRecentErrorsList bridgeId={bridgeId} events={events} />
-          )}
-          {data?.has_more ? (
-            <div className="mt-1 text-[10px] text-muted">Showing the newest {events.length}; older events are kept for 7 days.</div>
-          ) : null}
-        </div>
-      ) : null}
+          </div>
+        </Accordion.Item>
+      </Accordion>
     </div>
   );
 }
