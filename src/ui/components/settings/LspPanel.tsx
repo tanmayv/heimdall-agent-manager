@@ -362,7 +362,7 @@ export default function LspPanel() {
                         ))}
                       </div>
                     ) : (
-                      <Text as="h3" role="overline" tone="faint">{lang}</Text>
+                      <Text as="h3" role="overline" tone="muted">{lang}</Text>
                     )}
                     {all.map((cfg) => {
                       const isOverride = cfg.dir_prefix !== '';

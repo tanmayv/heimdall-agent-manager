@@ -51,7 +51,8 @@ export default function BotPlacementEditor() {
         ? 'Placement changed elsewhere. Reload and try again.' : apiErrorText(e));
     } finally { pending.current = false; }
   }
-  return <Panel padding="sm" className="min-w-0"><Accordion>
+  // The Panel already draws the frame; drop the Accordion's own top/bottom rule.
+  return <Panel padding="sm" className="min-w-0"><Accordion className="border-y-0">
     <Accordion.Item value="placement" debugId="settings-bots-placement-toggle" title={<span className="inline-flex items-center gap-2"><Text as="span" role="title">Where your bot runs</Text>{placement.isLoading || options.isLoading ? <Spinner size="sm" /> : null}</span>}>
     <div className="space-y-3">
     <Text role="body-sm" tone="muted">By default your bot can use any of your machines and models.</Text>

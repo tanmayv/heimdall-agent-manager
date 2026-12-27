@@ -20,7 +20,8 @@ export default function BotAdvancedSection({ bot, onOpenTerminal }: { bot: BotVi
   const rows = deliveries.data?.deliveries ?? [];
   // Blank until the bot has been placed and started.
   const shown = (value: string) => value || 'Not assigned yet';
-  return <Panel padding="sm" className="min-w-0"><Accordion>
+  // The Panel already draws the frame; drop the Accordion's own top/bottom rule.
+  return <Panel padding="sm" className="min-w-0"><Accordion className="border-y-0">
     <Accordion.Item value="advanced" debugId="settings-bots-advanced-toggle" title={<Text as="span" role="title">Advanced</Text>}>
       <div className="space-y-3">
         <div data-debug-id="settings-bots-advanced-details" className="space-y-1 break-words">
@@ -32,7 +33,6 @@ export default function BotAdvancedSection({ bot, onOpenTerminal }: { bot: BotVi
         {deliveries.isLoading ? <div className="flex justify-center py-6"><Spinner /></div> : null}
         <div data-debug-id="settings-bots-advanced-deliveries">
           {rows.length ? <Table
-            caption="Recent deliveries"
             getRowKey={(delivery) => delivery.delivery_id}
             rows={rows}
             columns={[
