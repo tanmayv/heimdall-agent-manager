@@ -12,7 +12,7 @@
  *    Retry now" for a model cooling down on the chosen bridge, Add model, Delete group.
  */
 import { isBridgeConnected } from '../../utils/bridgeConnected.ts';
-import React, { useEffect, useId, useMemo, useState } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useMemo, useState } from 'react';
 import { Alert, Button, EmptyState, FormField, Icon, IconButton, Input, Panel, Radio, Select, Spinner, Text } from '@ui';
 import { apiErrorText } from '../../api/cookieFetch';
 import { useListBridgesQuery } from '../../api/endpoints/bridgeSupport';
@@ -418,7 +418,10 @@ function GroupEditor({ group, bridges }: { group: ProviderGroup | null; bridges:
 
 // ------------------------------------------------------------------ panel
 
-export default function ProviderGroupsPanel() {
+/** The settings page header for this surface: the group's name while editing it. */
+export interface ProviderGroupsHeading { title: string; focusKey: string }
+
+export default function ProviderGroupsPanel({ onHeadingChange }: { onHeadingChange?: (heading: ProviderGroupsHeading) => void } = {}) {
   const route = useProviderGroupRoute();
   const groupsQuery = useListProviderGroupsQuery();
   const bridgesQuery = useListBridgesQuery(undefined);
@@ -426,6 +429,9 @@ export default function ProviderGroupsPanel() {
     .filter((b: any) => String(b?.status || b?.runtime_status || '').toLowerCase() !== 'revoked'), [bridgesQuery.data]);
   const groups = groupsQuery.data || [];
   const editing = route && route !== 'new' ? groups.find((g) => g.provider_group_id === route) || null : null;
+  // The back button already reads "Provider groups", so the header names the group instead.
+  const title = route === 'new' ? 'New group' : editing?.name || 'Provider groups';
+  useLayoutEffect(() => { onHeadingChange?.({ title, focusKey: route || 'overview' }); }, [onHeadingChange, title, route]);
 
   let body: React.ReactNode;
   if (groupsQuery.isLoading) body = <div className="flex justify-center py-8"><Spinner /></div>;

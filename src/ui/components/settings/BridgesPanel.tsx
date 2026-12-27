@@ -68,7 +68,7 @@ function ProviderLogos({ bridge }: { bridge: Bridge }) {
 // page per bridge with its version and update, its provider profiles, vault key
 // delivery, diagnostics, and rename / remove. The desktop app adds a "This machine"
 // card; only it can uninstall (a live bridge uninstalls itself, an offline one is revoked).
-export interface BridgeSettingsHeading { title: string; description: string; breadcrumb: string; focusKey: string }
+export interface BridgeSettingsHeading { title: string; description: string; focusKey: string }
 /** "1 of 3 bridges on your plan" (FTF W03: "0 of 1 enabled" did not say what the 1 was). */
 export function bridgePlanUsageLabel(enabled: number, maxBridges: number): string {
   if (maxBridges < 0) return `${enabled} ${enabled === 1 ? 'bridge' : 'bridges'} · unlimited on your plan`;
@@ -146,7 +146,8 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
   const description = selected ? [bridgeStatus(selected).label, hostOf(selected) !== nameOf(selected) ? hostOf(selected) : ''].filter(Boolean).join(' · ')
     : selectedId ? 'This bridge is no longer available.'
     : 'The machines that run your agents.';
-  useLayoutEffect(() => { onHeadingChange?.({ title, description, breadcrumb: selectedId ? 'Settings / Bridges' : '', focusKey: selectedId || 'overview' }); },
+  // No breadcrumb: the page's own "Bridges" back button already leads up one level.
+  useLayoutEffect(() => { onHeadingChange?.({ title, description, focusKey: selectedId || 'overview' }); },
     [onHeadingChange, title, description, selectedId]);
 
   // Stays mounted while a bridge page is open, so its own flow keeps its state.

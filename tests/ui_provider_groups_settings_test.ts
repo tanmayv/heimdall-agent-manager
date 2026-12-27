@@ -111,6 +111,8 @@ test('list, editor with inline cooldown + Retry now, reorder, and the empty stat
     await settle();
     assert.equal(win.location.hash, '#/settings/provider-groups?group=pg_fast');
     assert.ok(q('provider-group-editor'));
+    assert.equal(q('settings-desktop-content')!.querySelector('h1')?.textContent?.trim(), 'Fast coding', 'the header names the group; the back button says "Provider groups"');
+    assert.equal(win.document.activeElement, q('settings-desktop-content')!.querySelector('h1'), 'drilling in moves focus to the new title');
     assert.equal(q('provider-groups-new'), null, 'New group leaves the header while editing');
     assert.equal((q('provider-group-editor-name') as HTMLInputElement).value, 'Fast coding');
     const radios = Array.from(q('provider-group-editor-strategy')!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
@@ -165,6 +167,7 @@ test('list, editor with inline cooldown + Retry now, reorder, and the empty stat
     await act(async () => { q('provider-group-editor-back')!.click(); await tick(); });
     await settle();
     assert.ok(q('provider-groups-list'));
+    assert.equal(q('settings-desktop-content')!.querySelector('h1')?.textContent?.trim(), 'Provider groups');
 
     // 3. No groups: the clean empty state with its own New group.
     groups = [];

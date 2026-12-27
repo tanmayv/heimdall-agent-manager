@@ -11,7 +11,7 @@ import { desktopCapabilities } from '../../bridge/desktopBridge';
 import NotificationsPanel from './NotificationsPanel';
 import { VoiceSettings } from './VoiceSettings';
 import BridgesPanel, { type BridgeSettingsHeading } from './BridgesPanel';
-import ProviderGroupsPanel, { ProviderGroupsHeaderAction } from './ProviderGroupsPanel';
+import ProviderGroupsPanel, { ProviderGroupsHeaderAction, type ProviderGroupsHeading } from './ProviderGroupsPanel';
 import { McpConnections } from './McpConnections';
 import { GitHubConnection } from './GitHubConnection';
 import ExperimentalPanel from './ExperimentalPanel';
@@ -180,18 +180,22 @@ export function SettingsModal({
   const [mobileSection, setMobileSection] = useState<string | null>(() => initialTab ? normalizeSettingsTab(initialTab) : null);
   const [currentUser, setCurrentUser] = useState<SettingsUser | null>(() => user || null);
 
+  // Bridges and Provider groups drill into one item; they name it in the page header.
   const [bridgeHeading, setBridgeHeading] = useState<BridgeSettingsHeading | null>(null);
+  const [groupHeading, setGroupHeading] = useState<ProviderGroupsHeading | null>(null);
   const headingTab = normalizeSettingsTab(activeTab);
-  const surfaceHeading = headingTab === 'bridges' ? bridgeHeading : null;
+  const surfaceHeading: { title: string; description?: string; focusKey: string } | null =
+    headingTab === 'bridges' ? bridgeHeading : headingTab === 'provider-groups' ? groupHeading : null;
   const surfaceHeadingRef = useRef<HTMLElement>(null);
-  const previousSurfaceFocus = useRef<string | null>(null);
+  const previousSurfaceFocus = useRef<{ tab: string; key: string } | null>(null);
   useEffect(() => {
-    const focusKey = normalizeSettingsTab(activeTab) === 'bridges' && open
-      ? surfaceHeading?.focusKey ?? null : null;
-    if (focusKey !== null && previousSurfaceFocus.current !== null
-      && focusKey !== previousSurfaceFocus.current) surfaceHeadingRef.current?.focus();
-    previousSurfaceFocus.current = focusKey;
-  }, [activeTab, open, surfaceHeading?.focusKey]);
+    // Moving between an item and its list (within one tab) moves focus to the new page
+    // title; switching tabs leaves focus on the nav.
+    const current = open && surfaceHeading ? { tab: headingTab, key: surfaceHeading.focusKey } : null;
+    const previous = previousSurfaceFocus.current;
+    if (current && previous && current.tab === previous.tab && current.key !== previous.key) surfaceHeadingRef.current?.focus();
+    previousSurfaceFocus.current = current;
+  }, [open, headingTab, surfaceHeading?.focusKey]);
 
   const dismissVoiceEditor = useRef<(() => boolean) | null>(null);
   const close = useCallback(() => {
@@ -294,7 +298,7 @@ export function SettingsModal({
       case 'cloud-bridge':
         return <RemoteBridgePanel ownerUserId={currentUser?.user_id || ''} />;
       case 'provider-groups':
-        return <ProviderGroupsPanel />;
+        return <ProviderGroupsPanel onHeadingChange={setGroupHeading} />;
       case 'updates':
         return <DesktopUpdatesPanel />;
       case 'devices':
@@ -394,7 +398,6 @@ export function SettingsModal({
                 Settings
               </Button>
               <div className="min-w-0 flex-1 space-y-2 break-words">
-                {surfaceHeading?.breadcrumb ? <Text role="overline" tone="muted">{surfaceHeading.breadcrumb}</Text> : null}
                 <Text ref={surfaceHeadingRef} as="h1" role="display" tabIndex={-1}>{pageTitle}</Text>
                 {pageDescription ? <Text role="body" tone="muted">{pageDescription}</Text> : null}
               </div>
