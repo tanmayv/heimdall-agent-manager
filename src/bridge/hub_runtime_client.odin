@@ -1171,6 +1171,7 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{"connection_replaced", bridge_hub_cmd_connection_replaced},
 	{"bridge_uninstall", bridge_hub_handle_uninstall_command},
 	{"bridge_update", bridge_hub_handle_update_command},
+	{contracts.BRIDGE_RESTART_COMMAND, bridge_hub_handle_restart_command},
 	{"auto_update_config", bridge_auto_update_handle_config},
 	{"browser_config", bridge_browser_handle_config},
 	{contracts.BRIDGE_EMBEDDING_CONFIG_COMMAND, bridge_embedding_handle_config},
@@ -5336,6 +5337,8 @@ BRIDGE_RUNTIME_FEATURES := [?]string{"capture_agent_pane", "get_agent_pane", "in
 bridge_runtime_features :: proc() -> []string {
 	features := make([dynamic]string, allocator = context.temp_allocator)
 	append(&features, ..BRIDGE_RUNTIME_FEATURES[:])
+	// REQ-BRR-5: restart_v1 only under its own systemd/launchd service.
+	append(&features, bridge_restart_feature())
 	if sync.atomic_load(&bridge_acp_runtime_supported) do append(&features, contracts.BRIDGE_FEATURE_ACP_RUNTIME)
 	// REQ-SBX-2: advertised only when the Podman launcher verified its runtime and
 	// image. Detection runs off this (hello) path; a later success re-advertises.
