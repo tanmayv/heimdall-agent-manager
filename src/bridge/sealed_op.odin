@@ -138,7 +138,7 @@ Bridge_Command_Authority :: enum {
 // SEALED_OP_COMMANDS need a sealed_op (this file); sealed_op_test.odin sends each one
 // unsealed through the real dispatcher and expects a refusal.
 SEALED_OP_COMMANDS :: [?]string{
-	"permission_decision", "browser_config", "bridge_uninstall",
+	"permission_decision", "browser_config", "bridge_uninstall", "bridge_restart",
 	"fs_make_dir", "fs_create_file", "fs_write_file", "fs_batch_write", "fs_move", "fs_delete",
 	"vcs_stage", "vcs_unstage", "vcs_revert", "vcs_save_file", "vcs_commit", "vcs_upload", "vcs_push", "vcs_sync", "vcs_pull",
 	"lsp_start", "shell_set_port", "auto_update_config",
