@@ -24,6 +24,8 @@ export default function AccountPanel({ user }: { user: SettingsUser | null }) {
   const { accounts, switchAccount, addAccount, signOutAccount } = useAuthAccounts();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  // The offer whose checkout is opening ('' for none): only that button spins.
+  const [upgradeOffer, setUpgradeOffer] = useState('');
   const activeUser = useRef(user?.user_id);
   const checkoutAbort = useRef(new AbortController());
   activeUser.current = user?.user_id;
@@ -31,7 +33,7 @@ export default function AccountPanel({ user }: { user: SettingsUser | null }) {
     activeUser.current = user?.user_id;
     const controller = new AbortController();
     checkoutAbort.current = controller;
-    setError(''); setBusy(false);
+    setError(''); setBusy(false); setUpgradeOffer('');
     return () => { controller.abort(); activeUser.current = undefined; };
   }, [user?.user_id]);
   const billingQuery = accountBillingApi.endpoints.getAccountBilling.useQueryState(user?.user_id || '', { skip: !user?.user_id });
@@ -45,7 +47,7 @@ export default function AccountPanel({ user }: { user: SettingsUser | null }) {
     const owner = user?.user_id;
     const signal = checkoutAbort.current.signal;
     let leaving = false;
-    setBusy(true); setError('');
+    setBusy(true); setUpgradeOffer(offerId); setError('');
     try {
       const result = await createCheckout(offerId).unwrap();
       if (signal.aborted || activeUser.current !== owner) return;
@@ -56,7 +58,7 @@ export default function AccountPanel({ user }: { user: SettingsUser | null }) {
       redirectToCheckout(result);
       leaving = true;
     } catch (err) { if (!signal.aborted && activeUser.current === owner) setError(settingsErrorText(err, 'Could not open checkout. Check your connection, then try again.')); }
-    finally { if (!leaving && activeUser.current === owner) setBusy(false); }
+    finally { if (!leaving && activeUser.current === owner) { setBusy(false); setUpgradeOffer(''); } }
   }
 
   async function manageSubscription() {
@@ -137,7 +139,7 @@ export default function AccountPanel({ user }: { user: SettingsUser | null }) {
               <Text as="p" role="title">{subscription.plan_label}</Text>
               <Text as="p" role="body-sm" tone="muted" className="mt-0.5">{describeEntitlements(subscription.entitlements)}</Text>
             </div>
-            {subscription.manage_subscription_enabled && <Button data-debug-id="account-manage-subscription" variant="secondary" size="sm" className={SETTINGS_TAP_TARGET} disabled={busy} onClick={() => void manageSubscription()}>Manage subscription</Button>}
+            {subscription.manage_subscription_enabled && <Button data-debug-id="account-manage-subscription" variant="secondary" size="sm" className={SETTINGS_TAP_TARGET} loading={busy && !upgradeOffer} disabled={busy} onClick={() => void manageSubscription()}>Manage subscription</Button>}
           </div>
           {subscription.renews_at && !subscription.cancels_at && subscription.status !== 'canceled' && subscription.status !== 'paused' && <Text as="p" role="body-sm" tone="muted" className="mt-3">Renews {new Date(subscription.renews_at).toLocaleDateString()}</Text>}
           {subscription.cancels_at && <Text as="p" role="body-sm" tone="muted" className="mt-3">Cancels {new Date(subscription.cancels_at).toLocaleDateString()}</Text>}
@@ -150,7 +152,7 @@ export default function AccountPanel({ user }: { user: SettingsUser | null }) {
               <Text as="h3" role="body" className="font-medium">{offer.plan_label}</Text>
               <Text as="p" role="body-sm" tone="muted" className="mt-0.5">{describeEntitlements(offer.entitlements)}</Text>
             </div>
-            <Button data-debug-id={`account-upgrade-${offer.offer_id}`} variant="primary" size="sm" className={SETTINGS_TAP_TARGET} loading={busy} disabled={!subscription.checkout_enabled} onClick={() => void upgrade(offer.offer_id)}>{`Upgrade to ${offer.plan_label}`}</Button>
+            <Button data-debug-id={`account-upgrade-${offer.offer_id}`} variant="primary" size="sm" className={SETTINGS_TAP_TARGET} loading={upgradeOffer === offer.offer_id} disabled={busy || !subscription.checkout_enabled} onClick={() => void upgrade(offer.offer_id)}>{`Upgrade to ${offer.plan_label}`}</Button>
           </div>)}
         </>}
         {error && <div className="mt-3"><Alert tone="danger">{error}</Alert></div>}

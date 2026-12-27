@@ -14,12 +14,15 @@ const reasons: Record<string, string> = {
   'unsupported-distribution': 'Use the official installer to update this distribution.',
 };
 
+type UpdateOperation = 'check' | 'retry' | 'restartAndInstall';
+
 export default function DesktopUpdatesPanel() {
   const capabilities = desktopCapabilities();
   const api = capabilities.desktopUpdates;
   const [state, setState] = useState<DesktopUpdateState | null>(null);
   const [message, setMessage] = useState('');
-  const [pending, setPending] = useState(false);
+  // Which operation is running, so only its button shows a spinner.
+  const [pending, setPending] = useState<UpdateOperation | null>(null);
   useEffect(() => {
     if (!api) return;
     let active = true;
@@ -30,16 +33,16 @@ export default function DesktopUpdatesPanel() {
     void api.getState().then(next => { if (events === initial) accept(next); }).catch(() => { if (active) setMessage('Could not read the update status. Reopen Settings or use the app menu.'); });
     return () => { active = false; unsubscribe(); };
   }, [api]);
-  async function run(operation: 'check' | 'retry' | 'restartAndInstall') {
+  async function run(operation: UpdateOperation) {
     if (!api || pending) return;
-    setPending(true); setMessage('');
+    setPending(operation); setMessage('');
     try {
       const result = await api[operation]();
       if ('error' in result && result.error) setMessage(result.error);
     } catch { setMessage('Could not update. Try again or use the official installer.'); }
-    finally { setPending(false); }
+    finally { setPending(null); }
   }
-  const busy = pending || ['checking', 'available', 'downloading', 'preparing-restart'].includes(state?.phase || '');
+  const busy = pending !== null || ['checking', 'available', 'downloading', 'preparing-restart'].includes(state?.phase || '');
   // The settings modal owns the page title and description.
   return <Panel data-debug-id="desktop-updates-panel" className="space-y-3">
     <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -62,11 +65,11 @@ export default function DesktopUpdatesPanel() {
     <Text as="p" role="body-sm" tone="muted">Updating replaces the app only. Your bridges and running agents keep going.</Text>
     {api && state?.supported && <div className="flex flex-wrap gap-2">
       {state.phase === 'downloaded' ? <>
-        <Button variant="primary" data-debug-id="desktop-updates-restart" disabled={busy} onClick={() => void run('restartAndInstall')}>Restart to update</Button>
+        <Button variant="primary" data-debug-id="desktop-updates-restart" loading={pending === 'restartAndInstall'} disabled={busy} onClick={() => void run('restartAndInstall')}>Restart to update</Button>
         <Button variant="ghost" data-debug-id="desktop-updates-later" disabled={busy} onClick={() => setMessage('You can keep using Ninjy. Restart to update when you are ready.')}>Later</Button>
       </> : null}
-      <Button variant="secondary" data-debug-id="desktop-updates-check" loading={pending} disabled={busy || state.phase === 'downloaded'} onClick={() => void run('check')}>Check for updates</Button>
-      {state.retryable && <Button variant="secondary" data-debug-id="desktop-updates-retry" disabled={busy} onClick={() => void run('retry')}>Try again</Button>}
+      <Button variant="secondary" data-debug-id="desktop-updates-check" loading={pending === 'check'}disabled={busy || state.phase === 'downloaded'} onClick={() => void run('check')}>Check for updates</Button>
+      {state.retryable && <Button variant="secondary" data-debug-id="desktop-updates-retry" loading={pending === 'retry'} disabled={busy} onClick={() => void run('retry')}>Try again</Button>}
     </div>}
     <Text as="p" role="body-sm">
       <Link variant="inline" data-debug-id="desktop-updates-release-link" href="https://github.com/tanmayv/heimdall-agent-manager/releases" target="_blank" rel="noreferrer">Official releases and manual installers</Link>

@@ -111,7 +111,7 @@ function BridgeTelemetryRow() {
             The metrics stored for all your bridges are deleted.
             <div className="mt-2 flex flex-wrap gap-2">
               <Button size="sm" variant="danger" className={SETTINGS_TAP_TARGET} data-debug-id="settings-telemetry-bridges-confirm-btn" onClick={() => void apply(false)}>Turn off and delete</Button>
-              <Button ref={cancelRef} size="sm" variant="ghost" className={SETTINGS_TAP_TARGET}data-debug-id="settings-telemetry-bridges-cancel-btn" onClick={closeConfirm}>Cancel</Button>
+              <Button ref={cancelRef} size="sm" variant="ghost" className={SETTINGS_TAP_TARGET} data-debug-id="settings-telemetry-bridges-cancel-btn" onClick={closeConfirm}>Cancel</Button>
             </div>
           </Alert>
         </div>

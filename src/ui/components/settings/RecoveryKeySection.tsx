@@ -116,7 +116,7 @@ export function RecoveryKeySection({ hasRecoveryKey, onChanged, autoStart = fals
         title="Recovery key"
         description={<span data-debug-id="settings-recovery-key-status">{recoveryKeyStatusText(hasRecoveryKey, step.kind)}</span>}
         actions={step.kind === 'idle' ? (
-          <Button size="sm" className={SETTINGS_TAP_TARGET}variant={hasRecoveryKey ? 'secondary' : 'primary'} data-debug-id={hasRecoveryKey ? 'settings-recovery-key-replace-btn' : 'settings-recovery-key-create-btn'} onClick={start}>
+          <Button size="sm" className={SETTINGS_TAP_TARGET} variant={hasRecoveryKey ? 'secondary' : 'primary'} data-debug-id={hasRecoveryKey ? 'settings-recovery-key-replace-btn' : 'settings-recovery-key-create-btn'} onClick={start}>
             {hasRecoveryKey ? 'Replace recovery key' : 'Create recovery key'}
           </Button>
         ) : undefined}
@@ -128,15 +128,15 @@ export function RecoveryKeySection({ hasRecoveryKey, onChanged, autoStart = fals
             {step.words.map((w, i) => <li key={i} data-debug-id={`settings-recovery-key-word-${i + 1}`}><Text as="code" role="code">{i + 1}. {w}</Text></li>)}
           </ol>
           <div data-debug-id="settings-recovery-key-export" className="flex flex-wrap items-center gap-2">
-            <Button size="sm" className={SETTINGS_TAP_TARGET}variant="ghost" leading={<Icon name="copy" size="sm" />} data-debug-id="settings-recovery-key-copy-btn" onClick={() => void runExport('Copied to the clipboard.', () => copyRecoveryWords(step.words))}>Copy</Button>
-            <Button size="sm" className={SETTINGS_TAP_TARGET}variant="ghost" leading={<Icon name="download" size="sm" />} data-debug-id="settings-recovery-key-download-btn" onClick={() => void runExport('Downloaded as a text file.', () => downloadRecoveryWords(step.words))}>Download</Button>
-            <Button size="sm" className={SETTINGS_TAP_TARGET}variant="ghost" leading={<Icon name="file" size="sm" />} data-debug-id="settings-recovery-key-print-btn" onClick={() => void runExport('Sent to the printer.', () => printRecoveryWords(step.words))}>Print</Button>
+            <Button size="sm" className={SETTINGS_TAP_TARGET} variant="ghost" leading={<Icon name="copy" size="sm" />} data-debug-id="settings-recovery-key-copy-btn" onClick={() => void runExport('Copied to the clipboard.', () => copyRecoveryWords(step.words))}>Copy</Button>
+            <Button size="sm" className={SETTINGS_TAP_TARGET} variant="ghost" leading={<Icon name="download" size="sm" />} data-debug-id="settings-recovery-key-download-btn" onClick={() => void runExport('Downloaded as a text file.', () => downloadRecoveryWords(step.words))}>Download</Button>
+            <Button size="sm" className={SETTINGS_TAP_TARGET} variant="ghost" leading={<Icon name="file" size="sm" />} data-debug-id="settings-recovery-key-print-btn" onClick={() => void runExport('Sent to the printer.', () => printRecoveryWords(step.words))}>Print</Button>
             {exported ? <Text as="span" role="caption" tone="muted" aria-live="polite" data-debug-id="settings-recovery-key-export-status">{exported}</Text> : null}
           </div>
           <Text as="p" role="caption" tone="muted" className="m-0" data-debug-id="settings-recovery-key-export-caution">Any copy can restore your vault. Keep it offline: clear the clipboard after pasting, and delete the downloaded file once it is stored somewhere safe.</Text>
           <div className="flex gap-2">
-            <Button size="sm" className={SETTINGS_TAP_TARGET}variant="primary" data-debug-id="settings-recovery-key-written-btn" onClick={() => setStep({ kind: 'confirm', words: step.words, entropyHex: step.entropyHex, positions: pickConfirmPositions() })}>I wrote them down</Button>
-            <Button size="sm" className={SETTINGS_TAP_TARGET}variant="ghost" data-debug-id="settings-recovery-key-cancel-btn" onClick={cancel}>Cancel</Button>
+            <Button size="sm" className={SETTINGS_TAP_TARGET} variant="primary" data-debug-id="settings-recovery-key-written-btn" onClick={() => setStep({ kind: 'confirm', words: step.words, entropyHex: step.entropyHex, positions: pickConfirmPositions() })}>I wrote them down</Button>
+            <Button size="sm" className={SETTINGS_TAP_TARGET} variant="ghost" data-debug-id="settings-recovery-key-cancel-btn" onClick={cancel}>Cancel</Button>
           </div>
         </Panel>
       ) : null}
@@ -150,14 +150,14 @@ export function RecoveryKeySection({ hasRecoveryKey, onChanged, autoStart = fals
             </label>
           ))}
           <div className="flex gap-2">
-            <Button size="sm" className={SETTINGS_TAP_TARGET}variant="primary" data-debug-id="settings-recovery-key-confirm-btn" loading={busy} onClick={() => void finish()}>{hasRecoveryKey ? 'Replace recovery key' : 'Create recovery key'}</Button>
-            <Button size="sm" className={SETTINGS_TAP_TARGET}variant="ghost" data-debug-id="settings-recovery-key-confirm-cancel-btn" onClick={cancel}>Cancel</Button>
+            <Button size="sm" className={SETTINGS_TAP_TARGET} variant="primary" data-debug-id="settings-recovery-key-confirm-btn" loading={busy} onClick={() => void finish()}>{hasRecoveryKey ? 'Replace recovery key' : 'Create recovery key'}</Button>
+            <Button size="sm" className={SETTINGS_TAP_TARGET} variant="ghost" data-debug-id="settings-recovery-key-confirm-cancel-btn" onClick={cancel}>Cancel</Button>
           </div>
         </Panel>
       ) : null}
       {notice ? <div data-debug-id="settings-recovery-key-notice" className="mt-3"><Alert tone="success">
         {notice}
-        {created ? <div className="mt-2"><ButtonLink size="sm" className={SETTINGS_TAP_TARGET}variant="primary" href={buildRouteHash('/settings/bridges', '')} data-debug-id="settings-recovery-key-next-bridge">Next: add a bridge</ButtonLink></div> : null}
+        {created ? <div className="mt-2"><ButtonLink size="sm" className={SETTINGS_TAP_TARGET} variant="primary" href={buildRouteHash('/settings/bridges', '')} data-debug-id="settings-recovery-key-next-bridge">Next: add a bridge</ButtonLink></div> : null}
       </Alert></div> : null}
       {error ? <div data-debug-id="settings-recovery-key-error" className="mt-3"><Alert tone="danger">{error}</Alert></div> : null}
     </Panel>

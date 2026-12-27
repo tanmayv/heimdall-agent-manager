@@ -42,6 +42,7 @@ test('Settings errors show the fixed sentence, keep app-written messages, and ne
     assert.equal(settingsErrorText(new Error('This device cannot revoke itself'), msg, isAppWrittenError), 'This device cannot revoke itself');
     assert.equal(settingsErrorText(new TypeError('Failed to fetch'), msg, isAppWrittenError), msg);
     assert.equal(settingsErrorText(Object.assign(new Error('boom'), { status: 500 }), msg, isAppWrittenError), msg);
+    assert.equal(settingsErrorText(new DOMException('The operation failed for an operation-specific reason', 'OperationError'), msg, isAppWrittenError), msg);
   } finally {
     console.warn = warn;
   }

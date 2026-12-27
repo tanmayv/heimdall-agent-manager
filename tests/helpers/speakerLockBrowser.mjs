@@ -72,7 +72,9 @@ export async function checkSpeakerLock(browser, url, screenshotDir, restrictToLo
       await start(phone);
       await phone.waitForFunction(() => {
         const panel = document.querySelector('[data-debug-id="speaker-lock"]');
-        return panel?.querySelector('progress')?.value >= 2 && panel.querySelector('meter')?.value > 0;
+        const seconds = Number(panel?.querySelector('[data-debug-id="speaker-lock-seconds"]')?.dataset.seconds ?? 0);
+        const level = Number(panel?.querySelector('[role="progressbar"][aria-label="Mic level"]')?.getAttribute('aria-valuenow') ?? 0);
+        return seconds >= 2 && level > 0;
       });
       await screenshot(phone, 'speaker-lock-mobile-enrollment');
       await byId(phone, 'voice-settings-back').click();
@@ -129,7 +131,7 @@ export async function checkSpeakerLock(browser, url, screenshotDir, restrictToLo
       await byId(desktop, 'speaker-lock-enroll').click();
       await start(desktop);
       await desktop.waitForFunction(() =>
-        document.querySelector('[data-debug-id="speaker-lock"] progress')?.value >= 25);
+        Number(document.querySelector('[data-debug-id="speaker-lock"] [data-debug-id="speaker-lock-seconds"]')?.dataset.seconds ?? 0) >= 25);
       await byId(desktop, 'speaker-lock-stop').click();
       await test.or(error).waitFor();
       assert.equal(await error.count(), 0, await byId(desktop, 'speaker-lock').innerText());

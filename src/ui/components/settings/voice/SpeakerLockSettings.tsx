@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { Text, Toggle } from '@ui';
+import { FormField, ProgressBar, Text, Toggle } from '@ui';
 import type { VoiceProfile, VoiceSpeakerLock } from '../../../api/voice';
 import { openCapture, type Capture } from '../../../services/voice/browserAudio';
 import { embedSpeaker, enrollSpeaker, speakerCosine } from '../../../services/voice/speakerEmbedding';
@@ -7,7 +7,7 @@ import {
   SPEAKER_ENROLL_MIN_SECONDS, SPEAKER_MIN_SECONDS, SPEAKER_THRESHOLD, SPEAKER_WINDOW_SECONDS,
 } from '../../../services/voice/speakerModelConfig';
 import { VAD_SAMPLE_RATE } from '../../../services/voice/vadSettings';
-import { VoiceButton, VoiceDisclosure, VoiceField, VoiceIssue } from './VoiceFields';
+import { VoiceButton, VoiceIssue, VoiceSection } from './VoiceFields';
 
 const RECORD_SECONDS = 30;
 const TEST_LINE = 'Heimdall, check my voice. Four, seven, and twelve.';
@@ -15,7 +15,6 @@ const ENROLL_SCRIPT = 'Today I am checking my microphone and getting ready to st
   + 'I can hear the rain outside, and there is a warm cup of tea beside my notebook. '
   + 'I will read these numbers at my normal pace: 4, 7, 12, 25, 38, 64, 100, and 2026. '
   + 'Now I will finish by saying what I plan to do next.';
-const bar = 'block h-2 w-full appearance-none overflow-hidden rounded-full bg-strong';
 
 type Mode = 'enroll' | 'test';
 type Stage = 'opening' | 'recording' | 'processing';
@@ -46,8 +45,7 @@ export function SpeakerLockSettings({ value, vad, onChange, onActivity }: {
   onActivity: (busy: boolean) => void;
 }) {
   const heading = useId();
-  const progressLabel = useId();
-  const micLabel = useId();
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const lock = value ?? { enabled: false, threshold: SPEAKER_THRESHOLD };
   const embedding = lock.embedding;
   const enrolled = Boolean(embedding?.length);
@@ -183,11 +181,11 @@ export function SpeakerLockSettings({ value, vad, onChange, onActivity }: {
       <Toggle mobileTouchTarget checked={enrolled && lock.enabled} disabled={!enrolled || Boolean(stage)}
         aria-labelledby={heading} onChange={enabled => onChange({ ...lock, enabled })} data-debug-id="speaker-lock-toggle" />
     </div>
-    <p role="status" className="break-words text-body-sm text-primary" data-debug-id="speaker-lock-status">
+    <div role="status" data-debug-id="speaker-lock-status"><Text role="body-sm" className="break-words">
       {enrolled ? <>Enrolled{date && Number.isFinite(date.getTime()) &&
         <> on <time dateTime={lock.enrolled_at}>{date.toLocaleDateString()}</time></>}
         {lock.seconds !== undefined && ' (' + Number(lock.seconds.toFixed(1)) + ' s)'}.</> : 'Not enrolled.'}
-    </p>
+    </Text></div>
     <Text role="body-sm" tone="muted">Audio stays in this browser. Save profile to apply changes to your speaker lock.</Text>
     {!step && <div className="flex flex-wrap gap-2">
       <VoiceButton size="sm" onClick={() => select('enroll')} data-debug-id="speaker-lock-enroll">{enrolled ? 'Re-record' : 'Enroll'}</VoiceButton>
@@ -206,22 +204,20 @@ export function SpeakerLockSettings({ value, vad, onChange, onActivity }: {
         : 'Read this line aloud to check whether your voice meets the current threshold.'}</Text>
       <Text role="body">{step === 'enroll' ? ENROLL_SCRIPT : TEST_LINE}</Text>
       <div className="space-y-1">
-        <Text as="span" id={progressLabel} role="label">Recording progress</Text>
-        <progress className={bar + ' [&::-webkit-progress-bar]:bg-strong [&::-webkit-progress-value]:bg-accent [&::-moz-progress-bar]:bg-accent'}
-          aria-labelledby={progressLabel} max={limit} value={progress.seconds} />
-        <Text role="caption" tone="muted">{Math.floor(progress.seconds)} / {limit} s</Text>
+        <Text as="span" role="label" className="block" aria-hidden="true">Recording progress</Text>
+        <ProgressBar label="Recording progress" value={Math.min(100, (progress.seconds / limit) * 100)} />
+        <Text role="caption" tone="muted" data-debug-id="speaker-lock-seconds" data-seconds={progress.seconds}>{Math.floor(progress.seconds)} / {limit} s</Text>
       </div>
       <div className="space-y-1">
-        <Text as="span" id={micLabel} role="label">Mic level</Text>
-        <meter className={bar + ' [&::-webkit-meter-bar]:border-0 [&::-webkit-meter-bar]:bg-strong [&::-webkit-meter-optimum-value]:bg-accent [&::-moz-meter-bar]:bg-accent'}
-          aria-labelledby={micLabel} min={0} max={1} value={progress.level} />
+        <Text as="span" role="label" className="block" aria-hidden="true">Mic level</Text>
+        <ProgressBar label="Mic level" value={Math.min(100, Math.max(0, progress.level * 100))} />
       </div>
-      {stage === 'opening' && <p role="status" className="text-body-sm text-muted">Opening microphone…</p>}
-      {stage === 'processing' && <p role="status" className="text-body-sm text-muted">Analyzing recording…</p>}
-      {score !== undefined && <p role="status" className="text-body-sm text-primary" data-debug-id="speaker-lock-score">
+      {stage === 'opening' && <div role="status"><Text role="body-sm" tone="muted">Opening microphone…</Text></div>}
+      {stage === 'processing' && <div role="status"><Text role="body-sm" tone="muted">Analyzing recording…</Text></div>}
+      {score !== undefined && <div role="status" data-debug-id="speaker-lock-score"><Text role="body-sm">
         {score >= lock.threshold ? 'Match' : 'No match'}.
         {' Score ' + score.toFixed(3) + ' against a threshold of ' + lock.threshold.toFixed(3) + '.'}
-      </p>}
+      </Text></div>}
       {issue && <VoiceIssue>{issue}</VoiceIssue>}
       <div className="flex flex-wrap gap-2">
         {!stage && <VoiceButton size="sm" onClick={() => { void record(step); }} data-debug-id="speaker-lock-record">
@@ -236,14 +232,14 @@ export function SpeakerLockSettings({ value, vad, onChange, onActivity }: {
         }}>{stage ? 'Cancel' : 'Close'}</VoiceButton>
       </div>
     </div>}
-    <details className="group/voice space-y-2">
-      <VoiceDisclosure data-debug-id="speaker-lock-advanced">Advanced speaker lock settings</VoiceDisclosure>
-      <VoiceField label="Match threshold">
-        <input type="range" className="block w-full accent-accent" min={0.01} max={1} step={0.01}
+    <VoiceSection title="Advanced speaker lock settings" debugId="speaker-lock-advanced" open={advancedOpen} onOpenChange={setAdvancedOpen}>
+      {/* Known DS gap: there is no Slider component, so this stays a native range input, styled with tokens only. */}
+      <FormField label="Match threshold" hint="A higher threshold requires a closer match.">
+        <input type="range" className="block w-full accent-accent disabled:opacity-50" min={0.01} max={1} step={0.01}
           value={lock.threshold} disabled={Boolean(stage)} onChange={e => onChange({ ...lock, threshold: e.target.valueAsNumber })}
-          data-debug-id="speaker-lock-threshold" />
-      </VoiceField>
-      <Text role="body-sm" tone="muted">{lock.threshold.toFixed(2)}. A higher threshold requires a closer match.</Text>
-    </details>
+          aria-valuetext={lock.threshold.toFixed(2)} data-debug-id="speaker-lock-threshold" />
+      </FormField>
+      <Text role="body-sm" data-debug-id="speaker-lock-threshold-value">Current value: {lock.threshold.toFixed(2)}</Text>
+    </VoiceSection>
   </section>;
 }

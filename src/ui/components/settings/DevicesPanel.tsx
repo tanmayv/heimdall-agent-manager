@@ -64,12 +64,12 @@ export function DevicesList({ rows, busyId, confirmRevokeId, onRevoke, onConfirm
             {r.canDeny && onDeny ? (
               <>
                 <Link variant="standalone" data-debug-id={`settings-device-approve-link-${r.deviceId}`} href={buildRouteHash('/device/add', '')}>Approve with its code</Link>
-                <Button size="sm" className={SETTINGS_TAP_TARGET}variant="danger" data-debug-id={`settings-device-deny-btn-${r.deviceId}`} loading={busyId === r.deviceId} onClick={() => onDeny(r.deviceId)}>Deny</Button>
+                <Button size="sm" className={SETTINGS_TAP_TARGET} variant="danger" data-debug-id={`settings-device-deny-btn-${r.deviceId}`} loading={busyId === r.deviceId} onClick={() => onDeny(r.deviceId)}>Deny</Button>
               </>
             ) : null}
             {r.status === 'approved' && !r.isCurrent ? (
               confirmRevokeId === r.deviceId ? null : r.canRevoke ? (
-                <Button size="sm" className={SETTINGS_TAP_TARGET}variant="danger" data-debug-id={`settings-device-revoke-btn-${r.deviceId}`} onClick={() => onRevoke?.(r.deviceId)}>Revoke</Button>
+                <Button size="sm" className={SETTINGS_TAP_TARGET} variant="danger" data-debug-id={`settings-device-revoke-btn-${r.deviceId}`} onClick={() => onRevoke?.(r.deviceId)}>Revoke</Button>
               ) : (
                 // A faded disabled button read as broken (FTF W07); say why instead.
                 <Text as="span" role="caption" tone="muted" className="max-w-[220px] text-right" data-debug-id={`settings-device-revoke-blocked-${r.deviceId}`}>Can't revoke. {r.revokeBlockedReason.replace(/^Only other approver: /, 'It is your only other approver: ')}.</Text>
@@ -87,8 +87,8 @@ export function DevicesList({ rows, busyId, confirmRevokeId, onRevoke, onConfirm
                 ) : null}
                 {r.leavesSingleApprover ? <span className="mt-1 block font-medium" data-debug-id={`settings-device-revoke-single-approver-${r.deviceId}`}>This is your only other device that can approve. After revoking it, this device is the only one left that can add devices.</span> : null}
                 <span className="mt-2 flex flex-wrap gap-2">
-                  <Button size="sm" className={SETTINGS_TAP_TARGET}variant="danger" data-debug-id={`settings-device-revoke-confirm-btn-${r.deviceId}`} loading={busyId === r.deviceId} onClick={() => onConfirmRevoke?.(r.deviceId)}>Revoke and rotate keys</Button>
-                  <Button size="sm" className={SETTINGS_TAP_TARGET}variant="ghost" data-debug-id={`settings-device-revoke-cancel-btn-${r.deviceId}`} onClick={() => onCancelRevoke?.()}>Cancel</Button>
+                  <Button size="sm" className={SETTINGS_TAP_TARGET} variant="danger" data-debug-id={`settings-device-revoke-confirm-btn-${r.deviceId}`} loading={busyId === r.deviceId} onClick={() => onConfirmRevoke?.(r.deviceId)}>Revoke and rotate keys</Button>
+                  <Button size="sm" className={SETTINGS_TAP_TARGET} variant="ghost" data-debug-id={`settings-device-revoke-cancel-btn-${r.deviceId}`} onClick={() => onCancelRevoke?.()}>Cancel</Button>
                 </span>
               </Alert>
             </div>
@@ -127,6 +127,8 @@ export default function DevicesPanel() {
   const [busyId, setBusyId] = useState('');
   const [confirmRevokeId, setConfirmRevokeId] = useState('');
   const [loaded, setLoaded] = useState(false);
+  // The list failed to load or verify: it is not shown (the error says so), never "Loading…".
+  const [loadFailed, setLoadFailed] = useState(false);
   // "Set up now" links here with ?recovery=create: start creating once the rows say no key exists.
   const [createRequested, setCreateRequested] = useState(() => wantsRecoveryKeyCreate());
   useEffect(() => {
@@ -139,13 +141,13 @@ export default function DevicesPanel() {
     try {
       const { chain } = await fetchVerifiedChain();
       setRows(await buildDeviceRows(chain, state.deviceId));
-      setError('');
+      setLoadFailed(false);
       setLoaded(true);
     } catch (err) {
       setRows([]);
+      setLoadFailed(true);
       // The cause is for diagnostics; the page says what happened and what to do.
       console.error('Settings › Devices: the device directory does not verify', err);
-      setError('Your device list could not be verified, so it is not shown. Reload the page to try again. If this keeps happening, do not approve new devices until it is fixed.');
     }
   }, [state.deviceId]);
 
@@ -191,7 +193,7 @@ export default function DevicesPanel() {
         <div data-debug-id="settings-devices-reset-alert">
           <Alert tone="warning" title="Vault reset scheduled">
             The vault will be reset on {when(state.reset.effectiveAt)}.
-            <span className="mt-2 block"><Button size="sm" className={SETTINGS_TAP_TARGET}variant="primary" data-debug-id="settings-devices-reset-cancel-btn" loading={busyId === 'reset'} onClick={() => void act('reset', async () => { await cancelVaultReset(); return 'Reset cancelled.'; })}>Cancel the reset</Button></span>
+            <span className="mt-2 block"><Button size="sm" className={SETTINGS_TAP_TARGET} variant="primary" data-debug-id="settings-devices-reset-cancel-btn" loading={busyId === 'reset'} onClick={() => void act('reset', async () => { await cancelVaultReset(); return 'Reset cancelled.'; })}>Cancel the reset</Button></span>
           </Alert>
         </div>
       ) : null}
@@ -207,8 +209,16 @@ export default function DevicesPanel() {
       />
       <Panel>
         <SectionHeader title="Your devices" className="mb-3"
-          actions={<ButtonLink size="sm" className={SETTINGS_TAP_TARGET}variant="secondary" data-debug-id="settings-devices-add-link" href={buildRouteHash('/device/add', '')}>Add a device</ButtonLink>} />
-        <DevicesList rows={sections.devices} emptyText={loaded ? 'No devices yet.' : 'Loading your devices…'} {...listActions} />
+          actions={<ButtonLink size="sm" className={SETTINGS_TAP_TARGET} variant="secondary" data-debug-id="settings-devices-add-link" href={buildRouteHash('/device/add', '')}>Add a device</ButtonLink>} />
+        {loadFailed ? (
+          <div data-debug-id="settings-devices-load-error">
+            <Alert tone="danger" title="Could not verify your device list">
+              It is not shown until it verifies. Reload the page to try again. If this keeps happening, do not approve new devices until it is fixed.
+            </Alert>
+          </div>
+        ) : (
+          <DevicesList rows={sections.devices} emptyText={loaded ? 'No devices yet.' : 'Loading your devices…'} {...listActions} />
+        )}
         {sections.bridges.length ? <Text role="body-sm" tone="muted" className="mt-3 border-t border-subtle pt-3">
           {sections.bridges.length} {sections.bridges.length === 1 ? 'bridge also holds' : 'bridges also hold'} your keys.{' '}
           <Link data-debug-id="settings-devices-bridges-link" href={buildRouteHash('/settings/bridges', '')}>Manage bridges</Link>
