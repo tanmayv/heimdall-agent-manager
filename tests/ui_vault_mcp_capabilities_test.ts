@@ -44,5 +44,5 @@ test('AI connection permissions render readable labels and survive unknown or mi
   assert.match(html, /Read issues/);
   assert.match(html, /mcp:future:scope/);
   assert.doesNotMatch(html, /Manage issues/);
-  assert.match(renderToStaticMarkup(React.createElement(ConnectionPermissions, { grant: 'g2' })), /Permissions not reported/);
+  assert.match(renderToStaticMarkup(React.createElement(ConnectionPermissions, { grant: 'g2' })), /doesn(?:'|&#x27;)t report permissions/);
 });
