@@ -5,7 +5,8 @@ package main
 // The refresh used to return early, silently, on any failure and retry from
 // scratch every 30 s, so one bad document kept the chain index unready for hours
 // while nothing said why. This file holds what the refresh now reports:
-//   - the documents it skipped (failed to decrypt or parse), keyed by chain id, so
+//   - the documents it skipped (failed to decrypt or parse, or refused by the
+//     index at apply), keyed by chain id, so
 //     a partial index can be ready and still be flagged degraded (skipped > 0);
 //   - the last error, from the fixed BRIDGE_SEARCH_ERROR_* vocabulary;
 //   - one rate-limited log line per failing stage (never plaintext or ciphertext);
@@ -48,7 +49,7 @@ TASK_CHAIN_SEARCH_LAST_ERROR_BYTES :: 48
 // A chain id longer than this, or with other characters, is logged as "invalid".
 TASK_CHAIN_SEARCH_LOG_ID_MAX :: 64
 
-// One document a parser left out. chain_id is owned (may be empty when the
+// One document a parser or the index left out. chain_id is owned (may be empty when the
 // document did not carry one).
 Task_Chain_Search_Skip :: struct {
 	stage:    Task_Chain_Search_Stage,
@@ -105,11 +106,14 @@ task_chain_search_health_skipped_count_locked :: proc(h: ^Task_Chain_Search_Heal
 }
 
 // The cause of a degraded index: decrypt if any remaining skip failed to
-// decrypt, else parse. ok = false when nothing is skipped.
+// decrypt, else apply if the index refused one, else parse. ok = false when
+// nothing is skipped.
 @(private = "file")
 task_chain_search_health_skip_stage_locked :: proc(h: ^Task_Chain_Search_Health) -> (stage: Task_Chain_Search_Stage, ok: bool) {
-	if h.skipped_other[.Decrypt] > 0 do return .Decrypt, true
-	for _, skip_stage in h.skipped_ids do if skip_stage == .Decrypt do return .Decrypt, true
+	for cause in ([?]Task_Chain_Search_Stage{.Decrypt, .Apply}) {
+		if h.skipped_other[cause] > 0 do return cause, true
+		for _, skip_stage in h.skipped_ids do if skip_stage == cause do return cause, true
+	}
 	if task_chain_search_health_skipped_count_locked(h) > 0 do return .Parse, true
 	return .Parse, false
 }

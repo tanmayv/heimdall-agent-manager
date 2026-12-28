@@ -591,7 +591,15 @@ task_chain_search_hits_destroy :: proc(hits: []Task_Chain_Search_Hit) {
 
 // Rebuild only the chain documents. The recall feed has its own cursor and
 // may already be ready even if the initial chain fetch failed.
-bridge_task_chain_search_rebuild :: proc(documents: []Task_Chain_Search_Document, revision: i64, expected_generation: i64 = -1) -> bool {
+//
+// With `skips`, a document the index refuses (task_chain_search_index_upsert
+// false: a plaintext that still holds a vault envelope, or a statement error) is
+// left out and appended to `skips` as an .Apply skip, and the rest commits (N1).
+// Without it, one refused document fails the whole rebuild. Before N1 the
+// refresh passed none, so one such chain kept the index unready and retried the
+// full page every 30 s, logging only "stage=apply".
+bridge_task_chain_search_rebuild :: proc(documents: []Task_Chain_Search_Document, revision: i64, expected_generation: i64 = -1,
+	skips: ^[dynamic]Task_Chain_Search_Skip = nil) -> bool {
 	state := &bridge_task_chain_search_state
 	sync.rw_mutex_lock(&state.mutex)
 	defer sync.rw_mutex_unlock(&state.mutex)
@@ -607,7 +615,9 @@ bridge_task_chain_search_rebuild :: proc(documents: []Task_Chain_Search_Document
 	defer if !committed do _ = task_chain_search_exec(index, "ROLLBACK;")
 	if !task_chain_search_exec(index, "DELETE FROM task_chain_search_docs WHERE kind = 'task-chain';") do return false
 	for document in documents {
-		if !task_chain_search_index_upsert(index, document) do return false
+		if task_chain_search_index_upsert(index, document) do continue
+		if skips == nil do return false
+		task_chain_search_skip(skips, .Apply, document.chain_id)
 	}
 	committed = task_chain_search_exec(index, "COMMIT;")
 	if !committed do return false
@@ -700,7 +710,13 @@ bridge_task_chain_search_apply_changes :: proc(documents: []Task_Chain_Search_Do
 // Applies feed entries in revision order. This matters when a chain is deleted and
 // recreated within one page: grouping upserts and tombstones would let the older
 // operation win even though the feed itself is correctly ordered.
-bridge_task_chain_search_apply_ordered_changes :: proc(changes: []Task_Chain_Search_Change, revision: i64, expected_generation: i64 = -1) -> bool {
+//
+// With `skips`, a refused upsert is left out as an .Apply skip (as in
+// bridge_task_chain_search_rebuild): the chain keeps its older entry, if any,
+// until its next readable update or the next full rebuild. A failed delete still
+// fails the page, because skipping it would keep a removed chain searchable.
+bridge_task_chain_search_apply_ordered_changes :: proc(changes: []Task_Chain_Search_Change, revision: i64, expected_generation: i64 = -1,
+	skips: ^[dynamic]Task_Chain_Search_Skip = nil) -> bool {
 	sync.rw_mutex_lock(&bridge_task_chain_search_state.mutex)
 	defer sync.rw_mutex_unlock(&bridge_task_chain_search_state.mutex)
 	if expected_generation >= 0 && bridge_task_chain_search_state.vault_generation != expected_generation do return false
@@ -708,7 +724,12 @@ bridge_task_chain_search_apply_ordered_changes :: proc(changes: []Task_Chain_Sea
 	index := &bridge_task_chain_search_state.index
 	if !task_chain_search_exec(index, "BEGIN IMMEDIATE;") do return false
 	for change in changes {
-		ok := task_chain_search_index_upsert(index, change.document) if change.operation == "upsert" else task_chain_search_index_delete(index, change.chain_id, change.revision)
+		upsert := change.operation == "upsert"
+		ok := task_chain_search_index_upsert(index, change.document) if upsert else task_chain_search_index_delete(index, change.chain_id, change.revision)
+		if !ok && upsert && skips != nil {
+			task_chain_search_skip(skips, .Apply, change.chain_id)
+			continue
+		}
 		if !ok {
 			_ = task_chain_search_exec(index, "ROLLBACK;")
 			bridge_task_chain_search_state.stale = true

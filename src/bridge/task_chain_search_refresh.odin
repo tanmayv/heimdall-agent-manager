@@ -299,7 +299,9 @@ bridge_task_chain_search_sync :: proc(source: Task_Chain_Document_Source, kr: ^v
 			bridge_task_chain_search_strings_destroy(deleted)
 			bridge_task_chain_search_changes_destroy(changes)
 		}
-		if !bridge_chain_search_publish_page(documents, changes, after_revision, next_revision, vault_generation) {
+		// A document the index refuses joins `skips` (stage apply, chain id
+		// logged below) instead of failing the page (N1).
+		if !bridge_chain_search_publish_page(documents, changes, after_revision, next_revision, vault_generation, skips = &skips) {
 			// Rebuild and apply refuse a page captured under an older vault
 			// generation; that is not an index fault, so it is retried at once.
 			generation, unlocked := bridge_task_chain_search_admission()
