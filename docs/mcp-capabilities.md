@@ -48,6 +48,22 @@ Settings → Devices → AI connections lists each connection's granted permissi
 To add permissions, disconnect there and reconnect the connector, then select
 them on the consent page.
 
+Each reconnect registers a new OAuth client and grant, and the old grant stays
+live until it is revoked. Settings lists every live grant with its client name
+and callback host (`redirect`), mode (hosted or device), `created_ms` and
+`used_ms` (the last code or refresh exchange; 0 = never), and can revoke one
+(`POST /disconnect {"grant"}`) or several at once (`{"grants":[...]}`, up to 64,
+all or nothing). When the same user already has live grants whose client shares
+the new one's redirect URI (one client family: claude.ai web, desktop and other
+workspaces share it), the consent page lists them (`others` in
+`GET /consent`) with an opt-in, off by default, to revoke them
+(`revoke_others` in the consent body). The Hub revokes them only in the same
+transaction as the new grant's first successful code exchange, re-checking the
+match (same owner, same redirect, still live); a failed or abandoned reconnect
+revokes nothing. Every revoked grant writes one row to `mcp_grant_revocations`
+(`reason` user or superseded, `by_grant`, mode, client, redirect), identically
+for hosted and device grants.
+
 The signed order of the capabilities is append-only: `mcp:apps:read` and
 `mcp:apps:write` come after `mcp:chains:message`, so every scope string signed
 before them stays valid with exactly the rights it listed. Existing connections do

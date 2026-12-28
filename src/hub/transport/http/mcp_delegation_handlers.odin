@@ -133,7 +133,11 @@ mcp_delegation_consent_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		row, found, err := mcp.delegation_read(h.service,"pending",auth.sha256_hex(ticket))
 		if err.code != .None do return respond_error(err,req.request_id)
 		if !found || row.owner != principal.user_id || row.consumed || row.expires_ms <= now do return mcp_oauth_error("invalid_request")
-		return mcp_json(struct {owner,client,redirect,resource,scope,grant,family: string, revision,expires_ms: i64}{row.owner,row.client,row.redirect,row.resource,row.scope,row.grant,row.family,row.revision,row.expires_ms})
+		// others: this user's live grants of the same client family (same
+		// redirect URI), which the page offers to revoke after this one works.
+		family,ferr:=mcp.delegation_family_grants(h.service,row.owner,row.redirect,row.grant)
+		if ferr.code!=.None do return respond_error(ferr,req.request_id)
+		return mcp_json(mcp_consent_view(row,family))
 	}
 	if len(req.body)>65536 do return mcp_oauth_error("invalid_request")
 	input: mcp.Consent_Input
@@ -146,27 +150,44 @@ mcp_delegation_consent_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	response.sensitive=true
 	return response
 }
+// The consent page's view of a pending request. others lists the owner's live
+// grants of the same client family (public connection rows only).
+MCP_Consent_View :: struct {owner,client,redirect,resource,scope,grant,family: string, revision,expires_ms: i64, others: []MCP_Connection_Row}
+mcp_consent_view :: proc(row:domain.MCP_Record,family:[]mcp.Grant_View)->MCP_Consent_View {
+	return {row.owner,row.client,row.redirect,row.resource,row.scope,row.grant,row.family,row.revision,row.expires_ms,mcp_connection_rows(family)}
+}
 mcp_delegation_connections_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^MCP_Delegation_Handlers)(ctx)
 	principal,_,ok,resp:=mcp_delegation_user(h,req,true)
 	if !ok do return resp
 	if req.method=="POST" {
-		input:struct {grant:string}
-		if len(req.body)>1024 || json.unmarshal(transmute([]byte)req.body,&input,.JSON,context.temp_allocator)!=nil do return mcp_oauth_error("invalid_request")
-		if err:=mcp.delegation_revoke(h.service,principal.user_id,input.grant);err.code!=.None do return respond_error(err,req.request_id)
-		if h.on_revoked!=nil do h.on_revoked(h.on_revoked_ctx,principal.user_id,input.grant)
-		return mcp_json(struct {disconnected:bool}{true})
+		// {grant} disconnects one connection; {grants:[...]} several, all or nothing.
+		input:struct {grant:string,grants:[]string}
+		if len(req.body)>32768 || json.unmarshal(transmute([]byte)req.body,&input,.JSON,context.temp_allocator)!=nil do return mcp_oauth_error("invalid_request")
+		if (input.grant=="")==(len(input.grants)==0) do return mcp_oauth_error("invalid_request")
+		ids:=input.grants if len(input.grants)>0 else []string{input.grant}
+		now,clock_ok:=auth.now_unix_ms(h.auth)
+		if !clock_ok do return mcp_oauth_error("temporarily_unavailable",503)
+		revoked,err:=mcp.delegation_revoke_many(h.service,principal.user_id,ids,now)
+		if err.code!=.None do return respond_error(err,req.request_id)
+		if h.on_revoked!=nil do for id in revoked do h.on_revoked(h.on_revoked_ctx,principal.user_id,id)
+		return mcp_json(struct {disconnected:bool,revoked:[]string}{true,revoked})
 	}
-	rows,err:=mcp.delegation_grants(h.service,principal.user_id)
+	rows,err:=mcp.delegation_connections(h.service,principal.user_id)
 	if err.code!=.None do return respond_error(err,req.request_id)
 	return mcp_json(mcp_connection_rows(rows))
 }
 // Public view of a grant for Settings > AI connections. scope is the signed,
-// canonical granted scope; consent, signature, wraps and keys stay private.
-MCP_Connection_Row :: struct {grant,client,resource,mode,scope:string,created_ms:i64,revoked:bool}
-mcp_connection_rows :: proc(rows:[]domain.MCP_Record)->[]MCP_Connection_Row {
+// canonical granted scope; redirect is the client's registered callback (the
+// UI shows its host); used_ms is the last token exchange (0 = never). Consent,
+// signature, wraps and keys stay private.
+MCP_Connection_Row :: struct {grant,client,resource,mode,scope,redirect:string,created_ms,used_ms:i64,revoked:bool}
+mcp_connection_rows :: proc(rows:[]mcp.Grant_View)->[]MCP_Connection_Row {
 	out:=make([]MCP_Connection_Row,len(rows),context.temp_allocator)
-	for row,i in rows do out[i]={row.id,row.client,row.resource,row.mode,row.scope,row.created_ms,row.revoked}
+	for v,i in rows {
+		row:=v.record
+		out[i]={row.id,row.client,row.resource,row.mode,row.scope,v.redirect,row.created_ms,row.used_ms,row.revoked}
+	}
 	return out
 }
 mcp_delegation_token_handler :: proc(ctx: rawptr, req: Request) -> Response {
@@ -194,6 +215,9 @@ mcp_delegation_token_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	}
 	result:=mcp.delegation_redeem(h.service,raw,kind,query_value(req.body,"client_id"),query_value(req.body,"redirect_uri"),query_value(req.body,"code_verifier"),now)
 	if result.error!="" do return mcp_oauth_error(result.error)
+	// The first exchange may have revoked superseded grants the user chose at
+	// consent; their external sessions are detached like a Settings disconnect.
+	if h.on_revoked!=nil do for id in result.revoked do h.on_revoked(h.on_revoked_ctx,result.revoked_owner,id)
 	// Exact bytes, including a recovered retry response. Neither body nor raw
 	// credentials are included in telemetry, audit records or error messages.
 	headers:=make([]contracts.HTTP_Header,2,context.temp_allocator)

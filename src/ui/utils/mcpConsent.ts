@@ -14,7 +14,12 @@ export interface McpConsentRequest {
   family: string;
   revision: number;
   expires_ms: number;
+  /** The owner's other live connections of this client family (same
+   * callback). Public connection rows; older Hubs omit it. Never signed. */
+  others?: McpConsentOther[];
 }
+
+export interface McpConsentOther { grant: string; client: string; mode: string; redirect?: string; created_ms: number; used_ms?: number }
 
 export interface McpConsentBody {
   request: string;
@@ -22,6 +27,9 @@ export interface McpConsentBody {
   signature: string;
   wrap_json: string;
   private_capability: string;
+  /** Opt-in: grants to revoke once this connection's first token exchange
+   * succeeds. Omitted when the user leaves the choice off. */
+  revoke_others?: string[];
 }
 
 /** This keypair is new for this connection. Existing device private keys are

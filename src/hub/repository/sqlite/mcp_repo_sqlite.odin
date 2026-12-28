@@ -73,9 +73,13 @@ mcp_transaction_sqlite :: proc(ctx: rawptr, run: iface.MCP_Transaction_Proc, run
 }
 
 mcp_record_kind_ok :: proc(kind: string) -> bool {
-	return kind == "wrap" || kind == "client" || kind == "pending" || kind == "grant" || kind == "code" || kind == "access" || kind == "refresh" || kind == "family"
+	return kind == "wrap" || kind == "client" || kind == "pending" || kind == "grant" || kind == "code" || kind == "access" || kind == "refresh" || kind == "family" || kind == "revocation"
 }
-mcp_table :: proc(kind:string)->string {return "mcp_epoch_wraps" if kind=="wrap" else "mcp_records"}
+mcp_table :: proc(kind:string)->string {
+	if kind=="wrap" do return "mcp_epoch_wraps"
+	if kind=="revocation" do return "mcp_grant_revocations" // append-only audit (mcp_revocations_001.sql)
+	return "mcp_records"
+}
 mcp_get_sqlite :: proc(ctx: rawptr, kind, id: string) -> (domain.MCP_Record, bool, domain.Domain_Error) {
 	conn := (^Conn)(ctx)
 	stmt, ok := prepare(conn, fmt.tprintf("SELECT metadata_json FROM %s WHERE kind = ? AND id = ?;",mcp_table(kind)))

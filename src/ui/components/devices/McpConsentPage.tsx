@@ -11,6 +11,7 @@ import { mcpAccessScopes, mcpClientName, mcpConsentOffer } from '../../utils/mcp
 import { selectActiveTheme } from '../../store/themeSlice';
 import { isPlanLimitError } from '../../utils/planLimit';
 import { McpConsentAccess, type McpAccessChoice } from './McpConsentAccess';
+import { McpConsentSupersede } from './McpConsentSupersede';
 import darkLogo from '../../../../assets/brand/logos/ninjy-icon-dark-gold.png';
 import lightLogo from '../../../../assets/brand/logos/ninjy-icon-light-gold.png';
 import { MCP_PLAN_COPY, MCP_UPGRADE_HREF } from '../settings/McpConnections';
@@ -23,6 +24,8 @@ export default function McpConsentPage() {
   const ticket = new URLSearchParams(getRouteSearch()).get('request') || '';
   const [request, setRequest] = useState<McpConsentRequest | null>(null);
   const [hosted, setHosted] = useState(false);
+  // Opt-in, off by default: revoke the listed same-client connections after this one works.
+  const [supersede, setSupersede] = useState(false);
   const [access, setAccess] = useState<McpAccessChoice>(START);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -31,7 +34,7 @@ export default function McpConsentPage() {
   const [planBlocked, setPlanBlocked] = useState(false);
   useEffect(() => {
     let active = true;
-    setRequest(null); setAccess(START); setHosted(false); setError(''); setPlanBlocked(false);
+    setRequest(null); setAccess(START); setHosted(false); setSupersede(false); setError(''); setPlanBlocked(false);
     if (!ticket) { setError('This connector request is missing. Start the connection again.'); return; }
     fetchMcpConsent(ticket).then((r) => { if (active) setRequest(r); }).catch((e) => { if (!active) return; if (isPlanLimitError(e)) { setPlanBlocked(true); return; } setError('This request expired, or this browser is not an approved Ninjy device. Open Ninjy on an approved device and start the connection again.'); });
     return () => { active = false; };
@@ -45,6 +48,8 @@ export default function McpConsentPage() {
       if (!identity || !getKeyringSession()) throw new Error('An approved unlocked Ninjy device is required');
       const { chain } = await fetchVerifiedChain();
       body = await buildMcpConsent(ticket, request, hosted ? 'hosted' : 'device', identity, chain, (run) => withKeyringBytes(run, chain), Date.now(), selectedMcpScopes(request.scope, mcpAccessScopes(mcpConsentOffer(request.scope), access.preset, access.levels, access.claims)));
+      const others = request.others || [];
+      if (supersede && others.length) body.revoke_others = others.map((o) => o.grant);
       const result = await completeMcpConsent(body);
       // The server returns the exact registered HTTPS callback with a one-use
       // code. Never save it to history/state or print it to an error message.
@@ -79,6 +84,7 @@ export default function McpConsentPage() {
         <Checkbox data-debug-id="mcp-consent-hosted" checked={hosted} onChange={setHosted} label="Allow hosted decryption for this connection" disabled={busy} />
         {hosted && <Alert tone="warning" title="The hosted service can read your results">The service will receive decryption access in memory and send readable results to your AI provider. This connection can work while your devices are offline, but it cannot search your earlier work. Disconnecting stops future access; it cannot erase data already shared.</Alert>}
       </div>
+      <McpConsentSupersede others={request.others || []} clientName={client.name} checked={supersede} onChange={setSupersede} disabled={busy} />
       <div className="space-y-4">
         <div className="flex flex-wrap gap-2">
           <Button size="lg" variant="primary" data-debug-id="mcp-consent-approve" onClick={approve} loading={busy}>{optional ? ALLOW_LABEL[access.preset] : 'Allow connection'}</Button>

@@ -5,8 +5,10 @@
 // connections listed and revocable (the hub refuses new grants and tool calls).
 
 import React, { useEffect, useState, useSyncExternalStore } from 'react';
-import { Alert, Button, ButtonLink, Panel, Tab, Tabs, TabsList, TabsPanel, Text, Toggle } from '@ui';
-import { disconnectMcpConnection, fetchMcpConnections, type McpConnection } from '../../api/endpoints/mcp';
+import { Alert, Button, ButtonLink, Checkbox, Panel, Tab, Tabs, TabsList, TabsPanel, Text, Toggle } from '@ui';
+import { disconnectMcpConnection, disconnectMcpConnections, fetchMcpConnections, type McpConnection } from '../../api/endpoints/mcp';
+import { mcpClientName } from '../../utils/mcpConsentAccess';
+import { mcpConnectionTime } from '../../utils/mcpConnections';
 import { accountBillingApi } from '../../api/endpoints/accountBilling';
 import { apiUrl } from '../../api/cookieFetch';
 import { useSelector } from 'react-redux';
@@ -96,10 +98,31 @@ export interface McpConnectionsViewProps {
   onDisconnect: (grant: string) => void;
   onWorkerChange: (checked: boolean) => void;
   onRefreshKeys: () => void;
+  /** Grants ticked for "Disconnect selected"; the container owns the selection. */
+  selected?: string[];
+  onSelect?: (grant: string, checked: boolean) => void;
+  onDisconnectSelected?: () => void;
+}
+
+/** busy value while several connections are being disconnected. */
+export const MCP_BUSY_SELECTED = 'selected';
+
+/** Who a connection is (client name and callback host) and when it was made and last used. */
+function ConnectionSummary({ row }: { row: McpConnection }) {
+  const who = row.redirect ? mcpClientName(row.redirect) : null;
+  return <div className="space-y-0.5">
+    <Text as="p" role="label">{who ? who.name : 'AI client'}</Text>
+    {who && <Text as="p" role="caption" tone="muted" data-debug-id={`settings-mcp-host-${row.grant}`}>{who.host}</Text>}
+    <Text as="p" role="body-sm">{row.mode === 'hosted' ? 'Hosted decryption allowed' : 'An approved device decrypts results'}</Text>
+    <Text as="p" role="caption" tone="muted" data-debug-id={`settings-mcp-times-${row.grant}`}>Connected {mcpConnectionTime(row.created_ms)} · Last used {mcpConnectionTime(row.used_ms)}</Text>
+  </div>;
 }
 
 export function McpConnectionsView(p: McpConnectionsViewProps) {
   const active = p.rows.filter((r) => !r.revoked);
+  const live = new Set(active.map((r) => r.grant));
+  const selected = (p.selected || []).filter((g) => live.has(g));
+  const selectable = !!p.onSelect && active.length > 1;
   return <section className="mt-6 space-y-3" data-debug-id="settings-mcp-connections" data-state={p.planAllowed ? 'allowed' : 'plan_required'}>
     <Text as="h2" role="heading">AI connections</Text>
     <Text as="p" role="body-sm">Disconnect here to stop future access. Removing a connector at your AI provider may leave its Ninjy grant active.</Text>
@@ -116,9 +139,15 @@ export function McpConnectionsView(p: McpConnectionsViewProps) {
       </div>
       <Text as="p" role="caption">For approved connections using device decryption. Applies to this tab while unlocked; stops on lock, sign-out or connection loss.</Text>
     </Panel>}
-    {active.map((row) => <Panel key={row.grant} className="space-y-2">
-      <Text as="p" role="code">{row.client}</Text>
-      <Text as="p" role="body-sm">{row.mode === 'hosted' ? 'Hosted decryption allowed' : 'An approved device decrypts results'}</Text>
+    {selectable && <div className="flex flex-wrap items-center justify-between gap-2" data-debug-id="settings-mcp-bulk">
+      <Text as="p" role="body-sm" tone="muted">Reconnecting adds a new connection each time. Tick the ones you no longer use to disconnect them together.</Text>
+      <Button data-debug-id="settings-mcp-disconnect-selected" variant="danger" loading={p.busy === MCP_BUSY_SELECTED} disabled={!!p.busy || !selected.length} onClick={() => p.onDisconnectSelected?.()}>{selected.length ? `Disconnect ${selected.length} selected` : 'Disconnect selected'}</Button>
+    </div>}
+    {active.map((row) => <Panel key={row.grant} className="space-y-2" data-debug-id={`settings-mcp-connection-${row.grant}`}>
+      <div className="flex items-start gap-3">
+        {selectable && <Checkbox data-debug-id={`settings-mcp-select-${row.grant}`} aria-label="Select this connection" checked={selected.includes(row.grant)} disabled={!!p.busy} onChange={(checked) => p.onSelect?.(row.grant, checked)} />}
+        <ConnectionSummary row={row} />
+      </div>
       <ConnectionPermissions grant={row.grant} scope={row.scope} />
       <Button data-debug-id={`settings-mcp-disconnect-${row.grant}`} variant="danger" loading={p.busy === row.grant} disabled={!!p.busy} onClick={() => p.onDisconnect(row.grant)}>Disconnect</Button>
     </Panel>)}
@@ -133,6 +162,7 @@ export function McpConnectionsView(p: McpConnectionsViewProps) {
 export function McpConnections({ user }: { user?: SettingsUser | null } = {}) {
   const deliveryError = useSelector(selectDeviceVault).mcpKeyDeliveryError;
   const [rows, setRows] = useState<McpConnection[]>([]);
+  const [selected, setSelected] = useState<string[]>([]);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [available, setAvailable] = useState(false);
@@ -149,12 +179,22 @@ export function McpConnections({ user }: { user?: SettingsUser | null } = {}) {
   if (!available) return null;
   async function disconnect(grant: string) {
     setBusy(grant); setError('');
-    try { await disconnectMcpConnection(grant); setRows(await fetchMcpConnections()); }
+    try { await disconnectMcpConnection(grant); setRows(await fetchMcpConnections()); setSelected((s) => s.filter((g) => g !== grant)); }
     catch { setError('Could not disconnect. Try again.'); }
+    finally { setBusy(''); }
+  }
+  async function disconnectSelected() {
+    if (!selected.length) return;
+    setBusy(MCP_BUSY_SELECTED); setError('');
+    try { await disconnectMcpConnections(selected); setRows(await fetchMcpConnections()); setSelected([]); }
+    catch { setError('Could not disconnect the selected connections. Nothing was disconnected; try again.'); }
     finally { setBusy(''); }
   }
   return <McpConnectionsView
     rows={rows} planAllowed={planAllowed} url={mcpServerUrl()} busy={busy} error={error} deliveryError={deliveryError} workerEnabled={workerEnabled}
+    selected={selected}
+    onSelect={(grant, checked) => setSelected((s) => checked ? (s.includes(grant) ? s : [...s, grant]) : s.filter((g) => g !== grant))}
+    onDisconnectSelected={() => void disconnectSelected()}
     onDisconnect={(grant) => void disconnect(grant)}
     onWorkerChange={async (checked) => { setBusy('worker'); setError(''); try { await setMcpWorkerEnabled(checked); } catch { setError('Could not enable this tab. Unlock the vault and try again.'); } finally { setBusy(''); } }}
     onRefreshKeys={async () => { setBusy('delivery'); try { await refreshConnectorEpochs(); } finally { setBusy(''); } }}

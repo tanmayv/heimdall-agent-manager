@@ -26,6 +26,10 @@ Delegation_Result :: struct {
 	response: string, // exact serialized token response, request-owned; never log
 	error: string,
 	claims: Credential_Claims,
+	// Grants this exchange revoked (the user's opt-in at consent), so the
+	// caller can detach their external sessions. Request-owned.
+	revoked: []string,
+	revoked_owner: string,
 }
 
 delegation_binding :: proc(c: Credential_Claims, row: domain.MCP_Record) -> bool {
@@ -142,7 +146,11 @@ delegation_token_transaction :: proc(tx: iface.MCP_Transaction, ctx: rawptr) -> 
 		row.retry_capsule = capsule
 	}
 	if re := tx.put(tx.ctx, row); re.code != .None do return re
-	op.result = {response = response}
+	// Same transaction as the exchange: a failed or rolled-back exchange keeps
+	// the old grants and leaves the choice pending.
+	revoked, used_err := grant_exchanged(tx, c.owner, c.grant, c.kind == "code", op.now)
+	if used_err.code != .None do return used_err
+	op.result = {response = response, revoked = revoked, revoked_owner = c.owner}
 	return {}
 }
 
@@ -177,21 +185,6 @@ delegation_redeem :: proc(s: ^Delegation_Service, raw, kind, client, redirect, v
 		c.private_capability = ""
 	}
 	return op.result
-}
-
-Revoke_Operation :: struct {owner, grant: string}
-delegation_revoke_transaction :: proc(tx: iface.MCP_Transaction, ctx: rawptr) -> domain.Domain_Error {
-	op := (^Revoke_Operation)(ctx)
-	grant, found, err := tx.get(tx.ctx, "grant", op.grant)
-	if err.code != .None do return err
-	if !found || grant.owner != op.owner do return domain.domain_error(.Not_Found, "connector not found")
-	grant.revoked = true
-	if re := tx.put(tx.ctx, grant); re.code != .None do return re
-	return delegation_clear_capsules(tx, op.owner, "", op.grant)
-}
-delegation_revoke :: proc(s: ^Delegation_Service, owner, grant: string) -> domain.Domain_Error {
-	op := Revoke_Operation{owner, grant}
-	return iface.mcp_transaction(s.repo, delegation_revoke_transaction, &op)
 }
 
 delegation_response_wipe :: proc(result: ^Delegation_Result) {
