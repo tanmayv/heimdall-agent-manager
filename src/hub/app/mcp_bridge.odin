@@ -2,7 +2,7 @@ package app
 
 import "core:crypto"
 import "core:encoding/json"
-import "core:log"
+import "core:fmt"
 import "core:time"
 import contracts "odin_test:contracts"
 import bridge "odin_test:hub/service/bridge"
@@ -49,7 +49,7 @@ mcp_bridge_transform :: proc(ctx:rawptr,job:vault.Control_Job,route:^mcp.Bridge_
 	st,serr:=remote_bridge_ensure_started(g,domain.User_ID(job.owner))
 	if serr.code!=.None {
 		if route!=nil do route.start="error"
-		log.warnf("mcp: cloud bridge start check failed code=%v",serr.code)
+		mcp.diag_line(.Warning,mcp_cloud_check_failed_line("start",serr.code))
 		return "",false,""
 	}
 	if route!=nil do route.start=MCP_START_KIND_TEXT[st.kind]
@@ -78,7 +78,7 @@ mcp_bridge_wait :: proc(ctx:rawptr,job:vault.Control_Job,route:^mcp.Bridge_Route
 	if !s.has_remote do return false,false,""
 	st,serr:=remote_bridge_service.start_preview(&g.remote_bridges,domain.User_ID(job.owner),&g.remote_worker,.After_Backoff)
 	if serr.code!=.None {
-		log.warnf("mcp: cloud bridge wait check failed code=%v",serr.code)
+		mcp.diag_line(.Warning,mcp_cloud_check_failed_line("wait",serr.code))
 		return false,false,""
 	}
 	if st.kind==.Ready && s.remote_outdated {
@@ -87,6 +87,12 @@ mcp_bridge_wait :: proc(ctx:rawptr,job:vault.Control_Job,route:^mcp.Bridge_Route
 	}
 	if st.kind==.Ready && s.remote_tried do return false,false,mcp_bridge_hint(st.kind, st.failure)
 	return false,st.kind==.Starting || st.kind==.Ready,mcp_bridge_hint(st.kind, st.failure)
+}
+
+// mcp_cloud_check_failed_line names a failed cloud bridge start/wait check: the
+// fixed check word and the error code enum only, never the Worker's text.
+mcp_cloud_check_failed_line :: proc(check:string,code:domain.Error_Code)->string {
+	return fmt.tprintf("mcp: cloud bridge %s check failed code=%v",check,code)
 }
 
 @(private="file")

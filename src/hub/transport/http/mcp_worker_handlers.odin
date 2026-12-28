@@ -3,7 +3,6 @@ package http
 import "core:crypto"
 import "core:encoding/json"
 import "core:fmt"
-import "core:log"
 import "core:strings"
 import "core:time"
 import domain "odin_test:hub/domain"
@@ -89,10 +88,10 @@ mcp_verify_refusal :: proc(job:vault.Control_Job,refusal:vault.Control_Refusal,e
 // mcp_log_late_reply records a bridge reply the hub dropped because its job was no
 // longer open to that bridge (REQ-NMU-3/5): fixed words, the public request id and
 // how late it was, never the payload, result or job.
-@(private="file")
+@(private)
 mcp_log_late_reply :: proc(workers:^mcp.Worker_Broker,bridge_id:string,reply:vault.Control_Reply,now:i64) {
 	reason,late_ms:=mcp.worker_late(workers,reply.request_id,reply.generation,reply.deadline_ms,now)
-	log.warn(mcp_late_reply_line(bridge_id,reply.request_id,reason,late_ms))
+	mcp.diag_line(.Warning,mcp_late_reply_line(bridge_id,reply.request_id,reason,late_ms))
 }
 // Only id-shaped values are echoed; anything else is logged as "invalid".
 mcp_late_reply_line :: proc(bridge_id,request_id:string,reason:mcp.Worker_Late_Reason,late_ms:i64)->string {
@@ -138,7 +137,7 @@ mcp_device_transform :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View,op:^mc
 	// One route line per device job (REQ-NMU-4), whichever way it ends.
 	route:mcp.Bridge_Route
 	route.kind=.Early
-	defer log.info(mcp.bridge_route_line(&route))
+	defer mcp.diag_line(.Info,mcp.bridge_route_line(&route))
 	if view.mode!="device" {route.reason=.Not_Device;return {error="decryption_unavailable"}}
 	d,verified:=mcp_worker_directory(h,view)
 	if !verified {route.reason=.Directory;return {error="decryption_unavailable"}}

@@ -77,7 +77,7 @@
 > - **A slow own bridge that hands over to a registered browser at 1.5 s has not failed:** nothing falls through.
 > - **New work for a connected cloud bridge also needs admission** (shared rules §3). A held bridge is not eligible.
 > - **A connected cloud bridge that has reported its features but lacks the job's feature** (`mcp_recall_v1` for recall, `mcp_transform_v1` otherwise): the hint is "your cloud bridge needs an update before it can do this", and the job stops waiting. A bridge with no features reported yet still gets rule 3's not_ready wait.
-> - **Every device job logs one line:** `mcp device_job route=local|remote|none|early reason=<fixed> start=<status|error|-> bridge=<id|-> tried=<n>`.
+> - **Every device job logs one line:** `mcp device_job route=local|remote|none|early reason=<fixed> start=<status|error|-> bridge=<id|-> tried=<n>`. It, the late-reply drop and the cloud bridge start/wait check failures go through `mcp.diag_line` (`src/hub/service/mcp/diag_log.odin`): the standalone hub has Odin's no-op logger, so they are written to stderr (the journal) with a journald priority prefix, like `db_slow_request`.
 >
 > The signed deadline bound (5 s) and the 30 s request cap are unchanged.
 
