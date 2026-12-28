@@ -30,16 +30,29 @@ MCP_Repo_SQLite :: struct {
 mcp_cleanup :: proc(impl: ^MCP_Repo_SQLite, now_ms: i64) -> domain.Domain_Error {
 	sync.mutex_lock(&impl.mutex); defer sync.mutex_unlock(&impl.mutex)
 	stmt, ok := prepare(&impl.conn, "UPDATE mcp_records SET metadata_json=json_set(metadata_json,'$.retry_capsule','') WHERE kind='refresh' AND json_extract(metadata_json,'$.retry_capsule') != '' AND json_extract(metadata_json,'$.retry_deadline_ms') <= ?;")
-	if !ok do return repo_err("failed to prepare MCP cleanup")
+	if !ok do return mcp_cleanup_failure(&impl.conn, "prepare retry capsule expiry")
 	defer sqlite3_finalize(stmt)
 	sqlite3_bind_int64(stmt,1,now_ms)
-	if sqlite3_step(stmt)!=SQLITE_DONE do return repo_err("failed to expire MCP retry capsules")
+	if sqlite3_step(stmt)!=SQLITE_DONE do return mcp_cleanup_failure(&impl.conn, "expire retry capsules")
 	old, old_ok := prepare(&impl.conn,"DELETE FROM mcp_records WHERE kind IN ('code','access','pending') AND json_extract(metadata_json,'$.expires_ms') <= ?;")
-	if !old_ok do return repo_err("failed to prepare MCP expiry cleanup")
+	if !old_ok do return mcp_cleanup_failure(&impl.conn, "prepare metadata expiry")
 	defer sqlite3_finalize(old)
 	sqlite3_bind_int64(old,1,now_ms)
-	if sqlite3_step(old)!=SQLITE_DONE do return repo_err("failed to expire MCP metadata")
+	if sqlite3_step(old)!=SQLITE_DONE do return mcp_cleanup_failure(&impl.conn, "expire metadata")
 	return {}
+}
+
+// mcp_cleanup_failure names the cleanup step that failed and SQLite's error
+// kind (busy, locked, constraint, corrupt, ioerr, other), in fixed words only:
+// never SQLite's own message, which can quote values (N8).
+@(private = "file")
+mcp_cleanup_failure :: proc(conn: ^Conn, step: string) -> domain.Domain_Error {
+	kind := ERR_LABELS[.Other]
+	if conn.db != nil {
+		extended := sqlite3_extended_errcode(conn.db)
+		kind = ERR_LABELS[err_code_of(extended, extended)]
+	}
+	return repo_err(fmt.tprintf("%s failed: %s", step, kind))
 }
 
 // Dedicated connection: an unrelated request must never join this transaction

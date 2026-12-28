@@ -192,6 +192,31 @@ test_fold_changes_requested_and_oscillation :: proc(t: ^testing.T) {
 	testing.expect_value(t, fold_task(evs2, input_task(roles = 1)).state, domain.Task_State.Done)
 }
 
+// N4: rework stays open through a recovery, an answered block and a handoff,
+// although each of them replaces last_release; only a new submission (or a
+// cancel or reopen) answers the review.
+@(test)
+test_fold_rework_open_survives_recovery_answer_and_handoff :: proc(t: ^testing.T) {
+	evs := make([dynamic]domain.Task_Event)
+	defer delete(evs)
+	append(&evs, ev(1, EV_PUBLISHED), grant(2), ev(3, EV_SUBMITTED), ev(4, EV_CHANGES_REQUESTED))
+	v := fold_task(evs[:], input_task(roles = 1))
+	testing.expect(t, v.rework_open && v.last_release == .Changes_Requested, "a request for changes opens rework")
+	append(&evs, ev(5, EV_RECOVERY_OPENED, `{"recovery_task_id":"task_r","cause":"oscillation"}`), ev(6, EV_RECOVERY_RESOLVED))
+	v = fold_task(evs[:], input_task(roles = 1))
+	testing.expect_value(t, v.state, domain.Task_State.Ready)
+	testing.expect(t, v.last_release != .Changes_Requested, "the recovery replaced last_release")
+	testing.expect(t, v.rework_open, "the review's changes are still open after the recovery")
+	append(&evs, ev(7, EV_BLOCKED, `{"waiting_on":{"kind":"human","reason":"which file?"}}`), ev(8, EV_ANSWERED))
+	testing.expect(t, fold_task(evs[:], input_task(roles = 1)).rework_open, "still open after an answered block")
+	append(&evs, grant(9, "l2"), ev(10, EV_HANDOFF, `{"lease_id":"l2","kind":"work"}`))
+	testing.expect(t, fold_task(evs[:], input_task(roles = 1)).rework_open, "still open after a handoff")
+	append(&evs, grant(11, "l3"), ev(12, EV_SUBMITTED))
+	testing.expect(t, !fold_task(evs[:], input_task(roles = 1)).rework_open, "a new submission answers it")
+	append(&evs, ev(13, EV_CHANGES_REQUESTED), ev(14, EV_CANCELLED))
+	testing.expect(t, !fold_task(evs[:], input_task(roles = 1)).rework_open, "a cancelled task has no rework")
+}
+
 @(test)
 test_fold_cancel_reopen :: proc(t: ^testing.T) {
 	evs := []domain.Task_Event{ev(1, EV_PUBLISHED), grant(2), ev(3, EV_CANCELLED)}

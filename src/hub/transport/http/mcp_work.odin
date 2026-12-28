@@ -11,7 +11,7 @@ import vault "odin_test:lib/vault"
 // work.start and work.finish (docs/plans/mcp-work-recording.md), scope mcp:claims.
 // work.start request_id, kind, label, conversation_url, and task_id [take_over, agent_instance_id] or title and goal [agent_id, user_review, chain_id or project_id].
 // chains.create with runner external: request_id, kind, label, conversation_url, title [description, project_id].
-// work.finish request_id, task_id, outcome, summary [checked, not_checked, links, requirements_revision].
+// work.finish request_id, task_id, agent_instance_id, outcome, summary [checked, not_checked, links, requirements_revision].
 // The plaintext is checked here, then sealed by the device or hosted keyring
 // before the Hub stores it; a reused request_id replays first.
 mcp_work_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_Arguments, bool) {
@@ -21,7 +21,9 @@ mcp_work_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_Argu
 	_, existing := obj["task_id"]
 	if tool == "work.finish" {
 		allowed = []string{"request_id", "task_id", "outcome", "summary", "checked", "not_checked", "links", "requirements_revision", "agent_instance_id"}
-		required = []string{"request_id", "task_id", "outcome", "summary"}
+		// One connection serves many conversations, so the connection alone
+		// cannot say which of its sessions is finishing (N3): it names the session.
+		required = []string{"request_id", "task_id", "agent_instance_id", "outcome", "summary"}
 	} else if tool == mcp.WORK_CHAIN_CREATE {
 		allowed = []string{"request_id", "kind", "label", "conversation_url", "title", "description", "project_id"}
 		required = []string{"title", "request_id", "kind", "label", "conversation_url"}

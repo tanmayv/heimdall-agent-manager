@@ -54,9 +54,13 @@ MCP_CONFLICT_REASONS := [?]string{
 	"task_leased","task_draft","chain_draft","chain_inactive","already_published","invalid_transition","dependency_cycle",
 	"work_already_started","output_already_consumed","task_terminal","task_not_terminal","task_not_blocked","task_held","workflow_task_managed","recovery_managed",
 }
+// Only finishing the recovery task frees the ticket. Cancelling it parks the
+// ticket on the user instead (recovery_cancelled escalation, N5), and an answer
+// then frees it; the text never claims that cancelling does.
+MCP_RECOVERY_MANAGED_TEXT :: "conflict: recovery_managed: the task waits for its recovery task (blocked_ref); finishing that task lifts the block. Cancelling it does not: the task then waits for the user's answer (in Ninjy, or tasks.control action answer when the user asks for it)"
 mcp_conflict :: proc(details:string)->string {
 	for code in MCP_CONFLICT_REASONS do if mcp_error_has_code(details,code) {
-		if code=="recovery_managed" do return "conflict: recovery_managed: the task waits for its recovery task (blocked_ref); finish or cancel that task, which lifts the block"
+		if code=="recovery_managed" do return MCP_RECOVERY_MANAGED_TEXT
 		if code!="task_leased" do return strings.concatenate({"conflict: ",code},context.temp_allocator)
 		out:=strings.builder_make(context.temp_allocator)
 		strings.write_string(&out,"conflict: task_leased")

@@ -73,7 +73,9 @@ mcp_work_pending :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, args: 
 			events, eerr := iface.taskchain_list_events_by_task(&g.repos.taskchains, task.task_id, owner)
 			if eerr.code != .None do return {}, "request_failed"
 			folded := tv2.fold_task(events, tv2.fold_input_for_task(task, true))
-			status := mcp.work_pending_status(domain.task_state_string(task.state), folded.has_work_lease, folded.last_release == .Changes_Requested, folded.blocked_on_json != "" || folded.held)
+			// rework_open, not last_release: rework stays rework after a recovery
+			// or an answered block (N4).
+			status := mcp.work_pending_status(domain.task_state_string(task.state), folded.has_work_lease, folded.rework_open, folded.blocked_on_json != "" || folded.held)
 			if status == "" do continue
 			claimed := leased[task.task_id] || folded.has_work_lease
 			// A waiting claim (kept through review or a lifted block) still holds it.
@@ -92,6 +94,15 @@ mcp_work_pending :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, args: 
 			// anyone's to start (12.7 R8); the review text stays on tasks.get.
 			rework := status == mcp.WORK_PENDING_CHANGES_REQUESTED
 			if rework && !claimed && !mcp_work_pending_attached(externals[holder]) do status = mcp.WORK_PENDING_UNCLAIMED
+			// A takeover revoked a bridge agent's claim and its fenced stop is not
+			// confirmed yet (it waits while that bridge is offline): work.start
+			// refuses it with takeover_pending until then, so it is not free (N4).
+			if !claimed && (status == mcp.WORK_PENDING_UNCLAIMED || status == mcp.WORK_PENDING_CHANGES_REQUESTED) {
+				if stops := tv2.ownership_pending_stops(&g.task_engine, task); len(stops) > 0 {
+					for stop in stops do if stop.instance_id == "unknown" && stop.bridge_id == "" do return {}, "request_failed"
+					status = mcp.WORK_PENDING_TAKEOVER_PENDING;holder = ""
+				}
+			}
 			// work.start attaches one external session per agent and chain: while
 			// another is attached, unclaimed work and rework whose session has
 			// left wait for it (queued), naming it.
@@ -101,13 +112,16 @@ mcp_work_pending :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, args: 
 			if args.unclaimed_only && status != mcp.WORK_PENDING_UNCLAIMED && status != mcp.WORK_PENDING_YOURS do continue
 			if holder != "" do _, _ = mcp_work_pending_external(g, principal, &externals, holder)
 			if args.agent_instance_id != "" && holder != args.agent_instance_id do continue
-			label, link: string
-			if x, ok := externals[holder]; ok && holder != "" {label = x.external.label;link = x.external.conversation_url}
+			// seen: the named session's last call to Ninjy. Ninjy cannot tell a
+			// session that ended from one still busy in an overlapping run (N6).
+			label, link, seen: string
+			if x, ok := externals[holder]; ok && holder != "" {label = x.external.label;link = x.external.conversation_url;seen = x.external.last_seen_at}
 			append(&rows, json.Object{
 				"owner_user_id" = json.String(view.owner), "task_id" = json.String(string(task.task_id)), "chain_id" = json.String(string(c.chain_id)),
 				"chain_title" = json.String(c.title), "project_id" = json.String(project), "title" = json.String(task.title),
 				"state" = json.String(domain.task_state_string(task.state)), "status" = json.String(status), "assignee_agent_id" = json.String(assignee),
 				"holder_agent_instance_id" = json.String(holder), "holder_label" = json.String(label), "holder_conversation_url" = json.String(link),
+				"holder_last_seen_at" = json.String(seen),
 				"rework" = json.Boolean(rework), "attempt_no" = json.Integer(task.attempt_no), "requirements_revision" = json.Integer(tv2.requirements_state(events).revision),
 				"updated_at" = json.String(task.updated_at),
 			})

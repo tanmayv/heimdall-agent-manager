@@ -94,8 +94,9 @@ mcp_cleanup_once :: proc(graph: ^App_Graph) {
 	if graph.config.mcp_oauth_key_file == "" || graph.mcp_repository_impl.conn.db == nil do return
 	now, ok := auth_service.now_unix_ms(&graph.auth)
 	if !ok do return
-	// Fixed operation only: no database/body/credential values enter logs.
-	if err:=sqlite.mcp_cleanup(&graph.mcp_repository_impl, now);err.code!=.None do fmt.eprintln("hub: MCP metadata cleanup failed")
+	// Fixed words only: the step and SQLite's error kind (mcp_cleanup builds the
+	// message from constants); no database/body/credential values enter logs.
+	if err:=sqlite.mcp_cleanup(&graph.mcp_repository_impl, now);err.code!=.None do fmt.eprintfln("hub: MCP metadata cleanup failed: %s", err.message)
 }
 free_mcp_delegation :: proc(graph: ^App_Graph) {
 	mcp.worker_registrations_free(&graph.mcp_control_handlers.registrations)

@@ -22,6 +22,19 @@ test_mcp_work_start_and_finish :: proc(t: ^testing.T) {
 	mcp_task_test_fixture(t, #load("../../../tests/fixtures/mcp_external_v2.json", string), true, work = true)
 }
 
+// N5: the recovery_managed refusal says what really frees the task. Cancelling
+// the recovery task parks it on the user (recovery_cancelled), it does not lift
+// the block, so the text must not claim that it does.
+@(test)
+test_mcp_recovery_managed_text_matches_behaviour :: proc(t: ^testing.T) {
+	text := mcp_conflict(`{"code":"recovery_managed"}`)
+	testing.expect_value(t, text, MCP_RECOVERY_MANAGED_TEXT)
+	testing.expect(t, strings.has_prefix(text, "conflict: recovery_managed: "), "the code comes first")
+	testing.expect(t, !strings.contains(text, "finish or cancel"), "cancelling is not offered as a way out")
+	testing.expect(t, strings.contains(text, "finishing that task lifts the block"))
+	testing.expect(t, strings.contains(text, "Cancelling it does not") && strings.contains(text, "tasks.control action answer"), "names what a cancel leads to and who answers")
+}
+
 @(private = "file")
 Work_Test :: struct {
 	t:       ^testing.T,
@@ -47,9 +60,12 @@ work_start_args :: proc(request_id: string) -> json.Object {
 		"conversation_url" = json.String("https://chatgpt.com/c/private"), "title" = json.String("Private work title"), "goal" = json.String("Private work goal")}
 }
 @(private = "file")
-work_finish_args :: proc(request_id, task_id, outcome: string) -> json.Object {
-	return json.Object{"request_id" = json.String(request_id), "task_id" = json.String(task_id), "outcome" = json.String(outcome),
+work_finish_args :: proc(request_id, task_id, outcome, agent_instance_id: string) -> json.Object {
+	args := json.Object{"request_id" = json.String(request_id), "task_id" = json.String(task_id), "outcome" = json.String(outcome),
 		"summary" = json.String("Private work summary"), "links" = json.Array{json.String("https://github.com/acme/app/pull/12")}}
+	// "" leaves the session out, as a caller that names none.
+	if agent_instance_id != "" do args["agent_instance_id"] = json.String(agent_instance_id)
+	return args
 }
 @(private = "file")
 work_task :: proc(w: ^Work_Test, task_id: string) -> domain.Task {
@@ -99,9 +115,9 @@ mcp_work_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Handler
 	}
 	mixed := work_start_args("bad");mixed["task_id"] = json.String("task_x")
 	testing.expect(t, strings.contains(mcp_task_test_call(h, headers, "work.start", mixed).body, "is not accepted"), "an existing task keeps its title and goal")
-	bad_link := work_finish_args("bad", "task_x", "done");bad_link["links"] = json.Array{json.String("javascript:alert(1)")}
+	bad_link := work_finish_args("bad", "task_x", "done", "inst_x");bad_link["links"] = json.Array{json.String("javascript:alert(1)")}
 	testing.expect(t, strings.contains(mcp_task_test_call(h, headers, "work.finish", bad_link).body, "links is invalid"))
-	testing.expect(t, strings.contains(mcp_task_test_call(h, headers, "work.finish", work_finish_args("bad", "task_x", "approved")).body, "outcome is invalid"))
+	testing.expect(t, strings.contains(mcp_task_test_call(h, headers, "work.finish", work_finish_args("bad", "task_x", "approved", "inst_x")).body, "outcome is invalid"))
 
 	// A new record: live chain, claimed task, one external instance, an external-runner fleet row.
 	response := mcp_task_test_call(h, headers, "work.start", work_start_args("start_1"))
@@ -132,9 +148,17 @@ mcp_work_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Handler
 	events, _ := iface.taskchain_list_events_by_task(&g.repos.taskchains, task.task_id, owner)
 	testing.expect(t, events[len(events) - 1].kind == tv2.EV_COMMENT && events[len(events) - 1].actor_id == work_text(first, "agent_instance_id"), "the comment counts as the holder's activity")
 
+	// N3: one connection serves many conversations, so a finish that names no
+	// session is refused before anything is sealed, and the session keeps its task.
+	unnamed := mcp_task_test_call(h, headers, "work.finish", work_finish_args("finish_unnamed", task_id, "done", ""))
+	testing.expectf(t, strings.contains(unnamed.body, "invalid_arguments: agent_instance_id is required"), "names the session it needs: %s", unnamed.body)
+	testing.expect_value(t, work_task(&w, task_id).state, domain.Task_State.In_Progress)
+	_, _, still_held := mcp_work_holder(g, view, task.task_id);testing.expect(t, still_held, "the unnamed finish closed nothing")
+
 	// Done: through the gate, labelled as reported, claim and attachment ended,
 	// and the record's own chain completed with the same report.
-	done := work_call(&w, "work.finish", work_finish_args("finish_1", task_id, "done"));if done == nil do return
+	first_session := work_text(first, "agent_instance_id")
+	done := work_call(&w, "work.finish", work_finish_args("finish_1", task_id, "done", first_session));if done == nil do return
 	testing.expect_value(t, work_text(done, "task_state"), "done")
 	testing.expect_value(t, work_text(done, "chain_status"), "completed")
 	testing.expect_value(t, work_text(done, "reported_by"), tv2.SUBMIT_REPORTED_EXTERNAL)
@@ -143,9 +167,9 @@ mcp_work_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Handler
 	testing.expect_value(t, side.state, domain.EXTERNAL_STATE_DETACHED)
 	leases, _ := iface.taskchain_list_leases_by_task(&g.repos.taskchains, task.task_id)
 	testing.expect_value(t, len(leases), 0)
-	replay = work_call(&w, "work.finish", work_finish_args("finish_1", task_id, "done"))
+	replay = work_call(&w, "work.finish", work_finish_args("finish_1", task_id, "done", first_session))
 	testing.expect_value(t, work_text(replay, "task_state"), "done")
-	testing.expect(t, strings.contains(work_refusal(&w, "work.finish", work_finish_args("finish_2", task_id, "done")), "work_not_held: this task is closed"))
+	testing.expect(t, strings.contains(work_refusal(&w, "work.finish", work_finish_args("finish_2", task_id, "done", first_session)), "work_not_held: this task is closed"))
 	finished_record, _ := replay["new_record"].(json.Boolean);testing.expect(t, bool(finished_record), "work.finish names the record it closed")
 	finished_revision, _ := replay["requirements_revision"].(json.Integer);testing.expect(t, finished_revision >= 1, "work.finish returns the revision it finished against")
 
@@ -154,7 +178,7 @@ mcp_work_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Handler
 	reviewed := work_start_args("start_2");reviewed["user_review"] = json.Boolean(true)
 	second := work_call(&w, "work.start", reviewed);if second == nil do return
 	testing.expect_value(t, work_text(second, "agent_id"), work_text(first, "agent_id"))
-	done = work_call(&w, "work.finish", work_finish_args("finish_3", work_text(second, "task_id"), "done"))
+	done = work_call(&w, "work.finish", work_finish_args("finish_3", work_text(second, "task_id"), "done", work_text(second, "agent_instance_id")))
 	testing.expect_value(t, work_text(done, "task_state"), "in_review")
 	testing.expect_value(t, work_text(done, "chain_status"), "active")
 	// Changes requested: ready again, still nothing launched, and the outside
@@ -168,7 +192,7 @@ mcp_work_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Handler
 	testing.expect_value(t, work_text(resumed, "task_state"), "in_progress")
 
 	// Failed: the record closes as cancelled with the report as its reason.
-	failed := work_call(&w, "work.finish", work_finish_args("finish_4", work_text(second, "task_id"), "failed"))
+	failed := work_call(&w, "work.finish", work_finish_args("finish_4", work_text(second, "task_id"), "failed", work_text(resumed, "agent_instance_id")))
 	testing.expect_value(t, work_text(failed, "task_state"), "cancelled")
 	testing.expect_value(t, work_text(failed, "chain_status"), "cancelled")
 	// What the descriptions tell the next provider: the closed record cannot be
@@ -230,7 +254,7 @@ mcp_work_move_provider_test :: proc(w: ^Work_Test) {
 
 	// Handed off: still open, offered to any external agent, and closed by
 	// whoever finishes it.
-	handed := work_call(w, "work.finish", work_finish_args("move_3", task_id, "handoff"));if handed == nil do return
+	handed := work_call(w, "work.finish", work_finish_args("move_3", task_id, "handoff", work_text(taken, "agent_instance_id")));if handed == nil do return
 	testing.expect_value(t, work_text(handed, "task_state"), "ready")
 	testing.expect_value(t, work_text(handed, "chain_status"), "active")
 	rows := pending_row(pending_records(w, json.Object{"chain_id" = json.String(chain_id)}), work_task(w, task_id))
@@ -239,7 +263,7 @@ mcp_work_move_provider_test :: proc(w: ^Work_Test) {
 	testing.expect(t, strings.contains(work_text(detail, "latest_attempt_summary"), "Private work summary"), "the next agent reads the hand-off report")
 	delete_key(&take, "take_over");take["request_id"] = json.String("move_4")
 	next := work_call(w, "work.start", take);if next == nil do return
-	done := work_call(w, "work.finish", work_finish_args("move_5", task_id, "done"))
+	done := work_call(w, "work.finish", work_finish_args("move_5", task_id, "done", work_text(next, "agent_instance_id")))
 	testing.expect_value(t, work_text(done, "task_state"), "done")
 	testing.expect_value(t, work_text(done, "chain_status"), "completed")
 
@@ -295,10 +319,10 @@ mcp_work_existing_task_test :: proc(w: ^Work_Test) {
 	testing.expect_value(t, work_task(w, string(other.task_id)).state, domain.Task_State.Ready)
 
 	// Finishing names the session: another one is refused.
-	wrong := work_finish_args("existing_stop_wrong", string(task.task_id), "stopped");wrong["agent_instance_id"] = json.String("inst_not_that_session")
+	wrong := work_finish_args("existing_stop_wrong", string(task.task_id), "stopped", "inst_not_that_session")
 	testing.expect(t, strings.contains(work_refusal(w, "work.finish", wrong), "another session of this connection holds this task"))
 	// Stopped: the task is ready for its assignee again, not cancelled.
-	stop := work_finish_args("existing_stop", string(task.task_id), "stopped");stop["agent_instance_id"] = json.String(work_text(started, "agent_instance_id"))
+	stop := work_finish_args("existing_stop", string(task.task_id), "stopped", work_text(started, "agent_instance_id"))
 	stopped := work_call(w, "work.finish", stop)
 	testing.expect_value(t, work_text(stopped, "task_state"), "ready")
 	testing.expect_value(t, work_text(stopped, "chain_status"), "active")
@@ -306,7 +330,7 @@ mcp_work_existing_task_test :: proc(w: ^Work_Test) {
 	// user's chain stays open.
 	args["request_id"] = json.String("existing_3");args["task_id"] = json.String(string(task.task_id))
 	started = work_call(w, "work.start", args);if started == nil do return
-	done := work_call(w, "work.finish", work_finish_args("existing_done", string(task.task_id), "done"))
+	done := work_call(w, "work.finish", work_finish_args("existing_done", string(task.task_id), "done", work_text(started, "agent_instance_id")))
 	testing.expect_value(t, work_text(done, "task_state"), "done")
 	testing.expect_value(t, work_text(done, "chain_status"), "active")
 	testing.expect_value(t, tv2.task_merge_status(&g.task_engine, work_task(w, string(task.task_id))).state, "none")
@@ -346,7 +370,7 @@ mcp_work_edges_test :: proc(w: ^Work_Test) {
 	started := work_call(w, "work.start", work_take_args("edge_1", task));if started == nil do return
 	revision, _ := started["requirements_revision"].(json.Integer);testing.expect_value(t, i64(revision), 2)
 	work_edit(w, task, "during")
-	finish := work_finish_args("edge_1_done", string(task.task_id), "done")
+	finish := work_finish_args("edge_1_done", string(task.task_id), "done", work_text(started, "agent_instance_id"))
 	refused := work_refusal(w, "work.finish", finish)
 	testing.expectf(t, strings.contains(refused, "requirements_changed") && strings.contains(refused, "requirements_revision 3"), "names the revision: %s", refused)
 	finish["requirements_revision"] = json.Integer(2)
@@ -364,20 +388,20 @@ mcp_work_edges_test :: proc(w: ^Work_Test) {
 
 	task = work_user_task(w)
 	started = work_call(w, "work.start", work_take_args("edge_2", task));if started == nil do return
-	stopped := work_call(w, "work.finish", work_finish_args("edge_2_stop", string(task.task_id), "failed"))
+	stopped := work_call(w, "work.finish", work_finish_args("edge_2_stop", string(task.task_id), "failed", work_text(started, "agent_instance_id")))
 	testing.expect_value(t, work_text(stopped, "task_state"), "ready")
 	testing.expect_value(t, work_text(stopped, "chain_status"), "active")
 
 	// Cancelled under the session, then reopened: the same connection starts again.
 	started = work_call(w, "work.start", work_take_args("edge_3", task));if started == nil do return
 	_, cancelled, cerr := tc.cancel_task(&g.taskchains, principal, task.task_id, "not now");testing.expectf(t, cancelled, "cancel: %v", cerr)
-	testing.expect(t, strings.contains(work_refusal(w, "work.finish", work_finish_args("edge_3_done", string(task.task_id), "done")), "work_not_held"))
+	testing.expect(t, strings.contains(work_refusal(w, "work.finish", work_finish_args("edge_3_done", string(task.task_id), "done", work_text(started, "agent_instance_id"))), "work_not_held"))
 	_, reopened, oerr := tv2.task_reopen(&g.task_engine, work_task(w, string(task.task_id)), {kind = "user", id = w.view.owner});testing.expectf(t, reopened, "reopen: %v", oerr)
 	again := work_call(w, "work.start", work_take_args("edge_4", task));if again == nil do return
 	testing.expect(t, work_text(again, "agent_instance_id") != work_text(started, "agent_instance_id"))
 	old, _, _ := g.repos.external_agents.get(g.repos.external_agents.ctx, w.view.owner, work_text(started, "agent_instance_id"))
 	testing.expect_value(t, old.state, domain.EXTERNAL_STATE_DETACHED)
-	_ = work_call(w, "work.finish", work_finish_args("edge_4_stop", string(task.task_id), "stopped"))
+	_ = work_call(w, "work.finish", work_finish_args("edge_4_stop", string(task.task_id), "stopped", work_text(again, "agent_instance_id")))
 
 	// The owner sends it for review and asks for changes: no claim is left that
 	// nobody can use, and an edit while held writes no notices for it.
@@ -410,7 +434,7 @@ mcp_work_edges_test :: proc(w: ^Work_Test) {
 	_, dok, _ := iface.taskchain_save_directory(&g.repos.taskchains, {directory_id = "dir_mixed", chain_id = task.chain_id, owner_user_id = domain.User_ID(w.view.owner), path = "/srv/app", bridge_id = "brg_placement_a", vcs_kind = "git", created_at = now, updated_at = now});testing.expect(t, dok)
 	_, eok, _ := tv2.append_event(&g.repos.taskchains, &g.clock, work_task(w, string(task.task_id)), {kind = tv2.ACTOR_HUB}, tv2.EV_LEASE_GRANTED, `{"kind":"work","lease_id":"lse_old","instance_id":"inst_old","bridge_id":"brg_placement_a"}`);testing.expect(t, eok)
 	started = work_call(w, "work.start", work_take_args("edge_5", task));if started == nil do return
-	done = work_call(w, "work.finish", work_finish_args("edge_5_done", string(task.task_id), "done"))
+	done = work_call(w, "work.finish", work_finish_args("edge_5_done", string(task.task_id), "done", work_text(started, "agent_instance_id")))
 	testing.expect_value(t, work_text(done, "task_state"), "done")
 	testing.expect_value(t, tv2.task_merge_status(&g.task_engine, work_task(w, string(task.task_id))).state, "none")
 
@@ -477,6 +501,27 @@ mcp_work_pending_test :: proc(w: ^Work_Test) {
 	testing.expect_value(t, work_text(rows[0], "holder_agent_instance_id"), instance_id)
 	testing.expect_value(t, work_text(rows[0], "holder_label"), "Pending session")
 	testing.expect_value(t, work_text(rows[0], "holder_conversation_url"), "https://claude.ai/code/session_pending")
+	testing.expect(t, work_text(rows[0], "holder_last_seen_at") != "", "the holder's last call is shown")
+	// N6: two runs can overlap on one connection, so the row and the resume say
+	// when that session last called in, and its own calls refresh it.
+	set_seen :: proc(w: ^Work_Test, instance_id, at: string) {
+		testing.expect(w.t, sqlite.exec(&w.g.db, strings.concatenate({"UPDATE agent_instance_external SET last_seen_at='", at, "' WHERE agent_instance_id='", instance_id, "'"}, context.temp_allocator)))
+	}
+	OLD_SEEN :: "2000-01-01T00:00:00Z"
+	set_seen(w, instance_id, OLD_SEEN)
+	rows = pending_row(pending_records(w, only), task);if !testing.expect_value(t, len(rows), 1) do return
+	testing.expect_value(t, work_text(rows[0], "holder_last_seen_at"), OLD_SEEN)
+	resume := take;resume["request_id"] = json.String("pending_resume");resume["agent_instance_id"] = json.String(instance_id)
+	resumed_run := work_call(w, "work.start", resume);if resumed_run == nil do return
+	resumed_flag, _ := resumed_run["resumed"].(json.Boolean);testing.expect(t, bool(resumed_flag))
+	testing.expect_value(t, work_text(resumed_run, "session_last_seen_at"), OLD_SEEN)
+	rows = pending_row(pending_records(w, only), task);if !testing.expect_value(t, len(rows), 1) do return
+	testing.expect(t, work_text(rows[0], "holder_last_seen_at") != OLD_SEEN, "the resume counts as the session's activity")
+	set_seen(w, instance_id, OLD_SEEN)
+	_ = work_call(w, "tasks.comment", json.Object{"chain_id" = json.String(string(chain.chain_id)), "task_id" = json.String(string(task.task_id)), "request_id" = json.String("pending_note"), "body" = json.String("Still on it")})
+	rows = pending_row(pending_records(w, only), task);if !testing.expect_value(t, len(rows), 1) do return
+	testing.expect(t, work_text(rows[0], "holder_last_seen_at") != OLD_SEEN, "a milestone comment counts as the session's activity")
+	_, started_has_seen := started["session_last_seen_at"];testing.expect(t, !started_has_seen, "a fresh start has no earlier session")
 	testing.expect_value(t, len(pending_records(w, json.Object{"agent_instance_id" = json.String(instance_id)})), 2) // the claimed task and the one queued behind it
 	testing.expect_value(t, len(pending_records(w, json.Object{"agent_instance_id" = json.String("inst_someone_else")})), 0)
 	// Nothing to do answers a short empty list, without decrypting anything.
@@ -491,7 +536,7 @@ mcp_work_pending_test :: proc(w: ^Work_Test) {
 	testing.expectf(t, strings.contains(empty.body, `records_kind\":\"pending_work\",\"records\":[]`), "empty answer: %s", empty.body)
 
 	// In review, then changes requested: back to the session that did it.
-	done := work_call(w, "work.finish", work_finish_args("pending_done", string(task.task_id), "done"))
+	done := work_call(w, "work.finish", work_finish_args("pending_done", string(task.task_id), "done", instance_id))
 	testing.expect_value(t, work_text(done, "task_state"), "in_review")
 	rows = pending_row(pending_records(w, only), task);if !testing.expect_value(t, len(rows), 1) do return
 	testing.expect_value(t, work_text(rows[0], "status"), "in_review")
@@ -503,6 +548,15 @@ mcp_work_pending_test :: proc(w: ^Work_Test) {
 	// work.finish detached the session that did it, so the rework is anyone's (R8).
 	testing.expect_value(t, work_text(rows[0], "status"), "unclaimed")
 	rework, _ := rows[0]["rework"].(json.Boolean);testing.expect(t, bool(rework), "it is marked as rework")
+	// N4: a recovery that resolved in between (the third request for changes)
+	// leaves the review's changes open: still rework.
+	recovering := work_task(w, string(task.task_id))
+	_, rok1, _ := tv2.append_event(&g.repos.taskchains, &g.clock, recovering, {kind = tv2.ACTOR_HUB}, tv2.EV_RECOVERY_OPENED, `{"recovery_task_id":"task_recovery_x","cause":"oscillation"}`)
+	_, rok2, _ := tv2.append_event(&g.repos.taskchains, &g.clock, recovering, {kind = tv2.ACTOR_HUB}, tv2.EV_RECOVERY_RESOLVED, `{}`)
+	testing.expect(t, rok1 && rok2)
+	rows = pending_row(pending_records(w, only), task);if !testing.expect_value(t, len(rows), 1) do return
+	testing.expect_value(t, work_text(rows[0], "status"), "unclaimed")
+	rework, _ = rows[0]["rework"].(json.Boolean);testing.expect(t, bool(rework), "still rework after the recovery")
 	// The same fetch that shows the brief says what the review asked for (R5).
 	detail := work_call(w, "tasks.get", json.Object{"chain_id" = json.String(string(chain.chain_id)), "task_id" = json.String(string(task.task_id))})
 	if items, _ := detail["tasks"].(json.Array); testing.expect_value(t, len(items), 1) {
@@ -517,14 +571,14 @@ mcp_work_pending_test :: proc(w: ^Work_Test) {
 	testing.expect_value(t, len(pending_records(w, json.Object{"agent_instance_id" = json.String(instance_id), "unclaimed_only" = json.Boolean(true)})), 1)
 	// Once the rework is submitted, the old request no longer shows.
 	again := work_take_args("pending_rework", task);again["label"] = json.String("Pending session")
-	if work_call(w, "work.start", again) == nil do return
+	rework_session := work_call(w, "work.start", again);if rework_session == nil do return
 	// Claimed rework still shows what the last session submitted.
 	if claimed_rework := pending_detail_now(w, chain, task); testing.expect(t, claimed_rework != nil) {
 		prev, _ := claimed_rework["previous_attempt_no"].(json.Integer);testing.expect_value(t, i64(prev), 1)
 		testing.expect(t, work_text(claimed_rework, "previous_attempt_summary") != "", "the earlier report is returned")
 		_, latest := claimed_rework["latest_attempt_summary"];testing.expect(t, !latest, "the new attempt has no report yet")
 	}
-	resubmitted := work_call(w, "work.finish", work_finish_args("pending_rework_done", string(task.task_id), "done"))
+	resubmitted := work_call(w, "work.finish", work_finish_args("pending_rework_done", string(task.task_id), "done", work_text(rework_session, "agent_instance_id")))
 	testing.expect_value(t, work_text(resubmitted, "task_state"), "in_review")
 	detail = work_call(w, "tasks.get", json.Object{"chain_id" = json.String(string(chain.chain_id)), "task_id" = json.String(string(task.task_id))})
 	if items, _ := detail["tasks"].(json.Array); testing.expect_value(t, len(items), 1) {
@@ -595,16 +649,31 @@ mcp_work_takeover_test :: proc(w: ^Work_Test) {
 	rows, _ := g.agents.externals.list_by_chain(g.agents.externals.ctx, w.view.owner, string(task.chain_id))
 	for row in rows do testing.expect(t, row.state != domain.EXTERNAL_STATE_ATTACHED, "the session is not left attached")
 	testing.expect(t, strings.contains(work_refusal(w, "work.start", work_take_args("takeover_2", task)), "takeover_pending"), "a retry before the stop is told it still waits")
+	// N4: work.pending says the same while the stop waits (also while the bridge
+	// is offline), and unclaimed_only does not offer it to a scheduled run.
+	// Plain titles: the test device opens no placeholder envelopes.
+	testing.expect(t, sqlite.exec(&g.db, strings.concatenate({"UPDATE tasks SET title='Takeover task' WHERE task_id='", string(task.task_id), "'"}, context.temp_allocator)))
+	testing.expect(t, sqlite.exec(&g.db, strings.concatenate({"UPDATE task_chains SET title='Takeover chain' WHERE chain_id='", string(task.chain_id), "'"}, context.temp_allocator)))
+	in_chain := json.Object{"chain_id" = json.String(string(task.chain_id))}
+	waiting := pending_row(pending_records(w, in_chain), task)
+	if testing.expect_value(t, len(waiting), 1) {
+		testing.expect_value(t, work_text(waiting[0], "status"), "takeover_pending")
+		testing.expect_value(t, work_text(waiting[0], "holder_agent_instance_id"), "")
+	}
+	only_free := json.Object{"chain_id" = json.String(string(task.chain_id)), "unclaimed_only" = json.Boolean(true)}
+	testing.expect_value(t, len(pending_row(pending_records(w, only_free), task)), 0)
 
 	for stop in tv2.ownership_pending_stops(&g.task_engine, current) {
 		result := strings.concatenate({`{"type":"command_result","command_id":"`, stop.command_id, `","ok":true,"payload":{"status":"succeeded","result":{"runtime_status":"stopped","agent_instance_id":"`, stop.instance_id, `","expected_run_count":1}}}`}, context.temp_allocator)
 		_, _ = tv2.confirm_ownership_stop_result(&g.task_engine, stop.bridge_id, stop.command_id, result)
 	}
 	testing.expect(t, !tv2.ownership_cleanup_pending(&g.task_engine, work_task(w, string(task.task_id))), "the stop is confirmed")
+	freed := pending_row(pending_records(w, only_free), task)
+	if testing.expect_value(t, len(freed), 1) do testing.expect_value(t, work_text(freed[0], "status"), "unclaimed")
 	started := work_call(w, "work.start", work_take_args("takeover_3", task))
 	if started == nil do return
 	testing.expect_value(t, work_task(w, string(task.task_id)).state, domain.Task_State.In_Progress)
-	_ = work_call(w, "work.finish", work_finish_args("takeover_done", string(task.task_id), "stopped"))
+	_ = work_call(w, "work.finish", work_finish_args("takeover_done", string(task.task_id), "stopped", work_text(started, "agent_instance_id")))
 }
 
 // A revoked connection's sessions (plan F3): their claims are released as a
@@ -688,7 +757,7 @@ mcp_work_own_chain_test :: proc(w: ^Work_Test) {
 	started := work_call(w, "work.start", mine);if started == nil do return
 	testing.expect_value(t, work_text(started, "chain_id"), chain_id)
 	is_record, _ := started["new_record"].(json.Boolean);testing.expect(t, !bool(is_record))
-	done := work_call(w, "work.finish", work_finish_args("own_3", work_text(started, "task_id"), "done"));if done == nil do return
+	done := work_call(w, "work.finish", work_finish_args("own_3", work_text(started, "task_id"), "done", work_text(started, "agent_instance_id")));if done == nil do return
 	testing.expect_value(t, work_text(done, "task_state"), "done")
 	testing.expect_value(t, work_text(done, "chain_status"), "active")
 
@@ -700,8 +769,9 @@ mcp_work_own_chain_test :: proc(w: ^Work_Test) {
 	testing.expect_value(t, work_text(task, "state"), "ready")
 	work_only_external(w, chain_id, 2)
 	take := work_take_args("own_5", work_task(w, work_text(task, "task_id")))
-	testing.expect_value(t, work_text(work_call(w, "work.start", take), "task_state"), "in_progress")
-	if work_call(w, "work.finish", work_finish_args("own_6", work_text(task, "task_id"), "done")) == nil do return
+	taken := work_call(w, "work.start", take)
+	testing.expect_value(t, work_text(taken, "task_state"), "in_progress")
+	if work_call(w, "work.finish", work_finish_args("own_6", work_text(task, "task_id"), "done", work_text(taken, "agent_instance_id"))) == nil do return
 
 	// The coordinator's own agent takes no tasks: its session holds the one seat.
 	self := json.Object{"chain_id" = json.String(chain_id), "request_id" = json.String("own_7"), "title" = json.String("t"), "goal" = json.String("g"),
@@ -718,7 +788,7 @@ mcp_work_own_chain_test :: proc(w: ^Work_Test) {
 	record := work_start_args("own_9");record["project_id"] = json.String("proj_own")
 	placed := work_call(w, "work.start", record);if placed == nil do return
 	testing.expect_value(t, work_text(chain_row(w, work_text(placed, "chain_id")), "project_id"), "proj_own")
-	if work_call(w, "work.finish", work_finish_args("own_10", work_text(placed, "task_id"), "done")) == nil do return
+	if work_call(w, "work.finish", work_finish_args("own_10", work_text(placed, "task_id"), "done", work_text(placed, "agent_instance_id"))) == nil do return
 
 	// A draft chain, and one that is closed, take no new work.
 	mine["request_id"] = json.String("own_11")
