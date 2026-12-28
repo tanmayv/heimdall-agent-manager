@@ -15,12 +15,20 @@ export interface BrowserBridgeFacts { machine_os?: string; os?: string }
 
 const TEXT_TONE = { neutral: 'muted', success: 'success', warning: 'warning', danger: 'danger' } as const;
 
+// Right after a restart or reconnect the bridge row can read online a moment before
+// the bridge answers commands; the hub then replies 409 bridge_offline. Ask again a
+// few times before showing "did not answer", so the section recovers on its own.
+// Other 409s (an older bridge without browser_config) are final at once.
+const NOT_READY_CODE = 'bridge_offline';
+export const BROWSER_NOT_READY_RETRIES = 3;
+export const BROWSER_NOT_READY_RETRY_MS = 2000;
+
 // REQ-BRW-CFG-3: the shared browser on Settings -> Bridges -> <bridge>. Shows
 // which browser the bridge starts and saves its executable path live over the
 // bridge's WebSocket (GET/PUT /api/v1/bridges/{id}/browser); no config.toml
 // edit or restart. The Browser tab's setup card saves the same setting.
-export default function BridgeBrowserSettings({ bridgeId, bridge, online }: {
-  bridgeId: string; bridge: BrowserBridgeFacts; online: boolean;
+export default function BridgeBrowserSettings({ bridgeId, bridge, online, retryMs = BROWSER_NOT_READY_RETRY_MS }: {
+  bridgeId: string; bridge: BrowserBridgeFacts; online: boolean; retryMs?: number;
 }) {
   const [config, setConfig] = useState<BridgeBrowserConfig>();
   const [loadError, setLoadError] = useState('');
@@ -35,13 +43,24 @@ export default function BridgeBrowserSettings({ bridgeId, bridge, online }: {
   useEffect(() => { setConfig(undefined); setHelpOpen(undefined); }, [bridgeId]);
   useEffect(() => {
     let active = true;
+    let retry: ReturnType<typeof setTimeout> | undefined;
     setLoadError('');
     if (!online) { setConfig(undefined); return; }
-    getBridgeBrowserConfig(bridgeId)
-      .then((next) => { if (active) setConfig(next); })
-      .catch((err) => { if (active) setLoadError(bridgeBrowserErrorText(err, 'Could not load the browser setting.')); });
-    return () => { active = false; };
-  }, [bridgeId, online, refresh]);
+    const load = (attempt: number) => {
+      getBridgeBrowserConfig(bridgeId)
+        .then((next) => { if (active) setConfig(next); })
+        .catch((err) => {
+          if (!active) return;
+          if (err?.code === NOT_READY_CODE && attempt < BROWSER_NOT_READY_RETRIES) {
+            retry = setTimeout(() => load(attempt + 1), retryMs);
+            return;
+          }
+          setLoadError(bridgeBrowserErrorText(err, 'Could not load the browser setting.'));
+        });
+    };
+    load(0);
+    return () => { active = false; if (retry) clearTimeout(retry); };
+  }, [bridgeId, online, refresh, retryMs]);
 
   const status = bridgeBrowserStatus({ online, config, loadError });
   // Help opens by itself while the bridge has no browser.
