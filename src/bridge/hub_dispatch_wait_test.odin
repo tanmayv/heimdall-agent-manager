@@ -48,8 +48,8 @@ bridge_dispatch_waits_without_polling_and_wakes_on_enqueue_and_key_release :: pr
 	// No permanent handler threads: use the production take/enqueue/finish paths
 	// with joinable one-job consumers, and restore all process-global state.
 	if !testing.expect(t, !bridge_dispatch_initialized) do return
-	queues := []^[dynamic]Bridge_Dispatch_Job{&bridge_dispatch_lifecycle, &bridge_dispatch_interactive, &bridge_dispatch_background, &bridge_dispatch_exclusive, &bridge_dispatch_general_io, &bridge_dispatch_shell, &bridge_dispatch_model_discovery}
-	saved: [7][dynamic]Bridge_Dispatch_Job
+	queues := []^[dynamic]Bridge_Dispatch_Job{&bridge_dispatch_lifecycle, &bridge_dispatch_interactive, &bridge_dispatch_background, &bridge_dispatch_exclusive, &bridge_dispatch_general_io, &bridge_dispatch_shell, &bridge_dispatch_model_discovery, &bridge_dispatch_mcp}
+	saved: [8][dynamic]Bridge_Dispatch_Job
 	for q, i in queues { saved[i] = q^; q^ = nil }
 	metrics, keys := bridge_dispatch_metrics, bridge_dispatch_active_keys
 	bridge_dispatch_metrics, bridge_dispatch_active_keys = {}, nil
@@ -72,7 +72,7 @@ bridge_dispatch_waits_without_polling_and_wakes_on_enqueue_and_key_release :: pr
 		fixtures[i].class = class
 		threads[i] = thread.create_and_start_with_data(&fixtures[i], dispatch_wait_test_worker)
 	}
-	testing.expect(t, dispatch_wait_test_until(len(fixtures)), "all 14 class workers must sleep")
+	testing.expect(t, dispatch_wait_test_until(len(fixtures)), "every class worker must sleep")
 	sync.mutex_lock(&bridge_dispatch_mu)
 	before := bridge_dispatch_metrics.take_attempts
 	sync.mutex_unlock(&bridge_dispatch_mu)
@@ -80,7 +80,7 @@ bridge_dispatch_waits_without_polling_and_wakes_on_enqueue_and_key_release :: pr
 	sync.mutex_lock(&bridge_dispatch_mu)
 	idle_attempts := bridge_dispatch_metrics.take_attempts - before
 	sync.mutex_unlock(&bridge_dispatch_mu)
-	fmt.printfln("dispatch idle: 14 workers, 250 ms, %d queue retries (polling baseline ceiling: 700)", idle_attempts)
+	fmt.printfln("dispatch idle: %d workers, 250 ms, %d queue retries (polling baseline ceiling: %d)", len(fixtures), idle_attempts, len(fixtures) * 50)
 	testing.expect(t, idle_attempts <= 1, "idle workers should not retry the queue")
 	for class in BRIDGE_DISPATCH_WORKER_CLASSES do dispatch_wait_test_enqueue(class)
 	// Bound a missed-signal failure; rescue permits joining and reporting it.

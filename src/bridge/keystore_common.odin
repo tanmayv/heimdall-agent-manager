@@ -48,9 +48,27 @@ g_keystore_in_memory_owner_buf: [128]u8
 @(private = "file")
 g_keystore_in_memory_owner_len: int
 
+// g_keystore_generation changes on every keystore write or delete (any slot) and
+// on every store or wipe of the in-memory keyring: lock, unlock/unseal, key
+// rotation, epoch-floor update, enrollment and reset all move it. Caches of
+// verified state derived from the keystore (mcp_transform.odin) are tagged with it
+// and miss once it moves. Read it BEFORE the keystore reads it tags, so a change
+// racing with them leaves an older tag that the next reader misses.
+g_keystore_generation: u64
+
+keystore_generation :: proc() -> u64 {
+	return sync.atomic_load(&g_keystore_generation)
+}
+
+@(private = "file")
+keystore_generation_bump :: proc() {
+	sync.atomic_add(&g_keystore_generation, 1)
+}
+
 // Caller holds g_keystore_mu.
 @(private = "file")
 keystore_wipe_in_memory_locked :: proc() {
+	keystore_generation_bump()
 	if g_keystore_in_memory_set {
 		secure_key_wipe_and_free(&g_keystore_in_memory_buffer)
 		g_keystore_in_memory_set = false
@@ -73,6 +91,7 @@ keystore_store_in_memory_vault_keyring :: proc(bridge_id: string, data: []byte) 
 	mem.copy(rawptr(key.ptr), raw_data(data), len(data))
 	g_keystore_in_memory_buffer = key
 	g_keystore_in_memory_set = true
+	keystore_generation_bump()
 	copy(g_keystore_in_memory_owner_buf[:], bridge_id)
 	g_keystore_in_memory_owner_len = len(bridge_id)
 	return true
@@ -280,6 +299,8 @@ keystore_delete_identity_key :: proc(bridge_id: string) -> bool {
 keystore_backend_write :: proc(slot: Keystore_Slot, bridge_id: string, data: []byte) -> int {
 	name, scoped := keystore_scope_name(bridge_id)
 	if !scoped do return KEYSTORE_ERR_BAD_BRIDGE_ID
+	// Bump even when the write fails: the item may be partly replaced.
+	defer keystore_generation_bump()
 	when ODIN_TEST {
 		if g_keystore_use_fake do return keystore_fake_write(slot, name, data)
 	}
@@ -300,6 +321,7 @@ keystore_backend_read :: proc(slot: Keystore_Slot, bridge_id: string, dst: []byt
 keystore_backend_delete :: proc(slot: Keystore_Slot, bridge_id: string) -> bool {
 	name, scoped := keystore_scope_name(bridge_id)
 	if !scoped do return false
+	defer keystore_generation_bump()
 	when ODIN_TEST {
 		if g_keystore_use_fake do return keystore_fake_delete(slot, name)
 	}
