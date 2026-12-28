@@ -68,6 +68,7 @@ configure_mcp_delegation :: proc(graph: ^App_Graph) -> (bool, string) {
 	graph.mcp_control_handlers.inbox_read=mcp_inbox_read
 	graph.mcp_control_handlers.work_pending=mcp_work_pending
 	graph.mcp_control_handlers.history=mcp_history_read
+	graph.mcp_control_handlers.answer=mcp_answer_question
 	graph.mcp_control_handlers.inbox_ack=mcp_inbox_ack
 	graph.mcp_control_handlers.inbox_send=mcp_inbox_send
 	graph.mcp_control_handlers.control.content=&graph.content

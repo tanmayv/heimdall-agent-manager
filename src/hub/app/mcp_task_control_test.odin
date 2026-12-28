@@ -96,7 +96,7 @@ test_mcp_resource_native_lifecycle_approval_paging_and_retries :: proc(t:^testin
 	mcp_task_test_fixture(t,#load("../../../tests/fixtures/mcp_resources_v2.json",string),true,false,true)
 }
 
-mcp_task_test_fixture :: proc(t:^testing.T,vector:string,catalog:bool,runtime:bool=false,resources:bool=false,artifacts:bool=false,messages:bool=false,message_device:bool=false,chain_creation:bool=false,fleet_mode:bool=false,fleet_lifecycle:bool=false,chain_updates:bool=false,fleet_staffing:bool=false,apps:bool=false,apps_write:bool=false,skills:bool=false,skills_write:bool=false,external:bool=false,remote_pending:bool=false,work:bool=false,history:bool=false) {
+mcp_task_test_fixture :: proc(t:^testing.T,vector:string,catalog:bool,runtime:bool=false,resources:bool=false,artifacts:bool=false,messages:bool=false,message_device:bool=false,chain_creation:bool=false,fleet_mode:bool=false,fleet_lifecycle:bool=false,chain_updates:bool=false,fleet_staffing:bool=false,apps:bool=false,apps_write:bool=false,skills:bool=false,skills_write:bool=false,external:bool=false,remote_pending:bool=false,work:bool=false,history:bool=false,questions:bool=false) {
 	context.allocator=context.temp_allocator
 	g:=new(App_Graph,context.temp_allocator)
 	v:MCP_Task_Test_Vector
@@ -167,6 +167,14 @@ mcp_task_test_fixture :: proc(t:^testing.T,vector:string,catalog:bool,runtime:bo
         mcp_chain_message_test(t,g,&h,headers,view,var_tokens.access_token)
         return
     }
+	if questions {
+		g.auth.clock=&g.clock
+		delegation:=http.MCP_Delegation_Handlers{auth=&g.auth,service=&g.mcp_delegation,directory=&directory,grant_directory=&directory,origin=g.mcp_delegation.issuer}
+		h:=http.MCP_Control_Handlers{delegation=&delegation,control={chains=&g.taskchains},create_ctx=g}
+		headers:=[]contracts.HTTP_Header{{"Authorization",strings.concatenate({"Bearer ",var_tokens.access_token},context.temp_allocator)},{"Content-Type","application/json"}}
+		mcp_questions_test(t,g,&h,headers,view,vector)
+		return
+	}
 	op:=mcp.Control_Transform{tool="tasks.comment",body="private synthetic comment"}
 	sealed:=mcp.hosted_with_access(&g.mcp_delegation,&directory,var_tokens.access_token,view.client,mcp.control_hosted_transform,&op)
 	input:struct {body:string}

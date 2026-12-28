@@ -92,6 +92,7 @@ mcp_argument_minimum :: proc(tool:MCP_Tool_Schema)->json.Object {
 	case "topics.update":extra=[]string{"header","review_text"}
 	case "artifacts.create":extra=[]string{"content","content_type"}
 	case "apps.runs":extra=[]string{"run_id"}
+	case "messages.answer":extra=[]string{"option"} // or answers
 	}
 	for field in extra do args[field]=mcp_argument_sample(tool.name,field)
 	return args
