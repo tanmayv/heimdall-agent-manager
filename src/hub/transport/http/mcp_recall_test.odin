@@ -10,7 +10,7 @@ import vault "odin_test:lib/vault"
 @(private="file")
 Recall_Bridge :: struct {keyring:vault.Vault_Keyring,device_id:string,calls:int,result,hint:string,kinds:string,browser_got_it:bool,h:^MCP_Control_Handlers}
 @(private="file")
-recall_bridge :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,string) {
+recall_bridge :: proc(ctx:rawptr,job:vault.Control_Job,route:^mcp.Bridge_Route)->(string,bool,string) {
 	b:=(^Recall_Bridge)(ctx);b.calls+=1
 	if !vault.control_job_verify(job,"usr_mcp_worker_fixture","https://hub.example/api/v1/mcp",b.device_id,&b.keyring,1793430000000) do return "",false,""
 	request,ok:=vault.control_recall_request(job)
@@ -72,5 +72,33 @@ test_mcp_recall_search_asks_a_bridge_within_the_grant :: proc(t:^testing.T) {
 	b.hint="your cloud bridge is starting; retry in about 30 seconds"
 	body=recall_call(f,`{"query":"timeout"}`)
 	testing.expect(t,strings.contains(body,"recall_unavailable: your cloud bridge is starting"),body)
+	for slot in f.h.workers.slots do testing.expect(t,!slot.active)
+}
+
+// REQ-NMU-4: the connected cloud bridge lacks mcp_recall_v1 (an older image): the
+// probe says so, and the recall answers at once with the update phrase instead of
+// waiting up to MCP_WAKE_WAIT for a bridge that can never search.
+@(private="file")
+recall_outdated_transform :: proc(ctx:rawptr,job:vault.Control_Job,route:^mcp.Bridge_Route)->(string,bool,string) {
+	(^Recall_Bridge)(ctx).calls+=1
+	return "",false,(^Recall_Bridge)(ctx).hint
+}
+@(private="file")
+recall_outdated_wait :: proc(ctx:rawptr,job:vault.Control_Job,route:^mcp.Bridge_Route)->(bool,bool,string) {
+	(^Recall_Bridge)(ctx).calls+=100
+	return false,false,"your cloud bridge needs an update before it can do this"
+}
+@(test)
+test_nmu4_recall_with_an_outdated_cloud_bridge_answers_at_once :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	vector:=#load("../../../../tests/fixtures/mcp_worker_v2.json",string)
+	f:=mcp_control_fixture(t,true,vector);defer mcp_control_close(f)
+	b:=Recall_Bridge{h=&f.h,hint="your cloud bridge is connected but not ready to decrypt yet; retry shortly"}
+	f.h.bridge_ctx=&b;f.h.bridge_transform=recall_outdated_transform;f.h.bridge_wait=recall_outdated_wait
+	started:=time.tick_now()
+	body:=recall_call(f,`{"query":"timeout"}`)
+	testing.expect(t,strings.contains(body,"recall_unavailable: your cloud bridge needs an update before it can do this"),body)
+	testing.expect(t,b.calls==101,"one transform, one probe")
+	testing.expect(t,time.tick_since(started)<2*time.Second,"no wake wait")
 	for slot in f.h.workers.slots do testing.expect(t,!slot.active)
 }

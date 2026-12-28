@@ -70,6 +70,14 @@
 > - **Eligible:** it sends a **fresh** job (new request id, generation, deadline and digest) through the transform.
 > - **Start failed, a hold, or turned off:** it stops waiting.
 > - **Not eligible by 24 s:** it answers with the hint, now "your cloud bridge is starting; retry in a few seconds".
+
+> **Amended by REQ-NMU-4 (incident U2, 2026-12-28).** Rule 1's single candidate is per job, not per request.
+> - **The owner's own bridge was sent the job and did not answer in time, and a remote record exists:** the transform calls `ensure_started` and returns its hint, as in rule 2. Admission comes first, so a `user_stop` hold is refused and nothing wakes. The wait above then sends a **fresh** job. The failed job is never re-sent.
+> - **Each request keeps a bounded record of the bridges it sent a job to** (`mcp.Bridge_Route`, at most 8). The transform and `mcp_bridge_wait` skip those bridges, so the fresh job goes to the cloud bridge. Each bridge gets at most one job per request.
+> - **A slow own bridge that hands over to a registered browser at 1.5 s has not failed:** nothing falls through.
+> - **New work for a connected cloud bridge also needs admission** (shared rules §3). A held bridge is not eligible.
+> - **A connected cloud bridge that has reported its features but lacks the job's feature** (`mcp_recall_v1` for recall, `mcp_transform_v1` otherwise): the hint is "your cloud bridge needs an update before it can do this", and the job stops waiting. A bridge with no features reported yet still gets rule 3's not_ready wait.
+> - **Every device job logs one line:** `mcp device_job route=local|remote|none|early reason=<fixed> start=<status|error|-> bridge=<id|-> tried=<n>`.
 >
 > The signed deadline bound (5 s) and the 30 s request cap are unchanged.
 

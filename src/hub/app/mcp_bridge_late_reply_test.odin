@@ -70,11 +70,11 @@ test_nmu3_bridge_reply_after_1_5_s_with_no_browser_completes_the_job :: proc(t: 
 	l := Late_Bridge{g = g, job = job, after = 2200 * time.Millisecond, generation = generation}
 	started := time.tick_now()
 	th := thread.create_and_start_with_poly_data(&l, late_bridge_answer)
-	result, ok := mcp_bridge_await(g, job, LATE_BRIDGE, generation, started)
+	result, ok, handed_over := mcp_bridge_await(g, job, LATE_BRIDGE, generation, started)
 	elapsed := time.tick_since(started)
 	thread.join(th); thread.destroy(th)
 	testing.expect(t, l.completed, "the late reply still finds its job claimed")
-	testing.expect(t, ok && result == "sealed-result", "a reply after 1.5 s is returned, not dropped")
+	testing.expect(t, ok && !handed_over && result == "sealed-result", "a reply after 1.5 s is returned, not dropped")
 	testing.expect(t, elapsed >= 2 * time.Second && elapsed < 4 * time.Second, "it waited past 1.5 s and inside the signed deadline")
 }
 
@@ -87,9 +87,10 @@ test_nmu3_with_a_live_browser_registration_the_bridge_hands_over_at_1_5_s :: pro
 	now := mcp_bridge_now_ms()
 	testing.expect(t, mcp.worker_register(&g.mcp_control_handlers.registrations, LATE_OWNER, "dev_browser", "tab_1", true, now + 30000, now))
 	started := time.tick_now()
-	_, ok := mcp_bridge_await(g, job, LATE_BRIDGE, generation, started)
+	_, ok, handed_over := mcp_bridge_await(g, job, LATE_BRIDGE, generation, started)
 	elapsed := time.tick_since(started)
 	testing.expect(t, !ok)
+	testing.expect(t, handed_over, "a hand-over, not a bridge failure (REQ-NMU-4 does not fall through)")
 	testing.expect(t, elapsed >= MCP_BRIDGE_SPLIT && elapsed < 2 * time.Second, "the browser keeps the rest of the window")
 }
 
@@ -102,8 +103,8 @@ test_nmu3_no_browser_wait_stops_at_the_signed_deadline :: proc(t: ^testing.T) {
 	defer late_env_destroy(g, job)
 	job.deadline_ms = mcp_bridge_now_ms() + 2000
 	started := time.tick_now()
-	_, ok := mcp_bridge_await(g, job, LATE_BRIDGE, generation, started)
+	_, ok, handed_over := mcp_bridge_await(g, job, LATE_BRIDGE, generation, started)
 	elapsed := time.tick_since(started)
-	testing.expect(t, !ok)
+	testing.expect(t, !ok && !handed_over, "a deadline miss is a failure")
 	testing.expect(t, elapsed >= MCP_BRIDGE_SPLIT && elapsed < 2500 * time.Millisecond, "the wait ends at the deadline")
 }

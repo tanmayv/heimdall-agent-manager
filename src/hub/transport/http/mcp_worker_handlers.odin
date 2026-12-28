@@ -92,20 +92,24 @@ mcp_device_job_is_bundle :: proc(op:^mcp.Control_Transform,operation:string)->bo
 }
 mcp_device_transform :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View,op:^mcp.Control_Transform,handle:mcp.Request_Handle,started:time.Tick)->mcp.Delegation_Result {
 	device_started:=time.tick_now()
-	if view.mode!="device" do return {error="decryption_unavailable"}
+	// One route line per device job (REQ-NMU-4), whichever way it ends.
+	route:mcp.Bridge_Route
+	route.kind=.Early
+	defer log.info(mcp.bridge_route_line(&route))
+	if view.mode!="device" {route.reason=.Not_Device;return {error="decryption_unavailable"}}
 	d,verified:=mcp_worker_directory(h,view)
-	if !verified do return {error="decryption_unavailable"}
+	if !verified {route.reason=.Directory;return {error="decryption_unavailable"}}
 	job:=vault.Control_Job{owner=view.owner,resource=h.delegation.service.resource,grant=view.grant,revision=view.revision,head=view.head,epoch=view.epoch,consent=view.consent,signature=view.signature,directory=d,operation="read"}
 	job.tool=op.tool
 	now,clock_ok:=auth.now_unix_ms(h.delegation.auth)
-	if !clock_ok do return {error="decryption_unavailable"}
+	if !clock_ok {route.reason=.Clock;return {error="decryption_unavailable"}}
 	job.request_id,_=auth.random_token();job.generation,_=auth.random_token()
-	if job.request_id=="" || job.generation=="" do return {error="decryption_unavailable"}
+	if job.request_id=="" || job.generation=="" {route.reason=.Token;return {error="decryption_unavailable"}}
 	encoded:[]byte
 	err:json.Marshal_Error
 	if op.recall!=nil {job.operation=vault.CONTROL_RECALL_OPERATION;encoded,err=json.marshal(op.recall^,allocator=context.temp_allocator)} else if op.resource_fields!=nil {job.operation="seal_resource";encoded,err=json.marshal(op.resource_fields,allocator=context.temp_allocator)} else if op.agent_fields!=nil {job.operation="seal_agent";encoded,err=json.marshal(op.agent_fields,allocator=context.temp_allocator)} else if op.task_fields!=nil {job.operation="seal_task";encoded,err=json.marshal(op.task_fields,allocator=context.temp_allocator)} else if op.tool=="tasks.comment" || op.tool=="chains.message" || op.tool=="inbox.send" {job.operation="seal_comment";if op.tool!="tasks.comment" do job.operation="seal_message";encoded,err=json.marshal(struct {body:string}{op.body},allocator=context.temp_allocator)} else if op.seal {job.operation="seal";encoded,err=json.marshal(struct {title,description:string}{op.title,op.description},allocator=context.temp_allocator)} else {encoded,err=json.marshal(op.data,allocator=context.temp_allocator)}
 	defer if len(encoded)>0 do crypto.zero_explicit(raw_data(encoded),len(encoded))
-	if err!=nil || len(encoded)>vault.control_job_payload_max(job.operation,job.tool) do return {error="result_too_large"}
+	if err!=nil || len(encoded)>vault.control_job_payload_max(job.operation,job.tool) {route.reason=.Too_Large;return {error="result_too_large"}}
 	// Bundle jobs (html-bundle seal or download) get a longer, still bounded
 	// device window: up to 20 s and never past 24 s into the 30 s request, so
 	// the ~21 MiB MCP response keeps time to be written. Others keep 4 s.
@@ -116,11 +120,12 @@ mcp_device_transform :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View,op:^mc
 	}
 	job.deadline_ms=min(now+window,view.expires_ms)
 	job.payload=string(encoded);job.digest=vault.control_job_digest(job)
-	if !mcp.worker_begin(&h.workers,job) do return {error="decryption_unavailable"}
+	if !mcp.worker_begin(&h.workers,job) {route.reason=.Busy;return {error="decryption_unavailable"}}
 	defer mcp.worker_end(&h.workers,job.request_id,job.generation)
+	route.kind=.None
 	hint:=""
 	if h.bridge_transform!=nil && !mcp.request_cancelled(&h.requests,handle) {
-		result,ok,bridge_hint:=h.bridge_transform(h.bridge_ctx,job)
+		result,ok,bridge_hint:=h.bridge_transform(h.bridge_ctx,job,&route)
 		hint=bridge_hint
 		if ok {
 			device,registration:=mcp.worker_receiver(&h.workers,job.request_id,job.generation)
@@ -163,10 +168,10 @@ mcp_device_transform :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View,op:^mc
 		}
 		if waiting && time.tick_since(next_probe)>=0 {
 			next_probe=time.tick_add(time.tick_now(),MCP_WAKE_PROBE)
-			ready,keep,probe_hint:=h.bridge_wait(h.bridge_ctx,job)
+			ready,keep,probe_hint:=h.bridge_wait(h.bridge_ctx,job,&route)
 			if probe_hint!="" do hint=probe_hint
 			if ready {
-				if resp,done:=mcp_device_fresh_bridge_job(h,view,op,job,&hint,started);done do return resp
+				if resp,done:=mcp_device_fresh_bridge_job(h,view,op,job,&hint,started,&route);done do return resp
 			} else if !keep {
 				waiting=false // start failed, refused (a hold) or turned off: stop waiting
 			}
@@ -185,10 +190,12 @@ MCP_WAKE_PROBE :: 250*time.Millisecond
 
 // mcp_device_fresh_bridge_job copies first (same payload, grant, consent and directory
 // snapshot) under a new request id and generation, a fresh device window and a new
-// digest, and offers it to the bridge seam. done=true only for an answer (verified as
-// in the first attempt); a miss leaves the caller waiting.
+// digest, and offers it to the bridge seam, which skips every bridge route lists as
+// tried (REQ-NMU-4: after a failed own bridge it goes to the cloud bridge). done=true
+// only for an answer (verified as in the first attempt); a miss leaves the caller
+// waiting.
 @(private="file")
-mcp_device_fresh_bridge_job :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View,op:^mcp.Control_Transform,first:vault.Control_Job,hint:^string,started:time.Tick)->(mcp.Delegation_Result,bool) {
+mcp_device_fresh_bridge_job :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View,op:^mcp.Control_Transform,first:vault.Control_Job,hint:^string,started:time.Tick,route:^mcp.Bridge_Route)->(mcp.Delegation_Result,bool) {
 	now,clock_ok:=auth.now_unix_ms(h.delegation.auth)
 	if !clock_ok do return {},false
 	fresh:=first
@@ -204,7 +211,7 @@ mcp_device_fresh_bridge_job :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View
 	fresh.digest="";fresh.digest=vault.control_job_digest(fresh)
 	if !mcp.worker_begin(&h.workers,fresh) do return {},false
 	defer mcp.worker_end(&h.workers,fresh.request_id,fresh.generation)
-	result,ok,bridge_hint:=h.bridge_transform(h.bridge_ctx,fresh)
+	result,ok,bridge_hint:=h.bridge_transform(h.bridge_ctx,fresh,route)
 	if bridge_hint!="" do hint^=bridge_hint
 	if !ok do return {},false
 	device,registration:=mcp.worker_receiver(&h.workers,fresh.request_id,fresh.generation)
