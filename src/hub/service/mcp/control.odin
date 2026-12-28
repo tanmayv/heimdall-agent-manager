@@ -4,7 +4,6 @@ package mcp
 import "core:encoding/json"
 import "core:crypto"
 import "core:fmt"
-import "core:strconv"
 import "core:strings"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
@@ -18,7 +17,7 @@ import project "odin_test:hub/service/project"
 import issue "odin_test:hub/service/issue"
 
 Control_Service :: struct {chains:^tc.Taskchain_Service,agents:^agent.Agent_Service,providers:^provider.Provider_Service,bridges:^iface.Bridge_Repository,content:^content.Content_Service,projects:^project.Project_Service,issues:^issue.Issue_Service,resource_ctx:rawptr,resource_page:iface.Resource_Page_Proc}
-Control_Arguments :: struct {chain_id,title,description,cursor,catalog_cursor,task_id,request_id,body,state,assignee_agent_id,comment_cursor:string,coordinator_agent_id,bridge_id,project_id,provider,provider_profile,model,provider_group_id,provider_group_strategy:string,limit,timeout_ms,comment_limit:int,task_write:Task_Tool_Arguments,catalog:Catalog_Arguments,runtime:Runtime_Arguments,fleet:Fleet_Arguments,resource:Resource_Arguments,apps:Apps_Arguments,skills:Skills_Arguments,external:External_Arguments,work:Work_Arguments,pending:Work_Pending_Arguments,recall:vault.Control_Recall_Request,history:History_Arguments,topic:contracts.Topic_Wire_Write,include_configuration,include_comments:bool,refusal:string}
+Control_Arguments :: struct {chain_id,title,description,cursor,catalog_cursor,task_id,request_id,body,state,assignee_agent_id,comment_cursor:string,coordinator_agent_id,bridge_id,project_id,provider,provider_profile,model,provider_group_id,provider_group_strategy:string,limit,timeout_ms,comment_limit:int,task_write:Task_Tool_Arguments,catalog:Catalog_Arguments,runtime:Runtime_Arguments,fleet:Fleet_Arguments,resource:Resource_Arguments,apps:Apps_Arguments,skills:Skills_Arguments,external:External_Arguments,work:Work_Arguments,pending:Work_Pending_Arguments,recall:vault.Control_Recall_Request,history:History_Arguments,topic:contracts.Topic_Wire_Write,include_configuration,include_comments,full_descriptions:bool,refusal:string}
 Control_Data :: vault.Control_Data
 control_auth :: proc(owner:string)->contracts.Auth_Context {return {kind=.Internal_User,user_id=owner}}
 // control_auth that also names the AI connection, so the apps service records
@@ -62,12 +61,8 @@ control_read :: proc(s:^Control_Service,owner,name:string,args:Control_Arguments
 		if err.code!=.None do return {},"request_failed"
 		limit:=args.limit
 		if limit==0 do limit=50
-		start:=0
-		if args.cursor!="" {
-			value,ok:=strconv.parse_int(args.cursor)
-			if !ok || value<0 || value>len(all) do return {},"invalid_arguments: cursor is invalid"
-			start=value
-		}
+		start,cursor_ok:=control_offset_cursor(args.cursor,len(all))
+		if !cursor_ok do return {},"invalid_arguments: cursor is invalid"
 		stop:=min(len(all),start+limit)
 		out:=Control_Data{chains=make([]json.Object,stop-start,context.temp_allocator)}
 		for i in start..<stop {
@@ -79,9 +74,19 @@ control_read :: proc(s:^Control_Service,owner,name:string,args:Control_Arguments
 	}
 	c,found,err:=tc.get_chain_for_read(s.chains,principal,domain.Task_Chain_ID(args.chain_id))
 	if !found || err.code!=.None || string(c.owner_user_id)!=owner do return {},"not_found"
-	tasks,terr:=tc.list_tasks(s.chains,principal,c.chain_id)
-	if terr.code!=.None || len(tasks)>1000 do return {},"result_too_large"
+	all_tasks,terr:=tc.list_tasks(s.chains,principal,c.chain_id)
+	if terr.code!=.None do return {},"request_failed"
+	// U5 (REQ-NMU-7): one page of tasks (task_limit, task_cursor offset into the
+	// chain's task order); comments only with include_comments, for this page.
+	limit:=args.limit
+	if limit==0 do limit=CHAIN_TASK_PAGE_DEFAULT
+	start,cursor_ok:=control_offset_cursor(args.cursor,len(all_tasks))
+	if !cursor_ok do return {},"invalid_arguments: task_cursor is invalid"
+	stop:=min(len(all_tasks),start+limit)
+	tasks:=all_tasks[start:stop]
 	out:=Control_Data{chain=control_chain(c,control_chain_project(s,c)),tasks=make([]json.Object,len(tasks),context.temp_allocator),comments=make([]json.Object,0,context.temp_allocator)}
+	out.chain["task_count"]=json.Integer(len(all_tasks))
+	if stop<len(all_tasks) do out.next_cursor=fmt.tprintf("%d",stop)
 	if args.include_configuration {
 		configuration_revision,fleet,configured:=control_configuration(s,c)
 		if !configured do return {},"request_failed"
@@ -96,11 +101,14 @@ control_read :: proc(s:^Control_Service,owner,name:string,args:Control_Arguments
 		r:=make(json.Array,0,len(reviews),context.temp_allocator)
 		for review in reviews do if review.attempt_no==t.attempt_no do append(&r,json.Object{"verdict"=json.String(review.verdict),"role"=json.String(review.role),"reviewer_kind"=json.String(review.reviewer_kind)})
 		out.tasks[i]=json.Object{"owner_user_id"=json.String(t.owner_user_id),"task_id"=json.String(t.task_id),"title"=json.String(t.title),"description"=json.String(t.description),"state"=json.String(domain.task_state_string(t.state)),"kind"=json.String(domain.task_kind_string(t.kind)),"attempt_no"=json.Integer(t.attempt_no),"requires_user_approval"=json.Boolean(t.requires_user_approval),"reviews"=r,"updated_at"=json.String(t.updated_at)}
+		if !args.include_comments do continue
 		rows,cerr:=tc.list_comments(s.chains,principal,t.task_id)
 		if cerr.code!=.None || len(comments)+len(rows)>2000 do return {},"result_too_large"
 		for row in rows {
 			if string(row.owner_user_id)!=owner || row.task_id!=t.task_id do return {},"request_failed"
-			append(&comments,json.Object{"owner_user_id"=json.String(row.owner_user_id),"comment_id"=json.String(row.comment_id),"body"=json.String(row.body),"created_at"=json.String(row.created_at)})
+			// task_id says which task a comment belongs to (and lets the budget drop
+			// a task's comments with it).
+			append(&comments,json.Object{"owner_user_id"=json.String(row.owner_user_id),"comment_id"=json.String(row.comment_id),"task_id"=json.String(row.task_id),"body"=json.String(row.body),"created_at"=json.String(row.created_at)})
 		}
 	}
 	out.comments=comments[:]

@@ -54,11 +54,11 @@ mcp_history_call :: proc(h: ^MCP_Control_Handlers, id: json.Value, raw: string, 
 	final, final_ok := mcp.access_view(h.delegation.service, h.delegation.grant_directory, raw)
 	if !final_ok do return mcp_unauthorized(h)
 	if !mcp.access_same(view, final) || !mcp.control_result_ok(data, result.response) do return mcp_tool_result(id, "decryption_unavailable", true)
-	if tool == "messages.read" do return mcp_tool_result(id, result.response, false)
+	if tool == "messages.read" do return mcp_read_result(id, tool, result.response)
 	text, ok := mcp_topic_readable(result.response)
 	if !ok do return mcp_tool_result(id, "decryption_unavailable", true)
 	defer crypto.zero_explicit(raw_data(text), len(text))
-	return mcp_tool_result(id, text, false)
+	return mcp_read_result(id, tool, text)
 }
 
 // A topic's header and sections are each sealed as JSON text. Send them as objects.

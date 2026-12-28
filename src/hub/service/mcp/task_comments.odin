@@ -4,8 +4,13 @@ package mcp
 import "core:encoding/json"
 import domain "odin_test:hub/domain"
 
-CONTROL_COMMENT_MAX_BYTES :: 256*1024
-CONTROL_COMMENT_PAGE_BYTES :: 1024*1024
+// Stored (sealed) bytes, which bound the plaintext. A page stays under the MCP
+// result budget (U5, REQ-NMU-7): a longer comment is listed with body_error
+// comment_too_large and its body_bytes, and the page ends early with a cursor.
+CONTROL_COMMENT_MAX_BYTES :: 64*1024
+CONTROL_COMMENT_PAGE_BYTES :: 64*1024
+#assert(CONTROL_COMMENT_MAX_BYTES<=CONTROL_COMMENT_PAGE_BYTES)
+#assert(CONTROL_COMMENT_PAGE_BYTES<MCP_RESULT_BUDGET_BYTES)
 control_comment :: proc(c:domain.Task_Comment)->json.Object {
 	kind:="agent" if c.author_agent_instance_id!="" else "user"
 	if c.delegated_client_id!="" do kind="external_agent" if c.author_agent_instance_id!="" else "delegated_user"

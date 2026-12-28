@@ -96,4 +96,34 @@ mcp_history_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Hand
 	opened := mcp_task_test_call(h, headers, "topics.read", json.Object{"topic_id" = json.String("ktop_mine")}).body
 	testing.expect(t, strings.contains(opened, "Promote after the smoke tests") && strings.contains(opened, "task_123") && !strings.contains(opened, "vault:v2:"), opened)
 	testing.expect(t, strings.contains(mcp_task_test_call(h, headers, "topics.read", json.Object{"topic_id" = json.String("ktop_foreign")}).body, "not_found"))
+
+	// U5 (REQ-NMU-7): a chat of 30 long messages (about 20 KB each, 600 KB in
+	// all) is read in pages under the result budget, each message exactly once.
+	long_body := seal(t, g, h, view, raw, strings.repeat("m", 20000, context.temp_allocator))
+	if long_body == "" do return
+	big := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&big, "INSERT INTO chat_conversations(conversation_id,owner_user_id,agent_id,agent_instance_id,title,created_at,updated_at) VALUES ('chat_big','%s','agt_h','inst_big','T','t','t');", view.owner)
+	for i in 0 ..< 30 do message(&big, fmt.tprintf("msg_big_%02d", i), "chat_big", view.owner, "agent_to_user", "text", long_body, i)
+	if !testing.expect(t, sqlite.exec(&g.db, strings.to_string(big)), "seed long chat") do return
+	seen := make(map[string]bool, 30, context.temp_allocator)
+	args := json.Object{"conversation_id" = json.String("chat_big"), "limit" = json.Integer(mcp.MESSAGES_READ_LIMIT_MAX)}
+	pages := 0
+	for pages < 30 {
+		resp := mcp_task_test_call(h, headers, "messages.read", args)
+		testing.expectf(t, len(resp.body) <= mcp.MCP_RESULT_BUDGET_BYTES + 1024, "page %d is %d bytes", pages, len(resp.body))
+		out := mcp_task_test_output(t, resp)
+		if out == nil do return
+		pages += 1
+		rows, _ := out["records"].(json.Array)
+		testing.expect(t, len(rows) > 0 && len(rows) < 30)
+		for row in rows {
+			id := string(row.(json.Object)["message_id"].(json.String) or_else "")
+			testing.expectf(t, !seen[id], "%s read twice", id);seen[id] = true
+		}
+		next, more := out["next_cursor"].(json.String)
+		if !more do break
+		args["cursor"] = next
+	}
+	testing.expect_value(t, len(seen), 30)
+	testing.expect(t, pages >= 3, "long messages end a page before the limit")
 }

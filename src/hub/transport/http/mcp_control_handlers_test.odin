@@ -109,7 +109,9 @@ test_mcp_control_hosted_four_tools_ownership_creation_and_stateless_restart :: p
 	testing.expect(t,init.status==200 && strings.contains(init.body,"2025-06-18"))
 	list:=mcp_control_request(&f.h,f.token,`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
 	testing.expect(t,strings.contains(list.body,"chains.list") && strings.contains(list.body,"chains.get") && !strings.contains(list.body,"chains.create") && strings.contains(list.body,"events.wait") && !strings.contains(list.body,"lease.next"))
-	testing.expect(t,!strings.contains(list.body,"tasks.get") && !strings.contains(list.body,"tasks.create") && !strings.contains(list.body,"chains.configure") && !strings.contains(list.body,"chains.update\""))
+	// Tool names, not mentions: chains.get's text points to tasks.get (U5).
+	for hidden in ([]string{"tasks.get","tasks.create","chains.configure","chains.update"}) do testing.expectf(t,!strings.contains(list.body,fmt.tprintf(`"name":"%s"`,hidden)),"%s is listed",hidden)
+	testing.expect(t,strings.contains(list.body,`"name":"chains.get"`),"tool names are matched as listed")
 	for name in ([]string{"agents.list","instances.list","bridges.list","providers.list","instances.create","instances.start","instances.stop","instances.reconfigure","instances.operations"}) do testing.expect(t,!strings.contains(list.body,name))
 	for call in ([]string{
 		`{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"tasks.get","arguments":{"chain_id":"chain_fixture","task_id":"task_fixture"}}}`,
@@ -133,7 +135,8 @@ test_mcp_control_hosted_four_tools_ownership_creation_and_stateless_restart :: p
 	}) {
 		testing.expect(t,strings.contains(mcp_control_request(&f.h,f.token,call).body,"scope_missing"))
 	}
-	read:=mcp_control_request(&f.h,f.token,`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"chains.get","arguments":{"chain_id":"chain_fixture"}}}`)
+	// Comments are opt-in since U5 (REQ-NMU-7).
+	read:=mcp_control_request(&f.h,f.token,`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"chains.get","arguments":{"chain_id":"chain_fixture","include_comments":true}}}`)
 	testing.expectf(t,read.status==200 && strings.contains(read.body,"usr_alice_fixture secret") && strings.contains(read.body,"embedded secret") && strings.contains(read.body,"comments") && !strings.contains(read.body,"vault:v2:") && !strings.contains(read.body,"private nested brief"),"read response: %s",read.body)
 	// Real foreign-owner row exists: still indistinguishable from missing.
 	_,_,_=iface.taskchain_save_chain(&f.trepo,{chain_id="chain_foreign",owner_user_id="alice",title="other owner secret",description="",kind="mixed_work",defaults_json="{}",created_at=mcp_test_now(nil),updated_at=mcp_test_now(nil)})

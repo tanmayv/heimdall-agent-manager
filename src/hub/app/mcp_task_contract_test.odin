@@ -170,8 +170,8 @@ mcp_task_test_pages :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handle
 
 	_,ok,_:=iface.taskchain_save_task(&g.repos.taskchains,{task_id="task_bytes",chain_id="chain_other",owner_user_id=owner,title="Large history",brief_json="{}",created_at=now,updated_at=now})
 	testing.expect(t,ok)
-	body:=make([]byte,200*1024,context.temp_allocator);for &b in body do b='x'
-	large:=make([]byte,300*1024,context.temp_allocator);for &b in large do b='y'
+	body:=make([]byte,20*1024,context.temp_allocator);for &b in body do b='x'
+	large:=make([]byte,mcp.CONTROL_COMMENT_MAX_BYTES+1,context.temp_allocator);for &b in large do b='y'
 	for i in 0..<25 {
 		text:=string(body);if i==0 do text=string(large)
 		_,saved,_:=iface.taskchain_save_comment(&g.repos.taskchains,{comment_id=fmt.tprintf("bytes_%02d",i),chain_id="chain_other",task_id="task_bytes",owner_user_id=owner,body=text,created_at=now,updated_at=now})
@@ -183,7 +183,7 @@ mcp_task_test_pages :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handle
 	testing.expect(t,metadata["comments"]==nil)
 	get["include_comments"]=json.Boolean(true);get["comment_limit"]=json.Integer(100)
 	count:=0;oversized:=0
-	for i in 0..<8 {
+	for i in 0..<16 {
 		data:=mcp_task_test_output(t,mcp_task_test_call(h,headers,"tasks.get",get))
 		if data==nil do return
 		comments,_:=data["comments"].(json.Array);bytes:=0
