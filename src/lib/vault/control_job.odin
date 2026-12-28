@@ -76,7 +76,10 @@ control_job_digest :: proc(job:Control_Job)->string {
 	defer if len(encoded)>0 do crypto.zero_explicit(raw_data(encoded),len(encoded))
 	return sha256_hex(string(encoded))
 }
-control_job_verify :: proc(job:Control_Job,owner,resource,device_id:string,kr:^Vault_Keyring,now:i64,root_pin:^Root_Pin=nil)->bool {
+// dir_cache (optional) reuses a previous full directory_verify of the identical
+// directory snapshot under the same cache_binding (directory_verify_cache.odin).
+// Every other check, including the keyring check, still runs on every job.
+control_job_verify :: proc(job:Control_Job,owner,resource,device_id:string,kr:^Vault_Keyring,now:i64,root_pin:^Root_Pin=nil,dir_cache:^Directory_Verify_Cache=nil,cache_binding:u64=0)->bool {
 	if job.owner!=owner || job.resource!=resource || job.request_id=="" || !valid_id_value(job.request_id) || job.generation=="" || !valid_id_value(job.generation) || job.deadline_ms<=now || job.deadline_ms>now+control_job_deadline_max_ms(job.operation,job.tool) || len(job.payload)>control_job_payload_max(job.operation,job.tool) || job.digest!=control_job_digest(job) || (job.operation!="read" && job.operation!="seal" && job.operation!="seal_comment" && job.operation!="seal_message" && job.operation!="seal_task" && job.operation!="seal_agent" && job.operation!="seal_resource" && job.operation!=CONTROL_RECALL_OPERATION) do return false
 	c:Control_Consent
 	if json.unmarshal_string(job.consent,&c,.JSON,context.temp_allocator)!=nil do return false
@@ -85,7 +88,7 @@ control_job_verify :: proc(job:Control_Job,owner,resource,device_id:string,kr:^V
 	if err!=nil || string(canonical)!=job.consent || c.v==0 || c.v!=control_consent_version(c.scope) || c.mode!="device" || c.owner!=owner || c.resource!=resource || c.grant!=job.grant || c.revision!=job.revision || c.client=="" || c.family=="" || c.recipient!="" || c.recipient_public_key!="" || c.wrap_sha256!="" do return false
 	d:=job.directory
 	if d.owner!=owner || d.head_hash!=job.head || d.current_epoch!=i64(job.epoch) || d.vault_id!=c.vault_id || d.pin_seq!=c.directory_version || d.pin_hash!=c.directory_head do return false
-	verified,ok:=directory_verify(d)
+	verified,ok:=directory_verify_cached(dir_cache,d,cache_binding)
 	if !ok || !directory_verify_keyring(&verified,kr) do return false
 	if root_pin!=nil {
 		root:=verified.ever_approved[verified.root_device_id]

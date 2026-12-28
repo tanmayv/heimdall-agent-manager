@@ -24,6 +24,10 @@ Bridge_Command_Class :: enum {
 	General_IO,
 	Shell,
 	Model_Discovery,
+	// REQ-NMU-3: connector (mcp_transform) jobs only. Their own workers, so nudges,
+	// searches and probes on the Interactive lane cannot push a job past the hub's
+	// wait; an expired one is dropped from the queue without taking a worker.
+	MCP,
 }
 
 Bridge_Command_Priority :: enum {
@@ -127,6 +131,7 @@ BRIDGE_DISPATCH_EXCLUSIVE_LIMIT :: 4
 BRIDGE_DISPATCH_GENERAL_IO_LIMIT :: 24
 BRIDGE_DISPATCH_SHELL_LIMIT :: 24
 BRIDGE_DISPATCH_MODEL_DISCOVERY_LIMIT :: 4
+BRIDGE_DISPATCH_MCP_LIMIT :: 32
 BRIDGE_DISPATCH_OWNED_BYTES_LIMIT :: 4 * 1024 * 1024
 BRIDGE_DISPATCH_RECOVERY_BYTES_RESERVE :: 256 * 1024
 BRIDGE_DISPATCH_COMMAND_BYTES_LIMIT :: 1024 * 1024
@@ -193,9 +198,12 @@ bridge_dispatch_exclusive: [dynamic]Bridge_Dispatch_Job
 bridge_dispatch_general_io: [dynamic]Bridge_Dispatch_Job
 bridge_dispatch_shell: [dynamic]Bridge_Dispatch_Job
 bridge_dispatch_model_discovery: [dynamic]Bridge_Dispatch_Job
+bridge_dispatch_mcp: [dynamic]Bridge_Dispatch_Job
 bridge_dispatch_outputs: [dynamic]Bridge_Dispatch_Output
 bridge_dispatch_claims: [dynamic]Bridge_Dispatch_Claim
-BRIDGE_DISPATCH_WORKER_CLASSES :: [14]Bridge_Command_Class{.Lifecycle, .Lifecycle, .Interactive, .Interactive, .Background, .Background, .Exclusive, .General_IO, .General_IO, .General_IO, .General_IO, .Shell, .Shell, .Model_Discovery}
+// Four MCP workers cover one connector's parallel fan-out (the hub allows four
+// open device jobs per owner). Model_Discovery stays last.
+BRIDGE_DISPATCH_WORKER_CLASSES :: [18]Bridge_Command_Class{.Lifecycle, .Lifecycle, .Interactive, .Interactive, .Background, .Background, .Exclusive, .General_IO, .General_IO, .General_IO, .General_IO, .Shell, .Shell, .MCP, .MCP, .MCP, .MCP, .Model_Discovery}
 bridge_dispatch_workers: [len(BRIDGE_DISPATCH_WORKER_CLASSES)]Bridge_Dispatch_Worker
 bridge_dispatch_active_keys: [dynamic]string
 bridge_dispatch_owned_bytes: int
@@ -218,6 +226,7 @@ bridge_command_dispatch_init :: proc() {
 	bridge_dispatch_general_io = make([dynamic]Bridge_Dispatch_Job, runtime.default_allocator())
 	bridge_dispatch_shell = make([dynamic]Bridge_Dispatch_Job, runtime.default_allocator())
 	bridge_dispatch_model_discovery = make([dynamic]Bridge_Dispatch_Job, runtime.default_allocator())
+	bridge_dispatch_mcp = make([dynamic]Bridge_Dispatch_Job, runtime.default_allocator())
 	bridge_dispatch_outputs = make([dynamic]Bridge_Dispatch_Output, runtime.default_allocator())
 	bridge_dispatch_claims = make([dynamic]Bridge_Dispatch_Claim, runtime.default_allocator())
 	bridge_dispatch_active_keys = make([dynamic]string, runtime.default_allocator())
@@ -244,6 +253,7 @@ bridge_command_dispatch_begin_connection :: proc() -> i64 {
 	bridge_command_dispatch_drop_stale_queue_locked(&bridge_dispatch_general_io, bridge_dispatch_generation)
 	bridge_command_dispatch_drop_stale_queue_locked(&bridge_dispatch_shell, bridge_dispatch_generation)
 	bridge_command_dispatch_drop_stale_queue_locked(&bridge_dispatch_model_discovery, bridge_dispatch_generation)
+	bridge_command_dispatch_drop_stale_queue_locked(&bridge_dispatch_mcp, bridge_dispatch_generation)
 	return bridge_dispatch_generation
 }
 
@@ -363,7 +373,7 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 	case "task_chain_search":
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 5000, cost_units = 2, retry_safe = true}, true
 	case "mcp_transform":
-		return Bridge_Command_Spec{class=.Interactive,priority=.Interactive,key_kind=.Bridge,queued=true,requires_id=true,timeout_ms=4000,cost_units=2},true
+		return Bridge_Command_Spec{class=.MCP,priority=.Interactive,key_kind=.Bridge,queued=true,requires_id=true,timeout_ms=4000,cost_units=2},true
 	case "lsp_start":
 		return Bridge_Command_Spec{class = .Lifecycle, priority = .Interactive, key_kind = .LSP, queued = true, requires_id = true, timeout_ms = 15_000, cost_units = 4}, true
 	case "instance.probe":
@@ -529,6 +539,7 @@ bridge_command_dispatch_queue_len_locked :: proc(class: Bridge_Command_Class) ->
 	case .General_IO: return len(bridge_dispatch_general_io)
 	case .Shell: return len(bridge_dispatch_shell)
 	case .Model_Discovery: return len(bridge_dispatch_model_discovery)
+	case .MCP: return len(bridge_dispatch_mcp)
 	}
 	return 0
 }
@@ -542,12 +553,13 @@ bridge_command_dispatch_class_limit :: proc(class: Bridge_Command_Class) -> int 
 	case .General_IO: return BRIDGE_DISPATCH_GENERAL_IO_LIMIT
 	case .Shell: return BRIDGE_DISPATCH_SHELL_LIMIT
 	case .Model_Discovery: return BRIDGE_DISPATCH_MODEL_DISCOVERY_LIMIT
+	case .MCP: return BRIDGE_DISPATCH_MCP_LIMIT
 	}
 	return 0
 }
 
 bridge_command_dispatch_total_locked :: proc() -> int {
-	return len(bridge_dispatch_lifecycle) + len(bridge_dispatch_interactive) + len(bridge_dispatch_background) + len(bridge_dispatch_exclusive) + len(bridge_dispatch_general_io) + len(bridge_dispatch_shell) + len(bridge_dispatch_model_discovery)
+	return len(bridge_dispatch_lifecycle) + len(bridge_dispatch_interactive) + len(bridge_dispatch_background) + len(bridge_dispatch_exclusive) + len(bridge_dispatch_general_io) + len(bridge_dispatch_shell) + len(bridge_dispatch_model_discovery) + len(bridge_dispatch_mcp)
 }
 
 bridge_command_dispatch_admission_scope :: proc(class: Bridge_Command_Class, total, class_depth, owned_bytes, outbox_bytes, incoming_bytes: int, recovery: bool = false, queued_cost: int = 0, incoming_cost: int = 1) -> string {
@@ -558,6 +570,7 @@ bridge_command_dispatch_admission_scope :: proc(class: Bridge_Command_Class, tot
 	if total >= (BRIDGE_DISPATCH_TOTAL_LIMIT if recovery else normal_limit) || owned_bytes + incoming_bytes > owned_limit || outbox_bytes > outbox_limit || queued_cost + incoming_cost > cost_limit do return "global"
 	if class_depth >= bridge_command_dispatch_class_limit(class) + (BRIDGE_DISPATCH_RECOVERY_RESERVE if recovery else 0) {
 		if class == .Model_Discovery do return "model_discovery"
+		if class == .MCP do return "mcp"
 		return "background" if class == .Background else ("lifecycle" if class == .Lifecycle else ("exclusive" if class == .Exclusive else "interactive"))
 	}
 	return ""
@@ -680,8 +693,14 @@ bridge_command_dispatch :: proc(conn: ^ws.Connection, text: string, generation: 
 	timeout_ms := bridge_command_budget_ms(text, spec)
 	now_ns := time.to_unix_nanoseconds(time.now())
 	deadline := now_ns + i64(time.Duration(timeout_ms) * time.Millisecond)
+	// A connector job also carries its signed deadline. Past it the verifier refuses
+	// the job anyway, so queue it only that long. This only ever shortens the budget.
+	if command_type == "mcp_transform" {
+		if signed_ns, found := bridge_mcp_signed_deadline_ns(text); found && signed_ns < deadline do deadline = signed_ns
+	}
 
 	sync.mutex_lock(&bridge_dispatch_mu)
+	if class == .MCP do bridge_command_dispatch_drop_expired_locked(&bridge_dispatch_mcp, now_ns)
 	claim_index := bridge_command_dispatch_claim_index_locked(command_id)
 	if claim_index >= 0 && bridge_dispatch_claims[claim_index].state == .Completed && bridge_failed_fenced_stop_retry(command_type, text, bridge_dispatch_claims[claim_index].result_json) {
 		delete(bridge_dispatch_claims[claim_index].command_id, runtime.default_allocator())
@@ -806,6 +825,7 @@ bridge_command_dispatch_enqueue_locked :: proc(job: Bridge_Dispatch_Job) {
 	case .General_IO: append(&bridge_dispatch_general_io, job)
 	case .Shell: append(&bridge_dispatch_shell, job)
 	case .Model_Discovery: append(&bridge_dispatch_model_discovery, job)
+	case .MCP: append(&bridge_dispatch_mcp, job)
 	}
 	sync.cond_signal(&bridge_dispatch_ready[job.class])
 }
@@ -822,15 +842,18 @@ bridge_command_dispatch_take :: proc(class: Bridge_Command_Class, wait := false)
 	case .General_IO: queue = &bridge_dispatch_general_io
 	case .Shell: queue = &bridge_dispatch_shell
 	case .Model_Discovery: queue = &bridge_dispatch_model_discovery
+	case .MCP: queue = &bridge_dispatch_mcp
 	}
 	if queue == nil do return Bridge_Dispatch_Job{}, false
 	bridge_dispatch_metrics.take_attempts += 1
+	if class == .MCP do bridge_command_dispatch_drop_expired_locked(queue, time.to_unix_nanoseconds(time.now()))
 	job, ok := bridge_command_dispatch_take_queue_locked(queue)
 	for !ok && wait {
 		bridge_dispatch_metrics.waiting_workers += 1
 		sync.cond_wait(&bridge_dispatch_ready[class], &bridge_dispatch_mu)
 		bridge_dispatch_metrics.waiting_workers -= 1
 		bridge_dispatch_metrics.take_attempts += 1
+		if class == .MCP do bridge_command_dispatch_drop_expired_locked(queue, time.to_unix_nanoseconds(time.now()))
 		job, ok = bridge_command_dispatch_take_queue_locked(queue)
 	}
 	if !ok do return job, false
@@ -839,6 +862,62 @@ bridge_command_dispatch_take :: proc(class: Bridge_Command_Class, wait := false)
 	wait_ms := (now_ns - job.enqueued_ns) / i64(time.Millisecond)
 	bridge_dispatch_metrics.max_queue_wait_ms = max(bridge_dispatch_metrics.max_queue_wait_ms, wait_ms)
 	return job, true
+}
+
+// bridge_mcp_signed_deadline_ns reads job.deadline_ms from an mcp_transform frame
+// without decoding it (it can be several MiB). In the hub's frame the job is the
+// only object with that key; the consent and payload are JSON strings, where a
+// quote is escaped, so the unescaped `"deadline_ms":` cannot come from them. A
+// wrong or missing value only changes when the job is dropped from the queue:
+// the signed deadline is still enforced by control_job_verify.
+bridge_mcp_signed_deadline_ns :: proc(text: string) -> (i64, bool) {
+	KEY :: `"deadline_ms":`
+	at := strings.index(text, KEY)
+	if at < 0 do return 0, false
+	rest := text[at + len(KEY):]
+	ms: i64
+	digits := 0
+	for digits < len(rest) && digits < 16 && rest[digits] >= '0' && rest[digits] <= '9' {
+		ms = ms * 10 + i64(rest[digits] - '0')
+		digits += 1
+	}
+	if digits == 0 || digits == 16 || ms <= 0 do return 0, false
+	return ms * i64(time.Millisecond), true
+}
+
+// bridge_command_dispatch_drop_expired_locked removes queued jobs whose deadline
+// has passed (REQ-NMU-3), so no worker is spent refusing them: the hub has stopped
+// waiting and a connector job would fail verification. Each gets the same terminal
+// deadline_exceeded answer a worker would send, when the outbox has room.
+bridge_command_dispatch_drop_expired_locked :: proc(queue: ^[dynamic]Bridge_Dispatch_Job, now_ns: i64) {
+	for i := 0; i < len(queue); {
+		job := queue[i]
+		if job.deadline_ns <= 0 || now_ns < job.deadline_ns { i += 1; continue }
+		bridge_dispatch_metrics.deadline_expired += 1
+		result := bridge_command_dispatch_deadline_json(job.command_id)
+		if bridge_dispatch_outbox_bytes + len(result) <= BRIDGE_DISPATCH_OUTBOX_BYTES_LIMIT {
+			append(&bridge_dispatch_outputs, Bridge_Dispatch_Output{text = strings.clone(result, runtime.default_allocator()), generation = job.generation})
+			bridge_dispatch_outbox_bytes += len(result)
+		}
+		delete(result)
+		if claim_i := bridge_command_dispatch_claim_index_locked(job.command_id); claim_i >= 0 {
+			bridge_dispatch_claims[claim_i].state = .Completed
+			delete(bridge_dispatch_claims[claim_i].result_json, runtime.default_allocator())
+			bridge_dispatch_claims[claim_i].result_json = ""
+		}
+		if job.command_type == "mcp_transform" {
+			// Fixed words and numbers only, never the job.
+			fmt.eprintfln("mcp: job dropped before it ran: deadline passed, queue_ms=%d", (now_ns - job.enqueued_ns) / i64(time.Millisecond))
+		}
+		bridge_command_dispatch_account_job_locked(job, -1)
+		bridge_dispatch_queued_cost -= job.cost_units
+		if job.command_type == "mcp_transform" && job.text != "" do crypto.zero_explicit(raw_data(job.text), len(job.text))
+		delete(job.text, runtime.default_allocator())
+		delete(job.command_id, runtime.default_allocator())
+		delete(job.command_type, runtime.default_allocator())
+		delete(job.ordering_key, runtime.default_allocator())
+		ordered_remove(queue, i)
+	}
 }
 
 bridge_command_dispatch_take_queue_locked :: proc(queue: ^[dynamic]Bridge_Dispatch_Job) -> (Bridge_Dispatch_Job, bool) {
@@ -930,10 +1009,12 @@ bridge_command_dispatch_worker :: proc(data: rawptr) {
 		worker.current_generation = job.generation
 		worker.current_command_id = strings.clone(job.command_id, runtime.default_allocator())
 		worker.enqueued_ns = job.enqueued_ns
-		worker.started_ns = time.to_unix_nanoseconds(time.now())
+		started_ns := time.to_unix_nanoseconds(time.now())
+		worker.started_ns = started_ns
 		worker.deadline_ns = job.deadline_ns
 		sync.mutex_unlock(&bridge_dispatch_mu)
-		if time.to_unix_nanoseconds(time.now()) >= job.deadline_ns {
+		expired := time.to_unix_nanoseconds(time.now()) >= job.deadline_ns
+		if expired {
 			sync.mutex_lock(&bridge_dispatch_mu)
 			bridge_dispatch_metrics.deadline_expired += 1
 			sync.mutex_unlock(&bridge_dispatch_mu)
@@ -942,6 +1023,11 @@ bridge_command_dispatch_worker :: proc(data: rawptr) {
 			delete(result)
 		} else {
 			bridge_hub_handle_command(&worker.sink_conn, job.text)
+		}
+		if job.command_type == "mcp_transform" {
+			// REQ-NMU-3 timing: fixed words and numbers only, never the job.
+			ms := i64(time.Millisecond)
+			fmt.eprintfln("mcp: job %s queue_ms=%d run_ms=%d", "expired" if expired else "ran", (started_ns - job.enqueued_ns) / ms, (time.to_unix_nanoseconds(time.now()) - started_ns) / ms)
 		}
 		bridge_command_dispatch_finish(worker, &job)
 		// Handlers allocate freely from the per-thread temp arena. Workers live for
