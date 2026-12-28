@@ -2,6 +2,8 @@ package http
 
 import "core:crypto"
 import "core:encoding/json"
+import "core:fmt"
+import "core:log"
 import "core:strings"
 import "core:time"
 import domain "odin_test:hub/domain"
@@ -35,8 +37,25 @@ mcp_bridge_result :: proc(h:^Bridge_Handlers,bridge_id,text:string,connection_ge
 	if !clock_ok do return
 	job,has_job:=mcp.worker_job(&c.workers,string(bridge.owner_user_id),device,frame.reply.request_id,frame.reply.generation,now,connection_generation=connection_generation)
 	defer if job.payload!="" do crypto.zero_explicit(raw_data(job.payload),len(job.payload))
-	if !has_job || !mcp_verify_reply(job,frame.reply,device,now) || !mcp.public_job_live(c.delegation.service,c.delegation.grant_directory,job) do return
-	_ = mcp.worker_complete(&c.workers,string(bridge.owner_user_id),device,frame.reply,now,connection_generation=connection_generation)
+	if !has_job {mcp_log_late_reply(&c.workers,bridge_id,frame.reply,now);return}
+	if !mcp_verify_reply(job,frame.reply,device,now) || !mcp.public_job_live(c.delegation.service,c.delegation.grant_directory,job) do return
+	// The job can be given up or expire between the lookup and the completion.
+	if !mcp.worker_complete(&c.workers,string(bridge.owner_user_id),device,frame.reply,now,connection_generation=connection_generation) do mcp_log_late_reply(&c.workers,bridge_id,frame.reply,now)
+}
+
+// mcp_log_late_reply records a bridge reply the hub dropped because its job was no
+// longer open to that bridge (REQ-NMU-3/5): fixed words, the public request id and
+// how late it was, never the payload, result or job.
+@(private="file")
+mcp_log_late_reply :: proc(workers:^mcp.Worker_Broker,bridge_id:string,reply:vault.Control_Reply,now:i64) {
+	reason,late_ms:=mcp.worker_late(workers,reply.request_id,reply.generation,reply.deadline_ms,now)
+	log.warn(mcp_late_reply_line(bridge_id,reply.request_id,reason,late_ms))
+}
+// Only id-shaped values are echoed; anything else is logged as "invalid".
+mcp_late_reply_line :: proc(bridge_id,request_id:string,reason:mcp.Worker_Late_Reason,late_ms:i64)->string {
+	id:=request_id if request_id!="" && len(request_id)<=128 && vault.valid_id_value(request_id) else "invalid"
+	bid:=bridge_id if bridge_id!="" && len(bridge_id)<=128 && vault.valid_id_value(bridge_id) else "invalid"
+	return fmt.tprintf("mcp: late bridge reply dropped bridge=%s request_id=%s reason=%s late_ms=%d",bid,id,mcp.WORKER_LATE_REASON_TEXT[reason],late_ms)
 }
 
 mcp_worker_directory :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View)->(vault.Directory_Verification_Input,bool) {
@@ -157,7 +176,7 @@ mcp_device_transform :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View,op:^mc
 }
 // How long a device job waits for a waking cloud bridge (REQ-CLD-20), and how often
 // it asks whether the bridge is eligible yet. A fresh job sent at the bound still
-// has its dispatch wait (1.5 s) inside the 29 s cap. A variable only so tests can
+// has its dispatch wait (at most its 4 s deadline) inside the 29 s cap. A variable only so tests can
 // shorten it; production never changes it.
 MCP_WAKE_WAIT :: 24*time.Second
 #assert(MCP_WAKE_WAIT<29*time.Second)

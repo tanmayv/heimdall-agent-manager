@@ -229,7 +229,8 @@ and the Hub waits for the bridge or the unlocked browser until that deadline. At
 15 MiB that needs roughly 2 x 21 MiB of transfer plus validation and sealing inside
 the window (about 20 Mbit/s each way); a slower Hub<->device link still times out
 with `decryption_unavailable` (retry with the same `request_id`; smaller bundles
-fit). The 64-slot/4-per-owner broker and request registry are unchanged, and at
+fit). The 64-slot broker (8 open jobs per owner) and request registry (8 in-flight
+calls per token) bound this, and at
 most 2 bundle operations run Hub-wide. Peak Hub memory per bundle request is a small multiple of
 the ~21 MiB base64 (request body, parsed JSON, packed archive, job, reply; roughly
 150 MiB), so the bundle bound caps it at about 300 MiB plus parse-only cost of
