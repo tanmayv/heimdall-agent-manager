@@ -91,7 +91,8 @@ mcp_verify_refusal :: proc(job:vault.Control_Job,refusal:vault.Control_Refusal,e
 @(private)
 mcp_log_late_reply :: proc(workers:^mcp.Worker_Broker,bridge_id:string,reply:vault.Control_Reply,now:i64) {
 	reason,late_ms:=mcp.worker_late(workers,reply.request_id,reply.generation,reply.deadline_ms,now)
-	mcp.diag_line(.Warning,mcp_late_reply_line(bridge_id,reply.request_id,reason,late_ms))
+	// Any online bridge can send unmatched reply frames, so the line is rate-limited.
+	mcp.diag_limited_line(&mcp.diag_late_reply_limit,.Warning,"mcp: late bridge reply",mcp_late_reply_line(bridge_id,reply.request_id,reason,late_ms),now)
 }
 // Only id-shaped values are echoed; anything else is logged as "invalid".
 mcp_late_reply_line :: proc(bridge_id,request_id:string,reason:mcp.Worker_Late_Reason,late_ms:i64)->string {

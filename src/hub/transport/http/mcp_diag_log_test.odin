@@ -2,6 +2,7 @@ package http
 
 import "base:runtime"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import mcp "odin_test:hub/service/mcp"
 import vault "odin_test:lib/vault"
@@ -40,9 +41,15 @@ test_nmu7_diag_line_goes_to_stderr_only_under_the_no_op_logger :: proc(t:^testin
 	testing.expect_value(t,strings.to_string(captured),"")
 }
 
+// The late-reply tests share the hub-wide limiter.
+@(private="file")
+diag_late_mu: sync.Mutex
+
 // F1's late-reply drop, through the proc mcp_bridge_result calls on both drop paths.
 @(test)
 test_nmu7_late_reply_drop_reaches_stderr :: proc(t:^testing.T) {
+	sync.mutex_lock(&diag_late_mu);defer sync.mutex_unlock(&diag_late_mu)
+	mcp.diag_limit_reset_for_test(&mcp.diag_late_reply_limit)
 	workers:mcp.Worker_Broker
 	job:=vault.Control_Job{owner="usr_diag",request_id="req_diag",generation="gen_diag",operation="read",payload="{}",deadline_ms=1_000_000}
 	if !testing.expect(t,mcp.worker_begin(&workers,job)) do return
@@ -59,6 +66,36 @@ test_nmu7_late_reply_drop_reaches_stderr :: proc(t:^testing.T) {
 	out:=strings.to_string(captured)
 	testing.expect_value(t,out,"<4>mcp: late bridge reply dropped bridge=brg_diag request_id=req_diag reason=released late_ms=640\n")
 	testing.expect(t,!strings.contains(out,"secret"),"no payload")
+}
+
+// A bridge flooding unmatched reply frames gets DIAG_LATE_REPLY_PER_WINDOW lines a
+// window; the rest are counted in one suppressed line when the next window opens.
+@(test)
+test_nmu7_late_reply_flood_is_rate_limited_with_a_suppressed_count :: proc(t:^testing.T) {
+	sync.mutex_lock(&diag_late_mu);defer sync.mutex_unlock(&diag_late_mu)
+	mcp.diag_limit_reset_for_test(&mcp.diag_late_reply_limit)
+	defer mcp.diag_limit_reset_for_test(&mcp.diag_late_reply_limit)
+	workers:mcp.Worker_Broker // no open jobs: every reply is reason=ended
+	captured:=strings.builder_make(context.temp_allocator)
+	mcp.diag_capture=&captured;defer mcp.diag_capture=nil
+	N::mcp.DIAG_LATE_REPLY_PER_WINDOW
+	K::7
+	reply:=vault.Control_Reply{request_id="req_flood",generation="gen_flood"}
+	{
+		context.logger=runtime.default_logger()
+		for i in 0..<N+K do mcp_log_late_reply(&workers,"brg_flood",reply,10_000+i64(i))
+	}
+	out:=strings.to_string(captured)
+	testing.expect_value(t,strings.count(out,"\n"),N)
+	testing.expect_value(t,strings.count(out,"<4>mcp: late bridge reply dropped bridge=brg_flood request_id=req_flood reason=ended late_ms=-1\n"),N)
+	testing.expect(t,!strings.contains(out,"suppressed"))
+	strings.builder_reset(&captured)
+	{
+		context.logger=runtime.default_logger()
+		mcp_log_late_reply(&workers,"brg_flood",reply,10_000+mcp.DIAG_LATE_REPLY_WINDOW_MS)
+	}
+	testing.expect_value(t,strings.to_string(captured),
+		"<4>mcp: late bridge reply lines suppressed count=7\n<4>mcp: late bridge reply dropped bridge=brg_flood request_id=req_flood reason=ended late_ms=-1\n")
 }
 
 // F3's route line, through the whole MCP request path (handler -> device transform).
