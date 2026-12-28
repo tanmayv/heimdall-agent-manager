@@ -38,6 +38,44 @@ control_reply_statement :: proc(job:Control_Job,device_id,result:string)->string
 	// All identifiers and hashes are restricted single-line values.
 	return fmt.tprintf("heimdall-mcp-worker-result/v1\n%s\n%s\n%s\n%s\n%s\n%d\n%s\n%s\n%s\n%d\n%s",job.owner,job.resource,job.grant,job.request_id,job.generation,job.revision,job.head,job.digest,device_id,job.deadline_ms,sha256_hex(result))
 }
+// Why a bridge refused a device job (REQ-NMU-5/6). This is the whole wire
+// vocabulary of the bridge's mcp_transform_refused frame: the hub drops a frame
+// whose reason is not one of these words. It tells the user what happened and
+// never carries job or keyring detail. A refusal is signed (control_refusal_statement)
+// under its own domain, so it can never be read as a result.
+Control_Refusal_Reason :: enum u8 {
+	Vault_Locked,     // the bridge's vault is locked
+	Epoch_Floor,      // the bridge has not caught up with a vault key change
+	Resource_Address, // the connector address is not one this bridge accepts
+	Not_Verified,     // the grant, consent or device list did not verify
+	Transform_Failed, // the bridge could not decrypt or seal the records
+	Deadline_Passed,  // the job reached the bridge after its signed deadline
+}
+CONTROL_REFUSAL_REASON_TEXT := [Control_Refusal_Reason]string {
+	.Vault_Locked = "vault_locked", .Epoch_Floor = "epoch_floor", .Resource_Address = "resource_address",
+	.Not_Verified = "not_verified", .Transform_Failed = "transform_failed", .Deadline_Passed = "deadline_passed",
+}
+control_refusal_reason :: proc(text:string)->(Control_Refusal_Reason,bool) {
+	for word,reason in CONTROL_REFUSAL_REASON_TEXT do if word==text do return reason,true
+	return {},false
+}
+Control_Refusal :: struct {request_id,generation,digest,device_id,reason,signature:string,deadline_ms:i64}
+CONTROL_REFUSAL_DOMAIN :: "heimdall-mcp-worker-refused/v1\n"
+// The refusal binds the same job fields as a result (control_reply_statement) plus
+// the fixed reason word, under another domain line.
+control_refusal_statement :: proc(job:Control_Job,device_id:string,reason:Control_Refusal_Reason)->string {
+	return fmt.tprintf("%s%s\n%s\n%s\n%s\n%s\n%d\n%s\n%s\n%s\n%d\n%s",CONTROL_REFUSAL_DOMAIN,job.owner,job.resource,job.grant,job.request_id,job.generation,job.revision,job.head,job.digest,device_id,job.deadline_ms,CONTROL_REFUSAL_REASON_TEXT[reason])
+}
+// control_refusal_verify checks refusal against the hub's own copy of job and the
+// expected device's signing key. ok=false for any other job, device or word.
+control_refusal_verify :: proc(job:Control_Job,refusal:Control_Refusal,expected_device,sign_alg,sign_public_key:string)->(reason:Control_Refusal_Reason,ok:bool) {
+	if refusal.request_id!=job.request_id || refusal.generation!=job.generation || refusal.digest!=job.digest || refusal.deadline_ms!=job.deadline_ms || refusal.device_id!=expected_device || refusal.signature=="" do return {},false
+	reason,ok=control_refusal_reason(refusal.reason)
+	if !ok do return {},false
+	statement:=control_refusal_statement(job,expected_device,reason)
+	if !verify(sign_alg,sign_public_key,transmute([]byte)statement,refusal.signature) do return {},false
+	return reason,true
+}
 // Artifact-specific bound: only an artifacts.create seal job may carry a packed
 // html-bundle (base64 of <=15 MiB + 1 MiB framing); every other job keeps 4 MiB.
 CONTROL_JOB_PAYLOAD_MAX :: 4*1024*1024

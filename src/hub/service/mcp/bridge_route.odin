@@ -16,6 +16,9 @@ Bridge_Route :: struct {
 	// The remote bridge's start status name (Start_Status_Kind), "error" when the
 	// check failed, "" when it was not asked.
 	start:   string,
+	// The latest attempt's bridge sent a verified signed refusal (REQ-NMU-5).
+	refused: bool,
+	refusal: vault.Control_Refusal_Reason,
 }
 Bridge_Route_Id :: struct {buf: [128]u8, n: int}
 
@@ -46,12 +49,13 @@ Bridge_Route_Reason :: enum u8 {
 	Token,        // no random job id
 	Too_Large,    // the payload is over the job bound
 	Busy,         // no free job slot
+	Refused,      // the bridge sent a signed refusal (refusal says why)
 }
 BRIDGE_ROUTE_REASON_TEXT := [Bridge_Route_Reason]string {
 	.None = "none", .Answered = "answered", .Failed = "failed", .Handed_Over = "handed_over",
 	.No_Bridge = "no_bridge", .Outdated = "outdated", .List_Failed = "list_failed",
 	.Not_Device = "not_device", .Directory = "directory", .Clock = "clock",
-	.Token = "token", .Too_Large = "too_large", .Busy = "busy",
+	.Token = "token", .Too_Large = "too_large", .Busy = "busy", .Refused = "refused",
 }
 
 // bridge_route_tried answers whether a job of this request already went to bridge_id.

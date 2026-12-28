@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useSelector } from 'react-redux';
-import { Alert, Button, ButtonLink, Checkbox, Text } from '@ui';
+import { Alert, Button, ButtonLink, Text } from '@ui';
 import { completeMcpConsent, fetchMcpConsent } from '../../api/endpoints/mcp';
 import { currentDeviceIdentity, fetchVerifiedChain } from '../../services/deviceVault';
 import { getKeyringSession, withKeyringBytes } from '../../utils/vaultKeyringSession';
@@ -10,7 +10,7 @@ import { selectedMcpScopes } from '../../utils/mcpCapabilities';
 import { mcpAccessScopes, mcpClientName, mcpConsentOffer } from '../../utils/mcpConsentAccess';
 import { selectActiveTheme } from '../../store/themeSlice';
 import { isPlanLimitError } from '../../utils/planLimit';
-import { McpConsentAccess, type McpAccessChoice } from './McpConsentAccess';
+import { McpConsentAccess, McpHostedDecryption, type McpAccessChoice } from './McpConsentAccess';
 import darkLogo from '../../../../assets/brand/logos/ninjy-icon-dark-gold.png';
 import lightLogo from '../../../../assets/brand/logos/ninjy-icon-light-gold.png';
 import { MCP_PLAN_COPY, MCP_UPGRADE_HREF } from '../settings/McpConnections';
@@ -75,10 +75,7 @@ export default function McpConsentPage() {
       {optional
         ? <McpConsentAccess offer={offer} value={access} disabled={busy} onChange={setAccess} />
         : <Text as="p" role="body">It can read your chains and wait for changes. It asks for nothing else.</Text>}
-      <div className="space-y-3">
-        <Checkbox data-debug-id="mcp-consent-hosted" checked={hosted} onChange={setHosted} label="Allow hosted decryption for this connection" disabled={busy} />
-        {hosted && <Alert tone="warning" title="The hosted service can read your results">The service will receive decryption access in memory and send readable results to your AI provider. This connection can work while your devices are offline, but it cannot search your earlier work. Disconnecting stops future access; it cannot erase data already shared.</Alert>}
-      </div>
+      <McpHostedDecryption hosted={hosted} disabled={busy} onChange={setHosted} />
       <div className="space-y-4">
         <div className="flex flex-wrap gap-2">
           <Button size="lg" variant="primary" data-debug-id="mcp-consent-approve" onClick={approve} loading={busy}>{optional ? ALLOW_LABEL[access.preset] : 'Allow connection'}</Button>

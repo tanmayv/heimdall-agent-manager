@@ -462,6 +462,11 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 	if result.error=="invalid_token" do return mcp_unauthorized(h)
 	if result.error!="" {
 		if _,still_valid:=mcp.access_view(h.delegation.service,h.delegation.grant_directory,raw);!still_valid do return mcp_unauthorized(h)
+		// U4 (REQ-NMU-6): only a bridge's label needs decrypting, so bridges.list
+		// still answers with its hub-public fields and says the labels are sealed.
+		if string(name)=="bridges.list" && view.mode=="device" && result.error!="cancelled" {
+			if public,public_ok:=mcp.catalog_bridges_public(data,result.error);public_ok do return mcp_tool_result(id,public,false)
+		}
 		return mcp_tool_result(id,result.error,true)
 	}
 	if time.tick_since(started)>=30*time.Second || mcp.request_cancelled(&h.requests,handle) do return mcp_tool_result(id,"cancelled",true)
