@@ -803,12 +803,19 @@ limit (one unpaged `chains.get` once returned 347,084 characters):
 - **Fitting a page.** If a `chains.list` or `chains.get` page is still over the
   budget (for example with `full_descriptions`), trailing rows (and a dropped
   task's comments) are left out, `next_cursor` points at the first of them and
-  the result has `truncated: true` and a `hint`.
+  the result has `truncated: true` and a `hint`. The first row is never dropped,
+  so `next_cursor` always moves past the incoming cursor. If that one row is
+  still over the budget, it is shrunk instead: a `chains.get` page first leaves
+  its comments out (`comments_truncated: true`, read them with `tasks.get`
+  `include_comments`), then a full description becomes an excerpt that says where
+  the full text is (`tasks.get` for a task, `chains.get` for a chain).
 - **Last guard.** If one of those results is still over the budget (pages are
   sized to fit, so only pathological text such as control characters, which JSON
   escapes sixfold, gets here), it returns
   `{"truncated":true,"result_bytes":…,"budget_bytes":…,"hint":…,"partial":…}`:
-  the size, the argument that narrows the read, and the first 48 KiB of the text.
+  the size, the argument that narrows the read, and the first 48 KiB of the text,
+  plus the reply's `next_cursor` and `comments_next_cursor` when it had them, so
+  paging can go on past the cut.
 - **`tasks.get` comments** and **`messages.read`** pages end before their limit
   once about 64 KiB of stored (sealed) bodies are on the page, with a cursor to
   read on. At least one message is always returned.
@@ -821,7 +828,11 @@ Task metadata is independent of comment volume. Comments are opt-in through
 and `comments_next_cursor`. Pages bind the owner/chain/task and contain at most
 64 KiB of stored bodies. A body over 64 KiB stored returns metadata with
 `body_error: "comment_too_large"` and `body_bytes`, without its body; paging can
-continue. Read such a comment in the app or with `ham-ctl`.
+continue. Read such a comment in the app or with `ham-ctl`. This narrows what
+MCP can reach, deliberately: until U5 the single-comment limit was 256 KiB and
+the page 1 MiB, so a comment of 64–256 KiB stored that MCP returned before now
+returns `comment_too_large`. MCP-written comments (`tasks.comment`, at most 20,000
+characters) stay well under it.
 Comment responses and reads preserve the delegated user, client and grant IDs,
 timestamp, and `author_kind: "delegated_user"`; no agent/reviewer is impersonated.
 Legacy chain snapshots keep their original
@@ -905,7 +916,12 @@ launches its coordinator at once (or, with `pending_start`, once its cloud bridg
 up), and that coordinator plans the work while the chain is a draft. No task is
 dispatched to a worker until the coordinator publishes the chain: a task cannot be
 published before its chain (`conflict: chain_draft`), and publishing is what makes
-the entry tasks ready. The `chains.create` result says this in `state_note`.
+the entry tasks ready. The `chains.create` result says this in `state_note`. When
+the chain was created but the launch failed, `state_note` follows the `error`:
+`coordinator_launch_not_dispatched` says the coordinator was not started and
+nothing runs, `coordinator_launch_unconfirmed` says its start is not confirmed;
+both say to check `coordinator_agent_instance_id` with `instances.get` before
+starting it again, and never to re-create the chain.
 
 To offload work, configure chain staffing with `chains.configure` action `fleet`,
 an owned durable `agent_id` and explicit owned online `bridge_id`. The bridge

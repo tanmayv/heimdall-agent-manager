@@ -141,15 +141,62 @@ test_nmu7_chains_list_returns_description_excerpts_unless_full :: proc(t:^testin
 	testing.expect(t,next!=nil && len(next["chains"].(json.Array))>0)
 }
 
+// Review blocker: a task whose comments alone pass the budget. Following
+// next_cursor one task at a time still reaches every task, and the heavy task is
+// returned with its comments left for tasks.get.
+@(test)
+test_nmu7_chains_get_cursor_advances_past_a_task_whose_comments_exceed_the_budget :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	f:=mcp_control_fixture(t);defer mcp_control_close(f)
+	owner:=domain.User_ID(f.state.vector.request.owner)
+	now:=mcp_test_now(nil)
+	for i in 0..<3 {
+		task_id:=domain.Task_ID(fmt.tprintf("task_heavy_%d",i))
+		_,ok,_:=iface.taskchain_save_task(&f.trepo,{task_id=task_id,chain_id="chain_fixture",owner_user_id=owner,title="Heavy",description="d",state=.Ready,brief_json="{}",created_at=now,updated_at=now})
+		testing.expect(t,ok)
+		if i!=1 do continue
+		for j in 0..<40 {
+			_,cok,_:=iface.taskchain_save_comment(&f.trepo,{comment_id=fmt.tprintf("cmt_heavy_%02d",j),task_id=task_id,chain_id="chain_fixture",owner_user_id=owner,body=strings.repeat("h",3000),created_at=now,updated_at=now})
+			testing.expect(t,cok)
+		}
+	}
+	seen:=make(map[string]bool)
+	cursor:=""
+	heavy_marked:=false
+	for step in 0..<8 {
+		args:=`{"chain_id":"chain_fixture","task_limit":1,"include_comments":true}` if cursor=="" else fmt.tprintf(`{{"chain_id":"chain_fixture","task_limit":1,"include_comments":true,"task_cursor":"%s"}}`,cursor)
+		page,_:=nmu7_call(t,f,"chains.get",args)
+		if page==nil do return
+		tasks:=page["tasks"].(json.Array)
+		if !testing.expectf(t,len(tasks)==1,"step %d: %d tasks",step,len(tasks)) do return
+		id:=nmu7_str(tasks[0].(json.Object),"task_id")
+		seen[id]=true
+		if id=="task_heavy_1" do heavy_marked=nmu7_bool(page,"comments_truncated")
+		next,more:=page["next_cursor"].(json.String)
+		if !more do break
+		testing.expectf(t,string(next)!=cursor,"next_cursor %s did not advance",next)
+		cursor=string(next)
+	}
+	testing.expect_value(t,len(seen),4)
+	testing.expect(t,heavy_marked,"the heavy task's comments are marked as left out")
+}
+
 // U6: a draft chain's coordinator runs; the reply and the tool texts say so.
 @(test)
 test_nmu7_draft_chain_wording_matches_what_runs :: proc(t:^testing.T) {
 	context.allocator=context.temp_allocator
-	note:=mcp_chain_create_state_note({chain_id="chain_a",publish_state="draft"})
+	note:=mcp_chain_create_state_note({chain_id="chain_a",publish_state="draft"},"")
 	testing.expect(t,strings.contains(note,"coordinator is running") && strings.contains(note,"publishes the chain"))
-	testing.expect(t,strings.contains(mcp_chain_create_state_note({chain_id="chain_a",publish_state="draft",pending_start="remote_bridge"}),"pending_start"))
-	testing.expect_value(t,mcp_chain_create_state_note({chain_id="chain_a",publish_state="published"}),"")
-	testing.expect_value(t,mcp_chain_create_state_note({publish_state="draft"}),"")
+	testing.expect(t,strings.contains(mcp_chain_create_state_note({chain_id="chain_a",publish_state="draft",pending_start="remote_bridge"},""),"pending_start"))
+	testing.expect_value(t,mcp_chain_create_state_note({chain_id="chain_a",publish_state="published"},""),"")
+	testing.expect_value(t,mcp_chain_create_state_note({publish_state="draft"},""),"")
+	// Review blocker: a launch error never comes with "the coordinator is running"
+	// (mcp_chain_create.odin returns the chain with these codes).
+	not_started:=mcp_chain_create_state_note({chain_id="chain_a",publish_state="draft"},"coordinator_launch_not_dispatched")
+	testing.expect(t,!strings.contains(not_started,"is running") && strings.contains(not_started,"was not started") && strings.contains(not_started,"instances.get"))
+	unconfirmed:=mcp_chain_create_state_note({chain_id="chain_a",publish_state="draft"},"coordinator_launch_unconfirmed")
+	testing.expect(t,!strings.contains(unconfirmed,"is running now") && strings.contains(unconfirmed,"not confirmed") && strings.contains(unconfirmed,"instances.get"))
+	testing.expect_value(t,mcp_chain_create_state_note({chain_id="chain_a",publish_state="draft"},"request_failed"),"")
 	tools:=mcp_argument_tools(t)
 	for tool in tools {
 		switch tool.name {

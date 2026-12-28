@@ -223,9 +223,18 @@ mcp_tool_result :: proc(id:json.Value,text:string,is_error:bool)->Response {
 // kickoff that makes tasks ready; a draft task cannot be dispatched.
 MCP_CHAIN_DRAFT_NOTE :: "draft: the coordinator is running now and plans the work; no task is dispatched to a worker until the coordinator publishes the chain, and then publish_state is published"
 MCP_CHAIN_DRAFT_PENDING_NOTE :: "draft: the coordinator starts as soon as its cloud bridge is up (pending_start) and then plans the work; no task is dispatched to a worker until the coordinator publishes the chain, and then publish_state is published"
-mcp_chain_create_state_note :: proc(created:mcp.Control_Created_Chain)->string {
+MCP_CHAIN_DRAFT_NOT_LAUNCHED_NOTE :: "draft: the chain exists but its coordinator was not started (see error); nothing runs and no task is dispatched. Check coordinator_agent_instance_id with instances.get before starting it again; never re-create the chain"
+MCP_CHAIN_DRAFT_UNCONFIRMED_NOTE :: "draft: the coordinator's start was not confirmed (see error), so it may or may not be running. Check coordinator_agent_instance_id with instances.get before starting it again; no task is dispatched until the coordinator publishes the chain"
+// The note follows the launch outcome (mcp_chain_create.odin): a launch error
+// never comes with a note that says the coordinator runs.
+mcp_chain_create_state_note :: proc(created:mcp.Control_Created_Chain,code:string)->string {
 	if created.chain_id=="" || created.publish_state!="draft" do return ""
-	return MCP_CHAIN_DRAFT_PENDING_NOTE if created.pending_start!="" else MCP_CHAIN_DRAFT_NOTE
+	switch code {
+	case "":return MCP_CHAIN_DRAFT_PENDING_NOTE if created.pending_start!="" else MCP_CHAIN_DRAFT_NOTE
+	case "coordinator_launch_not_dispatched":return MCP_CHAIN_DRAFT_NOT_LAUNCHED_NOTE
+	case "coordinator_launch_unconfirmed":return MCP_CHAIN_DRAFT_UNCONFIRMED_NOTE
+	}
+	return ""
 }
 // A successful read, held to the result budget (U5, REQ-NMU-7): an oversized
 // text becomes a truncation marker with the result size and the next step.
@@ -509,7 +518,7 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		if code!="" && created.chain_id=="" do return mcp_tool_error(id,string(name),code)
 		// U6: draft does not mean idle. The coordinator was launched and runs now;
 		// only the chain's tasks wait until it publishes the chain.
-		state_note:=mcp_chain_create_state_note(created)
+		state_note:=mcp_chain_create_state_note(created,code)
 		encoded,_:=json.marshal(struct {chain_id,title,description,status,publish_state,project_id,coordinator_agent_id,coordinator_agent_instance_id,error:string,pending_start:string `json:"pending_start,omitempty"`,state_note:string `json:"state_note,omitempty"`}{created.chain_id,args.title,args.description,created.status,created.publish_state,args.project_id,args.coordinator_agent_id,created.instance_id,code,created.pending_start,state_note},allocator=context.temp_allocator)
 		defer if len(encoded)>0 do crypto.zero_explicit(raw_data(encoded),len(encoded))
 		return mcp_tool_result(id,string(encoded),code!="")

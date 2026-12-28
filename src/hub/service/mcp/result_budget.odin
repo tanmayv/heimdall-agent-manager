@@ -4,6 +4,7 @@ import "core:crypto"
 import "core:encoding/json"
 import "core:fmt"
 import "core:strconv"
+import "core:strings"
 import vault "odin_test:lib/vault"
 
 // U5 (REQ-NMU-7): large reads are paged or summarised by default. A list or page
@@ -101,30 +102,64 @@ control_shape_chain_result :: proc(tool,response:string,start:int,full_descripti
 	if !marshal_wiped(root,&out) do return "",false
 	total:=len(rows)
 	kept:=total
-	for len(out)>MCP_RESULT_BUDGET_BYTES && kept>0 {
+	// The first row is never dropped: an empty page would hand back the incoming
+	// cursor, and a client following next_cursor would loop forever.
+	for len(out)>MCP_RESULT_BUDGET_BYTES && kept>1 {
 		// Drop about the share of rows that is over the budget, at least one.
 		over:=len(out)-MCP_RESULT_BUDGET_BYTES
-		drop:=max(1,min(kept,over*kept/max(len(out),1)+1))
+		drop:=max(1,min(kept-1,over*kept/max(len(out),1)+1))
 		kept-=drop
 		// rows is this proc's own copy, so it can shrink in place.
 		resize(&rows,kept)
 		root[field]=rows
-		if tool=="chains.get" {
-			// A dropped task's comments go with it.
-			if comments,typed:=root["comments"].(json.Array);typed {
-				keep_ids:=make(map[string]bool,kept,context.temp_allocator)
-				for item in rows[:kept] do if row,ok:=item.(json.Object);ok {if id,s:=row["task_id"].(json.String);s do keep_ids[string(id)]=true}
-				filtered:=make(json.Array,0,len(comments),context.temp_allocator)
-				for item in comments do if row,ok:=item.(json.Object);ok {if id,s:=row["task_id"].(json.String);s && keep_ids[string(id)] do append(&filtered,item)}
-				root["comments"]=filtered
-			}
-		}
+		// A dropped task's comments go with it.
+		if tool=="chains.get" do keep_page_comments(&root,rows[:])
 		root["next_cursor"]=json.String(fmt.tprintf("%d",start+kept))
 		root["truncated"]=json.Boolean(true)
 		root["hint"]=json.String(fmt.tprintf("%d of %d rows fit the %d-byte result budget; %s",kept,total,MCP_RESULT_BUDGET_BYTES,result_budget_hint(tool)))
 		if !marshal_wiped(root,&out) do return "",false
 	}
+	if len(out)<=MCP_RESULT_BUDGET_BYTES || kept==0 do return out,true
+	// One row is left and it alone is over the budget: shrink it instead. First
+	// its comments (chains.get), then its full description becomes an excerpt.
+	// Each step is marked and says where the full content is.
+	root["truncated"]=json.Boolean(true)
+	if tool=="chains.get" {
+		if comments,typed:=root["comments"].(json.Array);typed && len(comments)>0 {
+			root["comments"]=make(json.Array,0,context.temp_allocator)
+			root["comments_truncated"]=json.Boolean(true)
+			root["hint"]=json.String("this task's comments do not fit the result budget; read them with tasks.get include_comments true and page with comment_cursor")
+			if !marshal_wiped(root,&out) do return "",false
+			if len(out)<=MCP_RESULT_BUDGET_BYTES do return out,true
+		}
+	}
+	if chain,typed:=root["chain"].(json.Object);typed {
+		cut,did:=excerpt_description(chain,&wipe)
+		if did do root["chain"]=cut
+	}
+	if row,typed:=rows[0].(json.Object);typed {
+		cut,did:=excerpt_description(row,&wipe)
+		if did {rows[0]=cut;root[field]=rows}
+	}
+	full_read:="tasks.get" if tool=="chains.get" else "chains.get"
+	root["descriptions"]=json.String(fmt.tprintf("excerpt: the full text does not fit the result budget; read it with %s",full_read))
+	if _,has_hint:=root["hint"];!has_hint do root["hint"]=json.String(fmt.tprintf("this row does not fit the result budget in full; read it with %s",full_read))
+	if !marshal_wiped(root,&out) do return "",false
+	// Anything still over (pathological escaping) meets the last guard, which keeps
+	// next_cursor.
 	return out,true
+}
+
+// Keeps only the comments of the tasks still on the page.
+@(private="file")
+keep_page_comments :: proc(root:^json.Object,rows:[]json.Value) {
+	comments,typed:=root^["comments"].(json.Array)
+	if !typed do return
+	keep_ids:=make(map[string]bool,len(rows),context.temp_allocator)
+	for item in rows do if row,ok:=item.(json.Object);ok {if id,s:=row["task_id"].(json.String);s do keep_ids[string(id)]=true}
+	filtered:=make(json.Array,0,len(comments),context.temp_allocator)
+	for item in comments do if row,ok:=item.(json.Object);ok {if id,s:=row["task_id"].(json.String);s && keep_ids[string(id)] do append(&filtered,item)}
+	root^["comments"]=filtered
 }
 
 // Offset cursor shared by chains.list and chains.get task paging: a decimal
@@ -153,7 +188,17 @@ result_budget_tool :: proc(tool:string)->bool {
 // allocated=true means the returned text is a new buffer the caller must wipe.
 result_budget_text :: proc(tool,text:string)->(out:string,allocated:bool) {
 	if len(text)<=MCP_RESULT_BUDGET_BYTES || !result_budget_tool(tool) do return text,false
-	encoded,err:=json.marshal(struct {truncated:bool,result_bytes,budget_bytes:int,hint,partial:string}{true,len(text),MCP_RESULT_BUDGET_BYTES,result_budget_hint(tool),text_prefix(text,MCP_RESULT_PARTIAL_BYTES)},allocator=context.temp_allocator)
+	// Keep the reply's paging cursors (ids and offsets, never content), so the
+	// client can still read on past the cut.
+	next,comments_next:string
+	if value,err:=json.parse_string(text,parse_integers=true,allocator=context.temp_allocator);err==nil {
+		if root,typed:=value.(json.Object);typed {
+			if s,ok:=root["next_cursor"].(json.String);ok do next=strings.clone(string(s),context.temp_allocator)
+			if s,ok:=root["comments_next_cursor"].(json.String);ok do comments_next=strings.clone(string(s),context.temp_allocator)
+		}
+		vault.control_wipe_value(value)
+	}
+	encoded,err:=json.marshal(struct {truncated:bool,result_bytes,budget_bytes:int,hint,partial:string,next_cursor:string `json:"next_cursor,omitempty"`,comments_next_cursor:string `json:"comments_next_cursor,omitempty"`}{true,len(text),MCP_RESULT_BUDGET_BYTES,result_budget_hint(tool),text_prefix(text,MCP_RESULT_PARTIAL_BYTES),next,comments_next},allocator=context.temp_allocator)
 	if err!=nil {
 		if len(encoded)>0 do crypto.zero_explicit(raw_data(encoded),len(encoded))
 		return `{"truncated":true,"partial":""}`,false

@@ -85,6 +85,56 @@ test_nmu7_chains_get_page_over_budget_drops_trailing_tasks_with_their_comments :
 	testing.expect(t,small_ok && len(small)<=MCP_RESULT_BUDGET_BYTES && !strings.contains(small,`"truncated"`) && strings.contains(small,`"next_cursor":"80"`))
 }
 
+// Review blocker: one task alone over the budget must not give back the incoming
+// cursor. The task is kept, its comments go (marked), and the cursor advances.
+@(test)
+test_nmu7_one_task_over_budget_keeps_the_task_and_the_cursor_advances :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	b:=strings.builder_make()
+	strings.write_string(&b,`{"chain":{"chain_id":"chain_big","task_count":9},"tasks":[{"task_id":"task_07","description":"heavy"},{"task_id":"task_08","description":"next"}],"comments":[`)
+	for i in 0..<40 {if i>0 do strings.write_byte(&b,',');fmt.sbprintf(&b,`{{"comment_id":"c_%02d","task_id":"task_07","body":"%s"}}`,i,long_text(3000))}
+	strings.write_string(&b,`],"next_cursor":"9"}`)
+	shaped,ok:=control_shape_chain_result("chains.get",strings.to_string(b),7,false)
+	testing.expect(t,ok && len(shaped)<=MCP_RESULT_BUDGET_BYTES)
+	value,_:=json.parse_string(shaped,parse_integers=true)
+	root:=value.(json.Object)
+	tasks:=root["tasks"].(json.Array)
+	testing.expect(t,len(tasks)==1 && tasks[0].(json.Object)["task_id"].(json.String)=="task_07")
+	testing.expect_value(t,string(root["next_cursor"].(json.String)),"8")
+	testing.expect(t,root["comments_truncated"].(json.Boolean)==true && len(root["comments"].(json.Array))==0)
+	testing.expect(t,strings.contains(string(root["hint"].(json.String)),"tasks.get include_comments"))
+	// The last page: one task with comments over the budget and no next page.
+	// The task is still returned and no cursor is invented.
+	last:=strings.builder_make()
+	strings.write_string(&last,`{"chain":{"chain_id":"chain_big"},"tasks":[{"task_id":"task_08","description":"x"}],"comments":[`)
+	for i in 0..<40 {if i>0 do strings.write_byte(&last,',');fmt.sbprintf(&last,`{{"comment_id":"d_%02d","task_id":"task_08","body":"%s"}}`,i,long_text(3000))}
+	strings.write_string(&last,`]}`)
+	end,end_ok:=control_shape_chain_result("chains.get",strings.to_string(last),8,false)
+	end_value,_:=json.parse_string(end,parse_integers=true)
+	end_root:=end_value.(json.Object)
+	testing.expect(t,end_ok && len(end)<=MCP_RESULT_BUDGET_BYTES && len(end_root["tasks"].(json.Array))==1 && end_root["next_cursor"]==nil)
+}
+
+// A full description alone over the budget becomes an excerpt that says where
+// the full text is, for chains.get and chains.list.
+@(test)
+test_nmu7_one_row_with_a_full_description_over_budget_becomes_an_excerpt :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	huge:=long_text(MCP_RESULT_BUDGET_BYTES*2)
+	for tool in ([]string{"chains.get","chains.list"}) {
+		field:="tasks" if tool=="chains.get" else "chains"
+		reply:=fmt.tprintf(`{{"%s":[{{"task_id":"task_a","chain_id":"chain_a","description":"%s"}}],"next_cursor":"4"}}`,field,huge)
+		shaped,ok:=control_shape_chain_result(tool,reply,3,true)
+		testing.expectf(t,ok && len(shaped)<=MCP_RESULT_BUDGET_BYTES,"%s: %d bytes",tool,len(shaped))
+		value,_:=json.parse_string(shaped,parse_integers=true)
+		root:=value.(json.Object)
+		row:=root[field].(json.Array)[0].(json.Object)
+		testing.expect(t,row["description_truncated"].(json.Boolean)==true && row["description_bytes"].(json.Integer)==json.Integer(len(huge)))
+		testing.expect(t,root["next_cursor"].(json.String)=="4" && root["truncated"].(json.Boolean)==true)
+		testing.expect(t,strings.contains(string(root["descriptions"].(json.String)),"tasks.get" if tool=="chains.get" else "chains.get"))
+	}
+}
+
 @(test)
 test_nmu7_last_guard_marks_truncation_and_names_the_next_step :: proc(t:^testing.T) {
 	context.allocator=context.temp_allocator
@@ -99,6 +149,12 @@ test_nmu7_last_guard_marks_truncation_and_names_the_next_step :: proc(t:^testing
 	testing.expect(t,root["truncated"].(json.Boolean)==true && root["result_bytes"].(json.Integer)==json.Integer(len(big)) && root["budget_bytes"].(json.Integer)==MCP_RESULT_BUDGET_BYTES)
 	testing.expect(t,strings.contains(string(root["hint"].(json.String)),"comment_cursor"))
 	testing.expect(t,strings.has_prefix(big,string(root["partial"].(json.String))))
+	// The paging cursors survive the cut (review nit).
+	paged:=fmt.tprintf(`{{"comments_next_cursor":"cur_c","next_cursor":"cur_n","body":"%s"}}`,long_text(MCP_RESULT_BUDGET_BYTES*2))
+	kept_text,kept_cut:=result_budget_text("tasks.get",paged)
+	kept_value,_:=json.parse_string(kept_text,parse_integers=true)
+	kept_root:=kept_value.(json.Object)
+	testing.expect(t,kept_cut && kept_root["comments_next_cursor"].(json.String)=="cur_c" && kept_root["next_cursor"].(json.String)=="cur_n")
 	// Single-record reads keep their own field caps (64 KiB of agent instructions,
 	// an html-bundle download) and pass as is.
 	for tool in ([]string{"artifacts.get","agents.get","memories.get"}) {
