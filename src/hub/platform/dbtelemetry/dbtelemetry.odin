@@ -266,6 +266,7 @@ Thread_Acc :: struct {
 	busy_errors: int,
 	top:         [3]Top_Call,
 	phase:       [Phase]Phase_Totals,
+	holder_wait: Holder_Wait, // slowest contended app-lock wait (lock_holder.odin)
 }
 
 Top_Call :: struct {
@@ -323,6 +324,7 @@ Scope_Totals :: struct {
 	busy_errors: int,
 	top:         [3]Top_Call,
 	phase:       [Phase]Phase_Totals, // zero unless the scope ran after_chain_change
+	holder_wait: Holder_Wait,         // zero unless an app lock was found held
 }
 
 // scope_begin opens a per-thread accounting scope. Re-entrant: only the
@@ -347,6 +349,7 @@ scope_end :: proc "contextless" () -> (totals: Scope_Totals, ok: bool) {
 	totals = Scope_Totals{
 		scope = tl.scope, elapsed_ns = now_ns() - tl.start_ns, component = tl.component, steps = tl.steps, statements = tl.statements,
 		tx_count = tl.tx_count, tx_hold_ns = tl.tx_hold_ns, busy_errors = tl.busy_errors, top = tl.top, phase = tl.phase,
+		holder_wait = tl.holder_wait,
 	}
 	for c in Component {
 		if s := tm.scope_seconds[tl.scope][c]; s != nil && totals.component[c] > 0 do sync.atomic_add(&s.value, u64(totals.component[c]))
@@ -474,32 +477,38 @@ counter_add :: #force_inline proc "contextless" (s: ^metrics.Series, n: u64) {
 Lock_Token :: struct {
 	acquired: i64, // now_ns at acquisition
 	timed:    bool,
+	mu:       rawptr, // the mutex taken (identity for the holder record only)
 }
 
 // timed_lock acquires `mu` exactly like sync.mutex_lock. With telemetry on it
 // first tries the lock, and on contention records waiters / contended / wait.
 // Pair with `defer timed_unlock(&mu, lock, token)` so every early return
-// observes the hold.
-timed_lock :: proc "contextless" (mu: ^sync.Mutex, l: Lock) -> Lock_Token {
+// observes the hold. App locks also record their holder (lock_holder.odin): loc,
+// unless the caller named a better site with lock_site_note.
+timed_lock :: proc "contextless" (mu: ^sync.Mutex, l: Lock, loc := #caller_location) -> Lock_Token {
 	if !enabled() {
 		sync.mutex_lock(mu)
 		return {}
 	}
 	t0 := now_ns()
 	if !sync.mutex_try_lock(mu) {
+		holder := holder_get(l, mu)
 		begin_wait(l)
 		sync.mutex_lock(mu)
 		end_wait(l)
+		t := now_ns()
+		holder_note_wait(l, holder, t - t0, t)
 	}
 	t1 := now_ns()
 	record_wait(l, t1 - t0, .App_Lock_Wait)
+	holder_set(l, mu, loc, t1)
 	if s := tm.held[l]; s != nil do sync.atomic_store(&s.gauge, 1)
-	return Lock_Token{acquired = t1, timed = true}
+	return Lock_Token{acquired = t1, timed = true, mu = mu}
 }
 
 // timed_fair_lock preserves the ordinary lock series and scope accounting.
 // Its extra histogram has only three fixed class labels, never owner IDs.
-timed_fair_lock :: proc(mu: ^fairlock.Fair_Lock, l: Lock) -> Lock_Token {
+timed_fair_lock :: proc(mu: ^fairlock.Fair_Lock, l: Lock, loc := #caller_location) -> Lock_Token {
 	key: fairlock.Key
 	if owner := budget.db_owner(); owner != "" {
 		key = {.Owner, owner}
@@ -512,16 +521,20 @@ timed_fair_lock :: proc(mu: ^fairlock.Fair_Lock, l: Lock) -> Lock_Token {
 	}
 	t0 := now_ns()
 	if !fairlock.try_lock(mu) {
+		holder := holder_get(l, mu)
 		begin_wait(l)
 		fairlock.lock_contended(mu, key)
 		end_wait(l)
+		t := now_ns()
+		holder_note_wait(l, holder, t - t0, t)
 	}
 	t1 := now_ns()
 	wait := t1 - t0
 	record_wait(l, wait, .App_Lock_Wait)
 	observe_ns(tm.fair_wait[key.class], wait)
+	holder_set(l, mu, loc, t1)
 	if s := tm.held[l]; s != nil do sync.atomic_store(&s.gauge, 1)
-	return {acquired = t1, timed = true}
+	return {acquired = t1, timed = true, mu = mu}
 }
 
 timed_fair_unlock :: proc "contextless" (mu: ^fairlock.Fair_Lock, l: Lock, token: Lock_Token) {
@@ -537,6 +550,7 @@ timed_unlock :: proc "contextless" (mu: ^sync.Mutex, l: Lock, token: Lock_Token)
 @(private)
 record_release :: proc "contextless" (l: Lock, token: Lock_Token) {
 	if token.timed {
+		holder_clear(l, token.mu)
 		observe_ns(tm.lock_hold[l], now_ns() - token.acquired)
 		if s := tm.held[l]; s != nil do sync.atomic_store(&s.gauge, 0)
 	}
@@ -559,5 +573,6 @@ scope_end_background :: proc() {
 		totals.component[.App_Lock_Wait], totals.component[.Conn_Wait], totals.component[.Exec_Excl_Busy], totals.component[.Busy_Wait],
 		totals.steps, totals.statements, totals.tx_count, totals.tx_hold_ns, totals.busy_errors, d.dropped_since_last)
 	format_phases(&b, totals.phase)
+	format_holder_wait(&b, totals.holder_wait)
 	fmt.eprintln(strings.to_string(b))
 }

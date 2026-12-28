@@ -51,6 +51,25 @@ test_request_db_scope_flush :: proc(t: ^testing.T) {
 	testing.expect(t, !again, "scope closed")
 }
 
+// N2: the slow-request line names the app-lock holder it waited for longest, as
+// fixed words (lock, holder scope, source basename:line, numbers), and nothing
+// when no app lock was found held. Pure formatting: no process-wide mode switch.
+@(test)
+test_nmu_n2_slow_request_line_names_the_app_lock_holder :: proc(t: ^testing.T) {
+	totals := dbt.Scope_Totals{scope = .Http, steps = 3, statements = 2}
+	totals.component[.App_Lock_Wait] = 2_451_842_438
+	d := dbt.Slow_Decision{emit = true, reason = .Slow}
+	plain := format_db_slow_request("/api/v1/mcp", "POST", "2xx", 4_912_915_451, "r1", totals, d, context.temp_allocator)
+	testing.expectf(t, !strings.contains(plain, "lock_holder"), "no holder field without a contended wait: %s", plain)
+	totals.holder_wait = dbt.Holder_Wait{
+		lock = .Uow_Tx, wait_ns = 2_400_000_000, held_ns = 2_600_000_000, contended = 4,
+		holder = dbt.Lock_Holder{scope = .Timer, file = "/home/someone/src/hub/service/taskv2/timers.odin", line = 88, known = true},
+	}
+	line := format_db_slow_request("/api/v1/mcp", "POST", "2xx", 4_912_915_451, "r1", totals, d, context.temp_allocator)
+	testing.expectf(t, strings.has_suffix(line, " lock_holder=uow_tx/timer/timers.odin:88/held_ns=2600000000/wait_ns=2400000000 lock_contended=4"), "line: %s", line)
+	testing.expect(t, !strings.contains(line, "/home/someone"), "basename only")
+}
+
 @(test)
 test_slow_request_log_sanitized :: proc(t: ^testing.T) {
 	if !DBT_TESTS do return

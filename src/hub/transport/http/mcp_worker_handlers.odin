@@ -194,7 +194,12 @@ mcp_device_transform :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View,op:^mc
 		if mcp.request_cancelled(&h.requests,handle) do return {error="cancelled"}
 		now,clock_ok=auth.now_unix_ms(h.delegation.auth)
 		if !clock_ok do return {error="decryption_unavailable"}
-		browser_open:=browser_can && now<job.deadline_ms && time.tick_since(device_started)<time.Duration(window)*time.Millisecond
+		// The browser window (N2) stays open only while some device of the owner holds a
+		// live worker registration: a browser takes jobs only after it registers (an
+		// explicit opt-in, renewed while the tab is up), so with none the wait cannot be
+		// answered and the read fails at once. Re-checked on every poll, so a
+		// registration that ends mid-window closes it; the signed deadline still bounds it.
+		browser_open:=browser_can && now<job.deadline_ms && time.tick_since(device_started)<time.Duration(window)*time.Millisecond && mcp.worker_owner_registered(&h.registrations,view.owner,now)
 		if waiting && time.tick_since(started)>=mcp_wake_wait do waiting=false
 		if (!browser_open && !waiting) || time.tick_since(started)>=29*time.Second {
 			// The cloud bridge's hint (C7b), only once the device fallback also failed;

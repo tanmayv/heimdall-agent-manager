@@ -3,7 +3,9 @@ package http
 import "core:encoding/json"
 import "core:strings"
 import "core:testing"
+import "core:thread"
 import "core:time"
+import auth "odin_test:hub/service/auth"
 import mcp "odin_test:hub/service/mcp"
 import vault "odin_test:lib/vault"
 
@@ -49,6 +51,66 @@ test_nmu5_device_read_names_timeout_refusal_and_job_limit :: proc(t:^testing.T) 
 	body=device_call(f,"chains.get",chain)
 	testing.expectf(t,strings.contains(body,mcp.MCP_OWNER_JOB_LIMIT) && time.tick_since(started)<time.Second,"limit: %s",body)
 	for i in 0..<mcp.WORKER_OWNER_JOB_MAX do mcp.worker_end(&f.h.workers,strings.concatenate({"req_busy_",string([]u8{'a'+u8(i)})}),"gen")
+	for slot in f.h.workers.slots do testing.expect(t,!slot.active)
+}
+
+// N2 (F6 observation): with no live browser registration, a failed non-recall
+// device read ends at once instead of holding the 4 s browser window open.
+@(test)
+test_nmu_n2_failed_device_read_without_a_browser_fails_at_once :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	f:=mcp_control_fixture(t,true);defer mcp_control_close(f)
+	b:Silent_Bridge
+	chain:=`{"chain_id":"chain_fixture"}`
+	// No bridge online at all.
+	started:=time.tick_now()
+	body:=device_call(f,"chains.get",chain)
+	elapsed:=time.tick_since(started)
+	testing.expectf(t,strings.contains(body,mcp.MCP_NO_ELIGIBLE_DEVICE) && elapsed<500*time.Millisecond,"no bridge: %v %s",elapsed,body)
+	// The only bridge refuses (signed refusal).
+	f.h.bridge_ctx=&b;f.h.bridge_transform=silent_bridge
+	b.refuse,b.refusal=true,.Not_Verified
+	started=time.tick_now()
+	body=device_call(f,"chains.get",chain)
+	elapsed=time.tick_since(started)
+	testing.expectf(t,strings.contains(body,"bridge_refused:not_verified") && b.calls==1 && elapsed<500*time.Millisecond,"refused: %v %s",elapsed,body)
+	// The only bridge stays silent (its own dispatch wait is the seam's, here none).
+	b.refuse=false
+	started=time.tick_now()
+	body=device_call(f,"chains.get",chain)
+	elapsed=time.tick_since(started)
+	testing.expectf(t,strings.contains(body,mcp.MCP_DEVICE_TIMEOUT) && elapsed<500*time.Millisecond,"silent: %v %s",elapsed,body)
+	for slot in f.h.workers.slots do testing.expect(t,!slot.active)
+}
+
+// N2: while a browser of the owner is registered the window is kept (it could
+// still answer), and it closes as soon as that registration ends.
+@(test)
+test_nmu_n2_a_registered_browser_keeps_the_window_until_it_unregisters :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	f:=mcp_control_fixture(t,true);defer mcp_control_close(f)
+	owner:=f.state.vector.request.owner
+	now,clock_ok:=auth.now_unix_ms(f.h.delegation.auth)
+	if !testing.expect(t,clock_ok) do return
+	testing.expect(t,mcp.worker_register(&f.h.registrations,owner,"dev_browser_tab","tab_n2",true,now+30000,now))
+	chain:=`{"chain_id":"chain_fixture"}`
+	started:=time.tick_now()
+	body:=device_call(f,"chains.get",chain)
+	elapsed:=time.tick_since(started)
+	testing.expectf(t,strings.contains(body,mcp.MCP_DEVICE_TIMEOUT_BROWSER) && elapsed>=3500*time.Millisecond && elapsed<6*time.Second,"registered: %v %s",elapsed,body)
+	// The registration ends 300 ms into the window: the read stops then, not at 4 s.
+	Unregister :: struct {r:^mcp.Worker_Registrations,owner:string,now:i64}
+	u:=Unregister{&f.h.registrations,owner,now}
+	th:=thread.create_and_start_with_data(&u,proc(data:rawptr) {
+		u:=(^Unregister)(data)
+		time.sleep(300*time.Millisecond)
+		_ = mcp.worker_register(u.r,u.owner,"dev_browser_tab","tab_n2",false,0,u.now)
+	})
+	started=time.tick_now()
+	body=device_call(f,"chains.get",chain)
+	elapsed=time.tick_since(started)
+	thread.join(th);thread.destroy(th)
+	testing.expectf(t,strings.contains(body,mcp.MCP_NO_ELIGIBLE_DEVICE) && elapsed>=250*time.Millisecond && elapsed<2*time.Second,"unregistered: %v %s",elapsed,body)
 	for slot in f.h.workers.slots do testing.expect(t,!slot.active)
 }
 

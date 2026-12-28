@@ -1,13 +1,16 @@
 package dbtelemetry
 
+import "core:sync"
 import "core:testing"
 import budget "odin_test:lib/budget"
 import fairlock "odin_test:lib/fairlock"
 import metrics "odin_test:lib/metrics"
 
-// This test executable runs only this case since DB telemetry is process-wide.
+// DB telemetry is process-wide: hold telemetry_test_mu (lock_holder_test.odin).
 @(test)
 test_fair_lock_wait_by_class :: proc(t: ^testing.T) {
+	sync.lock(&telemetry_test_mu)
+	defer sync.unlock(&telemetry_test_mu)
 	old_mode := mode()
 	defer set_mode(old_mode)
 	set_mode(.Basic)
