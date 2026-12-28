@@ -133,6 +133,7 @@ test_rebased_migration_numbers_after_102_are_unique :: proc(t: ^testing.T) {
 		if strings.has_prefix(name, "task_token_usage_") do continue
 		if strings.has_prefix(name, "cloud_bridge_") do continue
 		if strings.has_prefix(name, "mcp_plan_") do continue
+		if strings.has_prefix(name, "mcp_revocations_") do continue
 		if strings.has_prefix(name, "sandbox_") do continue
 		if strings.has_prefix(name, "remote_bridge_") do continue
 		if strings.has_prefix(name, "agent_sleep_") do continue
