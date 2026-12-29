@@ -105,7 +105,7 @@ ctl_sandbox_launch :: proc(args: []string) -> int {
 	posix.fcntl(3, .SETFD, 0) // inheritable across exec
 	ctl_sandbox_install_stop_handlers()
 	podman := command[0]
-	stopper := Ctl_Sandbox_Stopper{podman = podman, container = container}
+	stopper := Ctl_Sandbox_Stopper{podman = podman, container = container, pre_stop = ctl_sandbox_pre_stop_request}
 	run := ctl_sandbox_run(command, wall, close_after_fork = 3, stopper = stopper)
 	rec, finished := ctl_sandbox_finish(podman, instance, container, log_dir, Ctl_Sandbox_Record{client_exit = run.exit_code, timed_out = run.timed_out, stopped = run.stopped})
 	return rec.box_exit if finished && rec.inspected else run.exit_code
@@ -258,6 +258,29 @@ ctl_sandbox_finish_cli :: proc(cli: Ctl_Sandbox_CLI, instance, container, log_di
 	return rec, true
 }
 
+// CTL_SANDBOX_PRE_STOP_TIMEOUT bounds the wait for the bridge's checkpoint at
+// the wall clock: the box is stopped afterwards either way.
+CTL_SANDBOX_PRE_STOP_TIMEOUT :: 90 * time.Second
+
+// ctl_sandbox_pre_stop_request asks the bridge (HEIMDALL_BRIDGE_ENDPOINT) to
+// checkpoint this launch's box before the wall-clock stop, and waits for the
+// reply (bounded). Failure only means the stop goes ahead unsaved.
+ctl_sandbox_pre_stop_request :: proc() {
+	endpoint := os.get_env("HEIMDALL_BRIDGE_ENDPOINT", context.temp_allocator)
+	if !strings.has_prefix(endpoint, "unix:") do return
+	sock, dialed := local_socket.dial(endpoint[len("unix:"):])
+	if !dialed do return
+	defer local_socket.close(sock)
+	_ = local_socket.set_recv_timeout(sock, CTL_SANDBOX_PRE_STOP_TIMEOUT)
+	req := `{"v":1,"id":"sandbox-pre-stop","method":"` + contracts.SANDBOX_PRE_STOP_METHOD + `","params":{}}` + "\n"
+	if !sandboxchan.send_all(sock, transmute([]byte)req) do return
+	b: [1]byte
+	for _ in 0..<4096 {
+		n := local_socket.recv(sock, b[:])
+		if n <= 0 || b[0] == '\n' do break
+	}
+}
+
 ctl_sandbox_attach :: proc(sock: local_socket.Socket) -> bool {
 	req := `{"v":1,"id":"sandbox-attach","method":"` + contracts.SANDBOX_ATTACH_METHOD + `","params":{}}` + "\n"
 	if !sandboxchan.send_all(sock, transmute([]byte)req) do return false
@@ -278,6 +301,9 @@ Ctl_Sandbox_Stopper :: struct {
 	podman, container: string,
 	apple:             bool, // podman is Apple's container CLI
 	fake:              proc(pid: posix.pid_t),
+	// pre_stop runs at the wall-clock deadline, BEFORE the box is stopped: the
+	// bridge checkpoints the box's work (ctl_sandbox_pre_stop_request).
+	pre_stop:          proc(),
 }
 
 ctl_sandbox_stop_box :: proc(s: Ctl_Sandbox_Stopper, pid: posix.pid_t) {
@@ -335,6 +361,7 @@ ctl_sandbox_run :: proc(command: []string, wall_clock_s: int, close_after_fork: 
 			}
 			if r.stopped || r.timed_out {
 				stopping = true
+				if r.timed_out && stopper.pre_stop != nil do stopper.pre_stop()
 				ctl_sandbox_stop_box(stopper, pid)
 				kill_at = time.time_add(time.now(), CTL_SANDBOX_CLIENT_GRACE)
 			}

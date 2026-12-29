@@ -17,6 +17,10 @@ sandbox_image_ref_select :: proc(release_ref, env_override: string) -> string {
 // Local method a sandbox wrapper calls once to turn its bridge connection into
 // the instance's channel (bridge sandbox_launcher.odin).
 SANDBOX_ATTACH_METHOD :: "agent.sandbox.attach"
+// The wrapper asks the bridge to checkpoint the box before its wall-clock stop
+// (REQ-SBX-RES-3). Same caller authentication as attach; the reply is
+// {"checkpointed":bool} and the connection is closed.
+SANDBOX_PRE_STOP_METHOD :: "agent.sandbox.pre_stop"
 
 // macOS (Podman VM) launch path, docs/specs/sandboxed-agents.md §5.3 (MR2).
 // The Mac wrapper asks for the authenticated stream with

@@ -200,10 +200,10 @@ test_sandbox_reap_orphans_all_covers_both_stores :: proc(t: ^testing.T) {
 		sandbox_orphan_session_ender = saved_ender
 		for r in reaped do delete(r, runtime.heap_allocator()); delete(reaped); reaped = nil
 	}
-	sandbox_orphan_lister = proc(_: string) -> []string {
+	sandbox_orphan_lister = proc(_: string) -> ([]string, bool) {
 		ids := make([]string, 1, context.temp_allocator)
 		ids[0] = "inst_pod"
-		return ids
+		return ids, true
 	}
 	sandbox_container_reaper = proc(id: string) { append(&reaped, strings.clone(strings.concatenate({"podman:", id}, context.temp_allocator), runtime.heap_allocator())) }
 	sandbox_apple_orphan_lister = proc(_: string) -> []string {

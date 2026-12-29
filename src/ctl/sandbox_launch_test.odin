@@ -63,6 +63,17 @@ test_sandbox_launch_run_exit_and_wall_clock_stop :: proc(t: ^testing.T) {
 	testing.expect_value(t, stops, 1)
 	testing.expect(t, r2.exit_code == 128 + 15 || r2.exit_code == 143, fmt.tprintf("ended by the stop, got %d", r2.exit_code))
 	testing.expect(t, time.duration_seconds(time.since(start)) < 10, "promptly")
+	// R3: at the wall clock the bridge is asked to checkpoint BEFORE the stop.
+	@(static) order: [dynamic]string
+	clear(&order)
+	r3 := ctl_sandbox_run([]string{"/bin/sh", "-c", "sleep 30"}, 1, stopper = {
+		pre_stop = proc() { append(&order, "pre_stop") },
+		fake = proc(pid: posix.pid_t) { append(&order, "stop"); posix.kill(pid, .SIGTERM) },
+	})
+	testing.expect(t, r3.timed_out, "wall clock")
+	testing.expect_value(t, strings.join(order[:], ",", context.temp_allocator), "pre_stop,stop")
+	delete(order)
+	order = nil
 }
 
 @(test)

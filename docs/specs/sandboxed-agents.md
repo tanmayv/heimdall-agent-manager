@@ -345,12 +345,32 @@ Today `bridge_taskv2_enrich_lease_params` (`src/bridge/agent_taskv2_vcs.odin:256
 ### 5.7 Lifecycle, checkpoints and logs (G7, G8, C2)
 - **Spawn** happens when the hub sends `start_agent` for a sandbox instance. **Stop** happens on the existing agent stop: a lease block, idle, or a user stop. The bridge reaps the box before the PTY close: it is stopped, its exit code, OOM flag and output are recorded, and it is removed (§5.2, as implemented in M1.2). **Wake** is the existing taskv2 relaunch (`wake.odin` `effect_wake_lease` "launch"), which starts a fresh container with a fresh box clone. Context comes from TASK.md and chat.
 - **Checkpoint (C2):** inside the container, WIP is committed to `refs/checkpoints/<instance>` (**never the task branch**), then exported as a bundle and ingested by the host (§5.4, §5.4.1). If a container died without a checkpoint, the bridge can run a **throwaway recovery container** on the same box volume to make the bundle. The host still never opens the volume as a repository.
-  - **When:** before a graceful stop, and periodically. Proposal: on each lease heartbeat **or every 10 minutes**, whichever comes first (**open: user to confirm**).
+  - **When:** before a graceful stop, before the wall-clock stop, before a bridge-restart reap, and periodically: on each lease heartbeat (at most every 5 min) and on a 10 min bridge timer when something changed (decided; see the checkpoint triggers below).
   - **A kill loses:** uncommitted changes since the last checkpoint.
-  - **On relaunch:** the box clone is seeded from the latest checkpoint ref, if any.
+  - **On relaunch:** the box clone is seeded from the task branch, then the latest checkpoint is restored onto it, if any.
 - **Persisted before removal:** container stdout/stderr, exit code, OOM/limit flags and the egress log. They're kept under the bridge state dir. Proposed retention: **14 days or 200 MB per bridge**, whichever is hit first (**open: user to confirm**).
 - **Diagnosability:** the `sandbox_events` timeline (§5.10) answers "why hasn't my agent picked it up / why did it die".
 
+- **Checkpoint triggers (REQ-SBX-RES-3, R3; `src/bridge/sandbox_checkpoint.odin`):**
+  - Agent heartbeat: at most every 5 min. A heartbeat with nothing new gives its slot back.
+  - Task switch and graceful stop: unchanged.
+  - **Bridge timer:** a 60 s sweep checkpoints each seeded work box every **10 min** (user-approved cadence), only when something would be lost.
+    - Nothing to save means the tree equals HEAD's tree **and** HEAD is what the last checkpoint already holds, or HEAD is the seed point when there is no checkpoint yet.
+    - A clean tree with new local commits **is** checkpointed (tree = HEAD's, parent = HEAD), so the commits leave the box.
+  - **At the wall clock:** the wrapper (`ham-ctl sandbox launch`, Linux and the Mac VM path) calls `agent.sandbox.pre_stop` on `bridge.sock` at its deadline. It uses the same process-tree and launch-key authentication as attach, and waits up to 90 s for the checkpoint before it stops the box. `[bridge].sandbox_wall_clock_s` (60 s .. 8 h, shorten only) sets a shorter wall clock for tests and demos.
+  - **Before the bridge-restart reap:**
+    - A seed record (`sandbox-vcs/<instance>.json`, host-side, work boxes only, removed on stop) survives the old bridge process.
+    - A leftover box with work is checkpointed from it and reaped **before** the bridge connects to the hub, so the hub's reconnect check finds it gone and relaunches it. Records whose box is already gone are dropped. If the box listing fails (a `podman` error, or the VM still starting), it is retried twice, 2 s apart. If it still fails, **every record is kept** and nothing is reaped, so a box that is still running keeps its unsaved work for the next start.
+    - Without work to save, the reap stays off the start path.
+  - All box git operations are serialized **per instance** (striped mutexes): seeding and switching, and the heartbeat, submit/handoff, graceful-stop, sweep, pre-stop and reap checkpoints. A checkpoint of a task the box has left is dropped.
+- **Restore on relaunch:**
+  - The latest ingested checkpoint of each instance is indexed (`sandbox-checkpoints/<instance>.json`: task, repo, commit) and kept across stops. An index not written for 14 days (the `sandbox-logs` retention) is removed at bridge start; the checkpoint refs stay in the host repo.
+  - A fresh box seeded for the same instance and task gets it back. The task branch moves to the checkpoint's parent (the box's own commits), and the working tree gets the checkpoint's files, left uncommitted.
+  - Nothing is restored for another task, or when the checkpoint no longer descends from the task's seed point (a later handoff or rework).
+  - The restore is a `checkpoint`/ok event (`{"type":"restored"}`).
+- **Verified on the Mac (2026-12-20, local stack, Podman VM):**
+  - Wall clock (`sandbox_wall_clock_s = 180`): the pre-stop checkpoint was taken 1 s before the stop. R2 relaunched the box 30 s later, and the new box had the local commit and the uncommitted file back.
+  - Bridge restart: the leftover box was checkpointed before the reap. R2 relaunched it 31 s later, and the new box again had the local commit and the uncommitted file.
 - **Automatic relaunch (REQ-SBX-RES-1, R2):**
   - When a sandboxed agent that holds a lease stops, the hub parks the lease as `agent_not_running` and decides by itself what happens next (`src/hub/service/taskv2/recovery_sandbox.odin`).
   - The cause is read from the box's own events (`sandbox_events`, plaintext kind and decision), and only from the run that ended: events since the later of that run's `spawn` and the last automatic restart.

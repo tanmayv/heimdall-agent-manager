@@ -18,7 +18,7 @@ bridge_sandbox_spawn_argv :: proc(instance_id: string, agent_argv: []string, env
 bridge_sandbox_try_attach :: proc(line: string, caller: ^Caller_Conn, client: local_socket.Socket) -> Sandbox_Attach_Outcome {
 	method := bridge_local_extract_json_string(line, "method", "")
 	defer bridge_local_free_extracted(method)
-	return .Refused if method == contracts.SANDBOX_ATTACH_METHOD else .Not_Attach
+	return .Refused if method == contracts.SANDBOX_ATTACH_METHOD || method == contracts.SANDBOX_PRE_STOP_METHOD else .Not_Attach
 }
 bridge_sandbox_forget_launch :: proc(instance_id: string) {}
 bridge_sandbox_load_project_policy :: proc(instance_id, project_path: string) -> (bool, string) { return false, "sandboxed agents are not supported on this platform" }
