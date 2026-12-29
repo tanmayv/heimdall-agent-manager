@@ -35,7 +35,9 @@ function boundedSocketPath(socket: string, tmp = '/tmp') {
   for (const byte of bytes) hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 1099511628211n);
   return path.join(tmp, `heimdall-${process.getuid!()}`, `${hash.toString(16).padStart(16, '0')}.sock`);
 }
-export async function nativeMcpHub() {
+// options.hubEnv: extra environment for the Hub process only (e.g. a loopback
+// fake Worker for remote-bridge tests); the caller's HEIMDALL_* is scrubbed.
+export async function nativeMcpHub(options: { hubEnv?: Record<string, string> } = {}) {
   const operatorEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => ["PATH","HOME","HEIMDALL_AGENT_TOKEN","HEIMDALL_AGENT_INSTANCE_ID","HEIMDALL_BRIDGE_ENDPOINT"].includes(key)));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'heimdall-mcp-acceptance-')); fs.chmodSync(root, 0o700);
   const testHome = path.join(root, 'home'); fs.mkdirSync(testHome);
@@ -125,7 +127,7 @@ export async function nativeMcpHub() {
   await new Promise<void>(resolve => proxy.listen(port, bindAddress, resolve));
   console.log('TEST_SERVER ' + JSON.stringify({ base, certFile }));
   const keyFile = path.join(root, 'mcp-envelope.json'); fs.writeFileSync(keyFile, JSON.stringify({ keys: [{ id: 'acceptance', key_hex: randomBytes(32).toString('hex') }] }), { mode: 0o600 });
-  spawnOwned(hubBin, ['--listen', `127.0.0.1:${backendPort}`, '--db', path.join(root, 'hub.db'), '--ui-origin', base, '--public-app-origin', base, '--mcp-oauth-key-file', keyFile, '--billing-enforce-plan-limits', 'false'], root, { ...mock.hubEnv(base), ...nats.hubEnv }, 'hub.log');
+  spawnOwned(hubBin, ['--listen', `127.0.0.1:${backendPort}`, '--db', path.join(root, 'hub.db'), '--ui-origin', base, '--public-app-origin', base, '--mcp-oauth-key-file', keyFile, '--billing-enforce-plan-limits', 'false'], root, { ...mock.hubEnv(base), ...nats.hubEnv, ...options.hubEnv }, 'hub.log');
   await eventually(async () => { try { return (await fetch(base + '/api/v1/health')).ok ? true : undefined; } catch { return undefined; } }, 'Hub health');
   const session = await hubLogin(base, 'mcp-acceptance');
   const foreignRequest = async (method: string, target: string, body?: unknown) => {
