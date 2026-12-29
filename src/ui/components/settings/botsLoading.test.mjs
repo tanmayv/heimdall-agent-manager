@@ -111,6 +111,7 @@ for (const fail of [false, true]) {
           delete: ['DELETE', '/bots/me', 'delete-confirm-btn'] };
         if (action === 'disconnect') await h.click(prefix + 'telegram-disconnect-btn');
         if (action === 'delete') await h.click(prefix + 'delete-btn');
+        if (action === 'placement') await h.click(prefix + 'placement-toggle');
         const [method, suffix, id] = routes[action];
         h.hold(method, suffix, fail);
         await h.click(prefix + id, true);
@@ -138,7 +139,9 @@ test('initial bot and placement-options loads render shared spinners', async () 
     assert.ok(h.get(prefix + 'status'));
   }, bot(), '/bots/me');
   await fixture(async h => {
-    assert.ok(h.get(prefix + 'placement-toggle').closest('details').querySelector('[role="status"][aria-label="Loading…"]'));
+    // The collapsed header shows the spinner; the Save button appears once opened.
+    assert.ok(h.get(prefix + 'placement-toggle').querySelector('[role="status"][aria-label="Loading…"]'));
+    await h.click(prefix + 'placement-toggle');
     assert.equal(h.get(prefix + 'placement-save-btn').disabled, true);
     await h.release();
     assert.equal(h.get(prefix + 'placement-save-btn').disabled, false);
@@ -169,6 +172,7 @@ test('shared placement selects preserve machine, provider, model and tier wire v
       await act(async () => option.click());
       await h.settle();
     }
+    await h.click(prefix + 'placement-toggle');
     await choose('placement-bridge-0', 'Laptop');
     await choose('placement-provider-0', 'Claude');
     assert.equal(h.get(prefix + 'placement-model-0').disabled, false);

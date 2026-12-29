@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { cookieJsonFetch, cookieMutation } from '../../api/cookieFetch';
-import { Badge, Button, Input, Text } from '@ui';
+import { Badge, Button, Input, Panel, Text } from '@ui';
 import {
   CONTEXT_WINDOW_PRESETS,
   type ContextWindowEntry,
@@ -20,10 +20,14 @@ function entryKey(e: { provider: string; model: string }): string {
   return `${e.provider}\u0000${e.model}`;
 }
 
+/** The bridge's own sentence; its machine code (details.bridge_error) is not shown. */
 function errorText(err: any, fallback: string): string {
-  const code = err?.details?.bridge_error;
-  const message = String(err?.message || fallback);
-  return code && !message.includes(code) ? `${message} (${code})` : message;
+  const message = String(err?.message || '').trim();
+  return message || fallback;
+}
+
+function ErrorLine({ children, role }: { children: string; role: string }) {
+  return <div role="alert" data-role={role}><Text as="p" role="caption" tone="danger">{children}</Text></div>;
 }
 
 // Per-bridge context windows (optionally filtered to one provider): what each provider/model resolves to and where the
@@ -49,8 +53,8 @@ export default function BridgeContextWindows({ bridgeId, online, provider }: { b
         if (!active) return;
         const next = normalizeContextWindowState(data);
         if (next) setState(next);
-        else setLoadError('Bridge returned no context-window settings; it may need an update.');
-      }).catch((err: any) => { if (active) setLoadError(errorText(err, 'Could not load context windows')); });
+        else setLoadError('This bridge did not return its context windows. Update the bridge, then reopen this page.');
+      }).catch((err: any) => { if (active) setLoadError(errorText(err, 'Could not load context windows. Reopen this page to try again.')); });
     }
     return () => { active = false; };
   }, [path, online]);
@@ -73,7 +77,7 @@ export default function BridgeContextWindows({ bridgeId, online, provider }: { b
       setEditing(null);
       setCustom('');
     } catch (err: any) {
-      setSaveError(errorText(err, 'Could not save the context window'));
+      setSaveError(errorText(err, 'Could not save the context window. Try again.'));
     } finally {
       setSaving(false);
     }
@@ -105,17 +109,17 @@ export default function BridgeContextWindows({ bridgeId, online, provider }: { b
       The context meter turns amber at {state.warn_pct}% of the window (display only; nothing is sent to the agent), and at {state.rollover_pct}% the agent rolls over: it restarts with a fresh context.
       {missing > 0 ? ` ${missing} model${missing === 1 ? ' is' : 's are'} not in the shipped config and use${missing === 1 ? 's' : ''} the ${formatContextWindow(state.default_window)} default.` : ''}
     </Text> : null}
-    {loadError ? <p role="alert" className="text-caption text-danger">{loadError}</p> : null}
+    {loadError ? <ErrorLine role="context-window-load-error">{loadError}</ErrorLine> : null}
     {state && windows.length === 0 ? <Text as="p" role="caption" tone="muted">{provider ? `No ${provider} models known on this bridge yet.` : 'No provider models known on this bridge yet.'}</Text> : null}
     {state && windows.length > 0 ? <ul className="flex flex-col gap-1" aria-label="Context windows by provider and model">
       {windows.map((w) => {
         const key = entryKey(w);
         const open = editing === key;
-        const isDefault = w.source === 'default';
+        // A model on the default window is flagged by its warning-tone source badge.
         return <li key={key}
           data-debug-id={`settings-bridge-context-window-${w.provider}-${w.model}`}
-          data-source={w.source}
-          className={`flex flex-col gap-2 rounded-md border px-2 py-1.5 ${isDefault ? 'border-warning-soft bg-warning-soft/30' : 'border-subtle'}`}>
+          data-source={w.source}>
+          <Panel padding="sm" className="flex flex-col gap-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 flex-col">
               <Text as="span" role="label" truncate>{w.provider} / {w.model}</Text>
@@ -152,12 +156,13 @@ export default function BridgeContextWindows({ bridgeId, online, provider }: { b
                 onChange={(v) => { setCustom(v); if (customError) setCustomError(''); }} />
               <Button size="sm" type="submit" disabled={saving}>Set</Button>
             </form>
-            {customError ? <p role="alert" className="text-caption text-danger" data-role="context-window-custom-error">{customError}</p> : null}
+            {customError ? <ErrorLine role="context-window-custom-error">{customError}</ErrorLine> : null}
             <Text as="p" role="caption" tone="muted">Minimum {formatContextWindow(state.min_window)} tokens.</Text>
           </div> : null}
+          </Panel>
         </li>;
       })}
     </ul> : null}
-    {saveError ? <p role="alert" className="text-caption text-danger" data-role="context-window-save-error">{saveError}</p> : null}
+    {saveError ? <ErrorLine role="context-window-save-error">{saveError}</ErrorLine> : null}
   </div>;
 }

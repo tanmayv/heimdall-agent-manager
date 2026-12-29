@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import {
   categoryEnabled,
@@ -28,7 +28,8 @@ import {
   resubscribeWithCurrentKey,
 } from '../../services/pushSubscriptionService';
 import { showToast } from '../../store/toastSlice';
-import { Button, IconButton, Panel, PageShell, Select, Toggle } from '@ui';
+import { Button, IconButton, Panel, SectionHeader, Select, StatusPill, Text, Toggle } from '@ui';
+import { SETTINGS_TAP_TARGET, SettingsRow } from './SettingsRow';
 import { isUiSoundChoice, UI_SOUND_EVENTS, UI_SOUND_LABELS, type UiSoundEvent } from '../../services/uiSounds/preferences';
 import { previewUiSound, previewVoiceCommandCue } from '../../services/uiSounds/playback';
 
@@ -36,7 +37,7 @@ const SOUND_EVENTS = Object.entries(UI_SOUND_EVENTS) as [UiSoundEvent, string][]
 
 const CATEGORY_LABELS: Array<{ key: NotificationCategory; label: string; description: string }> = [
   { key: 'chat', label: 'Chat messages', description: 'New messages directed to you, nudges, and mentions.' },
-  { key: 'attention', label: 'Needs attention', description: 'Agent questions/approvals and pending merge decisions.' },
+  { key: 'attention', label: 'Needs attention', description: 'Questions, approvals and merge decisions waiting for you.' },
 ];
 
 // H11: the sample plan the Send-test-notification button fires through the real
@@ -227,77 +228,86 @@ export default function NotificationsPanel() {
 
   const statusLine = electron
     ? supported
-      ? 'Native desktop notifications are available. Your system notification settings control banners and sounds.'
-      : 'Native notifications are unavailable in this desktop session. Update the desktop app and check your system notification service.'
+      ? 'Your system notification settings control banners and sounds.'
+      : 'Notifications are unavailable in this desktop session. Update the desktop app, then check your system notification settings.'
     : !supported
-      ? 'This browser does not support the Web Notifications API. Notifications are unavailable here.'
+      ? 'This browser cannot show notifications. Use another browser or the desktop app.'
       : state.permission === 'denied'
-        ? 'Notifications are blocked for this site. Re-enable them in your browser site settings, then reload.'
+        ? 'Notifications are blocked for this site. Allow them in your browser’s site settings, then reload.'
         : state.permission === 'granted'
-          ? 'Permission granted. You will be notified while this tab is open in the background.'
-          : 'Permission not requested yet. Turn on notifications to grant permission.';
+          ? 'You are notified while this tab is open in the background.'
+          : 'Turn on to let this browser show notifications.';
+  const masterLabel = electron ? 'Desktop notifications' : 'Browser notifications';
 
   return (
-    <PageShell
-      title="Notifications"
-      description="Get native notifications for important events. Notifications for the conversation you are viewing are suppressed while the app is focused."
-    >
-      <div data-debug-id="settings-notifications-panel" className="space-y-5 text-left">
+    <div data-debug-id="settings-notifications-panel" className="space-y-6 text-left">
       <Panel>
-        <div className="flex items-start justify-between gap-4">
-          <div>
-            <div className="font-semibold text-primary">{electron ? 'Enable desktop notifications' : 'Enable browser notifications'}</div>
-            <p className="mt-1 text-sm text-muted" data-debug-id="settings-notifications-status">{statusLine}</p>
-          </div>
-          <Toggle
+        <SettingsRow
+          label={masterLabel}
+          description={<span data-debug-id="settings-notifications-status">{statusLine}</span>}
+          control={<Toggle
             checked={state.enabled}
             onChange={onMasterToggle}
             disabled={masterDisabled}
+            mobileTouchTarget
             data-debug-id="settings-notifications-master-toggle"
             aria-label={electron ? 'Enable desktop notifications' : 'Enable browser notifications'}
-          />
-        </div>
+          />}
+        />
+        <SettingsRow
+          className="mt-3 border-t border-subtle"
+          label="Test notification"
+          description="Send a sample to check that notifications reach you. An in-app message reports the result."
+          control={<Button
+            variant="secondary"
+            size="sm"
+            className={SETTINGS_TAP_TARGET}
+            data-debug-id="settings-notifications-test-btn"
+            onClick={() => void onSendTest()}
+          >
+            Send test
+          </Button>}
+        />
       </Panel>
 
-      <Panel className={state.enabled ? '' : 'opacity-50'}>
-        <div className="mb-3 text-sm font-semibold text-primary">Categories</div>
-        <div className="space-y-3">
+      <Panel>
+        <SectionHeader title="Notify me about" className="mb-3" />
+        <div className="divide-y divide-subtle">
           {CATEGORY_LABELS.map((cat) => (
-            <div key={cat.key} className="flex items-start justify-between gap-4">
-              <div>
-                <div className="text-sm font-medium text-primary">{cat.label}</div>
-                <p className="mt-0.5 text-xs text-muted">{cat.description}</p>
-              </div>
-              <Toggle
+            <SettingsRow
+              key={cat.key}
+              label={cat.label}
+              description={cat.description}
+              control={<Toggle
                 checked={categoryEnabled(state, cat.key)}
                 onChange={(next) => dispatch(notificationCategorySet({ category: cat.key, enabled: next }))}
                 disabled={!state.enabled}
+                mobileTouchTarget
                 data-debug-id={`settings-notifications-category-${cat.key}`}
                 aria-label={cat.label}
-              />
-            </div>
+              />}
+            />
           ))}
         </div>
       </Panel>
 
       <Panel>
-        <div className="flex items-start justify-between gap-4">
-          <div>
-            <h3 className="font-semibold text-primary">Sounds</h3>
-            <p className="mt-1 text-sm text-muted">Play sounds while the app is open. This is separate from system notifications.</p>
-          </div>
-          <Toggle
+        <SectionHeader
+          title="Sounds"
+          description="Play sounds while the app is open, separately from notifications."
+          actions={<Toggle
             checked={state.sounds.enabled}
             onChange={(enabled) => dispatch(uiSoundsEnabledSet(enabled))}
             aria-label="Enable app sounds"
-          />
-        </div>
+            mobileTouchTarget
+          />}
+        />
         <div className="mt-4 grid gap-3">
           {SOUND_EVENTS.map(([event, label]) => {
             const choice = state.sounds.choices[event];
             return (
               <div key={event} className="grid items-center gap-1 sm:grid-cols-2 sm:gap-3">
-                <span className="text-sm font-medium text-primary">{label}</span>
+                <Text as="span" role="body" className="font-medium">{label}</Text>
                 <div className="flex min-w-0 items-center gap-2">
                   <Select
                     className="min-w-0 flex-1"
@@ -323,12 +333,13 @@ export default function NotificationsPanel() {
             );
           })}
           <div className="grid items-center gap-1 sm:grid-cols-2 sm:gap-3">
-            <span className="text-sm font-medium text-primary">Voice command</span>
+            <Text as="span" role="body" className="font-medium">Voice command</Text>
             <div className="flex min-w-0 items-center justify-between gap-2">
               <Toggle
                 checked={state.sounds.voiceCommandEnabled}
                 onChange={enabled => dispatch(voiceCommandSoundEnabledSet(enabled))}
                 aria-label="Voice command sound"
+                mobileTouchTarget
                 data-debug-id="settings-notifications-toggle-voice-command"
               />
               <IconButton
@@ -344,103 +355,56 @@ export default function NotificationsPanel() {
       </Panel>
 
       <Panel>
-        <div className="flex items-start justify-between gap-4">
-          <div>
-            <div className="font-semibold text-primary">Test notifications</div>
-            <p className="mt-1 text-sm text-muted">
-              Send a sample notification to check native delivery. Your system settings control banner visibility;
-              an in-app toast reports the result every time.
-            </p>
-          </div>
-          <Button
-            variant="primary"
-            data-debug-id="settings-notifications-test-btn"
-            onClick={() => void onSendTest()}
-            className="shrink-0"
+        <SectionHeader
+          title="Background push"
+          description="Checks that this browser’s push subscription uses the server’s current key. If the keys differ, notifications do not arrive while the app is closed."
+          actions={pushDiagAvailable ? <Button
+            variant="secondary"
+            size="sm"
+            className={SETTINGS_TAP_TARGET}
+            data-debug-id="settings-push-resubscribe-btn"
+            onClick={() => void onResubscribe()}
+            loading={resubscribing}
           >
-            Send test notification
-          </Button>
-        </div>
-      </Panel>
-
-      <Panel>
-        <div className="mb-3">
-          <div className="font-semibold text-primary">Web Push diagnostics</div>
-          <p className="mt-1 text-sm text-muted">
-            Compare the VAPID public key your browser&apos;s active push subscription is bound to against the server&apos;s
-            current key. A mismatch (e.g. after a server key rotation) causes the push service to reject deliveries.
-          </p>
-        </div>
+            Re-subscribe
+          </Button> : undefined}
+        />
 
         {!pushDiagAvailable ? (
-          <p className="text-sm text-muted" data-debug-id="settings-push-unavailable">
-            Web Push isn&apos;t available in this context.
-          </p>
+          <Text as="p" role="body-sm" tone="muted" className="mt-3" data-debug-id="settings-push-unavailable">
+            Background push is not available here.
+          </Text>
         ) : (
-          <div className="space-y-3">
-            <div className="flex items-center justify-between gap-4">
-              <span className="text-sm text-muted">Status</span>
-              <span
-                data-debug-id="settings-push-match-badge"
-                className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-                  pushDiag?.status === 'MATCH'
-                    ? 'bg-success-soft text-success'
-                    : pushDiag?.status === 'MISMATCH'
-                      ? 'bg-danger-soft text-danger'
-                      : 'bg-neutral-soft text-muted'
-                }`}
-              >
-                {pushDiag?.status ?? '…'}
-              </span>
-            </div>
-
-            <div className="flex items-center justify-between gap-4">
-              <span className="text-sm text-muted">Server key</span>
-              <span
-                data-debug-id="settings-push-server-key"
-                title={pushDiag?.serverKey || ''}
-                className="font-mono text-xs text-primary"
-              >
-                {truncateKey(pushDiag?.serverKey ?? '')}
-              </span>
-            </div>
-
-            <div className="flex items-center justify-between gap-4">
-              <span className="text-sm text-muted">Frontend key</span>
-              <span
-                data-debug-id="settings-push-frontend-key"
-                title={pushDiag?.frontendKey || ''}
-                className="font-mono text-xs text-primary"
-              >
-                {truncateKey(pushDiag?.frontendKey ?? '')}
-              </span>
-            </div>
-
-            <div className="flex items-center justify-between gap-4">
-              <span className="text-sm text-muted">Endpoint host</span>
-              <span
-                data-debug-id="settings-push-endpoint-host"
-                className="font-mono text-xs text-primary"
-              >
-                {pushDiag?.endpointHost || '—'}
-              </span>
-            </div>
-
-            <div className="flex justify-end pt-1">
-              <Button
-                variant="primary"
-                data-debug-id="settings-push-resubscribe-btn"
-                onClick={() => void onResubscribe()}
-                disabled={resubscribing}
-                className="shrink-0"
-              >
-                {resubscribing ? 'Re-subscribing…' : 'Re-subscribe with current key'}
-              </Button>
-            </div>
-          </div>
+          <dl className="mt-4 space-y-3">
+            <PushDiagnosticRow label="Status">
+              <StatusPill data-debug-id="settings-push-match-badge" tone={pushDiag ? PUSH_STATUS_TONE[pushDiag.status] : 'neutral'}>
+                {pushDiag ? PUSH_STATUS_LABEL[pushDiag.status] : 'Checking…'}
+              </StatusPill>
+            </PushDiagnosticRow>
+            <PushDiagnosticRow label="Server key">
+              <Text as="code" role="code-sm" data-debug-id="settings-push-server-key" title={pushDiag?.serverKey || ''}>{truncateKey(pushDiag?.serverKey ?? '')}</Text>
+            </PushDiagnosticRow>
+            <PushDiagnosticRow label="This browser’s key">
+              <Text as="code" role="code-sm" data-debug-id="settings-push-frontend-key" title={pushDiag?.frontendKey || ''}>{truncateKey(pushDiag?.frontendKey ?? '')}</Text>
+            </PushDiagnosticRow>
+            <PushDiagnosticRow label="Push service">
+              <Text as="code" role="code-sm" data-debug-id="settings-push-endpoint-host">{pushDiag?.endpointHost || '—'}</Text>
+            </PushDiagnosticRow>
+          </dl>
         )}
       </Panel>
-      </div>
-    </PageShell>
+    </div>
+  );
+}
+
+const PUSH_STATUS_LABEL: Record<PushKeyStatus, string> = { MATCH: 'Keys match', MISMATCH: 'Keys differ', 'NO SUBSCRIPTION': 'Not subscribed' };
+const PUSH_STATUS_TONE = { MATCH: 'success', MISMATCH: 'danger', 'NO SUBSCRIPTION': 'neutral' } as const;
+
+function PushDiagnosticRow({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+      <dt><Text as="span" role="body-sm" tone="muted">{label}</Text></dt>
+      <dd className="min-w-0 [overflow-wrap:anywhere]">{children}</dd>
+    </div>
   );
 }

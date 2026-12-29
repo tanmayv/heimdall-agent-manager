@@ -19,6 +19,18 @@ export function resolveSettingsTab(path: string): string {
   return sub;
 }
 
+/**
+ * Settings routes that are not a Settings tab and live on their own page now, or null.
+ * `/settings/projects[/<id>]` (old links, command-palette project hits) opens the Projects
+ * page instead of a Settings modal that has no Projects tab.
+ */
+export function settingsRouteRedirect(path: string): string | null {
+  const cleanPath = (path.startsWith('#') ? path.slice(1) : path).split('?')[0];
+  if (cleanPath === '/settings/projects' || cleanPath === '/settings/projects/') return '/projects';
+  if (cleanPath.startsWith('/settings/projects/')) return `/projects/${cleanPath.slice('/settings/projects/'.length)}`;
+  return null;
+}
+
 export function normalizeSettingsTab(tab?: string): string {
   if (!tab || tab === 'general') return DEFAULT_SETTINGS_TAB;
   // REQ-ENR-11: Workspace Settings was replaced by Bridges; old links land there.

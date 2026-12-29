@@ -394,6 +394,9 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 		return Bridge_Command_Spec{class = .Background, priority = .Background, key_kind = .Shell, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 4, retry_safe = true}, true
 	case "bridge_update":
 		return Bridge_Command_Spec{class = .Exclusive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 64}, true
+	case contracts.BRIDGE_RESTART_COMMAND:
+		// Stops the PTY host (TERM grace + KILL grace) and spawns the detached restart.
+		return Bridge_Command_Spec{class = .Exclusive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 64}, true
 	case "bridge_uninstall":
 		return Bridge_Command_Spec{class = .Exclusive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 15_000, cost_units = 64}, true
 	case "session_projects":
@@ -448,6 +451,7 @@ bridge_command_may_spawn_process :: proc(command_type: string) -> bool {
 	       command_type == "lsp_start" ||
 	       command_type == "bridge_update" ||
 	       command_type == "bridge_uninstall" ||
+	       command_type == contracts.BRIDGE_RESTART_COMMAND ||
 	       command_type == "delivery_query" ||
 	       command_type == "delivery_probe" ||
 	       strings.has_prefix(command_type, "vcs_")
@@ -463,7 +467,8 @@ bridge_command_ordering_key :: proc(command_type, text: string) -> string {
 		defer delete(prov)
 		if prov != "" do return strings.concatenate({"provider-ext-install:", prov})
 		return strings.clone("provider-ext-install")
-	case "bridge_update", "bridge_uninstall": return strings.clone("bridge-update")
+	// A restart is serialized with updates and uninstalls: never two at once.
+	case "bridge_update", "bridge_uninstall", contracts.BRIDGE_RESTART_COMMAND: return strings.clone("bridge-update")
 	case "bridge_unseal", "set_telemetry", "auto_update_config", "browser_config", contracts.BRIDGE_EMBEDDING_CONFIG_COMMAND: return strings.clone("bridge-control")
 	case "provider_profile_op": return strings.clone("provider-profiles")
 	case "voice_secret_put": return strings.clone("voice-secrets")

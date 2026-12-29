@@ -99,7 +99,7 @@ test('list, editor with inline cooldown + Retry now, reorder, and the empty stat
     await settle();
 
     // 1. The list: name, "<pick> · N models", provider badges, the help caption and New group.
-    assert.equal(q('settings-desktop-content')!.querySelector('h2')?.textContent?.trim(), 'Provider groups');
+    assert.equal(q('settings-desktop-content')!.querySelector('h1')?.textContent?.trim(), 'Provider groups');
     assert.ok(q('provider-groups-new'), 'New group sits in the header');
     assert.match(q('provider-group-row-pg_fast')!.textContent!, /Fast codingIn order · 3 models/);
     assert.match(q('provider-group-row-pg_cheap')!.textContent!, /Cheap reviewsTake turns · 2 models/);
@@ -111,11 +111,13 @@ test('list, editor with inline cooldown + Retry now, reorder, and the empty stat
     await settle();
     assert.equal(win.location.hash, '#/settings/provider-groups?group=pg_fast');
     assert.ok(q('provider-group-editor'));
+    assert.equal(q('settings-desktop-content')!.querySelector('h1')?.textContent?.trim(), 'Fast coding', 'the header names the group; the back button says "Provider groups"');
+    assert.equal(win.document.activeElement, q('settings-desktop-content')!.querySelector('h1'), 'drilling in moves focus to the new title');
     assert.equal(q('provider-groups-new'), null, 'New group leaves the header while editing');
     assert.equal((q('provider-group-editor-name') as HTMLInputElement).value, 'Fast coding');
-    const radios = Array.from(q('provider-group-editor-strategy')!.querySelectorAll('[role="radio"]')) as HTMLElement[];
-    assert.deepEqual(radios.map((r) => r.textContent), ['In order', 'Take turns', 'Least recent', 'Most recent']);
-    assert.equal(radios[0].getAttribute('aria-checked'), 'true');
+    const radios = Array.from(q('provider-group-editor-strategy')!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+    assert.deepEqual(radios.map((r) => r.closest('label')?.textContent), ['In order', 'Take turns', 'Least recent', 'Most recent']);
+    assert.equal(radios[0].checked, true);
     assert.match(q('provider-group-editor-entry-0')!.textContent!, /Claude Code/);
     assert.match(q('provider-group-editor-entry-1-paused')!.textContent!, /Paused: quota·Retry now/);
     assert.equal(q('provider-group-editor-entry-0-paused'), null);
@@ -165,6 +167,7 @@ test('list, editor with inline cooldown + Retry now, reorder, and the empty stat
     await act(async () => { q('provider-group-editor-back')!.click(); await tick(); });
     await settle();
     assert.ok(q('provider-groups-list'));
+    assert.equal(q('settings-desktop-content')!.querySelector('h1')?.textContent?.trim(), 'Provider groups');
 
     // 3. No groups: the clean empty state with its own New group.
     groups = [];

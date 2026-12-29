@@ -64,17 +64,22 @@ async function setup(t: import('node:test').TestContext, seed = false, probeCall
     return node;
   }
   const click = (id: string, afterClick?: Promise<void>) => act(async () => { control(id).click(); await afterClick; });
-  const fill = (id: string, value: string) => act(async () => {
+  const fill = async (id: string, value: string) => {
     const node = control(id);
-    if (node.tagName === 'SELECT') {
-      (node as unknown as HTMLSelectElement).value = value;
-      node.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
-    } else {
+    if (node.getAttribute('role') === 'combobox') {
+      // DS Select: open it, then pick the option with that value.
+      await act(async () => node.click());
+      const option = Array.from(document.querySelectorAll<HTMLElement>('[role="option"]')).find(item => item.dataset.value === value);
+      assert.ok(option, `missing option ${value} for ${id}`);
+      await act(async () => option.click());
+      return;
+    }
+    await act(async () => {
       const proto = node.tagName === 'TEXTAREA' ? dom.window.HTMLTextAreaElement.prototype : dom.window.HTMLInputElement.prototype;
       Object.getOwnPropertyDescriptor(proto, 'value')!.set!.call(node, value);
       node.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
-    }
-  });
+    });
+  };
   const content = (id: string) => control<HTMLElement>(id).textContent ?? '';
   const expectSave = (method: string, path: string) => {
     const request = fixture.requests.findLast(item => item.method === method && item.path === '/api/v1' + path);
@@ -87,7 +92,18 @@ async function setup(t: import('node:test').TestContext, seed = false, probeCall
     assert.ok(option, 'missing option ' + label);
     await act(async () => option.click());
   }
-  return { ...fixture, keyring, control, click, fill, content, expectSave, choose };
+  /** A DS Select's options (opens and closes it): value, text and whether it is the selected one. */
+  async function options(id: string) {
+    await click(id);
+    const list = Array.from(document.querySelectorAll<HTMLElement>('[role="option"]')).map(item => ({
+      value: item.dataset.value ?? '', text: item.textContent ?? '', selected: item.getAttribute('aria-selected') === 'true',
+    }));
+    await click(id);
+    return list;
+  }
+  // The DS Select trigger mirrors its value in data-value (also when disabled).
+  const selected = async (id: string) => control<HTMLElement>(id).dataset.value ?? '';
+  return { ...fixture, keyring, control, click, fill, content, expectSave, choose, options, selected };
 }
 
 const uiTest = (name: string, run: (t: import('node:test').TestContext) => Promise<void>) => test(name, { timeout: 5000 }, run);
@@ -117,15 +133,15 @@ uiTest('create and edit a Ninjy app without losing its environment or using a TC
   await ui.fill('voice-provider-name', 'Speech on an app');
   await ui.fill('voice-location-app', 'app_speech');
   await ui.fill('voice-location-environment', 'dev');
-  assert.doesNotMatch(ui.content('voice-location-service'), /not-http/);
+  assert.equal((await ui.options('voice-location-service')).some(item => /not-http/.test(item.text)), false);
   await ui.fill('voice-location-service', 'speech-dev');
   await ui.click('voice-provider-save');
   assert.deepEqual(ui.expectSave('POST', '/voice/providers').location, { kind: 'app', app_id: 'app_speech', env: 'dev', service: 'speech-dev' });
   await ui.click('voice-provider-edit-vp_added_1');
-  assert.equal(ui.control('voice-location-service').value, 'speech-dev');
+  assert.equal(await ui.selected('voice-location-service'), 'speech-dev');
   await ui.fill('voice-location-environment', 'prod');
-  assert.equal(ui.control('voice-location-service').value, '');
-  assert.doesNotMatch(ui.content('voice-location-service'), /speech-dev/);
+  assert.equal(await ui.selected('voice-location-service'), '');
+  assert.equal((await ui.options('voice-location-service')).some(item => /speech-dev/.test(item.text)), false);
   await ui.fill('voice-location-service', 'speech');
   await ui.click('voice-provider-save');
   assert.deepEqual(ui.expectSave('PUT', '/voice/providers/vp_added_1').location, { kind: 'app', app_id: 'app_speech', env: 'prod', service: 'speech' });
@@ -400,6 +416,7 @@ uiTest('preserve an enrolled speaker lock when saving an unrelated voice setting
     embedding: [1, ...Array(SPEAKER_DIM - 1).fill(0)], seconds: 29, enrolled_at: '2026-12-04T07:00:00Z',
   };
   const ui = await setup(t, true, false, false, speakerLock);
+  await ui.click('voice-profile-timing-summary');
   await ui.fill('voice-profile-auto-hangup', '15');
   await ui.click('voice-profile-save');
   const saved = ui.expectSave('PUT', '/voice/profile');
@@ -442,9 +459,9 @@ uiTest('configure ElevenLabs Scribe with a batch model and a sealed key', async 
   const key = 'fixture-scribe-key-only';
   await ui.click('voice-provider-add');
   await ui.fill('voice-provider-name', 'ElevenLabs transcription');
-  assert.match(ui.content('voice-provider-protocol'), /ElevenLabs speech-to-text/);
+  assert.ok((await ui.options('voice-provider-protocol')).some(item => /ElevenLabs speech-to-text/.test(item.text)));
   await ui.fill('voice-provider-protocol', 'elevenlabs-speech-to-text');
-  assert.equal(ui.control('voice-provider-auth-style').value, 'header');
+  assert.equal(await ui.selected('voice-provider-auth-style'), 'header');
   assert.equal(ui.control('voice-provider-auth-name').value, 'xi-api-key');
   assert.equal(ui.control('voice-provider-model').value, 'scribe_v2');
   assert.equal(ui.control('voice-provider-base-path').value, '/v1');
@@ -468,10 +485,11 @@ uiTest('configure ElevenLabs with sealed key and the selected voice for speech t
   await ui.click('voice-provider-add');
   await ui.fill('voice-provider-name', 'ElevenLabs voice');
   await ui.fill('voice-provider-kind', 'tts');
-  assert.match(ui.content('voice-provider-protocol'), /ElevenLabs streaming/);
-  assert.doesNotMatch(ui.content('voice-provider-protocol'), /not available/);
+  const protocols = (await ui.options('voice-provider-protocol')).map(item => item.text).join('\n');
+  assert.match(protocols, /ElevenLabs streaming/);
+  assert.doesNotMatch(protocols, /not available/);
   await ui.fill('voice-provider-protocol', 'elevenlabs-stream-input');
-  assert.equal(ui.control('voice-provider-auth-style').value, 'header');
+  assert.equal(await ui.selected('voice-provider-auth-style'), 'header');
   assert.equal(ui.control('voice-provider-auth-name').value, 'xi-api-key');
   assert.equal(ui.control('voice-location-url').value, 'https://api.elevenlabs.io');
   await ui.fill('voice-location-bridge-id', voiceFixtureBridge);
@@ -630,7 +648,7 @@ for (const live of [
     await ui.click('voice-provider-add');
     await ui.fill('voice-provider-name', 'Live transcription');
     await ui.fill('voice-provider-protocol', live.protocol);
-    assert.equal(ui.control('voice-provider-auth-style').value, live.authStyle);
+    assert.equal(await ui.selected('voice-provider-auth-style'), live.authStyle);
     assert.equal(ui.control('voice-provider-base-path').value, '/v1');
     assert.equal(ui.control('voice-location-url').value, live.url);
     await ui.fill('voice-location-bridge-id', voiceFixtureBridge);

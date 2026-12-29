@@ -1,4 +1,4 @@
-import { Alert, Button, FormField, Panel, Select, Spinner, Text } from '@ui';
+import { Accordion, Alert, Button, FormField, Panel, Select, Spinner, Text } from '@ui';
 import { useRef, useState } from 'react';
 import { useGetBotPlacementQuery, useGetBotPlacementOptionsQuery, usePutBotPlacementMutation, type BotPlacementCandidate } from '../../api/endpoints/bots';
 import { apiErrorText } from '../../api/cookieFetch';
@@ -51,8 +51,10 @@ export default function BotPlacementEditor() {
         ? 'Placement changed elsewhere. Reload and try again.' : apiErrorText(e));
     } finally { pending.current = false; }
   }
-  return <Panel className="min-w-0"><details className="space-y-3">
-    <summary data-debug-id="settings-bots-placement-toggle" className="cursor-pointer"><span className="inline-flex items-center gap-2"><Text as="span" role="title">Where your bot runs</Text>{placement.isLoading || options.isLoading ? <Spinner size="sm" /> : null}</span></summary>
+  // The Panel already draws the frame; drop the Accordion's own top/bottom rule.
+  return <Panel padding="sm" className="min-w-0"><Accordion className="border-y-0">
+    <Accordion.Item value="placement" debugId="settings-bots-placement-toggle" title={<span className="inline-flex items-center gap-2"><Text as="span" role="title">Where your bot runs</Text>{placement.isLoading || options.isLoading ? <Spinner size="sm" /> : null}</span>}>
+    <div className="space-y-3">
     <Text role="body-sm" tone="muted">By default your bot can use any of your machines and models.</Text>
     {placement.isError || options.isError ? <Alert tone="danger">{apiErrorText(placement.error || options.error)}</Alert> : null}
     {placement.isLoading || options.isLoading ? <div className="flex justify-center py-6"><Spinner /></div> : null}
@@ -93,5 +95,7 @@ export default function BotPlacementEditor() {
       <Button variant="primary" type="button" loading={saving.isLoading} data-debug-id="settings-bots-placement-save-btn" disabled={!placement.data || !options.data || saving.isLoading} onClick={save}>Save</Button>
     </div>
     {error ? <div data-debug-id="settings-bots-placement-error"><Alert tone="danger">{error}</Alert></div> : null}
-  </details></Panel>;
+    </div>
+    </Accordion.Item>
+  </Accordion></Panel>;
 }

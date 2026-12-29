@@ -1,10 +1,20 @@
 import { useRef, useState } from 'react';
-import { Input, Panel, Text, Toggle } from '@ui';
+import { flushSync } from 'react-dom';
+import { Input, Panel, SectionHeader, Text, Toggle } from '@ui';
 import { apiErrorText } from '../../../api/cookieFetch';
 import { voiceApi, type VoiceKind, type VoiceProfile, type VoiceProvider } from '../../../api/voice';
 import { DEFAULT_BARGE_IN_MS, MAX_BARGE_IN_MS } from '../../../services/voice/vadSettings';
 import { SpeakerLockSettings } from './SpeakerLockSettings';
-import { VoiceButton, VoiceCheckbox, VoiceDisclosure, VoiceField, VoiceIssue, VoiceSelect, voiceGrid } from './VoiceFields';
+import { VoiceButton, VoiceCheckbox, VoiceField, VoiceIssue, VoiceSection, VoiceSelect, voiceGrid } from './VoiceFields';
+
+const inRange = (value: number | undefined, min: number, max: number) => typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
+
+/** Same limits as the inputs in "Voice detection and call behavior". */
+function timingValid(profile: VoiceProfile): boolean {
+  const { vad } = profile;
+  return inRange(vad.threshold, 0, 1) && inRange(vad.min_speech_ms, 0, 5000) && inRange(vad.silence_ms, 1, 10000)
+    && inRange(vad.barge_in_ms ?? DEFAULT_BARGE_IN_MS, 1, MAX_BARGE_IN_MS) && inRange(profile.auto_hangup_min, 0, 1440);
+}
 
 export function VoiceProfileEditor({ initial, providers, onSave }: {
   initial: VoiceProfile; providers: VoiceProvider[]; onSave: (profile: VoiceProfile) => void;
@@ -18,6 +28,7 @@ export function VoiceProfileEditor({ initial, providers, onSave }: {
   const [busy, setBusy] = useState(false);
   const [speakerBusy, setSpeakerBusy] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [timingOpen, setTimingOpen] = useState(false);
 
   function patch(value: Partial<VoiceProfile>) {
     setProfile(previous => ({ ...previous, ...value }));
@@ -51,7 +62,7 @@ export function VoiceProfileEditor({ initial, providers, onSave }: {
     const key = kind === 'stt' ? 'stt_provider_id' : 'tts_provider_id';
     const eligible = providers.filter(provider => provider.config.kind === kind);
     const selected = profile[key];
-    return <VoiceField label={label}><VoiceSelect value={selected} onChange={e => patch({ [key]: e.target.value })}
+    return <VoiceField label={label}><VoiceSelect value={selected} onChange={id => patch({ [key]: id })}
       data-debug-id={'voice-profile-provider-' + kind}>
       <option value="">None configured</option>
       {selected && !eligible.some(provider => provider.id === selected) && <option value={selected}>Unavailable provider (saved)</option>}
@@ -60,7 +71,7 @@ export function VoiceProfileEditor({ initial, providers, onSave }: {
   };
 
   return <Panel className="min-w-0 space-y-3" data-debug-id="voice-profile">
-    <Text as="h3" role="heading">Voice profile</Text>
+    <SectionHeader title="Voice profile" />
     <form onSubmit={e => { e.preventDefault(); void save(); }} data-debug-id="voice-profile-form">
       <fieldset disabled={busy} className="min-w-0 space-y-4">
         <div className="flex items-start justify-between gap-3 border-b border-subtle pb-3">
@@ -74,8 +85,7 @@ export function VoiceProfileEditor({ initial, providers, onSave }: {
         <div className={voiceGrid}>
           {providerPicker('stt', 'Speech-to-text provider')}
           {providerPicker('tts', 'Text-to-speech provider')}
-          <VoiceField label="Language"><VoiceSelect value={mode} onChange={e => {
-            const value = e.target.value;
+          <VoiceField label="Language"><VoiceSelect value={mode} onChange={value => {
             setMode(value);
             patch({ language: value === 'auto' ? 'auto' : profile.language === 'auto' ? '' : profile.language });
           }} data-debug-id="voice-profile-language-mode">
@@ -85,7 +95,7 @@ export function VoiceProfileEditor({ initial, providers, onSave }: {
             placeholder="e.g. en, hi, en-GB" onChange={language => patch({ language })} data-debug-id="voice-profile-language" /></VoiceField>}
         </div>
         <fieldset className="min-w-0 space-y-2">
-          <legend className="mb-2 text-label text-primary">Voice per language</legend>
+          <legend className="mb-2"><Text as="span" role="label">Voice per language</Text></legend>
           {voices.map(row => <div key={row.id} className="space-y-2 rounded-[var(--radius-lg)] border border-subtle p-2">
             <div className={voiceGrid}>
               <VoiceField label="Language code"><Input required width="full" value={row.language} placeholder="hi"
@@ -102,8 +112,8 @@ export function VoiceProfileEditor({ initial, providers, onSave }: {
             setVoices(previous => [...previous, { id, language: '', voice: '' }]); setSaved(false);
           }}>Add language voice</VoiceButton>
         </fieldset>
-        <details className="group/voice space-y-3 border-t border-subtle pt-3">
-          <VoiceDisclosure data-debug-id="voice-profile-timing-summary">Voice detection and call behavior</VoiceDisclosure>
+        <VoiceSection title="Voice detection and call behavior" debugId="voice-profile-timing-summary"
+          open={timingOpen} onOpenChange={setTimingOpen}>
           <div className={voiceGrid}>
             <VoiceField label="Speech detection threshold (0–1)"><Input width="full" type="number" required min={0} max={1} step="any"
               value={String(profile.vad.threshold)} data-debug-id="voice-profile-vad-threshold"
@@ -123,12 +133,16 @@ export function VoiceProfileEditor({ initial, providers, onSave }: {
           </div>
           <VoiceCheckbox checked={profile.tool_cue} onChange={tool_cue => patch({ tool_cue })}
             data-debug-id="voice-profile-tool-cue">Play a cue when the agent uses a tool</VoiceCheckbox>
-        </details>
+        </VoiceSection>
         <SpeakerLockSettings value={profile.speaker_lock} vad={profile.vad} onActivity={setSpeakerBusy}
           onChange={speaker_lock => patch({ speaker_lock })} />
         {issue && <VoiceIssue>{issue}</VoiceIssue>}
-        {saved && <p role="status" className="break-words text-body-sm text-muted">Profile saved.</p>}
-        <VoiceButton type="submit" variant="primary" loading={busy} disabled={speakerBusy} data-debug-id="voice-profile-save">Save profile</VoiceButton>
+        {saved && <div role="status"><Text role="body-sm" tone="muted" className="break-words">Profile saved.</Text></div>}
+        <VoiceButton type="submit" variant="primary" loading={busy} disabled={speakerBusy} data-debug-id="voice-profile-save"
+          onClick={() => {
+            // A closed section is not rendered, so native validation cannot reach its fields: open it first.
+            if (!timingOpen && !timingValid(profile)) flushSync(() => setTimingOpen(true));
+          }}>Save profile</VoiceButton>
       </fieldset>
     </form>
   </Panel>;

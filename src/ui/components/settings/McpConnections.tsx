@@ -56,10 +56,10 @@ function ServerUrl({ url }: { url: string }) {
       window.setTimeout(() => setCopied(false), 2000);
     } catch { /* The URL stays selectable. */ }
   };
-  return <div className="flex items-start gap-2 rounded-lg border border-subtle bg-surface-raised p-3">
+  return <Panel padding="sm" tone="sunken" className="flex items-start gap-2">
     <Text as="code" role="code-sm" data-debug-id="settings-mcp-url" className="min-w-0 flex-1 select-all break-all">{url}</Text>
     <Button size="sm" variant="secondary" data-debug-id="settings-mcp-url-copy" onClick={() => void copy()}>{copied ? 'Copied' : 'Copy'}</Button>
-  </div>;
+  </Panel>;
 }
 
 export function McpConnectInstructions({ url, initialClient = 'claude' }: { url: string; initialClient?: McpClient }) {
@@ -102,7 +102,6 @@ export function McpConnectionsView(p: McpConnectionsViewProps) {
   const active = p.rows.filter((r) => !r.revoked);
   return <section className="mt-6 space-y-3" data-debug-id="settings-mcp-connections" data-state={p.planAllowed ? 'allowed' : 'plan_required'}>
     <Text as="h2" role="heading">AI connections</Text>
-    <Text as="p" role="body-sm">Disconnect here to stop future access. Removing a connector at your AI provider may leave its Ninjy grant active.</Text>
     {p.planAllowed
       ? <McpConnectInstructions url={p.url} />
       : <div data-debug-id="settings-mcp-plan" className="space-y-3">
@@ -114,19 +113,20 @@ export function McpConnectionsView(p: McpConnectionsViewProps) {
         <Text as="span" role="body-sm">Allow this tab to decrypt AI requests</Text>
         <Toggle data-debug-id="settings-mcp-worker" aria-label="Allow this tab to decrypt AI requests" checked={p.workerEnabled} disabled={!!p.busy} onChange={p.onWorkerChange} />
       </div>
-      <Text as="p" role="caption">For approved connections using device decryption. Applies to this tab while unlocked; stops on lock, sign-out or connection loss.</Text>
+      <Text as="p" role="caption" tone="muted">For approved connections using device decryption. Applies to this tab while unlocked; stops on lock, sign-out or connection loss.</Text>
     </Panel>}
+    {active.length > 0 && <Text as="p" role="body-sm" tone="muted" data-debug-id="settings-mcp-disconnect-hint">Disconnect here to stop a connection's access. Removing the connector in your AI client may leave its Ninjy access active.</Text>}
     {active.map((row) => <Panel key={row.grant} className="space-y-2">
-      <Text as="p" role="code">{row.client}</Text>
-      <Text as="p" role="body-sm">{row.mode === 'hosted' ? 'Hosted decryption allowed' : 'An approved device decrypts results'}</Text>
+      <Text as="h3" role="title">{row.client}</Text>
+      <Text as="p" role="body-sm" tone="muted">{row.mode === 'hosted' ? 'Hosted decryption allowed' : 'An approved device decrypts results'}</Text>
       <ConnectionPermissions grant={row.grant} scope={row.scope} />
       <Button data-debug-id={`settings-mcp-disconnect-${row.grant}`} variant="danger" loading={p.busy === row.grant} disabled={!!p.busy} onClick={() => p.onDisconnect(row.grant)}>Disconnect</Button>
     </Panel>)}
-    {!active.length && <Text as="p" role="body-sm">No active connections.</Text>}
+    {!active.length && <Text as="p" role="body-sm" tone="muted" data-debug-id="settings-mcp-empty">No active connections.</Text>}
     {active.length > 0 && <Text as="p" role="caption" tone="muted" data-debug-id="settings-mcp-permissions-hint">To add permissions, Disconnect and reconnect the connector, then choose them on the consent page.</Text>}
     {active.some((r) => r.mode === 'hosted') && <Button data-debug-id="settings-mcp-deliver-keys" variant="secondary" disabled={!!p.busy} onClick={p.onRefreshKeys}>Refresh decryption keys</Button>}
     {p.deliveryError && <Alert tone="warning" title="Key delivery needed">{p.deliveryError}</Alert>}
-    {p.error && <Alert tone="danger" title="Connection unavailable">{p.error}</Alert>}
+    {p.error && <Alert tone="danger" data-debug-id="settings-mcp-error">{p.error}</Alert>}
   </section>;
 }
 
@@ -163,7 +163,7 @@ export function McpConnections({ user }: { user?: SettingsUser | null } = {}) {
 
 export function ConnectionPermissions({ grant, scope }: { grant: string; scope?: string }) {
   const labels = mcpScopeLabels(scope);
-  if (!labels.length) return <Text as="p" role="caption" tone="muted">Permissions not reported by this Hub.</Text>;
+  if (!labels.length) return <Text as="p" role="caption" tone="muted">This hub doesn't report permissions.</Text>;
   return <div data-debug-id={`settings-mcp-permissions-${grant}`}>
     <Text as="p" role="label">Permissions</Text>
     <ul className="list-disc space-y-0.5 pl-5">

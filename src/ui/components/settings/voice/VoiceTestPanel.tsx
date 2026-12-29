@@ -143,7 +143,7 @@ export function VoiceTestPanel({ providers, profile, onProbe }: {
   }
 
   const picker = (label: string, id: string, onChange: (id: string) => void, choices: VoiceProvider[], debugId: string) =>
-    <VoiceField label={label}><VoiceSelect value={id} onChange={e => onChange(e.target.value)} data-debug-id={debugId}>
+    <VoiceField label={label}><VoiceSelect value={id} onChange={onChange} data-debug-id={debugId}>
       {!choices.length && <option value="">No providers configured</option>}
       {choices.map(provider => <option key={provider.id} value={provider.id}>{provider.config.name}</option>)}
     </VoiceSelect></VoiceField>;
@@ -178,7 +178,7 @@ export function VoiceTestPanel({ providers, profile, onProbe }: {
       <VoiceButton size="sm" disabled={blocked || !sttId || !ttsId} loading={busy === 'roundtrip'} data-debug-id="voice-test-roundtrip" onClick={() => void run('roundtrip')}>Round trip</VoiceButton>
     </div>
     {issue && <VoiceIssue>{issue}</VoiceIssue>}
-    {status && <p role="status" className="break-words text-body-sm text-primary">{status}</p>}
+    {status && <div role="status"><Text role="body-sm" className="break-words">{status}</Text></div>}
     {transcript && <div className="min-w-0 break-words rounded-[var(--radius-lg)] bg-surface-raised p-3" data-debug-id="voice-test-transcript">
       <Text role="label">Transcript {transcript.language ? '(' + transcript.language + ')' : ''}</Text>
       <Text role="body-sm">{transcript.text || 'No speech detected.'}</Text>

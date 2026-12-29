@@ -147,8 +147,10 @@ test('panel off performs no bot requests; empty state creates without placement'
 
 test('Advanced hides runtime details and Open terminal opens the real PTY aux tab', async () => {
   await fixture(async ({ get, click, store, dom, closed }: any) => {
+    assert.equal(get('settings-bots-advanced-toggle').getAttribute('aria-expanded'), 'false');
+    assert.equal(get('settings-bots-advanced-details'), null);
+    await click('settings-bots-advanced-toggle');
     const details = get('settings-bots-advanced-details');
-    assert.equal(details.closest('details').open, false);
     assert.match(details.textContent, /Machine: Laptop/);
     assert.match(details.textContent, /Provider: claude/);
     assert.match(details.textContent, /Model: opus/);
@@ -160,7 +162,9 @@ test('Advanced hides runtime details and Open terminal opens the real PTY aux ta
     assert.equal(closed(), true);
   });
   const unstarted = bot(); unstarted.advanced.agent_instance_id = '';
-  await fixture(async ({ get }: any) => {
+  await fixture(async ({ get, click }: any) => {
+    await click('settings-bots-advanced-toggle');
+    assert.match(get('settings-bots-advanced-details').textContent, /Machine: Laptop/);
     assert.equal(get('settings-bots-advanced-terminal-btn').disabled, true);
     assert.equal(get('settings-bots-advanced-terminal-btn').title, 'Your bot has not started yet.');
   }, true, unstarted);
@@ -196,7 +200,9 @@ test('Telegram link, notice, disconnect confirmation and bot deletion', async ()
 
 test('placement preserves draft revision across bot_changed and displays exact CAS conflict', async () => {
   await fixture(async ({ get, click, conflict, requests, store, settle, changeRevision }: any) => {
-    assert.equal(get('settings-bots-placement-toggle').closest('details').open, false);
+    assert.equal(get('settings-bots-placement-toggle').getAttribute('aria-expanded'), 'false');
+    assert.equal(get('settings-bots-placement-add-btn'), null);
+    await click('settings-bots-placement-toggle');
     await click('settings-bots-placement-add-btn');
     assert.ok(get('settings-bots-placement-row-0'));
     assert.equal(get('settings-bots-placement-model-0').disabled, true);
@@ -235,6 +241,7 @@ test('Conversations home filters only the bot instance while the experiment is e
 
 test('placement Save sends ordered rules and a successful revision; duplicate rows are refused locally', async () => {
   await fixture(async ({ get, click, requests }: any) => {
+    await click('settings-bots-placement-toggle');
     await click('settings-bots-placement-add-btn');
     await click('settings-bots-placement-add-btn');
     await click('settings-bots-placement-save-btn');
@@ -297,7 +304,7 @@ test('WhatsApp card shows the invite-only message instead of Connect; Telegram c
     b.whatsapp.enabled = false;
     b.whatsapp.binding = binding;
     await fixture(async ({ get }: any) => {
-      assert.equal(get('settings-bots-whatsapp-invite-only').textContent, 'WhatsApp is invite-only — ask the admin for access.');
+      assert.equal(get('settings-bots-whatsapp-invite-only').textContent, 'WhatsApp is invite-only. Ask your hub operator for access.');
       assert.equal(get('settings-bots-whatsapp-connect-btn'), null);
       assert.equal(get('settings-bots-whatsapp-disconnect-btn'), null);
       assert.equal(get('settings-bots-whatsapp-unpaired'), null);

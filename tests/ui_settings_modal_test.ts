@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import {
   resolveSettingsTab,
   normalizeSettingsTab,
+  settingsRouteRedirect,
 } from '../src/ui/utils/settingsRouting.ts';
 import {
   DEFAULT_NAV,
@@ -17,6 +18,35 @@ import {
 
 // Dynamic import runs after the harness registers its Vite-style module resolver.
 const { SETTINGS_CATEGORIES } = await import('../src/ui/components/settings/SettingsModal.tsx');
+
+test('Settings › Projects links open the Projects page, not a Settings tab that does not exist', () => {
+  assert.equal(SETTINGS_CATEGORIES.some((category) => category.id === 'projects'), false);
+  assert.equal(settingsRouteRedirect('/settings/projects'), '/projects');
+  assert.equal(settingsRouteRedirect('#/settings/projects/'), '/projects');
+  assert.equal(settingsRouteRedirect('/settings/projects/proj_ham?x=1'), '/projects/proj_ham');
+  assert.equal(settingsRouteRedirect('/settings/appearance'), null);
+  assert.equal(settingsRouteRedirect('/settings/projectsx'), null);
+  assert.equal(settingsRouteRedirect('/projects'), null);
+});
+
+test('Settings errors show the fixed sentence, keep app-written messages, and never show fetch or hub text', async () => {
+  const { settingsErrorText, isAppWrittenError } = await import('../src/ui/components/settings/settingsErrorText.ts');
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    const msg = 'Could not save the change. Check your connection, then try again.';
+    assert.equal(settingsErrorText(new TypeError('Failed to fetch'), msg), msg);
+    assert.equal(settingsErrorText({ status: 409, data: { error: 'plan_limit_reached' } }, msg), msg);
+    assert.equal(settingsErrorText({ status: 'PARSING_ERROR', data: '<html>502</html>' }, msg), msg);
+    assert.equal(settingsErrorText(new Error('This device cannot revoke itself'), msg), msg);
+    assert.equal(settingsErrorText(new Error('This device cannot revoke itself'), msg, isAppWrittenError), 'This device cannot revoke itself');
+    assert.equal(settingsErrorText(new TypeError('Failed to fetch'), msg, isAppWrittenError), msg);
+    assert.equal(settingsErrorText(Object.assign(new Error('boom'), { status: 500 }), msg, isAppWrittenError), msg);
+    assert.equal(settingsErrorText(new DOMException('The operation failed for an operation-specific reason', 'OperationError'), msg, isAppWrittenError), msg);
+  } finally {
+    console.warn = warn;
+  }
+});
 
 // ---------------------------------------------------------------------------
 // 2. AppShell Routing Integration (REQ-SET-5, REQ-SET-6 item 5)

@@ -62,7 +62,8 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({
   const clamped = indeterminate ? 0 : Math.max(0, Math.min(100, value));
 
   const trackClassName = [
-    'w-full overflow-hidden rounded-pill bg-surface-raised',
+    // A translucent track shows on every surface; `bg-surface-raised` vanished inside a Panel.
+    'w-full overflow-hidden rounded-pill bg-neutral-soft',
     TRACK_SIZE[size],
     className ?? '',
   ]

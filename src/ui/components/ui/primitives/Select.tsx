@@ -29,6 +29,8 @@
  *     with `aria-selected`. `<optgroup>` labels render as presentational
  *     separator rows (no call site uses optgroups today; add real `role="group"`
  *     if grouped options ever appear).
+ *   - The trigger and each option carry `data-value` (the current / the option's
+ *     value), so tests and tools can read and pick by value, not by label.
  *   - Full keyboard: Up/Down/Home/End move, Enter/Space select, Esc closes and
  *     restores focus to the trigger, type-ahead jumps by first letter; disabled
  *     options are skipped. Click-outside closes.
@@ -539,6 +541,7 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(function 
         aria-selected={isSelected}
         aria-disabled={opt.disabled || undefined}
         data-debug-id={rest['data-debug-id'] ? `${rest['data-debug-id']}-option-${index}` : undefined}
+        data-value={opt.value}
         onMouseEnter={() => !opt.disabled && setActiveIndex(index)}
         onMouseDown={(e) => e.preventDefault()}
         onClick={() => commit(index)}
@@ -566,6 +569,7 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(function 
         ref={setButtonRef}
         type="button"
         role="combobox"
+        data-value={value}
         aria-haspopup={sheet ? 'dialog' : 'listbox'}
         aria-expanded={open}
         aria-controls={open ? (sheet ? `${baseId}-sheet` : listboxId) : undefined}

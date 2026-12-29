@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Button, Select } from '@ui';
+import { Button, Checkbox, Select } from '@ui';
 import { type Bridge, useListBridgesQuery, useUpdateBridgeMutation } from '../../api/endpoints/bridgeSupport';
 import BridgeUpdatePanel, { type BridgeUpdatePhase } from '../bridge/BridgeUpdatePanel';
 import {
@@ -92,11 +92,8 @@ export default function BridgeUpdateSection({ bridge, id, ready }: { bridge: Bri
           onChange={(value) => { setTarget(value); setDowngradeConfirmed(false); }}>
           {choices.map((c) => <option key={c.version} value={c.version} disabled={!c.artifact_available}>{bridgeUpdateChoiceLabel(c)}</option>)}
         </Select>
-        {choice?.downgrade ? <label className="flex items-center gap-2 text-sm text-warning">
-          <input type="checkbox" data-debug-id="settings-bridge-downgrade-confirm" checked={downgradeConfirmed}
-            onChange={(event) => setDowngradeConfirmed(event.target.checked)} />
-          Downgrade from {vLabel(installed)}
-        </label> : null}
+        {choice?.downgrade ? <Checkbox size="sm" data-debug-id="settings-bridge-downgrade-confirm" checked={downgradeConfirmed}
+          onChange={setDowngradeConfirmed} label={`Downgrade from ${vLabel(installed)}`} /> : null}
       </div>
     ) : <Button size="sm" variant="ghost" data-debug-id={`settings-bridge-update-versions-${id}`} onClick={() => setPicking(true)}>Other versions</Button>
   ) : null;

@@ -57,6 +57,12 @@ export interface Bridge {
   update_message?: string;
   update_progress?: number;
   update_error?: string;
+  /**
+   * REQ-BRR-5 (src/contracts/bridge_restart.odin): whether Settings can restart this
+   * bridge. `not_service`: it does not run under its own systemd/launchd service;
+   * `update_required`: its version predates restart. Absent on an older hub.
+   */
+  restart_support?: 'supported' | 'not_service' | 'update_required';
   active_instance_count?: number;
   instance_count?: number;
   instances?: any[];
@@ -542,6 +548,20 @@ export const bridgeSupportApi = heimdallApi.injectEndpoints({
       },
       invalidatesTags: (_result, _error, { bridgeId }) => [{ type: 'Bridges' as const, id: 'LIST' }, { type: 'Bridges' as const, id: bridgeId }],
     }),
+    // REQ-BRR-1: restart a live bridge and its PTY host. Sealed on this device: the
+    // bridge refuses a restart it cannot open. A repeat while one runs joins it.
+    restartBridge: build.mutation<{ command_id?: string; status?: string; joined?: boolean }, { bridgeId: string }>({
+      queryFn: async ({ bridgeId }) => {
+        try {
+          const sealed_op = await sealBridgeOp(bridgeId, 'bridge_restart', bridgeId, { restart: true });
+          const data = await cookieMutation(`/bridges/${encodeURIComponent(bridgeId)}/restart`, 'POST', { sealed_op });
+          return { data: (data as any)?.data ?? data };
+        } catch (error: any) {
+          return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
+        }
+      },
+      invalidatesTags: (_result, _error, { bridgeId }) => [{ type: 'Bridges' as const, id: 'LIST' }, { type: 'Bridges' as const, id: bridgeId }],
+    }),
     updateBridge: build.mutation<any, { bridgeId: string; targetVersion?: string; force?: boolean; drainTimeoutSeconds?: number; updateExtensions?: boolean; allowDowngrade?: boolean }>({
       queryFn: async ({ bridgeId, targetVersion, force, drainTimeoutSeconds, updateExtensions, allowDowngrade }) => {
         try {
@@ -687,6 +707,7 @@ export const {
   usePurgeBridgeEventsMutation,
   useUpdateBridgeMutation,
   useUninstallBridgeMutation,
+  useRestartBridgeMutation,
   useInstallProviderExtensionMutation,
   useUninstallProviderExtensionMutation,
   useInstallAcpAdapterMutation,

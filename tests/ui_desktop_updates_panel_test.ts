@@ -48,7 +48,7 @@ test('rendered panel handles browser, old preload, subscribed progress/retry/res
     await act(async () => root.render(React.createElement(Panel, { key: 'current' })));
     assert.match(text(), /1.2.3/); await act(async () => query('desktop-updates-check')!.click()); assert.equal(checks, 1);
     await act(async () => listener!(state('downloading')));
-    assert.equal(query('desktop-updates-progress')?.getAttribute('value'), '42');
+    assert.equal(query('desktop-updates-progress')?.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow'), '42');
     assert.equal(query('desktop-updates-check')!.disabled, true);
     await act(async () => listener!(state('error'))); await act(async () => query('desktop-updates-retry')!.click()); assert.equal(retries, 1);
     await act(async () => listener!(state('downloaded'))); await act(async () => query('desktop-updates-later')!.click()); assert.equal(restarts, 0);

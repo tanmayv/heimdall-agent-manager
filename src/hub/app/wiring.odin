@@ -1698,6 +1698,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "PUT", "/api/v1/bridges/*/context-windows", rawptr(&graph.bridge_handlers), http.bridge_context_windows_handler)
 	http.router_add(&graph.router, "DELETE", "/api/v1/bridges/*/context-windows", rawptr(&graph.bridge_handlers), http.bridge_context_windows_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/uninstall", rawptr(&graph.bridge_handlers), http.bridge_uninstall_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/restart", rawptr(&graph.bridge_handlers), http.bridge_restart_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/unseal", rawptr(&graph.bridge_handlers), http.bridge_unseal_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bridges/*/public-key", rawptr(&graph.bridge_handlers), http.bridge_public_key_handler)
 	// REQ-EA: pending-enrollment status for the approval page, and operator cancel.

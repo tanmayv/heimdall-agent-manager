@@ -85,7 +85,7 @@ All of the following element types must have `data-debug-id`:
 | `AppShell` | `shell-breadcrumbs`, `shell-breadcrumb-crumb-${index}`, `shell-breadcrumb-link-${index}`, `shell-new-chat-button`, `shell-command-palette-button`, `settings-sub-nav`, `settings-sub-nav-bridges`, `settings-sub-nav-providers`, `settings-sub-nav-projects`, `settings-sub-nav-templates`, `settings-sub-nav-memory`, `settings-sub-nav-defaults`, `settings-sub-nav-devices` |
 | `AppShell` / `AccountSwitcher` (sidebar account footer) | Preserved: `shell-sidebar-account` (footer), `shell-global-ownership-points` (primary row), `shell-user-ws-owner` (avatar/WS status), `shell-open-account` (settings button), `shell-current-user-owner` (display name), `auth-logout-link` (active sign-out), `shell-subscription-tier` (when a plan is available). Added: `account-switcher-toggle` (count when multiple accounts), `account-switcher-menu` (when open), `account-switcher-item-${user_id}` (active row disabled; other rows switch), `account-switcher-logout-${user_id}`, `account-switcher-add-account`, `account-switcher-logout-all` (when multiple accounts). |
 | `AccountPanel` (signed-in accounts) | `account-panel-sessions`, `account-panel-switch-${user_id}` (deselected accounts), `account-panel-logout-${user_id}` (each account), `account-panel-add-account`, `account-panel-logout-all` (when multiple accounts). Active rows display an Active badge. |
-| `TemplatesPanel` | `settings-templates-panel`, `settings-templates-new-btn`, `settings-templates-list`, `settings-templates-empty`, `settings-template-row-${templateId}`, `settings-template-edit-btn-${templateId}`, `settings-template-delete-btn-${templateId}`, `settings-template-delete-confirm-${templateId}`, `settings-template-delete-cancel-${templateId}`, `settings-template-editor`, `settings-template-name-input`, `settings-template-description-input`, `settings-template-persona-input`, `settings-template-instructions-input`, `settings-template-editor-error`, `settings-template-save-btn`, `settings-template-cancel-btn` |
+| `TemplatesPanel` | `settings-templates-panel`, `settings-templates-new-btn`, `settings-templates-list`, `settings-templates-empty`, `settings-templates-load-error`, `settings-templates-error`, `settings-template-row-${templateId}`, `settings-template-edit-btn-${templateId}`, `settings-template-delete-btn-${templateId}`, `settings-template-delete-confirm-${templateId}`, `settings-template-delete-cancel-${templateId}`, `settings-template-editor`, `settings-template-name-input`, `settings-template-description-input`, `settings-template-persona-input`, `settings-template-instructions-input`, `settings-template-editor-error`, `settings-template-save-btn`, `settings-template-cancel-btn` |
 | `UnifiedWorkspaceShell` | `workspace-shell` |
 | `WorkspaceLeftSidebar` | `workspace-left-sidebar` |
 | `WorkspaceMainRegion` | `workspace-main-region`, `workspace-top-bar`, `workspace-content-outlet` |
@@ -235,7 +235,7 @@ The web app no longer installs provider extensions; `ham-bridge setup` / `ham-br
 | --- | --- |
 | `McpConsentPage` | `mcp-consent-page`, `mcp-consent-hosted`, `mcp-consent-details`, `mcp-consent-approve`, `mcp-consent-cancel` |
 | `McpConsentAccess` | `mcp-consent-access`, `mcp-consent-access-${read\|write\|custom}`, `mcp-consent-areas`, `mcp-consent-area-${all\|area}-${off\|read\|write}`, `mcp-consent-claims` |
-| `McpConnections` | `settings-mcp-connections`, `settings-mcp-disconnect-${grantId}`, `settings-mcp-deliver-keys`, `settings-mcp-worker` |
+| `McpConnections` | `settings-mcp-connections`, `settings-mcp-disconnect-${grantId}`, `settings-mcp-disconnect-hint`, `settings-mcp-empty`, `settings-mcp-error`, `settings-mcp-deliver-keys`, `settings-mcp-worker` |
 
 When adding any new interactive element to the UI:
 
@@ -246,15 +246,17 @@ When adding any new interactive element to the UI:
 ## Settings > Bots (bots experiment)
 
 The category is available only with the `bots` experiment enabled. Runtime details
-and delivery history live in the collapsed Advanced disclosure. Placement rules
-are in a separate collapsed disclosure.
+and delivery history live in the collapsed Advanced accordion. Placement rules
+are in a separate collapsed accordion. Accordion content mounts only once the
+section is opened, so click its toggle before selecting controls inside it.
 
 | Debug ID | Element |
 | --- | --- |
+| `settings-bot-web-open` | shared web conversation link |
 | `settings-bots-advanced-deliveries` | advanced deliveries |
 | `settings-bots-advanced-details` | advanced details |
 | `settings-bots-advanced-terminal-btn` | advanced terminal btn |
-| `settings-bots-advanced-toggle` | advanced toggle |
+| `settings-bots-advanced-toggle` | advanced accordion toggle |
 | `settings-bots-create-btn` | create btn |
 | `settings-bots-delete-btn` | delete btn |
 | `settings-bots-delete-cancel-btn` | delete cancel btn |
@@ -272,8 +274,9 @@ are in a separate collapsed disclosure.
 | `settings-bots-placement-row-{index}` | placement row {index} |
 | `settings-bots-placement-save-btn` | placement save btn |
 | `settings-bots-placement-tier-{index}` | placement tier {index} |
-| `settings-bots-placement-toggle` | placement toggle |
+| `settings-bots-placement-toggle` | placement accordion toggle |
 | `settings-bots-status` | status |
+| `settings-bots-summary` | bot name and status panel |
 | `settings-bots-status-detail` | status detail |
 | `settings-bots-telegram-card` | telegram card |
 | `settings-bots-telegram-connect-btn` | telegram connect btn |

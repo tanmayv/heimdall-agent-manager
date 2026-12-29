@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { useDispatch } from 'react-redux';
-import { Badge, Panel, Spinner, StatusPill, Text } from '@ui';
+import { Badge, Panel, SectionHeader, Spinner, StatusPill, Text } from '@ui';
 import { apiErrorText } from '../../api/cookieFetch';
 import { invalidateVoiceCallProfile } from '../../api/endpoints/voiceCall';
 import { voiceApi, type VoiceProfile, type VoiceProvider } from '../../api/voice';
@@ -91,23 +91,18 @@ export function VoiceSettings({ dismissEditorRef }: { dismissEditorRef?: RefObje
 
   return <div className="w-full min-w-0 space-y-6" data-debug-id="voice-settings">
     <Panel className="min-w-0 space-y-3" data-debug-id="voice-providers">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <Text as="h3" role="heading">Providers</Text>
-          <Text role="body-sm" tone="muted">Connect a speech-to-text or text-to-speech engine.</Text>
-        </div>
-        <VoiceButton size="sm" variant="primary" disabled={edit !== undefined} data-debug-id="voice-provider-add" onClick={() => openEditor(null)}>Add provider</VoiceButton>
-      </div>
+      <SectionHeader title="Providers" description="Connect a speech-to-text or text-to-speech engine." className="flex-wrap"
+        actions={<VoiceButton size="sm" variant="primary" disabled={edit !== undefined} data-debug-id="voice-provider-add" onClick={() => openEditor(null)}>Add provider</VoiceButton>} />
       <Text as="p" role="body-sm" tone="success" ref={saveStatusRef} tabIndex={-1} aria-live="polite"
         data-debug-id="voice-provider-save-status"
         className={saveStatus ? undefined : 'sr-only'}>{saveStatus}</Text>
       {testStatusIssue && <Text role="body-sm" tone="muted">{testStatusIssue}</Text>}
       {providers.length === 0 ? <Text role="body-sm" tone="muted">No voice providers configured yet.</Text> :
-        <ul className="divide-y divide-subtle rounded-[var(--radius-lg)] border border-subtle">
+        <ul className="divide-y divide-subtle">
           {providers.map(provider => {
             const test = provider.last_test;
             const warnings = configWarnings(provider.config);
-            return <li key={provider.id} className="flex flex-wrap items-start justify-between gap-2 p-3" data-debug-id={'voice-provider-row-' + provider.id}>
+            return <li key={provider.id} className="flex flex-wrap items-start justify-between gap-2 py-3 first:pt-0 last:pb-0" data-debug-id={'voice-provider-row-' + provider.id}>
               <div className="min-w-0 flex-1 basis-40 space-y-2 break-words">
                 <Text as="p" role="title">{provider.config.name} ({provider.config.kind.toUpperCase()})</Text>
                 <ProviderLocation location={provider.config.location} />
