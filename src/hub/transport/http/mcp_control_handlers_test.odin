@@ -245,7 +245,7 @@ test_mcp_control_rpc_grammar_and_device_reply_binding :: proc(t:^testing.T) {
 
 MCP_Device_Test :: struct {keyring:vault.Vault_Keyring,device_id:string,calls:int,revoke:^mcp.Delegation_Service,tamper:bool}
 // The bridge_transform seam returns a hint too (C7b); these fakes give none.
-mcp_device_test_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,string) {
+mcp_device_test_transform :: proc(ctx:rawptr,job:vault.Control_Job,route:^mcp.Bridge_Route)->(string,bool,string) {
 	r,ok:=mcp_device_test_transform_inner(ctx,job)
 	return r,ok,""
 }
@@ -477,7 +477,7 @@ mcp_catalog_tracked_request :: proc(t:^testing.T,h:^MCP_Control_Handlers,token,b
 // C7b: a bridge hint is shown only after the device fallback also failed; it never
 // replaces the 401 answer; with no hint the bare decryption_unavailable is unchanged.
 MCP_Hint_Test :: struct {revoke:^mcp.Delegation_Service,calls:int}
-mcp_hint_test_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,string) {
+mcp_hint_test_transform :: proc(ctx:rawptr,job:vault.Control_Job,route:^mcp.Bridge_Route)->(string,bool,string) {
 	p:=(^MCP_Hint_Test)(ctx);p.calls+=1
 	if p.revoke!=nil do _=mcp.delegation_revoke(p.revoke,job.owner,job.grant)
 	return "",false,"your cloud bridge is starting; retry in about 30 seconds"
@@ -503,7 +503,7 @@ test_mcp_control_bridge_hint_after_the_device_fallback_and_401_unchanged :: proc
 // A device (browser) answer that arrives inside the window wins over a pending bridge
 // hint; a cancel with a hint pending still answers "cancelled" (plan §3.3).
 MCP_Hint_Race :: struct {op:MCP_Device_Test,h:^MCP_Control_Handlers,cancel_key:string,cancel:bool,calls:int}
-mcp_hint_race_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,string) {
+mcp_hint_race_transform :: proc(ctx:rawptr,job:vault.Control_Job,route:^mcp.Bridge_Route)->(string,bool,string) {
 	p:=(^MCP_Hint_Race)(ctx);p.calls+=1
 	if p.cancel {
 		mcp.request_cancel(&p.h.requests,p.cancel_key,"1")
@@ -549,8 +549,9 @@ MCP_Wake_Test :: struct {
 	probe_hint:string,
 	browser:bool, // play the browser on the first job instead
 	first_id,fresh_id:string,
+	saw_tried:bool, // REQ-NMU-4: the fresh attempt's route listed the failed bridge
 }
-mcp_wake_test_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,string) {
+mcp_wake_test_transform :: proc(ctx:rawptr,job:vault.Control_Job,route:^mcp.Bridge_Route)->(string,bool,string) {
 	p:=(^MCP_Wake_Test)(ctx);p.calls+=1
 	if p.calls==1 {
 		p.first_id=strings.clone(job.request_id,context.temp_allocator)
@@ -560,7 +561,7 @@ mcp_wake_test_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,
 	r,ok:=mcp_device_test_transform_inner(&p.op,job)
 	return r,ok,""
 }
-mcp_wake_test_wait :: proc(ctx:rawptr,job:vault.Control_Job)->(bool,bool,string) {
+mcp_wake_test_wait :: proc(ctx:rawptr,job:vault.Control_Job,route:^mcp.Bridge_Route)->(bool,bool,string) {
 	p:=(^MCP_Wake_Test)(ctx);p.probes+=1
 	if p.browser && p.probes==1 {
 		result,ok:=mcp_device_test_transform_inner(&p.op,job)
@@ -641,4 +642,46 @@ test_m0_browser_answer_wins_while_the_bridge_wakes :: proc(t:^testing.T) {
 	resp:=mcp_control_request(&f.h,f.token,MCP_WAKE_BODY)
 	testing.expectf(t,strings.contains(resp.body,"worker secret title"),"browser answer: %s",resp.body)
 	testing.expect(t,p.calls==1,"no fresh bridge job after the browser answered")
+}
+
+// REQ-NMU-4 (incident U2): the own bridge fails, the cloud bridge wakes, and a FRESH
+// job (new request id, generation and digest, a valid signed deadline) reaches it. The
+// route record carries the failed bridge from the first attempt to the fresh one, so
+// the seam can skip it; the reply is the one the fresh job's bridge produced.
+mcp_nmu4_transform :: proc(ctx:rawptr,job:vault.Control_Job,route:^mcp.Bridge_Route)->(string,bool,string) {
+	p:=(^MCP_Wake_Test)(ctx);p.calls+=1
+	if p.calls==1 {
+		p.first_id=strings.clone(job.request_id,context.temp_allocator)
+		_=mcp.bridge_route_add(route,"brg_l") // the own bridge was sent the job and failed
+		return "",false,"your cloud bridge is starting; retry in a few seconds"
+	}
+	p.saw_tried=mcp.bridge_route_tried(route,"brg_l")
+	_=mcp.bridge_route_add(route,"brg_r")
+	p.fresh_id=strings.clone(job.request_id,context.temp_allocator)
+	r,ok:=mcp_device_test_transform_inner(&p.op,job)
+	return r,ok,""
+}
+mcp_nmu4_wait :: proc(ctx:rawptr,job:vault.Control_Job,route:^mcp.Bridge_Route)->(bool,bool,string) {
+	p:=(^MCP_Wake_Test)(ctx);p.probes+=1
+	if mcp.bridge_route_tried(route,"brg_l") && p.probes>=p.ready_after do return true,false,""
+	return false,true,"your cloud bridge is starting; retry in a few seconds"
+}
+@(test)
+test_nmu4_own_bridge_fails_then_the_cloud_bridge_answers_a_fresh_job :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	f:=mcp_control_fixture(t,true);defer mcp_control_close(f)
+	p:=MCP_Wake_Test{ready_after=4}
+	kr:=mcp_wake_fixture(t,f,&p);defer vault.keyring_wipe(&kr)
+	f.h.bridge_transform=mcp_nmu4_transform;f.h.bridge_wait=mcp_nmu4_wait
+	started:=time.tick_now()
+	resp:=mcp_control_request(&f.h,f.token,MCP_WAKE_BODY)
+	elapsed:=time.tick_since(started)
+	testing.expectf(t,strings.contains(resp.body,"worker secret title") && !strings.contains(resp.body,"decryption_unavailable"),"served by the cloud bridge: %s",resp.body)
+	testing.expect_value(t,p.calls,2)
+	testing.expect(t,p.saw_tried,"the fresh attempt knew the own bridge had failed")
+	// Served means the fresh job passed control_job_verify (new digest, deadline inside
+	// the signed bound) with the bridge's keyring.
+	testing.expect(t,p.first_id!="" && p.fresh_id!="" && p.first_id!=p.fresh_id,"a fresh request id, not the failed job")
+	testing.expect(t,elapsed<MCP_WAKE_WAIT,"inside the wake bound")
+	for slot in f.h.workers.slots do testing.expect(t,!slot.active && slot.job=="" && slot.result=="")
 }

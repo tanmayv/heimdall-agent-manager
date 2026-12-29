@@ -943,7 +943,9 @@ grant may read:
 
 One of the owner's own bridges answers from its [recall index](recall.md#recall-over-mcp), the local
 bridges first and the cloud bridge last. The bridge must advertise `mcp_recall_v1` and be online and
-unlocked. The bridge checks the kinds against the signed consent again. An approved browser cannot
+unlocked. If the own bridge does not answer in time, the request starts the cloud bridge if it is asleep and sends it a new
+job. A cloud bridge too old to search answers at once with "your cloud bridge needs an update
+before it can do this". The bridge checks the kinds against the signed consent again. An approved browser cannot
 answer, and a connection with hosted decryption cannot search. Refusals:
 
 - `permission_denied`: `kinds` names something the grant may not read.

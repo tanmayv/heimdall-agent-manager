@@ -36,7 +36,7 @@ mcp_message_test_race :: proc(ctx:rawptr) {
 	if p.ok do copy(p.id[:],output.message_id)
 }
 // The bridge_transform seam returns a hint too (C7b); these fakes give none.
-mcp_message_test_transform :: proc(ctx:rawptr,job:vault.Control_Job)->(string,bool,string) {
+mcp_message_test_transform :: proc(ctx:rawptr,job:vault.Control_Job,route:^mcp.Bridge_Route)->(string,bool,string) {
 	r,ok:=mcp_message_test_transform_inner(ctx,job)
 	return r,ok,""
 }
