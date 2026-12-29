@@ -16,6 +16,8 @@ import vault "odin_test:lib/vault"
 HISTORY_SCAN_ROWS :: 100
 @(private = "file")
 HISTORY_SCAN_PAGES :: 5
+@(private = "file")
+HISTORY_PAGE_BYTES :: 64 * 1024
 
 mcp_history_read :: proc(ctx: rawptr, view: mcp.Access_View, tool: string, args: mcp.History_Arguments) -> (mcp.Control_Data, string) {
 	g := (^App_Graph)(ctx)
@@ -80,13 +82,26 @@ mcp_messages_read :: proc(g: ^App_Graph, view: mcp.Access_View, args: mcp.Histor
 	// Newest first; more tells whether older rows remain.
 	want := limit - len(later)
 	more := true
+	// U5 (REQ-NMU-7): the page also ends once the stored (sealed, so larger than
+	// plaintext) bodies would pass HISTORY_PAGE_BYTES; next_cursor reads on.
+	// At least one message is always returned.
+	bytes := 0
+	for m in picked do bytes += len(m.body)
+	for m in later do bytes += len(m.body)
 	scan: for _ in 0 ..< HISTORY_SCAN_PAGES {
 		if len(picked) >= want do break
 		rows, rows_err := iface.content_list_user_visible_messages(&g.repos.content, chat.conversation_id, owner, HISTORY_SCAN_ROWS, cursor)
 		if rows_err.code != .None do return {}, "request_failed"
 		for m, i in rows {
+			if history_message_ok(m) {
+				if len(picked) + len(later) > 0 && bytes + len(m.body) > HISTORY_PAGE_BYTES {
+					more = true
+					break scan
+				}
+				bytes += len(m.body)
+				append(&picked, m)
+			}
 			cursor = history_cursor(m)
-			if history_message_ok(m) do append(&picked, m)
 			if len(picked) >= want {
 				more = i + 1 < len(rows) || len(rows) == HISTORY_SCAN_ROWS
 				break scan

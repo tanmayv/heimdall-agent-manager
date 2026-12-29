@@ -781,11 +781,61 @@ can make a row repeat or go missing. Deduplicate by `chain_id` and restart witho
 cursor for a fresh list. `invalid_arguments: cursor is invalid` means the offset is
 not a number or is past the end.
 
+### Result size (U5, REQ-NMU-7)
+
+Large reads are paged or summarised by default, so one tool result fits a client's
+limit (one unpaged `chains.get` once returned 347,084 characters):
+
+- **Budget.** A list or page result (`chains.list`, `chains.get`, `tasks.list`,
+  `tasks.get`, `messages.read`) stays under 96 KiB of text
+  (`MCP_RESULT_BUDGET_BYTES`, `src/hub/service/mcp/result_budget.odin`).
+  Single-record reads are bounded by their own field caps, stated in their tool
+  text: for example `artifacts.get` (64 KiB of text, or an html-bundle download
+  as `content_base64`) and `agents.get` (64 KiB of instructions).
+- **Excerpts.** `chains.list` and `chains.get` cut every chain and task
+  `description` to 480 bytes (never inside a UTF-8 sequence) and mark it
+  `description_truncated: true` with `description_bytes`, the full size; the
+  result then has `descriptions: "excerpt: …"`. `full_descriptions: true` returns
+  full text.
+- **`chains.get` pages its tasks** in the chain's task order: `task_limit`
+  (1–100, default 20), `next_cursor` passed back as `task_cursor` (an offset,
+  like `chains.list`), and `chain.task_count`, the total. Comments are left out
+  unless `include_comments: true`, and then only those of this page's tasks, each
+  with `task_id`. A task's brief, latest handoff, decisions and full comment
+  history are in `tasks.get`.
+- **Fitting a page.** If a `chains.list` or `chains.get` page is still over the
+  budget (for example with `full_descriptions`), trailing rows (and a dropped
+  task's comments) are left out, `next_cursor` points at the first of them and
+  the result has `truncated: true` and a `hint`. The first row is never dropped,
+  so `next_cursor` always moves past the incoming cursor. If that one row is
+  still over the budget, it is shrunk instead: a `chains.get` page first leaves
+  its comments out (`comments_truncated: true`, read them with `tasks.get`
+  `include_comments`), then a full description becomes an excerpt that says where
+  the full text is (`tasks.get` for a task, `chains.get` for a chain).
+- **Last guard.** If one of those results is still over the budget (pages are
+  sized to fit, so only pathological text such as control characters, which JSON
+  escapes sixfold, gets here), it returns
+  `{"truncated":true,"result_bytes":…,"budget_bytes":…,"hint":…,"partial":…}`:
+  the size, the argument that narrows the read, and the first 48 KiB of the text,
+  plus the reply's `next_cursor` and `comments_next_cursor` when it had them, so
+  paging can go on past the cut.
+- **`tasks.get` comments** and **`messages.read`** pages end before their limit
+  once about 64 KiB of stored (sealed) bodies are on the page, with a cursor to
+  read on. At least one message is always returned.
+
+The Hub shapes the reply after it has verified the device's (or its own hosted)
+answer: it is the text the Hub already relays, so no new party sees plaintext.
+
 Task metadata is independent of comment volume. Comments are opt-in through
 `include_comments`, with `comment_limit` (1–100, default 50), `comment_cursor`
 and `comments_next_cursor`. Pages bind the owner/chain/task and contain at most
-1 MiB of stored bodies. A legacy body over 256 KiB returns metadata with
-`body_error: "comment_too_large"`, without its body; paging can continue.
+64 KiB of stored bodies. A body over 64 KiB stored returns metadata with
+`body_error: "comment_too_large"` and `body_bytes`, without its body; paging can
+continue. Read such a comment in the app or with `ham-ctl`. This narrows what
+MCP can reach, deliberately: until U5 the single-comment limit was 256 KiB and
+the page 1 MiB, so a comment of 64–256 KiB stored that MCP returned before now
+returns `comment_too_large`. MCP-written comments (`tasks.comment`, at most 20,000
+characters) stay well under it.
 Comment responses and reads preserve the delegated user, client and grant IDs,
 timestamp, and `author_kind: "delegated_user"`; no agent/reviewer is impersonated.
 Legacy chain snapshots keep their original
@@ -864,6 +914,17 @@ and the call returns `decryption_unavailable`.
 
 `chains.create`, `chains.get` and `chains.list` report `publish_state` (`draft` or `published`),
 since a draft chain's status is `active` until it is cancelled or archived. A device older than this field omits it.
+Draft does not mean nothing runs (U6). A `chains.create` with runner `bridge`
+launches its coordinator at once (or, with `pending_start`, once its cloud bridge is
+up), and that coordinator plans the work while the chain is a draft. No task is
+dispatched to a worker until the coordinator publishes the chain: a task cannot be
+published before its chain (`conflict: chain_draft`), and publishing is what makes
+the entry tasks ready. The `chains.create` result says this in `state_note`. When
+the chain was created but the launch failed, `state_note` follows the `error`:
+`coordinator_launch_not_dispatched` says the coordinator was not started and
+nothing runs, `coordinator_launch_unconfirmed` says its start is not confirmed;
+both say to check `coordinator_agent_instance_id` with `instances.get` before
+starting it again, and never to re-create the chain.
 
 To offload work, configure chain staffing with `chains.configure` action `fleet`,
 an owned durable `agent_id` and explicit owned online `bridge_id`. The bridge
@@ -998,6 +1059,8 @@ device-mode consent; the consent page says so next to the hosted choice). Refusa
 `messages.read` (`mcp:messages:read`) returns one conversation between the user and an agent, oldest
 message first. With `message_id` the page is that message and those around it. `next_cursor` leads to
 older messages. Messages between agents and tool activity are left out, and nothing is marked read.
+A page can end before `limit` once about 64 KiB of stored message bodies are on it; `next_cursor`
+reads on.
 
 `topics.read` (`mcp:topics:open`) returns a knowledge topic's question and answer as text. It is a
 separate permission from `mcp:topics:read`, which returns sealed topics only: connections approved for

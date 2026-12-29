@@ -111,8 +111,8 @@ mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool
 	args:mcp.Control_Arguments
 	allowed,required:[]string
 	switch name {
-	case "chains.list":allowed=[]string{"cursor","limit"}
-	case "chains.get":allowed=[]string{"chain_id"};required=allowed
+	case "chains.list":allowed=[]string{"cursor","limit","full_descriptions"}
+	case "chains.get":allowed=[]string{"chain_id","task_limit","task_cursor","include_comments","full_descriptions"};required=[]string{"chain_id"}
 	case "chains.create":
 		allowed=[]string{"title","description","coordinator_agent_id","bridge_id","project_id","provider","provider_profile","model","provider_group_id","provider_group_strategy"}
 		required=[]string{"title","coordinator_agent_id","bridge_id"}
@@ -181,6 +181,16 @@ mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool
 		case "include_comments":
 			b,typed:=v.(json.Boolean);if !typed do return mcp_bad_field(key)
 			args.include_comments=bool(b)
+		case "full_descriptions":
+			b,typed:=v.(json.Boolean);if !typed do return mcp_bad_field(key)
+			args.full_descriptions=bool(b)
+		case "task_limit":
+			// chains.get pages its tasks with the shared limit/cursor fields.
+			n,typed:=v.(json.Integer);if !typed || n<1 || n>mcp.CHAIN_TASK_PAGE_MAX do return mcp_bad_field(key)
+			args.limit=int(n)
+		case "task_cursor":
+			s,typed:=v.(json.String);if !typed || len(s)>20 do return mcp_bad_field(key)
+			args.cursor=string(s)
 		case "comment_limit":
 			n,typed:=v.(json.Integer);if !typed || n<1 || n>100 do return mcp_bad_field(key)
 			args.comment_limit=int(n)
@@ -208,6 +218,30 @@ mcp_tool_result :: proc(id:json.Value,text:string,is_error:bool)->Response {
 	resp:=mcp_json(struct {jsonrpc:string,id:json.Value,result:struct {content:[]struct {type,text:string},isError:bool}}{"2.0",id,{[]struct {type,text:string}{{"text",text}},is_error}})
 	resp.sensitive=true
 	return resp
+}
+// U6: what a draft chain runs. Matches publish_chain_impl: publishing is the
+// kickoff that makes tasks ready; a draft task cannot be dispatched.
+MCP_CHAIN_DRAFT_NOTE :: "draft: the coordinator is running now and plans the work; no task is dispatched to a worker until the coordinator publishes the chain, and then publish_state is published"
+MCP_CHAIN_DRAFT_PENDING_NOTE :: "draft: the coordinator starts as soon as its cloud bridge is up (pending_start) and then plans the work; no task is dispatched to a worker until the coordinator publishes the chain, and then publish_state is published"
+MCP_CHAIN_DRAFT_NOT_LAUNCHED_NOTE :: "draft: the chain exists but its coordinator was not started (see error); nothing runs and no task is dispatched. Check coordinator_agent_instance_id with instances.get before starting it again; never re-create the chain"
+MCP_CHAIN_DRAFT_UNCONFIRMED_NOTE :: "draft: the coordinator's start was not confirmed (see error), so it may or may not be running. Check coordinator_agent_instance_id with instances.get before starting it again; no task is dispatched until the coordinator publishes the chain"
+// The note follows the launch outcome (mcp_chain_create.odin): a launch error
+// never comes with a note that says the coordinator runs.
+mcp_chain_create_state_note :: proc(created:mcp.Control_Created_Chain,code:string)->string {
+	if created.chain_id=="" || created.publish_state!="draft" do return ""
+	switch code {
+	case "":return MCP_CHAIN_DRAFT_PENDING_NOTE if created.pending_start!="" else MCP_CHAIN_DRAFT_NOTE
+	case "coordinator_launch_not_dispatched":return MCP_CHAIN_DRAFT_NOT_LAUNCHED_NOTE
+	case "coordinator_launch_unconfirmed":return MCP_CHAIN_DRAFT_UNCONFIRMED_NOTE
+	}
+	return ""
+}
+// A successful read, held to the result budget (U5, REQ-NMU-7): an oversized
+// text becomes a truncation marker with the result size and the next step.
+mcp_read_result :: proc(id:json.Value,tool,text:string)->Response {
+	bounded,allocated:=mcp.result_budget_text(tool,text)
+	defer if allocated do crypto.zero_explicit(raw_data(bounded),len(bounded))
+	return mcp_tool_result(id,bounded,false)
 }
 // A refused call: the codes that need it name the argument or read tool to use.
 mcp_tool_error :: proc(id:json.Value,tool,code:string)->Response {return mcp_tool_result(id,mcp.tool_error(tool,code),true)}
@@ -482,7 +516,10 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		created,code:=h.create(h.create_ctx,raw,view,args,title,description)
 		if code=="invalid_token" do return mcp_unauthorized(h)
 		if code!="" && created.chain_id=="" do return mcp_tool_error(id,string(name),code)
-		encoded,_:=json.marshal(struct {chain_id,title,description,status,publish_state,project_id,coordinator_agent_id,coordinator_agent_instance_id,error:string,pending_start:string `json:"pending_start,omitempty"`}{created.chain_id,args.title,args.description,created.status,created.publish_state,args.project_id,args.coordinator_agent_id,created.instance_id,code,created.pending_start},allocator=context.temp_allocator)
+		// U6: draft does not mean idle. The coordinator was launched and runs now;
+		// only the chain's tasks wait until it publishes the chain.
+		state_note:=mcp_chain_create_state_note(created,code)
+		encoded,_:=json.marshal(struct {chain_id,title,description,status,publish_state,project_id,coordinator_agent_id,coordinator_agent_instance_id,error:string,pending_start:string `json:"pending_start,omitempty"`,state_note:string `json:"state_note,omitempty"`}{created.chain_id,args.title,args.description,created.status,created.publish_state,args.project_id,args.coordinator_agent_id,created.instance_id,code,created.pending_start,state_note},allocator=context.temp_allocator)
 		defer if len(encoded)>0 do crypto.zero_explicit(raw_data(encoded),len(encoded))
 		return mcp_tool_result(id,string(encoded),code!="")
 	}
@@ -507,5 +544,13 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		if eerr!=nil do return mcp_tool_result(id,"request_failed",true)
 		return mcp_tool_result(id,string(encoded),false)
 	}
-	return mcp_tool_result(id,result.response,false)
+	if string(name)=="chains.list" || string(name)=="chains.get" {
+		// U5 (REQ-NMU-7): excerpts and the result budget, after verification.
+		start,_:=mcp.control_offset_cursor(args.cursor,max(int))
+		shaped,shaped_ok:=mcp.control_shape_chain_result(string(name),result.response,start,args.full_descriptions)
+		if !shaped_ok do return mcp_tool_result(id,"decryption_unavailable",true)
+		defer crypto.zero_explicit(raw_data(shaped),len(shaped))
+		return mcp_read_result(id,string(name),shaped)
+	}
+	return mcp_read_result(id,string(name),result.response)
 }
