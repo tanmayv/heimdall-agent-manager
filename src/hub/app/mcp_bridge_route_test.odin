@@ -6,6 +6,7 @@ package app
 // without waiting, and gives a fixed hint when nothing can serve the job. Only the
 // send-and-wait step is replaced (mcp_bridge_dispatch_hook) to record the choice.
 
+import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:sync"
@@ -630,4 +631,31 @@ test_nmu4_route_record_is_bounded_and_one_attempt_per_bridge :: proc(t: ^testing
 	r2: mcp.Bridge_Route
 	r2.kind, r2.reason = .Early, .Directory
 	testing.expect_value(t, mcp.bridge_route_line(&r2), "mcp device_job route=early reason=directory start=- bridge=- tried=0")
+}
+
+// F7 (REQ-NMU-4): the hub runs with Odin's no-op logger, so a failed cloud bridge
+// start/wait check must reach stderr, the hub's visible log stream. With the no-op
+// logger in place, the real transform and wait probe write exactly one fixed-words
+// line each (journald warning priority, the error code enum only).
+@(test)
+test_nmu7_cloud_bridge_start_and_wait_check_failures_reach_stderr :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator // repository rows are cloned per read
+	e := route_env(t); defer route_env_destroy(e)
+	route_bridge(e, "brg_r", KEY_R, false, false)
+	route_remote(e, "brg_r", "sleeping")
+	broken_lookup :: proc(ctx: rawptr, user_id: string) -> (domain.User_Entitlements, domain.Domain_Error) {
+		return {}, domain.Domain_Error{code = .Internal_Error, message = "plan read failed: secret detail"}
+	}
+	e.g.remote_bridges.entitlements = {lookup = broken_lookup}
+	captured := strings.builder_make(context.temp_allocator)
+	mcp.diag_capture = &captured; defer mcp.diag_capture = nil
+	{
+		context.logger = runtime.default_logger()
+		_, ok, hint := route(e)
+		testing.expect(t, !ok && hint == "", "a failed check gives no hint, as before")
+		_, waiting, _ := wait_probe(e)
+		testing.expect(t, !waiting)
+	}
+	testing.expect_value(t, strings.to_string(captured), "<4>mcp: cloud bridge start check failed code=Internal_Error\n<4>mcp: cloud bridge wait check failed code=Internal_Error\n")
+	testing.expect_value(t, e.kicks, 0)
 }
