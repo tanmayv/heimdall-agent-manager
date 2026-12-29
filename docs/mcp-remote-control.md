@@ -92,6 +92,17 @@ bridge's own hub. A refused job gets no answer; the bridge logs
 `epoch_floor`, `bridge_identity`, `resource_address`, `not_verified`,
 `transform_failed` or `deadline_passed`.
 
+On the bridge, connector jobs have their own dispatch lane with four workers, so
+nudges, searches and probes cannot delay them. A queued job whose signed deadline
+has passed is dropped before it takes a worker. The bridge logs fixed-word timing
+lines, never job contents: `mcp: job ran queue_ms=<n> run_ms=<n>` (or `expired`)
+and `mcp: job dropped before it ran: deadline passed, queue_ms=<n>`. A full
+directory verification is reused for the next job only for the identical
+snapshot (same head hash, version, epoch and contents) and the same keystore
+state. Any lock, unlock, key rotation or epoch-floor write, or any new directory
+head, verifies again in full. The key-commit, consent and epoch-floor checks
+still run on every job.
+
 The existing user WebSocket carries only a bounded availability hint. Browser
 registration, job fetch and replies use signed-device HTTP (same-origin session,
 or native OIDC with its existing v2 proof). This refines the plan's proposed
