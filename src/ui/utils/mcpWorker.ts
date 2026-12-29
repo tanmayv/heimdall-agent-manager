@@ -93,7 +93,7 @@ const catalogFields: Record<string, { fields: string[]; text: string[] }> = {
   // inbox.read (external agents): only the body is sealed (vault CONTROL_FIELDS_INBOX_MESSAGE).
   inbox_message: { fields: ['message_id', 'conversation_id', 'direction', 'sender_agent_instance_id', 'body', 'message_type', 'options', 'created_at', 'read_at'], text: ['body'] },
   // work.pending (external agents): task and chain titles and the holding session's label and link are sealed (vault CONTROL_FIELDS_PENDING_WORK).
-  pending_work: { fields: ['task_id', 'chain_id', 'chain_title', 'project_id', 'title', 'state', 'status', 'assignee_agent_id', 'holder_agent_instance_id', 'holder_label', 'holder_conversation_url', 'rework', 'attempt_no', 'requirements_revision', 'updated_at'], text: ['title', 'chain_title', 'holder_label', 'holder_conversation_url'] },
+  pending_work: { fields: ['task_id', 'chain_id', 'chain_title', 'project_id', 'title', 'state', 'status', 'assignee_agent_id', 'holder_agent_instance_id', 'holder_label', 'holder_conversation_url', 'holder_last_seen_at', 'rework', 'attempt_no', 'requirements_revision', 'updated_at'], text: ['title', 'chain_title', 'holder_label', 'holder_conversation_url'] },
   // topics.read: the header and each section are sealed JSON text (vault CONTROL_FIELDS_TOPIC).
   topic: { fields: ['topic_id', 'project_id', 'revision', 'header'], text: ['header'] },
   provider: { fields: ['bridge_id', 'provider', 'provider_profile', 'display_name', 'label', 'enabled', 'profile_state', 'detection_state', 'models_state', 'models_source', 'models_checked_at', 'eligible', 'models', 'models_next_cursor'], text: ['display_name', 'label'] },

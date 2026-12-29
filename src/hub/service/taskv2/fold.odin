@@ -60,6 +60,10 @@ Task_View :: struct {
 	// Sticky history for submit guidance, even after an answer or reopen.
 	had_review_round:   bool,
 	had_block:          bool,
+	// rework_open: the last review verdict asked for changes and no submission,
+	// reopen or cancel has answered it since. Unlike last_release it survives a
+	// recovery, an answered block or a handoff in between (N4: work.pending rework).
+	rework_open:        bool,
 	// blocked_on_json: "" when not blocked; otherwise the waiting_on object
 	// (`{"kind": "human", "reason": …, "since": …}`) exactly as recorded.
 	blocked_on_json:    string,
@@ -123,6 +127,7 @@ fold_task :: proc(events: []domain.Task_Event, input: Fold_Input) -> Task_View {
 			v.done = false
 			v.cancelled = false
 			v.blocked_on_json = ""
+			v.rework_open = false
 			#partial switch state {
 			case .In_Progress: v.has_work_lease = true
 			case .In_Review: v.in_review = true
@@ -158,6 +163,7 @@ fold_task :: proc(events: []domain.Task_Event, input: Fold_Input) -> Task_View {
 			v.submission_event_id = ev.event_id
 			v.has_work_lease = false
 			v.last_release = .Submitted
+			v.rework_open = false
 			is_gate := input.kind == .Gate || payload_bool(ev.payload_json, "gate")
 			// Explicit owner submission asks for a review even with no assigned reviewer.
 			owner_review := ev.actor_kind == ACTOR_USER && jsonx.extract_string(ev.payload_json, "owner_action", "", true, context.temp_allocator) == "send_for_review"
@@ -255,6 +261,7 @@ fold_task :: proc(events: []domain.Task_Event, input: Fold_Input) -> Task_View {
 			v.review_rounds += 1
 			v.had_review_round = true
 			v.last_release = .Changes_Requested
+			v.rework_open = true
 			if v.review_rounds >= OSCILLATION_ROUNDS {
 				v.oscillating = true
 				v.blocked_on_json = human_block("oscillation", ev.ts_ms)
@@ -270,11 +277,13 @@ fold_task :: proc(events: []domain.Task_Event, input: Fold_Input) -> Task_View {
 			v.has_work_lease = false
 			v.cancelled = false
 			v.done = true
+			v.rework_open = false
 		case EV_CANCELLED:
 			v.cancelled = true
 			v.done = false
 			v.has_work_lease = false
 			v.in_review = false
+			v.rework_open = false
 		case EV_HELD:
 			v.held = true
 			reason := jsonx.extract_string(ev.payload_json, "reason", "", true, context.temp_allocator)
@@ -317,6 +326,7 @@ fold_task :: proc(events: []domain.Task_Event, input: Fold_Input) -> Task_View {
 			v.oscillating = false
 			v.review_rounds = 0
 			v.last_release = .Reopened
+			v.rework_open = false
 		case EV_MERGE_CONFLICT:
 			// The task's branch did not merge into its directory: it is no
 			// longer done. The next (non-counting) attempt reconciles the branch

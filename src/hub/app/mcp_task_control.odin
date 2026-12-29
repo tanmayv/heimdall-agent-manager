@@ -3,6 +3,7 @@ package app
 import sqlite "odin_test:hub/repository/sqlite"
 import iface "odin_test:hub/repository/iface"
 import domain "odin_test:hub/domain"
+import agent "odin_test:hub/service/agent"
 import mcp "odin_test:hub/service/mcp"
 import vd "odin_test:hub/service/vault_directory"
 import tc "odin_test:hub/service/taskchain"
@@ -60,6 +61,9 @@ mcp_comment_task :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,chain_id,tas
 	// COMMIT consumes the UOW even on failure (SQLite rolls back and frees it).
 	finished=true
 	if !commit_ok || commit_err.code!=.None do return "","request_failed"
+	// The holder logged a milestone: work.pending shows it as recent activity
+	// (holder_last_seen_at), so an overlapping run can tell it is still busy (N6).
+	if working do agent.touch_external_instance(&graph.agents,domain.User_ID(view.owner),external.agent_instance_id)
 	contracts.attention_notify(graph.taskchains.attention,view.owner,contracts.ATTENTION_SOURCE_TASK,task_id)
 	return string(comment.comment_id),""
 }

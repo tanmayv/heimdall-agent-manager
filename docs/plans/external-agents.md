@@ -707,6 +707,21 @@ Findings while building the rest:
   is never launched on a bridge (a task taken from an ordinary row is reworked by its bridge agent); `work.pending` names the session that did it (`changes_requested`),
   or the attached session it waits for (`queued`).
 
+Fixes from the MCP usage review (2026-12-29, issue list N3 to N6):
+- N3: `work.finish` requires `agent_instance_id` (the session `work.start` returned). The grant alone
+  cannot tell one conversation from another, so a finish without it was accepted for whichever session
+  of the connection held the task. A later run without memory gets the id from `work.pending`.
+- N4: `work.pending` lists a task whose bridge holder is still being stopped after a takeover as
+  `takeover_pending` (not `unclaimed`, and not in `unclaimed_only`), the same code `work.start` refuses
+  it with. `rework` follows the task fold's `rework_open` (the last verdict asked for changes and no
+  submission, cancel or reopen answered it), so it stays true after a recovery or an answered block.
+- N5: the `recovery_managed` refusal no longer says cancelling the recovery task lifts the block:
+  cancelling parks the task on the user (`recovery_cancelled`), and only their answer then frees it.
+- N6: the hub still cannot tell a session that ended from one still busy in an overlapping run.
+  `work.pending` rows carry `holder_last_seen_at` and a resumed `work.start` returns
+  `session_last_seen_at`; the session's own `work.start` resume and `tasks.comment` on its task refresh
+  it, and the texts tell a run to leave a recently active session alone.
+
 ### 12.8 Scope cut: MCP is the one way in (2026-12-24)
 
 Tanmay's choice (2026-12-24): park join codes and seats, cut complexity, and focus on the end result.

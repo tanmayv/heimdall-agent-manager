@@ -796,7 +796,7 @@ task_answer_impl :: proc(svc: ^Service, task_in: domain.Task, actor: Actor, note
 	// Re-read inside the unit of work: a recovery may have opened meanwhile.
 	if is_recovery_block(task.blocked_on_json) {
 		_, _ = end_uow(svc, &u, false)
-		return {}, false, domain.domain_error(.Conflict, "task waits for its recovery task; finish or cancel that task", `{"code":"recovery_managed"}`)
+		return {}, false, domain.domain_error(.Conflict, "task waits for its recovery task; finishing that task lifts the block, cancelling it leaves the task waiting for an answer", `{"code":"recovery_managed"}`)
 	}
 	if strings.trim_space(task.blocked_on_json) == "" || task_is_held(task) {
 		_, _ = end_uow(svc, &u, false)
