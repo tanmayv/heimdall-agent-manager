@@ -39,6 +39,9 @@ Task_Comment_Save_Proc :: proc(ctx: rawptr, comment: domain.Task_Comment) -> (do
 Task_Comment_List_By_Task_Proc :: proc(ctx: rawptr, task_id: domain.Task_ID, owner_user_id: domain.User_ID) -> ([]domain.Task_Comment, domain.Domain_Error)
 Task_Comment_Page_Proc :: proc(ctx:rawptr,task_id:domain.Task_ID,owner:domain.User_ID,after_created,after_id:string,limit,max_body_bytes,max_page_bytes:int)->([]domain.Task_Comment_Page_Item,domain.Domain_Error)
 Task_Comment_Get_Proc :: proc(ctx:rawptr,comment_id:string,owner:domain.User_ID)->(domain.Task_Comment,bool,domain.Domain_Error)
+// One comment of an owned task with its stored body, or with an empty body and its
+// stored size when that is over max_body_bytes (the body is then never read).
+Task_Comment_Read_Proc :: proc(ctx:rawptr,task_id:domain.Task_ID,owner:domain.User_ID,comment_id:string,max_body_bytes:int)->(domain.Task_Comment_Page_Item,bool,domain.Domain_Error)
 // Cheap comment rollup for a task (COUNT + newest row), so list/show/context can
 // embed a summary without loading every comment body.
 Task_Comment_Summary_Proc :: proc(ctx: rawptr, task_id: domain.Task_ID, owner_user_id: domain.User_ID) -> (domain.Task_Comment_Summary, domain.Domain_Error)
@@ -102,6 +105,7 @@ Taskchain_Repository :: struct {
 	list_comments_by_task: Task_Comment_List_By_Task_Proc,
 	list_comments_page:Task_Comment_Page_Proc,
 	get_comment:Task_Comment_Get_Proc,
+	read_comment:Task_Comment_Read_Proc,
 	comment_rollups: Task_Comment_Rollups_Proc,
 	read_members: Chain_Member_Read_Proc,
 	coordinator_summaries: Chain_Coordinator_Summaries_Proc,
