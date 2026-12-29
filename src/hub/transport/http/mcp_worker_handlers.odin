@@ -37,7 +37,7 @@ mcp_bridge_result :: proc(h:^Bridge_Handlers,bridge_id,text:string,connection_ge
 	job,has_job:=mcp.worker_job(&c.workers,string(bridge.owner_user_id),device,frame.reply.request_id,frame.reply.generation,now,connection_generation=connection_generation)
 	defer if job.payload!="" do crypto.zero_explicit(raw_data(job.payload),len(job.payload))
 	if !has_job {mcp_log_late_reply(&c.workers,bridge_id,frame.reply,now);return}
-	if !mcp_verify_reply(job,frame.reply,device,now) || !mcp.public_job_live(c.delegation.service,c.delegation.grant_directory,job) do return
+	if !mcp_verify_reply(job,frame.reply,device,now,mcp_verify_cache(c.delegation)) || !mcp.public_job_live(c.delegation.service,c.delegation.grant_directory,job) do return
 	// The job can be given up or expire between the lookup and the completion.
 	if !mcp.worker_complete(&c.workers,string(bridge.owner_user_id),device,frame.reply,now,connection_generation=connection_generation) do mcp_log_late_reply(&c.workers,bridge_id,frame.reply,now)
 }
@@ -67,7 +67,7 @@ mcp_bridge_refusal :: proc(h:^Bridge_Handlers,bridge_id,text:string,connection_g
 	job,has_job:=mcp.worker_job(&c.workers,string(bridge.owner_user_id),device,frame.refusal.request_id,frame.refusal.generation,now,connection_generation=connection_generation)
 	defer if job.payload!="" do crypto.zero_explicit(raw_data(job.payload),len(job.payload))
 	if !has_job do return
-	reason,verified:=mcp_verify_refusal(job,frame.refusal,device)
+	reason,verified:=mcp_verify_refusal(job,frame.refusal,device,mcp_verify_cache(c.delegation))
 	if !verified do return
 	_ = mcp.worker_refuse(&c.workers,string(bridge.owner_user_id),device,job.request_id,job.generation,job.deadline_ms,reason,now,connection_generation=connection_generation)
 }
@@ -76,9 +76,9 @@ MCP_REFUSAL_MAX_BYTES :: 4096
 // mcp_verify_refusal: the refusal names this job and device, its word is in the
 // fixed vocabulary, and the device is a trusted bridge in the job's directory
 // snapshot whose key signed it (same trust rule as mcp_verify_reply).
-mcp_verify_refusal :: proc(job:vault.Control_Job,refusal:vault.Control_Refusal,expected_device:string)->(vault.Control_Refusal_Reason,bool) {
+mcp_verify_refusal :: proc(job:vault.Control_Job,refusal:vault.Control_Refusal,expected_device:string,cache:^mcp.Grant_Directory_Cache=nil)->(vault.Control_Refusal_Reason,bool) {
 	if refusal.device_id!=expected_device do return {},false
-	dir,verified:=vault.directory_verify(job.directory)
+	dir,verified:=mcp.grant_directory_verify(cache,job.directory)
 	if !verified do return {},false
 	device,trusted:=dir.trusted[expected_device]
 	if !trusted || device.kind!="bridge" do return {},false
@@ -111,12 +111,17 @@ mcp_worker_directory :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View)->(vau
 	for entry,i in snapshot.log do d.log[i]={entry.seq,entry.statement,entry.signature}
 	d.devices=make([]vault.Directory_Device_Item,len(snapshot.devices),context.temp_allocator)
 	for device,i in snapshot.devices do d.devices[i]={device.device_id,device.kind,device.sign_alg,device.wrap_alg,device.sign_public_key,device.ecdh_public_key,device.status==.Approved,device.status==.Pending}
-	_,verified:=vault.directory_verify(d)
+	_,verified:=mcp.grant_directory_verify(mcp_verify_cache(h.delegation),d)
 	return d,verified
 }
-mcp_verify_reply :: proc(job:vault.Control_Job,reply:vault.Control_Reply,expected_device:string,now:i64)->bool {
+// The service's verified-directory cache (P2d), or nil (verify in full).
+mcp_verify_cache :: proc(d:^MCP_Delegation_Handlers)->^mcp.Grant_Directory_Cache {
+	if d==nil || d.service==nil do return nil
+	return d.service.verify_cache
+}
+mcp_verify_reply :: proc(job:vault.Control_Job,reply:vault.Control_Reply,expected_device:string,now:i64,cache:^mcp.Grant_Directory_Cache=nil)->bool {
 	if reply.request_id!=job.request_id || reply.generation!=job.generation || reply.digest!=job.digest || reply.deadline_ms!=job.deadline_ms || reply.deadline_ms<=now || reply.device_id!=expected_device || reply.result=="" || len(reply.result)>vault.control_reply_max(job.operation,job.tool) do return false
-	dir,verified:=vault.directory_verify(job.directory)
+	dir,verified:=mcp.grant_directory_verify(cache,job.directory)
 	if !verified do return false
 	device,trusted:=dir.trusted[expected_device]
 	if !trusted || (device.kind!="bridge" && !vault.kind_policy(vault.device_kind_from_id(device.kind)).receives_wrap) do return false
@@ -293,7 +298,7 @@ mcp_worker_handler :: proc(ctx:rawptr,req:Request)->Response {
 	if json.unmarshal_string(req.body,&reply,.JSON,context.temp_allocator)!=nil || reply.device_id!=device.device_id do return mcp_oauth_error("invalid_request")
 	job,found:=mcp.worker_job(&h.workers,principal.user_id,device.device_id,reply.request_id,reply.generation,now,registration)
 	defer if job.payload!="" do crypto.zero_explicit(raw_data(job.payload),len(job.payload))
-	if !found || !mcp_verify_reply(job,reply,device.device_id,now) || !mcp.public_job_live(h.delegation.service,h.delegation.grant_directory,job) do return mcp_oauth_error("access_denied",403)
+	if !found || !mcp_verify_reply(job,reply,device.device_id,now,mcp_verify_cache(h.delegation)) || !mcp.public_job_live(h.delegation.service,h.delegation.grant_directory,job) do return mcp_oauth_error("access_denied",403)
 	// The outer native proof/session and inner result signature are both required.
 	// Final access/head checks still run in the waiting tool request.
 	if !mcp.worker_complete(&h.workers,principal.user_id,device.device_id,reply,now,registration) do return mcp_oauth_error("access_denied",403)

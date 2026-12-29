@@ -52,7 +52,50 @@ open_mcp_repository :: proc(impl: ^MCP_Repo_SQLite, path: string) -> (iface.MCP_
 		close(&impl.conn)
 		return {}, repo_err("failed to configure MCP persistence")
 	}
-	return {ctx = impl, transaction = mcp_transaction_sqlite}, {}
+	return {ctx = impl, transaction = mcp_transaction_sqlite, read = mcp_read_sqlite}, {}
+}
+
+// Set while this thread is inside mcp_read_sqlite (tx_gate_lock asserts on it).
+@(thread_local, private)
+tl_mcp_read_snapshot: bool
+
+// mcp_read_snapshot_active is a TEST SEAM: true while this thread runs an MCP
+// read snapshot callback.
+mcp_read_snapshot_active :: proc() -> bool {return tl_mcp_read_snapshot}
+
+// tx_gate_held_by_thread is a TEST SEAM: whether THIS thread holds the
+// unit-of-work gate (an outer unit of work or a repository write scope).
+// Unlike tx_mutex_try_lock it is not fooled by a parallel test.
+tx_gate_held_by_thread :: proc() -> bool {
+	return tx_thread_owns_uow() || repository_scope.locked
+}
+
+@(private = "file")
+mcp_read_only_put :: proc(ctx: rawptr, row: domain.MCP_Record) -> domain.Domain_Error {
+	return repo_err("MCP read snapshot cannot write")
+}
+@(private = "file")
+mcp_read_only_remove :: proc(ctx: rawptr, kind, id: string) -> domain.Domain_Error {
+	return repo_err("MCP read snapshot cannot write")
+}
+
+// mcp_read_sqlite runs a read-only callback on one WAL snapshot of the MCP
+// connection (deferred BEGIN, always rolled back) WITHOUT the unit-of-work gate:
+// access and job checks neither wait for nor block Hub writes (P2d). The MCP
+// mutex keeps other threads off this connection meanwhile, so the callback must
+// do SQL reads only; callers verify signatures after it returns.
+mcp_read_sqlite :: proc(ctx: rawptr, run: iface.MCP_Transaction_Proc, run_ctx: rawptr) -> domain.Domain_Error {
+	// Inside this thread's unit of work or a repository scope a nested read may
+	// already need the gate; keep the established path and lock order there.
+	if tx_thread_owns_uow() || repository_scope.depth > 0 do return mcp_transaction_sqlite(ctx, run, run_ctx)
+	impl := (^MCP_Repo_SQLite)(ctx)
+	sync.mutex_lock(&impl.mutex); defer sync.mutex_unlock(&impl.mutex)
+	if !exec(&impl.conn, "BEGIN;") do return repo_err("failed to begin MCP read")
+	defer _ = exec(&impl.conn, "ROLLBACK;")
+	tl_mcp_read_snapshot = true
+	defer tl_mcp_read_snapshot = false
+	tx := iface.MCP_Transaction{ctx = &impl.conn, get = mcp_get_sqlite, put = mcp_read_only_put, remove = mcp_read_only_remove, list = mcp_list_sqlite}
+	return run(tx, run_ctx)
 }
 
 mcp_transaction_sqlite :: proc(ctx: rawptr, run: iface.MCP_Transaction_Proc, run_ctx: rawptr) -> domain.Domain_Error {

@@ -95,6 +95,7 @@ App_Graph :: struct {
 	mcp_vault_repo: iface.Vault_Directory_Repository,
 	mcp_vault_view: vault_directory_service.Service,
 	mcp_delegation: mcp_service.Delegation_Service,
+	mcp_grant_directory_cache: mcp_service.Grant_Directory_Cache,
 	mcp_delegation_handlers: http.MCP_Delegation_Handlers,
 	mcp_control_handlers: http.MCP_Control_Handlers,
 	config: Hub_Config,
