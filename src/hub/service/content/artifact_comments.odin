@@ -430,6 +430,7 @@ save_artifact_comment_batch :: proc(s: ^Content_Service, auth: contracts.Auth_Co
 		heap := runtime.default_allocator()
 		wake.artifact_id = strings.clone(artifact_id, heap)
 		wake.batch_id = strings.clone(result.batch_id, heap)
+		wake.author_kind = strings.clone(author.kind, heap)
 		wake.thread_ids = make([]string, len(result.thread_ids), heap)
 		for t, i in result.thread_ids do wake.thread_ids[i] = strings.clone(t, heap)
 	}
@@ -566,6 +567,9 @@ Artifact_Mention_Wake_Effect :: struct {
 	ids:         ^platform.ID_Generator,
 	artifact_id: string,
 	batch_id:    string,
+	// author_kind ("user" | "agent") lets the bridge steer a user's mention
+	// into a busy agent's turn (REQ-AMN-2/3). Older bridges ignore it.
+	author_kind: string,
 	thread_ids:  []string,
 	targets:     [dynamic]Artifact_Mention_Wake_Target,
 }
@@ -592,6 +596,7 @@ artifact_mention_wake_discard :: proc(ctx: rawptr) {
 	if e.thread_ids != nil do delete(e.thread_ids, heap)
 	if e.artifact_id != "" do delete(e.artifact_id, heap)
 	if e.batch_id != "" do delete(e.batch_id, heap)
+	if e.author_kind != "" do delete(e.author_kind, heap)
 	free(e, heap)
 }
 
@@ -617,6 +622,7 @@ artifact_mention_wake_json :: proc(e: ^Artifact_Mention_Wake_Effect, t: Artifact
 	strings.write_string(&b, `,"agent_instance_id":`); acmt_json_str(&b, t.instance_id)
 	strings.write_string(&b, `,"artifact_id":`); acmt_json_str(&b, e.artifact_id)
 	strings.write_string(&b, `,"batch_id":`); acmt_json_str(&b, e.batch_id)
+	if e.author_kind != "" { strings.write_string(&b, `,"author_kind":`); acmt_json_str(&b, e.author_kind) }
 	strings.write_string(&b, `,"thread_count":`); strings.write_int(&b, len(e.thread_ids))
 	strings.write_string(&b, `,"thread_ids":[`)
 	for id, i in e.thread_ids {
