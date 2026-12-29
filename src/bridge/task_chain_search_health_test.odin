@@ -205,6 +205,109 @@ task_chain_search_sync_one_undecryptable_document_leaves_index_ready_and_degrade
 	testing.expect_value(t, last_error, "")
 }
 
+// N1 (2026-12-28): a chain whose decrypted text still holds a vault envelope
+// (a quoted ciphertext) passes parse, but the index refuses to store it. That
+// one document used to roll back the whole full rebuild, so the chain index was
+// never ready and every 30 s refresh re-fetched the full page and logged only
+// "stage=apply". Now it is skipped at apply, named and counted, and the rest is
+// indexed. The next pass is incremental, and a readable update heals it.
+@(test)
+task_chain_search_sync_one_document_the_index_refuses_no_longer_blocks_the_rebuild :: proc(t: ^testing.T) {
+	sync.mutex_lock(&task_chain_search_global_test_mutex)
+	defer sync.mutex_unlock(&task_chain_search_global_test_mutex)
+	bridge_task_chain_search_set_vault_locked(false)
+	defer bridge_task_chain_search_set_vault_locked(false)
+	generation, _ := bridge_task_chain_search_admission()
+	kr := test_keyring_two_epochs(HEALTH_TEST_KEY, TEST_ENC_VAULT_KEY)
+	defer vault.keyring_wipe(&kr)
+	health: Task_Chain_Search_Health
+	defer task_chain_search_health_destroy(&health)
+
+	initial := health_page("9",
+		health_doc(3, "chain_readable", health_seal("Osmium readable chain"), health_seal("indexed")),
+		health_doc(4, "chain_quotes_ciphertext", health_seal("Pasted output"), health_seal(`the body was vault:v2:abc:e1:Zm9v`)),
+	)
+	outcome := bridge_task_chain_search_sync(health_fake_source(initial), &kr, generation, &health)
+	testing.expect_value(t, outcome, Task_Chain_Search_Refresh_Outcome.Ok)
+	testing.expect_value(t, health_fake_after, i64(0))
+	ready, stale, revision := bridge_task_chain_search_status()
+	testing.expect(t, ready, "the refused document must not keep the index unready")
+	testing.expect(t, !stale)
+	testing.expect_value(t, revision, i64(9))
+	last_error, skipped := task_chain_search_health_snapshot(&health)
+	testing.expect_value(t, skipped, 1)
+	testing.expect_value(t, last_error, "apply")
+	hits, searched, _, _ := bridge_task_chain_search_query("osmium", "", "", 10)
+	defer task_chain_search_hits_destroy(hits)
+	testing.expect(t, searched)
+	testing.expect_value(t, len(hits), 1)
+	pasted, _, _, _ := bridge_task_chain_search_query("pasted", "", "", 10)
+	defer task_chain_search_hits_destroy(pasted)
+	testing.expect_value(t, len(pasted), 0)
+
+	// The next refresh is incremental: no full page, and nothing new to fail.
+	outcome = bridge_task_chain_search_sync(health_fake_source(health_page("9")), &kr, generation, &health)
+	testing.expect_value(t, outcome, Task_Chain_Search_Refresh_Outcome.Ok)
+	testing.expect_value(t, health_fake_after, i64(9))
+	last_error, skipped = task_chain_search_health_snapshot(&health)
+	testing.expect_value(t, skipped, 1)
+	testing.expect_value(t, last_error, "apply")
+
+	// An incremental update that is still refused is skipped the same way and
+	// does not hold back the readable change next to it.
+	refused_again := health_page("11",
+		health_doc(10, "chain_quotes_ciphertext", health_seal("Still pasted"), health_seal("vault:v2:still")),
+		health_doc(11, "chain_new", health_seal("Iridium new chain"), health_seal("readable")),
+	)
+	outcome = bridge_task_chain_search_sync(health_fake_source(refused_again), &kr, generation, &health)
+	testing.expect_value(t, outcome, Task_Chain_Search_Refresh_Outcome.Ok)
+	_, _, revision = bridge_task_chain_search_status()
+	testing.expect_value(t, revision, i64(11))
+	fresh, _, _, _ := bridge_task_chain_search_query("iridium", "", "", 10)
+	defer task_chain_search_hits_destroy(fresh)
+	testing.expect_value(t, len(fresh), 1)
+	last_error, skipped = task_chain_search_health_snapshot(&health)
+	testing.expect_value(t, skipped, 1)
+	testing.expect_value(t, last_error, "apply")
+
+	// A readable update of the refused chain heals the index.
+	healed := health_page("12", health_doc(12, "chain_quotes_ciphertext", health_seal("Pasted output"), health_seal("redacted")))
+	outcome = bridge_task_chain_search_sync(health_fake_source(healed), &kr, generation, &health)
+	testing.expect_value(t, outcome, Task_Chain_Search_Refresh_Outcome.Ok)
+	last_error, skipped = task_chain_search_health_snapshot(&health)
+	testing.expect_value(t, skipped, 0)
+	testing.expect_value(t, last_error, "")
+}
+
+// Callers that pass no skip list keep the strict behaviour: one refused
+// document fails the rebuild and nothing is swapped in.
+@(test)
+task_chain_search_rebuild_without_a_skip_list_still_rejects_a_refused_document :: proc(t: ^testing.T) {
+	sync.mutex_lock(&task_chain_search_global_test_mutex)
+	defer sync.mutex_unlock(&task_chain_search_global_test_mutex)
+	bridge_task_chain_search_set_vault_locked(false)
+	defer bridge_task_chain_search_set_vault_locked(false)
+	generation, _ := bridge_task_chain_search_admission()
+	docs := [?]Task_Chain_Search_Document{
+		{chain_id = "chain_strict_ok", title = "Strict ok", description = "plain", source_revision = 1},
+		{chain_id = "chain_strict_bad", title = "Strict bad", description = "vault:v2:unopened", source_revision = 1},
+	}
+	testing.expect(t, !bridge_task_chain_search_rebuild(docs[:], 1, generation))
+	ready, _, _ := bridge_task_chain_search_status()
+	testing.expect(t, !ready)
+
+	skips: [dynamic]Task_Chain_Search_Skip
+	defer task_chain_search_skips_destroy(&skips)
+	testing.expect(t, bridge_task_chain_search_rebuild(docs[:], 1, generation, &skips))
+	testing.expect_value(t, len(skips), 1)
+	if len(skips) == 1 {
+		testing.expect_value(t, skips[0].stage, Task_Chain_Search_Stage.Apply)
+		testing.expect_value(t, skips[0].chain_id, "chain_strict_bad")
+	}
+	ready, _, _ = bridge_task_chain_search_status()
+	testing.expect(t, ready)
+}
+
 // REQ-SR-6: a non-2xx fetch is named (with its status), and retried with backoff.
 @(test)
 task_chain_search_sync_fetch_failure_is_recorded_and_backs_off :: proc(t: ^testing.T) {

@@ -54,6 +54,55 @@ test_chain_digest_receipt_follows_index_commit_and_replays_on_failure :: proc(t:
 	testing.expect(t,!stale && revision==2)
 }
 
+// What record_send below was asked to acknowledge (tests that use it hold
+// task_chain_search_global_test_mutex).
+@(private = "file")
+receipt_test_sent: [dynamic]i64
+
+// N1: with a skip list the refused document no longer fails the page, but its
+// digest is still not acknowledged, because it is not in the index. Only the
+// indexed one is sent, so the hub's archive check keeps waiting for the refused one.
+@(test)
+test_chain_digest_receipt_skips_a_document_the_index_refused :: proc(t: ^testing.T) {
+	sync.mutex_lock(&task_chain_search_global_test_mutex)
+	defer sync.mutex_unlock(&task_chain_search_global_test_mutex)
+	bridge_task_chain_search_set_vault_locked(false)
+	defer bridge_task_chain_search_set_vault_locked(false)
+	generation, unlocked := bridge_task_chain_search_admission()
+	if !testing.expect(t,unlocked) do return
+	docs := [?]Task_Chain_Search_Document{
+		{chain_id="chain_digest_indexed",title="Hafnium indexed",description="readable digest",status="completed",source_revision=4,digest_completion_id=87},
+		{chain_id="chain_digest_refused",title="Refused",description="quotes vault:v2:abc",status="completed",source_revision=4,digest_completion_id=88},
+	}
+	defer { delete(receipt_test_sent); receipt_test_sent = nil }
+	record_send :: proc(ids: []i64) -> bool {
+		append(&receipt_test_sent,..ids)
+		return true
+	}
+	skips: [dynamic]Task_Chain_Search_Skip
+	defer task_chain_search_skips_destroy(&skips)
+	testing.expect(t,bridge_chain_search_publish_page(docs[:],nil,0,4,generation,record_send,&skips))
+	testing.expect_value(t,len(receipt_test_sent),1)
+	if len(receipt_test_sent)==1 do testing.expect_value(t,receipt_test_sent[0],i64(87))
+	testing.expect_value(t,len(skips),1)
+	if len(skips)==1 do testing.expect_value(t,skips[0].chain_id,"chain_digest_refused")
+	ready, stale, revision := bridge_task_chain_search_status()
+	testing.expect(t,ready && !stale && revision==4)
+
+	// The same on the incremental path.
+	clear(&receipt_test_sent)
+	changes := [?]Task_Chain_Search_Change{
+		{operation="upsert",chain_id="chain_digest_refused",revision=5,document=docs[1]},
+		{operation="upsert",chain_id="chain_digest_indexed",revision=5,document=docs[0]},
+	}
+	changes[0].document.source_revision = 5
+	changes[1].document.source_revision = 5
+	testing.expect(t,bridge_chain_search_publish_page(nil,changes[:],4,5,generation,record_send,&skips))
+	testing.expect_value(t,len(receipt_test_sent),1)
+	if len(receipt_test_sent)==1 do testing.expect_value(t,receipt_test_sent[0],i64(87))
+	testing.expect_value(t,len(skips),2)
+}
+
 @(test)
 test_archive_report_agent_route_is_read_only :: proc(t: ^testing.T) {
 	route := bridge_agent_route("agent.task_chain.archive_readiness",`{"chain_id":"chain_fixture","after":"chain_cursor"}`)

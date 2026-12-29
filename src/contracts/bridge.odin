@@ -72,7 +72,7 @@ BRIDGE_SEARCH_ERROR_FETCH_CONFIG :: "fetch_config"       // no Hub URL or creden
 BRIDGE_SEARCH_ERROR_FETCH_STATUS_PREFIX :: "fetch_status_"
 BRIDGE_SEARCH_ERROR_PARSE :: "parse"           // a page, or one of its documents, was malformed
 BRIDGE_SEARCH_ERROR_DECRYPT :: "decrypt"       // a document failed to decrypt (skipped)
-BRIDGE_SEARCH_ERROR_APPLY :: "apply"           // the local index refused the page
+BRIDGE_SEARCH_ERROR_APPLY :: "apply"           // the local index refused the page, or one of its documents (skipped)
 BRIDGE_SEARCH_ERROR_GENERATION :: "generation" // the vault changed mid-refresh; retried at once
 
 // Loopback routes served by the bridge on :49323.
