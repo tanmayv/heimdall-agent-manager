@@ -10,7 +10,9 @@ import vault "odin_test:lib/vault"
 // bridge_only: a job no browser can answer, so a polling browser never takes it.
 // released_ms: when a bridge last gave the job up (worker_unclaim), 0 if never; it
 // only measures how late a dropped bridge reply was.
-Worker_Slot :: struct {active,claimed,done,bridge_only:bool,owner,id,generation,device,registration,job,result:string,deadline_ms,released_ms:i64,connection_generation,max_result:int}
+// refused/refusal: the bridge it was assigned to sent a verified signed refusal
+// (REQ-NMU-5); kept after the unclaim so the request can say why.
+Worker_Slot :: struct {active,claimed,done,bridge_only,refused:bool,refusal:vault.Control_Refusal_Reason,owner,id,generation,device,registration,job,result:string,deadline_ms,released_ms:i64,connection_generation,max_result:int}
 WORKER_BROKER_SLOTS :: 64
 Worker_Broker :: struct {mutex:sync.Mutex,slots:[WORKER_BROKER_SLOTS]Worker_Slot}
 // Open device jobs per owner. One MCP client fans out several reads at once (the
@@ -35,22 +37,43 @@ worker_unclaim :: proc(b:^Worker_Broker,id,generation,device:string,now:i64=0) {
 		return
 	}
 }
-worker_begin :: proc(b:^Worker_Broker,job:vault.Control_Job)->bool {
+// Why worker_begin_status could not open a job (REQ-NMU-5): the owner already has
+// WORKER_OWNER_JOB_MAX open, every hub slot is in use, or the job does not encode.
+Worker_Begin_Status :: enum u8 {Ok,Owner_Limit,Hub_Full,Invalid}
+worker_begin :: proc(b:^Worker_Broker,job:vault.Control_Job)->bool {return worker_begin_status(b,job)==.Ok}
+worker_begin_status :: proc(b:^Worker_Broker,job:vault.Control_Job)->Worker_Begin_Status {
 	encoded,err:=json.marshal(job,allocator=context.temp_allocator)
 	// Job envelope = payload bound (artifact-specific for bundle seals) + 1 MiB of
 	// consent/directory/signature metadata.
-	if err!=nil || len(encoded)>vault.control_job_payload_max(job.operation,job.tool)+1024*1024 do return false
+	if err!=nil || len(encoded)>vault.control_job_payload_max(job.operation,job.tool)+1024*1024 do return .Invalid
 	defer if len(encoded)>0 do crypto.zero_explicit(raw_data(encoded),len(encoded))
 	sync.mutex_lock(&b.mutex);defer sync.mutex_unlock(&b.mutex)
 	count:=0
 	for slot in b.slots do if slot.active && slot.owner==job.owner do count+=1
-	if count>=WORKER_OWNER_JOB_MAX do return false
+	if count>=WORKER_OWNER_JOB_MAX do return .Owner_Limit
 	for &slot in b.slots do if !slot.active {
 		a:=runtime.heap_allocator()
 		slot={active=true,owner=strings.clone(job.owner,a),id=strings.clone(job.request_id,a),generation=strings.clone(job.generation,a),job=strings.clone(string(encoded),a),deadline_ms=job.deadline_ms,max_result=vault.control_reply_max(job.operation,job.tool),bridge_only=job.operation==vault.CONTROL_RECALL_OPERATION}
+		return .Ok
+	}
+	return .Hub_Full
+}
+// worker_refuse records a verified refusal from the device the job is assigned to
+// (same match as worker_complete: owner, device, connection, ids, deadline). The
+// caller verified the signature against worker_job's copy of the job first.
+worker_refuse :: proc(b:^Worker_Broker,owner,device:string,id,generation:string,deadline_ms:i64,reason:vault.Control_Refusal_Reason,now:i64,connection_generation:=0)->bool {
+	sync.mutex_lock(&b.mutex);defer sync.mutex_unlock(&b.mutex)
+	for &slot in b.slots do if slot.active && slot.claimed && !slot.done && slot.owner==owner && slot.device==device && slot.registration=="" && slot.connection_generation==connection_generation && slot.id==id && slot.generation==generation && slot.deadline_ms==deadline_ms && slot.deadline_ms>now {
+		slot.refused,slot.refusal=true,reason
 		return true
 	}
 	return false
+}
+// worker_refused answers the refusal recorded for the job, if any.
+worker_refused :: proc(b:^Worker_Broker,id,generation:string)->(vault.Control_Refusal_Reason,bool) {
+	sync.mutex_lock(&b.mutex);defer sync.mutex_unlock(&b.mutex)
+	for slot in b.slots do if slot.active && slot.id==id && slot.generation==generation && slot.refused do return slot.refusal,true
+	return {},false
 }
 worker_take :: proc(b:^Worker_Broker,owner,device:string,now:i64,registration:="")->(string,bool) {
 	sync.mutex_lock(&b.mutex);defer sync.mutex_unlock(&b.mutex)

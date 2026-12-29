@@ -50,8 +50,17 @@ mcp_recall_arguments :: proc(value: json.Value) -> (mcp.Control_Arguments, bool)
 }
 
 MCP_RECALL_FALLBACK :: "; use chains.list, tasks.list and tasks.get instead"
-MCP_RECALL_HOSTED :: "recall_unavailable: search needs a connection that decrypts on the user's own device" + MCP_RECALL_FALLBACK
+// Each says what happened and one next step (REQ-NMU-5/6, incidents U1/U3).
+// Hosted grants stay refused by design (the recall index lives only on bridges and
+// a bridge only serves a device-mode consent); the text says how to get search back.
+MCP_RECALL_HOSTED :: "recall_unavailable: this connection uses hosted decryption; search needs device decryption: reconnect without 'Allow hosted decryption'"
+// Only when no bridge that can search was found at all.
 MCP_RECALL_NO_BRIDGE :: "recall_unavailable: no unlocked Ninjy bridge that can search is online" + MCP_RECALL_FALLBACK
+// The bridge was sent the search but did not answer before its deadline, or got it late.
+MCP_RECALL_TIMEOUT :: "recall_unavailable: your bridge did not answer in time; retry"
+MCP_RECALL_UNAVAILABLE :: "recall_unavailable: search is not available right now; retry"
+MCP_RECALL_CHANGED :: "recall_unavailable: this connection changed during the search; retry"
+MCP_RECALL_BAD_RESULT :: "recall_unavailable: your bridge's answer did not match the search; retry"
 MCP_RECALL_NOT_GRANTED :: "permission_denied: this connection may not read every kind asked for; leave out kinds to search all it may read"
 
 mcp_recall_call :: proc(h: ^MCP_Control_Handlers, id: json.Value, raw: string, view: mcp.Access_View, asked: vault.Control_Recall_Request, handle: mcp.Request_Handle, started: time.Tick) -> Response {
@@ -67,18 +76,35 @@ mcp_recall_call :: proc(h: ^MCP_Control_Handlers, id: json.Value, raw: string, v
 	result := mcp_device_transform(h, view, &op, handle, started)
 	defer if result.response != "" do crypto.zero_explicit(raw_data(result.response), len(result.response))
 	if result.error == "invalid_token" do return mcp_unauthorized(h)
-	if result.error == "decryption_unavailable" do return mcp_tool_result(id, MCP_RECALL_NO_BRIDGE, true)
-	// A waking cloud bridge's fixed hint.
-	if hint := strings.trim_prefix(result.error, "decryption_unavailable: "); hint != result.error {
-		return mcp_tool_result(id, strings.concatenate({"recall_unavailable: ", hint, MCP_RECALL_FALLBACK}, context.temp_allocator), true)
-	}
-	if result.error != "" do return mcp_tool_result(id, result.error, true)
+	if result.error != "" do return mcp_tool_result(id, mcp_recall_error(result.error), true)
 	if time.tick_since(started) >= 30 * time.Second || mcp.request_cancelled(&h.requests, handle) do return mcp_tool_result(id, "cancelled", true)
 	final, final_ok := mcp.access_view(h.delegation.service, h.delegation.grant_directory, raw)
 	if !final_ok do return mcp_unauthorized(h)
-	if !mcp.access_same(view, final) do return mcp_tool_result(id, MCP_RECALL_NO_BRIDGE, true)
-	if !mcp_recall_result_ok(request, result.response) do return mcp_tool_result(id, MCP_RECALL_NO_BRIDGE, true)
+	if !mcp.access_same(view, final) do return mcp_tool_result(id, MCP_RECALL_CHANGED, true)
+	if !mcp_recall_result_ok(request, result.response) do return mcp_tool_result(id, MCP_RECALL_BAD_RESULT, true)
 	return mcp_tool_result(id, result.response, false)
+}
+
+// mcp_recall_error words a device-job error for recall (code recall_unavailable).
+// "No unlocked bridge online" is said only when no bridge was found at all; a bridge
+// that was asked and stayed silent, or got the search late, is a retryable timeout.
+mcp_recall_error :: proc(error: string) -> string {
+	switch {
+	case error == mcp.MCP_NO_ELIGIBLE_DEVICE:
+		return MCP_RECALL_NO_BRIDGE
+	case error == "decryption_unavailable":
+		// Nothing more is known (the bridge list or directory could not be read).
+		return MCP_RECALL_UNAVAILABLE
+	case mcp.device_error_timed_out(error):
+		return MCP_RECALL_TIMEOUT
+	}
+	// A waking cloud bridge's fixed hint.
+	if hint := strings.trim_prefix(error, "decryption_unavailable: "); hint != error {
+		return strings.concatenate({"recall_unavailable: ", hint, MCP_RECALL_FALLBACK}, context.temp_allocator)
+	}
+	// A bridge's signed refusal, or a job limit: the same plain words.
+	if message := mcp.device_error_message(error); message != "" do return strings.concatenate({"recall_unavailable: ", message}, context.temp_allocator)
+	return error
 }
 
 // The bridge signed the result; hold it to the kinds and chain asked for as well.

@@ -142,6 +142,37 @@ A tool named there can need a permission the connection lacks. The `error_code` 
 `fleet_runtime_managed` stay separate codes. Native messages, titles and ids are
 never forwarded.
 
+### When a device cannot decrypt
+
+A device-mode call that no bridge or browser answered says what happened, as
+`<code>: <reason>; <next step>` in fixed words (REQ-NMU-5/6):
+
+| Code | Meaning |
+| --- | --- |
+| `device_timeout` | a bridge (or a registered browser) was asked and did not answer before the job's signed deadline; retry |
+| `bridge_refused:<reason>` | the bridge sent a signed refusal; `<reason>` is one of `vault_locked`, `epoch_floor`, `resource_address`, `not_verified`, `transform_failed`, `deadline_passed`, and the text says what to do |
+| `no_eligible_device` | no unlocked bridge or browser of the owner could take the job |
+| `owner_job_limit` | the owner already has the most device jobs open at once (8); retry in a few seconds |
+| `hub_busy` | every device job slot on the hub is in use; retry in a few seconds |
+| `decryption_unavailable: <hint>` | the cloud bridge's status, for example "your cloud bridge is starting; retry in a few seconds" or "your cloud bridge needs an update before it can do this" |
+
+A bridge refusal reaches the hub as a small `mcp_transform_refused` frame with the
+job's request id, generation, digest and deadline, the bridge's device id, one word
+from the list above and the bridge's signature over those fields and the hub's own
+copy of the job, under the domain `heimdall-mcp-worker-refused/v1` (never a result).
+The hub takes it only from the live connection of the bridge the job was sent to and
+only if that bridge's key in the job's device list signed it; any other word is
+dropped. It ends the wait at once. Without a refusal (an older bridge, or one whose
+identity cannot sign) the call ends as `device_timeout`. Bare `decryption_unavailable`
+remains for a result that does not check out and for the rare cases where nothing
+more is known (the bridge list or device list could not be read).
+
+`bridges.list` needs a device only for each bridge's `label`. If that fails, it still
+answers with the hub-public fields (`bridge_id`, `status`, `version`, `machine_os`,
+`machine_arch`, `plan_disabled`, `enrollment_pending`, `eligible`, `created_at`,
+`last_seen_at`), leaves out a sealed label with `label_sealed: true`, and adds a
+`warning` that names the device error.
+
 ## Artifact content and task results
 
 Artifact tools use native artifact records and stable `artifact://art_…` links.
@@ -946,10 +977,15 @@ bridges first and the cloud bridge last. The bridge must advertise `mcp_recall_v
 unlocked. If the own bridge does not answer in time, the request starts the cloud bridge if it is asleep and sends it a new
 job. A cloud bridge too old to search answers at once with "your cloud bridge needs an update
 before it can do this". The bridge checks the kinds against the signed consent again. An approved browser cannot
-answer, and a connection with hosted decryption cannot search. Refusals:
+answer, and a connection with hosted decryption cannot search (a bridge serves only a
+device-mode consent; the consent page says so next to the hosted choice). Refusals:
 
 - `permission_denied`: `kinds` names something the grant may not read.
-- `recall_unavailable`: no bridge can answer now. The text gives the reason and the tools to use instead.
+- `recall_unavailable`: no bridge can answer now. The text gives the reason and one next step:
+  - "this connection uses hosted decryption; search needs device decryption: reconnect without 'Allow hosted decryption'";
+  - "your bridge did not answer in time; retry" when a bridge was asked and stayed silent or got the search after its deadline;
+  - "no unlocked Ninjy bridge that can search is online; use chains.list, tasks.list and tasks.get instead" only when no bridge was found;
+  - the bridge's signed refusal or the job limit in plain words, or the cloud bridge's status.
 
 `warnings` in a result can say that the index is incomplete (`index_warming`, `index_stale`,
 `index_unavailable`, `vault_locked`): then an empty list proves nothing.

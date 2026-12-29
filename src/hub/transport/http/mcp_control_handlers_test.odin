@@ -277,7 +277,8 @@ test_mcp_control_default_worker_route_unavailable_and_revoke :: proc(t:^testing.
 	f.h.bridge_transform=nil
 	started:=time.tick_now()
 	missing:=mcp_control_request(&f.h,f.token,body)
-	testing.expect(t,strings.contains(missing.body,"decryption_unavailable") && !strings.contains(missing.body,"pairing") && time.tick_since(started)<5*time.Second)
+	// No bridge and no browser: said as such (REQ-NMU-5), no longer a bare decryption_unavailable.
+	testing.expectf(t,strings.contains(missing.body,mcp.MCP_NO_ELIGIBLE_DEVICE) && !strings.contains(missing.body,"pairing") && time.tick_since(started)<5*time.Second,"missing: %s",missing.body)
 	for slot in f.h.workers.slots do testing.expect(t,!slot.active && slot.job=="" && slot.result=="")
 	f.h.bridge_transform=mcp_device_test_transform;op.revoke=&f.service
 	revoked:=mcp_control_request(&f.h,f.token,body)
@@ -475,7 +476,7 @@ mcp_catalog_tracked_request :: proc(t:^testing.T,h:^MCP_Control_Handlers,token,b
 }
 
 // C7b: a bridge hint is shown only after the device fallback also failed; it never
-// replaces the 401 answer; with no hint the bare decryption_unavailable is unchanged.
+// replaces the 401 answer; with no hint the error names what happened (REQ-NMU-5).
 MCP_Hint_Test :: struct {revoke:^mcp.Delegation_Service,calls:int}
 mcp_hint_test_transform :: proc(ctx:rawptr,job:vault.Control_Job,route:^mcp.Bridge_Route)->(string,bool,string) {
 	p:=(^MCP_Hint_Test)(ctx);p.calls+=1
