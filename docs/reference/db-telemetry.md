@@ -175,6 +175,16 @@ When the request or scope ran `after_chain_change`, each phase that ran is appen
 
 Phase totals overlap `exec_ns`, the waits and `tx_hold_ns`; read them as the split of the UoW, not as extra time.
 
+When the request or scope found an application lock (`uow_tx`, `vault`, `billing`, …; not the connection mutexes) held and its slowest such wait was at least 1 ms, the holder it waited for is appended (both record kinds; `src/hub/platform/dbtelemetry/lock_holder.odin`):
+
+```text
+… lock_holder=<lock>/<holder scope>/<file>.odin:<line>/held_ns=…/wait_ns=… lock_contended=<n>
+```
+
+- `<holder scope>` is the holder thread's scope (`http`, `ws`, `timer`, `merge`, …; `other` outside any scope). `<file>:<line>` is where it took the lock: for the unit-of-work gate, the `unit_of_work_begin` caller or the repository call that needed a write scope; otherwise the `timed_lock` caller.
+- `held_ns` is how long that holder had held the lock when this thread got it (other queued holders in between are included); `wait_ns` is this thread's longest single wait; `lock_contended` counts its contended app-lock acquisitions.
+- `lock_holder=<lock>/unknown/…` means no holder was recorded for that mutex (a label shared by two mutexes, or a release racing the snapshot). The holder is copied when the wait starts, so it is the thread that blocked this one first.
+
 - Records never include SQL text, parameters, query strings, bodies, path parameters or user/agent ids.
 - `request_id` is client-supplied: it is a correlation hint only, and is filtered and truncated.
 - `tx_hold_ns` overlaps the other fields and must not be added to them.

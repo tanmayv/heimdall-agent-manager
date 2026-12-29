@@ -253,7 +253,10 @@ Transport bounds, bundles only (every other tool and job keeps its old bound):
 | Bridge `mcp_transform` handler | same lane limit, then `control_job_verify` per operation/tool | |
 | WS chunk reassembly (both directions, `BRIDGE_WS_MAX_REASSEMBLY_BYTES`, `ws.CHUNK_MAX_*`) | 32 MiB message / 8192 chunks / 32 MiB buffered per connection (a ~24 MiB bundle job is ~4200 hub->bridge chunks of 6000 B) | per-command caps above apply after reassembly |
 
-Relay deadlines: ordinary jobs keep the 4 s signed / 5 s accepted window. Bundle
+Relay deadlines: ordinary jobs keep the 4 s signed / 5 s accepted window. After the
+bridges have failed, the Hub keeps that window open for a browser only while one of
+the owner's devices holds a live browser worker registration (checked on every poll);
+with none, the read fails at once instead of waiting out the window. Bundle
 jobs (a `seal_resource` carrying `content_base64`, or a `read` returning one bundle
 record) are signed with up to 19 s, bounded by the 24 s mark of the 30 s MCP request,
 and the Hub waits for the bridge or the unlocked browser until that deadline. At

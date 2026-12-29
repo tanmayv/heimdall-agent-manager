@@ -70,7 +70,7 @@ sqlite_prepare_main_fallback :: proc(pool: ^Read_Pool, sql: cstring, bytes: c.in
 		return sqlite_prepare_on(db, sql, bytes, out, tail, loc)
 	}
 
-	repository_scope_lock()
+	repository_scope_lock(loc)
 	// The gate excludes units of work. The connection mutex separately
 	// prevents legacy unguarded writes from joining this read transaction.
 	mu := sqlite_main_snapshot_mutex_enter(db)

@@ -407,12 +407,15 @@ tx_repository_enter :: proc(mode := Repository_Tx_Mode.Auto, loc := #caller_loca
 }
 
 @(private)
-repository_scope_lock :: proc() {
+repository_scope_lock :: proc(loc: runtime.Source_Code_Location) {
 	s := &repository_scope
 	if s.locked do return
 	lockorder.assert_tx_mutex_allowed()
 	profile_t0 := dbt.profile_start()
+	// The gate's holder is the repository call that needed it (N2 attribution).
+	dbt.lock_site_note(loc)
 	s.token = tx_gate_lock(&tx_gate)
+	dbt.lock_site_clear()
 	s.profile_acquired = dbt.profile_acquired(.Uow_Tx, profile_t0)
 	s.locked = true
 }
@@ -432,7 +435,7 @@ repository_scope_write :: proc(loc: runtime.Source_Code_Location) -> bool {
 	s := &repository_scope
 	if s.depth == 0 do return true
 	if s.write do return !s.stale
-	repository_scope_lock()
+	repository_scope_lock(loc)
 	s.write = true
 	if s.read_pool != nil {
 		s.stale = !s.snapshot_certain || sync.atomic_load(&s.read_pool.generation) != s.generation

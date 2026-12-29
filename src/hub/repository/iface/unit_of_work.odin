@@ -1,6 +1,7 @@
 package iface
 
 import domain "odin_test:hub/domain"
+import dbt "odin_test:hub/platform/dbtelemetry"
 
 Unit_Of_Work_Commit_Proc :: proc(ctx: rawptr) -> (bool, domain.Domain_Error)
 Unit_Of_Work_Rollback_Proc :: proc(ctx: rawptr)
@@ -43,10 +44,15 @@ Unit_Of_Work_Factory :: struct {
 	begin: Unit_Of_Work_Begin_Proc,
 }
 
-unit_of_work_begin :: proc(factory: ^Unit_Of_Work_Factory) -> (Unit_Of_Work, bool, domain.Domain_Error) {
+unit_of_work_begin :: proc(factory: ^Unit_Of_Work_Factory, loc := #caller_location) -> (Unit_Of_Work, bool, domain.Domain_Error) {
 	if factory == nil || factory.begin == nil {
 		return Unit_Of_Work{}, false, domain.domain_error(.Internal_Error, "unit of work factory is not configured")
 	}
+	// The unit-of-work gate's holder is this caller, not the gate wrapper (N2
+	// app-lock attribution: fixed file:line only). Cleared when begin returns,
+	// also when it took no lock (nested unit of work, failure).
+	dbt.lock_site_note(loc)
+	defer dbt.lock_site_clear()
 	return factory.begin(factory.ctx)
 }
 
