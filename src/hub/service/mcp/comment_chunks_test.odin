@@ -147,10 +147,20 @@ test_p2a2_comment_over_the_read_limit_says_where_to_read_it :: proc(t:^testing.T
 	reply:=`{"comments":[{"comment_id":"comment_big","body_error":"comment_too_large","body_bytes":600000}]}`
 	text,code:=control_shape_comment_chunk(reply,"comment_big",0)
 	testing.expect_value(t,code,"")
+	root:=chunk_root(text)
 	row:=chunk_row(text)
-	testing.expect(t,row["body"]==nil && row["body_error"].(json.String)=="comment_too_large" && row["body_hint"].(json.String)==MCP_COMMENT_OVER_LIMIT_HINT)
+	testing.expect(t,row["body"]==nil && row["body_error"].(json.String)=="comment_too_large")
+	hints:=root["comment_body_hints"].(json.Array)
+	testing.expect(t,len(hints)==1 && hints[0].(json.Object)["comment_id"].(json.String)=="comment_big" && hints[0].(json.Object)["body_hint"].(json.String)==MCP_COMMENT_OVER_LIMIT_HINT)
 	_,code=control_shape_comment_chunk(reply,"comment_big",10)
 	testing.expect_value(t,code,MCP_BODY_OFFSET_INVALID)
+}
+
+@(private="file")
+chunk_hint_for :: proc(root:json.Object,id:string)->string {
+	hints,_:=root["comment_body_hints"].(json.Array)
+	for item in hints do if hint,ok:=item.(json.Object);ok && hint["comment_id"].(json.String)==json.String(id) do return string(hint["body_hint"].(json.String))
+	return ""
 }
 
 @(test)
@@ -165,8 +175,66 @@ test_p2a2_page_hints_name_the_chunked_read :: proc(t:^testing.T) {
 	root:=chunk_root(out)
 	rows:=root["comments"].(json.Array)
 	testing.expect(t,len(rows)==3 && root["comments_next_cursor"].(json.String)=="next" && len(root["tasks"].(json.Array))==1)
-	testing.expect(t,rows[0].(json.Object)["body_hint"]==nil && rows[0].(json.Object)["body"].(json.String)=="hi")
-	testing.expect(t,rows[1].(json.Object)["body_hint"].(json.String)==MCP_COMMENT_CHUNK_HINT)
-	testing.expect(t,rows[2].(json.Object)["body_hint"].(json.String)==MCP_COMMENT_OVER_LIMIT_HINT)
+	// The page itself is untouched: the hints are one added top-level field.
+	testing.expect(t,strings.has_prefix(out,page[:len(page)-1]) && strings.has_prefix(out[len(page)-1:],`,"comment_body_hints":[`))
+	testing.expect_value(t,chunk_hint_for(root,"c1"),"")
+	testing.expect_value(t,chunk_hint_for(root,"c2"),MCP_COMMENT_CHUNK_HINT)
+	testing.expect_value(t,chunk_hint_for(root,"c3"),MCP_COMMENT_OVER_LIMIT_HINT)
 	testing.expect(t,strings.contains(MCP_COMMENT_CHUNK_HINT,"comment_id") && strings.contains(MCP_COMMENT_CHUNK_HINT,"body_offset"))
+}
+
+// The browser worker (JSON.stringify) relays raw UTF-8, which Odin would escape
+// up to sixfold. A page that fits the budget as relayed must still fit with its
+// hints (review round 1: re-marshalling it turned it into a truncation marker).
+@(test)
+test_p2a2_page_hints_keep_a_raw_utf8_page_under_the_budget :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	b:=strings.builder_make(context.temp_allocator)
+	strings.write_string(&b,`{"tasks":[{"task_id":"task_a","title":"`)
+	strings.write_string(&b,chunk_text(8*1024,"","日本語"))
+	strings.write_string(&b,`"}],"comments":[`)
+	for i in 0..<4 {
+		strings.write_string(&b,`{"comment_id":"c`);strings.write_int(&b,i);strings.write_string(&b,`","body":"`)
+		strings.write_string(&b,chunk_text(12*1024,"","é€😀"))
+		strings.write_string(&b,`"},`)
+	}
+	strings.write_string(&b,`{"comment_id":"c_big","body_error":"comment_too_large","body_bytes":200000}],"comments_next_cursor":"next"}`)
+	page:=strings.to_string(b)
+	testing.expect(t,len(page)<=MCP_RESULT_BUDGET_BYTES)
+	// Odin would escape this page over the budget: the case the review found.
+	if value,err:=json.parse_string(page,parse_integers=true,allocator=context.temp_allocator);testing.expect(t,err==nil) {
+		escaped,_:=json.marshal(value,allocator=context.temp_allocator)
+		testing.expect(t,len(escaped)>MCP_RESULT_BUDGET_BYTES)
+	}
+	out,allocated,ok:=control_hint_oversized_comments(page)
+	testing.expect(t,ok && allocated)
+	testing.expect(t,len(out)-len(page)<512,"only the hints are added")
+	testing.expect(t,len(out)<=MCP_RESULT_BUDGET_BYTES)
+	bounded,cut:=result_budget_text("tasks.get",out)
+	testing.expect(t,!cut && bounded==out,"the hinted page must not become a truncation marker")
+	root:=chunk_root(out)
+	testing.expect_value(t,chunk_hint_for(root,"c_big"),MCP_COMMENT_CHUNK_HINT)
+	testing.expect(t,len(root["comments"].(json.Array))==5 && root["comments"].(json.Array)[0].(json.Object)["body"].(json.String)==json.String(chunk_text(12*1024,"","é€😀")))
+}
+
+// A single comment relayed as raw UTF-8 (browser worker) is cut by its escaped
+// size too, so every part fits the budget.
+@(test)
+test_p2a2_chunks_of_a_raw_utf8_reply_fit_the_budget :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	body:=chunk_text(150*1024,"a","日本語😀")
+	reply:=strings.concatenate({`{"comments":[{"comment_id":"comment_big","body":"`,body,`"}]}`})
+	offset:=0;parts:=0
+	b:=strings.builder_make(context.temp_allocator)
+	for parts<100 {
+		text,code:=control_shape_comment_chunk(reply,"comment_big",offset)
+		if !testing.expect_value(t,code,"") do return
+		testing.expect(t,len(text)<=MCP_RESULT_BUDGET_BYTES)
+		row:=chunk_row(text)
+		strings.write_string(&b,string(row["body"].(json.String)))
+		parts+=1
+		if bool(row["body_complete"].(json.Boolean)) do break
+		offset=int(row["body_next_offset"].(json.Integer))
+	}
+	testing.expect(t,strings.to_string(b)==body)
 }

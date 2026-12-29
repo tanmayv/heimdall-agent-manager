@@ -19,6 +19,11 @@ CONTROL_COMMENT_PAGE_BYTES :: 64*1024
 // the decrypting party in one job, as today; only its verified plaintext is cut.
 // Even if every plaintext byte were escaped sixfold, the reply stays under the
 // device reply limit.
+// Cost: every part decrypts the whole comment, so a full read is
+// ceil(plaintext/48 KiB) jobs, quadratic in the size (a 512 KiB stored comment
+// is about 9-11 jobs and ~5 MiB decrypted). Acceptable at this limit; do not
+// raise it without revisiting that (for example a per-read plaintext cache or a
+// chunked seal format).
 CONTROL_COMMENT_READ_MAX_BYTES :: 512*1024
 #assert(CONTROL_COMMENT_READ_MAX_BYTES>=256*1024)
 #assert(CONTROL_COMMENT_READ_MAX_BYTES*6+64*1024<=vault.CONTROL_JOB_PAYLOAD_MAX)

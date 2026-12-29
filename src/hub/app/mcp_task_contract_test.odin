@@ -247,10 +247,16 @@ mcp_task_test_chunks :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handl
 	if page==nil do return
 	rows,_:=page["comments"].(json.Array)
 	if !testing.expect_value(t,len(rows),3) do return
+	hints,_:=page["comment_body_hints"].(json.Array)
+	testing.expect_value(t,len(hints),3)
 	for item,i in rows {
 		row,_:=item.(json.Object)
 		testing.expect(t,row["body"]==nil && row["body_error"].(json.String)=="comment_too_large" && int(row["body_bytes"].(json.Integer))==stored[i])
-		testing.expect_value(t,string(row["body_hint"].(json.String)),mcp.MCP_COMMENT_CHUNK_HINT if i<2 else mcp.MCP_COMMENT_OVER_LIMIT_HINT)
+		if i<len(hints) {
+			hint,_:=hints[i].(json.Object)
+			testing.expect(t,hint["comment_id"].(json.String)==json.String(ids[i]))
+			testing.expect_value(t,string(hint["body_hint"].(json.String)),mcp.MCP_COMMENT_CHUNK_HINT if i<2 else mcp.MCP_COMMENT_OVER_LIMIT_HINT)
+		}
 	}
 
 	// Both readable comments reassemble exactly from their parts.
@@ -285,7 +291,9 @@ mcp_task_test_chunks :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handl
 	testing.expect(t,!strings.contains(over.body,"vault:v2:"))
 	if data:=mcp_task_test_output(t,over);data!=nil {
 		list,_:=data["comments"].(json.Array);row,_:=list[0].(json.Object)
-		testing.expect(t,row["body"]==nil && row["body_hint"].(json.String)==mcp.MCP_COMMENT_OVER_LIMIT_HINT && int(row["body_bytes"].(json.Integer))==stored[2])
+		hints,_:=data["comment_body_hints"].(json.Array)
+		testing.expect(t,row["body"]==nil && int(row["body_bytes"].(json.Integer))==stored[2] && len(hints)==1)
+		if len(hints)==1 {hint,_:=hints[0].(json.Object);testing.expect(t,hint["body_hint"].(json.String)==mcp.MCP_COMMENT_OVER_LIMIT_HINT)}
 	}
 
 	// Refusals: an offset inside a character, an unknown or foreign comment,

@@ -84,17 +84,16 @@ control_shape_comment_chunk :: proc(response,comment_id:string,offset:int)->(str
 	parsed,row_typed:=comments[0].(json.Object)
 	if !row_typed do return "","decryption_unavailable"
 	if id,id_typed:=parsed["comment_id"].(json.String);!id_typed || string(id)!=comment_id do return "","decryption_unavailable"
-	row:=object_copy(parsed,6)
-	rows:=make(json.Array,1,context.temp_allocator)
-	rows[0]=row
 	if _,too_large:=parsed["body_error"];too_large {
-		// Over the read limit: nothing to cut; say where it can be read.
+		// Over the read limit: nothing to cut; say where it can be read, the same
+		// way a page does.
 		if offset!=0 do return "",MCP_BODY_OFFSET_INVALID
-		row["body_hint"]=json.String(MCP_COMMENT_OVER_LIMIT_HINT)
-		rows[0]=row
-		out,ok:=marshal_comments(rows)
+		size,_:=parsed["body_bytes"].(json.Integer)
+		out,ok:=splice_comment_hints(response,[]Comment_Body_Hint{{comment_id,comment_body_hint(int(size))}},false)
 		return out,"" if ok else "request_failed"
 	}
+	row:=object_copy(parsed,6)
+	rows:=make(json.Array,1,context.temp_allocator)
 	body,body_typed:=parsed["body"].(json.String)
 	if !body_typed do return "","decryption_unavailable"
 	total:=len(body)
@@ -111,11 +110,38 @@ control_shape_comment_chunk :: proc(response,comment_id:string,offset:int)->(str
 	return out,"" if ok else "request_failed"
 }
 
+// One entry of comment_body_hints: how to read a comment_too_large row.
+Comment_Body_Hint :: struct {comment_id,body_hint:string}
+
+// The hint for a comment_too_large row of body_bytes stored bytes.
+@(private="file")
+comment_body_hint :: proc(body_bytes:int)->string {
+	return MCP_COMMENT_CHUNK_HINT if body_bytes<=CONTROL_COMMENT_READ_MAX_BYTES else MCP_COMMENT_OVER_LIMIT_HINT
+}
+
+// Adds "comment_body_hints":[…] to a verified reply object WITHOUT re-encoding
+// the rest of it. Decrypting parties encode differently (the browser worker's
+// JSON.stringify keeps raw UTF-8; Odin escapes non-ASCII up to sixfold), so
+// re-marshalling a page could push one that fit the budget over it. The hints
+// hold only ids and fixed ASCII text, so the reply grows by their size alone.
+// The text is a new buffer the caller must wipe.
+@(private="file")
+splice_comment_hints :: proc(response:string,hints:[]Comment_Body_Hint,root_empty:bool)->(string,bool) {
+	trimmed:=strings.trim_right_space(response)
+	if len(trimmed)<2 || trimmed[len(trimmed)-1]!='}' do return "",false
+	encoded,err:=json.marshal(hints,allocator=context.temp_allocator)
+	if err!=nil do return "",false
+	sep:="" if root_empty else ","
+	return strings.concatenate({trimmed[:len(trimmed)-1],sep,`"comment_body_hints":`,string(encoded),"}"},context.temp_allocator),true
+}
+
 // A verified tasks.get page whose oversized comments (body_error
-// comment_too_large) get a body_hint naming how to read them: in parts when they
-// are within CONTROL_COMMENT_READ_MAX_BYTES stored, else outside MCP. The hint is
-// added here, after verification, because decrypting parties relay only the
-// fields they know. allocated=true means the text is a new buffer to wipe.
+// comment_too_large) gets comment_body_hints naming how to read each: in parts
+// when it is within CONTROL_COMMENT_READ_MAX_BYTES stored, else outside MCP. The
+// hints are added here, after verification, because decrypting parties relay
+// only the fields they know; control_result_ok refuses any other top-level key,
+// so a reply can never carry its own comment_body_hints.
+// allocated=true means the text is a new buffer to wipe.
 control_hint_oversized_comments :: proc(response:string)->(out:string,allocated,ok:bool) {
 	if !strings.contains(response,"comment_too_large") do return response,false,true
 	value,err:=json.parse_string(response,parse_integers=true,allocator=context.temp_allocator)
@@ -124,23 +150,18 @@ control_hint_oversized_comments :: proc(response:string)->(out:string,allocated,
 	if err!=nil || !object do return "",false,false
 	source,typed:=parsed["comments"].(json.Array)
 	if !typed do return response,false,true
-	rows:=make(json.Array,len(source),context.temp_allocator)
-	changed:=false
-	for item,i in source {
-		rows[i]=item
+	hints:=make([dynamic]Comment_Body_Hint,context.temp_allocator)
+	for item in source {
 		row,row_typed:=item.(json.Object)
 		if !row_typed do continue
 		if code,coded:=row["body_error"].(json.String);!coded || string(code)!="comment_too_large" do continue
+		id,id_typed:=row["comment_id"].(json.String)
+		if !id_typed do continue
 		size,_:=row["body_bytes"].(json.Integer)
-		hinted:=object_copy(row,1)
-		hinted["body_hint"]=json.String(MCP_COMMENT_CHUNK_HINT if int(size)<=CONTROL_COMMENT_READ_MAX_BYTES else MCP_COMMENT_OVER_LIMIT_HINT)
-		rows[i]=hinted
-		changed=true
+		append(&hints,Comment_Body_Hint{strings.clone(string(id),context.temp_allocator),comment_body_hint(int(size))})
 	}
-	if !changed do return response,false,true
-	root:=object_copy(parsed,0)
-	root["comments"]=rows
-	encoded,merr:=json.marshal(root,allocator=context.temp_allocator)
-	if merr!=nil {if len(encoded)>0 do crypto.zero_explicit(raw_data(encoded),len(encoded));return "",false,false}
-	return string(encoded),true,true
+	if len(hints)==0 do return response,false,true
+	spliced,spliced_ok:=splice_comment_hints(response,hints[:],len(parsed)==0)
+	if !spliced_ok do return "",false,false
+	return spliced,true,true
 }
