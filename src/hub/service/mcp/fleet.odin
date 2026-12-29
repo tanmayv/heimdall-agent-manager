@@ -23,6 +23,6 @@ fleet_binding_live :: proc(tx:iface.MCP_Transaction,s:^Delegation_Service,direct
 	g,found,err:=tx.get(tx.ctx,"grant",v.grant)
 	if !found || err.code!=.None || g.revoked || g.owner!=owner || g.client!=v.client || g.family!=v.family || g.revision!=v.revision || g.mode!=v.mode || g.scope!=v.scope || g.vault_id!=v.vault_id || g.consent!=v.consent || g.signature!=v.signature do return false
 	if live,le:=delegation_live(s,tx,grant_claim_bindings(g));!live || le.code!=.None do return false
-	dir,valid,de:=verified_grant_directory(directory,g)
+	dir,valid,de:=verified_grant_directory(directory,g,s.verify_cache)
 	return valid && de.code==.None && dir.head_hash==v.head && dir.current_epoch==v.epoch
 }

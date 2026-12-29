@@ -77,6 +77,12 @@ parse_db_lock :: proc(value: string) -> (use_mutex, ok: bool) {
 
 @(private)
 tx_gate_lock :: proc(gate: ^Tx_Gate) -> dbt.Lock_Token {
+	// An MCP read snapshot holds the MCP connection's mutex, and the MCP write
+	// path takes the gate BEFORE that mutex: taking the gate here would invert
+	// the order (and put the gate back on the MCP access path, P2d).
+	when ODIN_TEST || ODIN_DEBUG {
+		assert(!tl_mcp_read_snapshot, "the unit-of-work gate was taken inside an MCP read snapshot")
+	}
 	if gate.use_mutex do return dbt.timed_lock(&gate.mutex, .Uow_Tx)
 	return dbt.timed_fair_lock(&gate.fair, .Uow_Tx)
 }

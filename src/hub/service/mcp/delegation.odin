@@ -20,6 +20,9 @@ Delegation_Service :: struct {
 	authority: proc(ctx: rawptr, grant: domain.MCP_Record) -> (bool, domain.Domain_Error),
 	// The owner's plan (plan.odin): MCP is a Hobbyist feature. Zero = everyone allowed.
 	entitlements: domain.Entitlement_Lookup,
+	// Verified grant directories (P2d, hosted.odin). Shared by every copy of the
+	// service; nil = verify in full on every check.
+	verify_cache: ^Grant_Directory_Cache,
 }
 
 Delegation_Result :: struct {

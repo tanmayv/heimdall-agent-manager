@@ -47,7 +47,7 @@ configure_mcp_delegation :: proc(graph: ^App_Graph) -> (bool, string) {
 	graph.mcp_vault_repo=sqlite.new_vault_directory_repository(&graph.mcp_vault_repo_impl,&graph.mcp_repository_impl.conn)
 	graph.mcp_vault_view=vd.Service{repo=&graph.mcp_vault_repo,clock=&graph.clock}
 	origin:=strings.trim_right(graph.config.ui_origin,"/")
-	graph.mcp_delegation={repo=&graph.mcp_repository,keys=keys,issuer=origin,resource=strings.concatenate({origin,"/api/v1/mcp"},runtime.heap_allocator()),clock=&graph.clock,authority_ctx=graph,authority=mcp_account_authority}
+	graph.mcp_delegation={repo=&graph.mcp_repository,keys=keys,issuer=origin,resource=strings.concatenate({origin,"/api/v1/mcp"},runtime.heap_allocator()),clock=&graph.clock,authority_ctx=graph,authority=mcp_account_authority,verify_cache=&graph.mcp_grant_directory_cache}
 	// Read outside the MCP write transaction (handlers call it before any MCP write).
 	graph.mcp_delegation.entitlements=billing_service.entitlement_lookup(&graph.billing)
 	mcp.init(&graph.mcp_spike) // bounded transient pre-login request handles only
@@ -103,5 +103,7 @@ free_mcp_delegation :: proc(graph: ^App_Graph) {
 	delete(graph.mcp_delegation.keys,runtime.heap_allocator());graph.mcp_delegation.keys=nil
 	if graph.mcp_delegation.resource!="" do delete(graph.mcp_delegation.resource,runtime.heap_allocator())
 	graph.mcp_delegation.resource=""
+	mcp.grant_directory_cache_destroy(&graph.mcp_grant_directory_cache)
+	graph.mcp_delegation.verify_cache=nil
 	sqlite.close(&graph.mcp_repository_impl.conn)
 }
