@@ -160,7 +160,7 @@ mcp_bridge_eligible :: proc(g:^App_Graph,job:vault.Control_Job,b:domain.Bridge)-
 mcp_bridge_dispatch :: proc(g:^App_Graph,job:vault.Control_Job,b:domain.Bridge,device:string,generation:int)->(string,bool) {
 	if device=="" || generation==0 || project.bridge_runtime_registry_generation(&g.bridge_runtime_registry,b.bridge_id)!=generation do return "",false
 	if !mcp.worker_assign(&g.mcp_control_handlers.workers,job.request_id,job.generation,device,generation) do return "",false
-	defer mcp.worker_unclaim(&g.mcp_control_handlers.workers,job.request_id,job.generation,device)
+	defer mcp.worker_unclaim(&g.mcp_control_handlers.workers,job.request_id,job.generation,device,mcp_bridge_now_ms())
 	command,enc_err:=json.marshal(struct {type,command_id:string,job:vault.Control_Job}{"mcp_transform",job.request_id,job},allocator=context.temp_allocator)
 	// 1 MiB for every job except artifact bundle seal/download jobs, which carry
 	// base64 of <=15 MiB (vault.control_job_payload_max) plus the job envelope.
@@ -171,16 +171,31 @@ mcp_bridge_dispatch :: proc(g:^App_Graph,job:vault.Control_Job,b:domain.Bridge,d
 	// No generic result registry: plaintext replies go to the request broker.
 	sent,_:=br.send_runtime_command(&g.bridge_runtime_registry,{bridge_id=b.bridge_id,command_id=job.request_id,body_json=string(command)})
 	if !sent do return "",false
-	started:=time.tick_now()
-	// Bundle jobs move ~21 MiB each way, so they may use the job deadline;
-	// small jobs keep 1.5 s and leave the rest for an unlocked browser. No browser
-	// can answer a recall, which may also have to embed its query first.
-	wait:=1500*time.Millisecond
-	if mcp_bridge_command_max(job)>MCP_BRIDGE_COMMAND_MAX || job.operation==vault.CONTROL_RECALL_OPERATION {if remaining:=job.deadline_ms-time.to_unix_nanoseconds(time.now())/1_000_000;remaining>0 do wait=time.Duration(remaining)*time.Millisecond}
+	return mcp_bridge_await(g,job,b.bridge_id,generation,time.tick_now())
+}
+
+// How long a small job is the bridge's alone while a browser could also answer it.
+MCP_BRIDGE_SPLIT :: 1500*time.Millisecond
+
+mcp_bridge_now_ms :: proc()->i64 {return time.to_unix_nanoseconds(time.now())/1_000_000}
+
+// mcp_bridge_await polls the broker for the bridge's reply to job (sent at started).
+// Every job may wait up to its own signed deadline, which is never widened here.
+// Bundle jobs move ~21 MiB each way, and no browser can answer a recall (which may
+// also have to embed its query first), so those always use the deadline. A small job
+// hands over to an unlocked browser after MCP_BRIDGE_SPLIT, but only while one of the
+// owner's devices holds a live worker registration: with none, giving up would drop
+// a late bridge reply that nothing else can replace (REQ-NMU-3, incident U1). The
+// check is repeated each poll, so a browser that registers late still gets the rest.
+mcp_bridge_await :: proc(g:^App_Graph,job:vault.Control_Job,bridge_id:string,generation:int,started:time.Tick)->(string,bool) {
+	long:=mcp_bridge_command_max(job)>MCP_BRIDGE_COMMAND_MAX || job.operation==vault.CONTROL_RECALL_OPERATION
+	wait:=MCP_BRIDGE_SPLIT
+	if remaining:=job.deadline_ms-mcp_bridge_now_ms();remaining>0 do wait=time.Duration(remaining)*time.Millisecond
 	for time.tick_since(started)<wait {
-		if project.bridge_runtime_registry_generation(&g.bridge_runtime_registry,b.bridge_id)!=generation do return "",false
+		if project.bridge_runtime_registry_generation(&g.bridge_runtime_registry,bridge_id)!=generation do return "",false
 		result,done:=mcp.worker_result(&g.mcp_control_handlers.workers,job.request_id,job.generation)
 		if done do return result,true
+		if !long && time.tick_since(started)>=MCP_BRIDGE_SPLIT && mcp.worker_owner_registered(&g.mcp_control_handlers.registrations,job.owner,mcp_bridge_now_ms()) do return "",false
 		time.sleep(20*time.Millisecond)
 	}
 	return "",false

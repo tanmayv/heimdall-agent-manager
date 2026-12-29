@@ -28,6 +28,14 @@ worker_register :: proc(r:^Worker_Registrations,owner,device,generation:string,e
 	}
 	return false
 }
+// worker_owner_registered: some device of owner holds a live (unexpired) worker
+// registration, so a browser could take a device job the bridge gives up.
+// Registrations are made only through the device-proof worker endpoint.
+worker_owner_registered :: proc(r:^Worker_Registrations,owner:string,now:i64)->bool {
+	sync.mutex_lock(&r.mutex);defer sync.mutex_unlock(&r.mutex)
+	for slot in r.slots do if slot.active && slot.owner==owner && slot.expires_ms>now do return true
+	return false
+}
 worker_registered :: proc(r:^Worker_Registrations,owner,device,generation:string,now:i64)->bool {
 	sync.mutex_lock(&r.mutex);defer sync.mutex_unlock(&r.mutex)
 	for slot in r.slots do if slot.active && slot.owner==owner && slot.device==device && slot.generation==generation && slot.expires_ms>now do return true
