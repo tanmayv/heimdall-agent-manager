@@ -53,6 +53,25 @@ mcp_http_headers :: proc(cookie:contracts.HTTP_Header,signed:map[string]string,o
 	return out[:]
 }
 
+// U3b: the consent page sees the owner's other same-family grants as public
+// connection rows (mode, client, callback, times) and nothing private.
+@(test)
+test_u3b_consent_view_lists_other_grants_without_private_fields :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	pending:=domain.MCP_Record{kind="pending",id="hash",owner="alice",client="new-client",redirect="https://claude.ai/api/mcp/auth_callback",resource="https://hub/api/v1/mcp",scope="mcp:chains",grant="new-grant",family="new-family",revision=1,expires_ms=9000,challenge="pkce-secret",oauth_state="state-secret"}
+	old:=domain.MCP_Record{kind="grant",id="old-grant",owner="alice",client="old-client",mode="hosted",scope="mcp:chains",created_ms=100,used_ms=200,consent="consent-secret",signature="signature-secret",wrap_json="wrap-secret",recipient_public_key="recipient-secret",approver="approver-secret"}
+	body,err:=json.marshal(mcp_consent_view(pending,[]mcp.Grant_View{{old,pending.redirect}}),allocator=context.temp_allocator)
+	testing.expect(t,err==nil)
+	view:struct {grant:string,others:[]struct {grant,client,mode,redirect:string,created_ms,used_ms:i64,revoked:bool}}
+	testing.expect(t,json.unmarshal(body,&view,.JSON,context.temp_allocator)==nil)
+	testing.expect(t,view.grant=="new-grant" && len(view.others)==1)
+	if len(view.others)==1 {
+		o:=view.others[0]
+		testing.expect(t,o.grant=="old-grant" && o.client=="old-client" && o.mode=="hosted" && o.redirect==pending.redirect && o.created_ms==100 && o.used_ms==200 && !o.revoked)
+	}
+	for private in ([]string{"consent-secret","signature-secret","wrap-secret","recipient-secret","approver-secret","pkce-secret","state-secret"}) do testing.expectf(t,!strings.contains(string(body),private),"consent view leaks %s",private)
+}
+
 @(test)
 test_mcp_delegation_signed_consent_token_retry_and_disconnect :: proc(t:^testing.T) {
     mcp_http_consent_flow(t,#load("../../../../tests/fixtures/mcp_consent_v1.json",string))
@@ -73,6 +92,7 @@ mcp_http_consent_flow :: proc(t:^testing.T,vector_json:string) {
 	defer sqlite.close(&impl.conn)
 	testing.expect(t,sqlite.exec(&impl.conn,#load("../../repository/sqlite/migrations/175_mcp_delegated_credentials.sql",string)))
 	testing.expect(t,sqlite.exec(&impl.conn,#load("../../repository/sqlite/migrations/176_mcp_epoch_wraps.sql",string)))
+	testing.expect(t,sqlite.exec(&impl.conn,#load("../../repository/sqlite/migrations/mcp_revocations_001.sql",string)))
 	testing.expect(t,iface.mcp_transaction(&repo,mcp_http_seed,&state).code==.None)
 	keys:[1]mcp.Envelope_Key
 	keys[0].id="http-test";keys[0].bytes[0]=9
@@ -132,19 +152,26 @@ mcp_http_consent_flow :: proc(t:^testing.T,vector_json:string) {
 	delivered:=mcp_connector_epoch_handler(&h,{method="POST",path=MCP_OAUTH+"/wraps",body=strings.clone(v.delivery_body,context.temp_allocator),headers=mcp_http_headers(cookie,v.delivery_headers,h.origin)})
 	testing.expect(t,delivered.status==200)
 	// Settings lists each connection's signed granted scope and nothing private.
-	grants,gerr:=mcp.delegation_grants(&s,v.request.owner)
+	grants,gerr:=mcp.delegation_connections(&s,v.request.owner)
 	testing.expect(t,gerr.code==.None && len(grants)==1)
 	listed,lerr:=json.marshal(mcp_connection_rows(grants),allocator=context.temp_allocator)
 	testing.expect(t,lerr==nil)
-	connections:[]struct {grant,client,mode,scope:string,revoked:bool}
+	connections:[]struct {grant,client,mode,scope,redirect:string,created_ms,used_ms:i64,revoked:bool}
 	testing.expect(t,json.unmarshal(listed,&connections,.JSON,context.temp_allocator)==nil && len(connections)==1)
 	if len(connections)==1 {
 		testing.expect_value(t,connections[0].scope,consent.scope)
 		testing.expect(t,connections[0].grant==v.request.grant && connections[0].client==v.request.client && !connections[0].revoked)
+		// U3b: Settings shows the client's callback host and the last exchange.
+		testing.expect_value(t,connections[0].redirect,v.request.redirect)
+		testing.expect(t,connections[0].created_ms>0 && connections[0].used_ms>=connections[0].created_ms,"created and last-used times are listed")
 	}
 	for private in ([]string{v.hosted.consent,v.hosted.signature,v.hosted.wrap_json,v.hosted.private_capability,"recipient_public_key","approver","family","consent","signature","wrap_json"}) do if private!="" do testing.expectf(t,!strings.contains(string(listed),private),"connections list leaks %s",private[:min(len(private),24)])
 	disconnect:=mcp_delegation_connections_handler(&h,{method="POST",path=MCP_OAUTH+"/disconnect",body=strings.clone(v.disconnect_body,context.temp_allocator),headers=mcp_http_headers(cookie,v.disconnect_headers,h.origin)})
 	testing.expect(t,disconnect.status==200)
 	after:=mcp_delegation_token_handler(&h,{method="POST",body=strings.clone(refresh_form,context.temp_allocator),headers=form_headers})
 	testing.expect(t,after.status==400 && strings.contains(after.body,"invalid_grant"))
+	// U3b: the disconnect wrote exactly one audit row for this grant.
+	audit,aerr:=mcp.delegation_revocations(&s,v.request.owner)
+	testing.expect(t,aerr.code==.None && len(audit)==1)
+	if len(audit)==1 do testing.expect(t,audit[0].grant==v.request.grant && audit[0].reason==mcp.REVOKE_REASON_USER && audit[0].mode==consent.mode && audit[0].redirect==v.request.redirect)
 }
