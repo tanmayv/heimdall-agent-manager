@@ -1089,6 +1089,55 @@ older messages. Messages between agents and tool activity are left out, and noth
 A page can end before `limit` once about 64 KiB of stored message bodies are on it; `next_cursor`
 reads on.
 
+A message can carry more than its body. `messages.read` returns it:
+
+| Field | When | Content |
+|---|---|---|
+| `questions` | grouped question (`chat send --questions-file`) | each question's `id`, `text`, `selection_mode` (`single` or `multiple`) and `options` (`id`, `label`) |
+| `options` | quick-reply question (`chat send --options`) | the labels, as stored (they are never sealed) |
+| `question_status` | either kind of question | `open`, `answered` (with `answer_message_id` and `answered_at`) or `stale` |
+| `action_cards` | cards attached with `chat send --action` | `card_id`, `kind`, `status`, `title`, `needs_ninjy_app: true` and a fixed note |
+
+`question_status` follows the chat's own read model. A question is answered once its answer is stored. It
+is open while it is the latest visible message and any task linked to it still waits for the answer.
+Otherwise it is stale. Cards of another owner, or cards that no longer exist, are left out. At most 8 cards
+are listed per message.
+
+Question text, option labels and card titles are sealed like the body and are opened the same way. The Hub
+sends each one to the decrypting party as one more `inbox_message` record of the page, a "part" whose body
+is that text. Then it puts the opened text back on its message and drops the parts. Bridges already in the
+field open the parts, because the record shape does not change. Ids, modes and states are plain and are
+added by the Hub.
+
+### Answering a question
+
+`messages.answer` answers an open question as the connected user. It needs `mcp:messages:read` and
+`mcp:chains:message`, and no new permission: a connection gains nothing it did not list. Arguments:
+`request_id`, `conversation_id`, `message_id`, and either `answers` (a grouped question: one entry per
+question, `question_id` with `option_ids` or `custom_text`) or `option` (a quick-reply question: one of its
+labels). `body` is optional. By default it is one line per answer with the chosen option ids, or the
+label.
+
+The answer takes the same path as the Ninjy app (`content.answer_questions`,
+`content.answer_flat_question`): the same validation, the same stored answer (`multi_question_answer` with
+its metadata), the same link to a task that waits for it, and the same notice to the agent. A stopped agent
+is started as for a UI answer. The answer text and every `custom_text` are sealed, one `seal_message` job
+each, with the `chains.message` capability that every deployed bridge already checks. Refusals:
+
+- `question_stale`: a newer message replaced the question, or its task no longer waits for it.
+- `question_answered`: the question already has an answer.
+- `question_invalid: <reason>`: an answer does not fit the question (unknown option, two options for a
+  `single` question, a question left out, or `option` sent for a grouped question).
+- `not_a_question`, or `needs_ninjy_app` when the message only carries action cards.
+- `idempotency_conflict`: `request_id` was used with other arguments.
+
+A retry with the same `request_id` and arguments returns the stored answer with `replayed: true`. The answer's
+idempotency key is derived from the connection and `request_id`, so a retry after an answer was stored
+without its receipt also finds its own answer.
+
+MCP gains no approval authority. `messages.answer` never accepts, rejects or discards an action card, and no
+MCP tool posts a review verdict. A task that waits for the user's approval is decided in the Ninjy app.
+
 `topics.read` (`mcp:topics:open`) returns a knowledge topic's question and answer as text. It is a
 separate permission from `mcp:topics:read`, which returns sealed topics only: connections approved for
 that never gain the text. Neither implies the other.

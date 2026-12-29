@@ -62,6 +62,7 @@ tool_not_found :: proc(tool:string)->(arguments,tools:string) {
 	case "work.pending":return "chain_id, project_id, agent_id and agent_instance_id","chains.list, projects.list, agents.list and instances.list"
 	case "recall.search":return "chain_id and project_id","chains.list and projects.list"
 	case "messages.read":return "conversation_id and message_id","recall.search"
+	case MESSAGES_ANSWER_TOOL:return "conversation_id and message_id","messages.read"
 	case "topics.list","topics.create":return "project_id","projects.list"
 	case "topics.get","topics.append","topics.edit","topics.pin":return "topic_id","topics.list"
 	case "topics.read":return "topic_id","recall.search and topics.list"

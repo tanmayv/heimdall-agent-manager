@@ -88,6 +88,8 @@ scope_allows_tool :: proc(scope,tool:string)->bool {
 	case "topics.list","topics.get":capability="mcp:topics:read"
 	case "topics.read":capability="mcp:topics:open"
 	case "messages.read":capability="mcp:messages:read"
+	// Answering a question writes a user message: it needs both (see answer.odin).
+	case MESSAGES_ANSWER_TOOL:return vault.control_scope_has(scope,"mcp:messages:read") && vault.control_scope_has(scope,"mcp:chains:message")
 	case "topics.create","topics.append","topics.edit","topics.pin":capability="mcp:topics:write"
 	case "memories.list","memories.get":capability="mcp:memories:read"
 	case "memories.create","memories.update","memories.archive":capability="mcp:memories:write"

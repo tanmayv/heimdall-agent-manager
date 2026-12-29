@@ -42,7 +42,7 @@ mcp_history_arguments :: proc(name: string, value: json.Value) -> (mcp.Control_A
 
 mcp_history_call :: proc(h: ^MCP_Control_Handlers, id: json.Value, raw: string, view: mcp.Access_View, tool: string, a: mcp.History_Arguments, handle: mcp.Request_Handle, started: time.Tick) -> Response {
 	if h.history == nil do return mcp_tool_result(id, "request_failed", true)
-	data, code := h.history(h.create_ctx, view, tool, a)
+	data, extras, code := h.history(h.create_ctx, view, tool, a)
 	if code != "" do return mcp_tool_error(id, tool, code)
 	if !mcp.control_payload_ok(data) do return mcp_tool_result(id, "result_too_large", true)
 	op := mcp.Control_Transform{tool = tool, data = data};result: mcp.Delegation_Result
@@ -54,7 +54,13 @@ mcp_history_call :: proc(h: ^MCP_Control_Handlers, id: json.Value, raw: string, 
 	final, final_ok := mcp.access_view(h.delegation.service, h.delegation.grant_directory, raw)
 	if !final_ok do return mcp_unauthorized(h)
 	if !mcp.access_same(view, final) || !mcp.control_result_ok(data, result.response) do return mcp_tool_result(id, "decryption_unavailable", true)
-	if tool == "messages.read" do return mcp_read_result(id, tool, result.response)
+	if tool == "messages.read" {
+		// Questions and action cards go back on their messages (N9).
+		readable, readable_ok := mcp.history_messages_readable(result.response, extras)
+		if !readable_ok do return mcp_tool_result(id, "decryption_unavailable", true)
+		defer crypto.zero_explicit(raw_data(readable), len(readable))
+		return mcp_read_result(id, tool, readable)
+	}
 	text, ok := mcp_topic_readable(result.response)
 	if !ok do return mcp_tool_result(id, "decryption_unavailable", true)
 	defer crypto.zero_explicit(raw_data(text), len(text))
