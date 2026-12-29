@@ -3,7 +3,6 @@ package http
 import "core:crypto"
 import "core:encoding/json"
 import "core:fmt"
-import "core:log"
 import "core:strings"
 import "core:time"
 import domain "odin_test:hub/domain"
@@ -38,18 +37,62 @@ mcp_bridge_result :: proc(h:^Bridge_Handlers,bridge_id,text:string,connection_ge
 	job,has_job:=mcp.worker_job(&c.workers,string(bridge.owner_user_id),device,frame.reply.request_id,frame.reply.generation,now,connection_generation=connection_generation)
 	defer if job.payload!="" do crypto.zero_explicit(raw_data(job.payload),len(job.payload))
 	if !has_job {mcp_log_late_reply(&c.workers,bridge_id,frame.reply,now);return}
-	if !mcp_verify_reply(job,frame.reply,device,now) || !mcp.public_job_live(c.delegation.service,c.delegation.grant_directory,job) do return
+	if !mcp_verify_reply(job,frame.reply,device,now,mcp_verify_cache(c.delegation)) || !mcp.public_job_live(c.delegation.service,c.delegation.grant_directory,job) do return
 	// The job can be given up or expire between the lookup and the completion.
 	if !mcp.worker_complete(&c.workers,string(bridge.owner_user_id),device,frame.reply,now,connection_generation=connection_generation) do mcp_log_late_reply(&c.workers,bridge_id,frame.reply,now)
+}
+
+// mcp_bridge_refusal takes the bridge's signed mcp_transform_refused frame
+// (REQ-NMU-5/6) under the same gates as a result: the live enrolled connection at
+// its generation, the job assigned to this bridge's verified device, and a
+// signature by that device over the hub's own copy of the job and one fixed word.
+// It only records the word, so the waiting request ends early and says why.
+// Called only from the generation-checked frame dispatcher.
+mcp_bridge_refusal :: proc(h:^Bridge_Handlers,bridge_id,text:string,connection_generation:int) {
+	if h.mcp_control==nil || h.mcp_control.delegation==nil || len(text)>MCP_REFUSAL_MAX_BYTES do return
+	if project.bridge_runtime_registry_generation(h.bridge_runtime_registry,bridge_id)!=connection_generation do return
+	c:=h.mcp_control
+	bridge,found,err:=iface.bridge_get_bridge(h.bridges.repo,bridge_id)
+	if !found || err.code!=.None do return
+	defer domain.bridge_destroy(&bridge)
+	if bridge.status!=.Online || bridge.plan_disabled_at!="" || bridge.enrollment_pending_until!="" do return
+	identity,live:=project.bridge_runtime_registry_unseal_identity(h.bridge_runtime_registry,bridge_id,context.temp_allocator)
+	if !live do return
+	device,valid:=vault.device_id_from_sign_pub(identity.identity_public_key,context.temp_allocator)
+	if !valid do return
+	frame:struct {refusal:vault.Control_Refusal}
+	if json.unmarshal_string(text,&frame,.JSON,context.temp_allocator)!=nil do return
+	now,clock_ok:=auth.now_unix_ms(c.delegation.auth)
+	if !clock_ok do return
+	job,has_job:=mcp.worker_job(&c.workers,string(bridge.owner_user_id),device,frame.refusal.request_id,frame.refusal.generation,now,connection_generation=connection_generation)
+	defer if job.payload!="" do crypto.zero_explicit(raw_data(job.payload),len(job.payload))
+	if !has_job do return
+	reason,verified:=mcp_verify_refusal(job,frame.refusal,device,mcp_verify_cache(c.delegation))
+	if !verified do return
+	_ = mcp.worker_refuse(&c.workers,string(bridge.owner_user_id),device,job.request_id,job.generation,job.deadline_ms,reason,now,connection_generation=connection_generation)
+}
+// A refusal frame is ids, one word and a signature; anything larger is not one.
+MCP_REFUSAL_MAX_BYTES :: 4096
+// mcp_verify_refusal: the refusal names this job and device, its word is in the
+// fixed vocabulary, and the device is a trusted bridge in the job's directory
+// snapshot whose key signed it (same trust rule as mcp_verify_reply).
+mcp_verify_refusal :: proc(job:vault.Control_Job,refusal:vault.Control_Refusal,expected_device:string,cache:^mcp.Grant_Directory_Cache=nil)->(vault.Control_Refusal_Reason,bool) {
+	if refusal.device_id!=expected_device do return {},false
+	dir,verified:=mcp.grant_directory_verify(cache,job.directory)
+	if !verified do return {},false
+	device,trusted:=dir.trusted[expected_device]
+	if !trusted || device.kind!="bridge" do return {},false
+	return vault.control_refusal_verify(job,refusal,expected_device,device.sign_alg,device.sign_public_key)
 }
 
 // mcp_log_late_reply records a bridge reply the hub dropped because its job was no
 // longer open to that bridge (REQ-NMU-3/5): fixed words, the public request id and
 // how late it was, never the payload, result or job.
-@(private="file")
+@(private)
 mcp_log_late_reply :: proc(workers:^mcp.Worker_Broker,bridge_id:string,reply:vault.Control_Reply,now:i64) {
 	reason,late_ms:=mcp.worker_late(workers,reply.request_id,reply.generation,reply.deadline_ms,now)
-	log.warn(mcp_late_reply_line(bridge_id,reply.request_id,reason,late_ms))
+	// Any online bridge can send unmatched reply frames, so the line is rate-limited.
+	mcp.diag_limited_line(&mcp.diag_late_reply_limit,.Warning,"mcp: late bridge reply",mcp_late_reply_line(bridge_id,reply.request_id,reason,late_ms),now)
 }
 // Only id-shaped values are echoed; anything else is logged as "invalid".
 mcp_late_reply_line :: proc(bridge_id,request_id:string,reason:mcp.Worker_Late_Reason,late_ms:i64)->string {
@@ -68,12 +111,17 @@ mcp_worker_directory :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View)->(vau
 	for entry,i in snapshot.log do d.log[i]={entry.seq,entry.statement,entry.signature}
 	d.devices=make([]vault.Directory_Device_Item,len(snapshot.devices),context.temp_allocator)
 	for device,i in snapshot.devices do d.devices[i]={device.device_id,device.kind,device.sign_alg,device.wrap_alg,device.sign_public_key,device.ecdh_public_key,device.status==.Approved,device.status==.Pending}
-	_,verified:=vault.directory_verify(d)
+	_,verified:=mcp.grant_directory_verify(mcp_verify_cache(h.delegation),d)
 	return d,verified
 }
-mcp_verify_reply :: proc(job:vault.Control_Job,reply:vault.Control_Reply,expected_device:string,now:i64)->bool {
+// The service's verified-directory cache (P2d), or nil (verify in full).
+mcp_verify_cache :: proc(d:^MCP_Delegation_Handlers)->^mcp.Grant_Directory_Cache {
+	if d==nil || d.service==nil do return nil
+	return d.service.verify_cache
+}
+mcp_verify_reply :: proc(job:vault.Control_Job,reply:vault.Control_Reply,expected_device:string,now:i64,cache:^mcp.Grant_Directory_Cache=nil)->bool {
 	if reply.request_id!=job.request_id || reply.generation!=job.generation || reply.digest!=job.digest || reply.deadline_ms!=job.deadline_ms || reply.deadline_ms<=now || reply.device_id!=expected_device || reply.result=="" || len(reply.result)>vault.control_reply_max(job.operation,job.tool) do return false
-	dir,verified:=vault.directory_verify(job.directory)
+	dir,verified:=mcp.grant_directory_verify(cache,job.directory)
 	if !verified do return false
 	device,trusted:=dir.trusted[expected_device]
 	if !trusted || (device.kind!="bridge" && !vault.kind_policy(vault.device_kind_from_id(device.kind)).receives_wrap) do return false
@@ -95,7 +143,7 @@ mcp_device_transform :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View,op:^mc
 	// One route line per device job (REQ-NMU-4), whichever way it ends.
 	route:mcp.Bridge_Route
 	route.kind=.Early
-	defer log.info(mcp.bridge_route_line(&route))
+	defer mcp.diag_line(.Info,mcp.bridge_route_line(&route))
 	if view.mode!="device" {route.reason=.Not_Device;return {error="decryption_unavailable"}}
 	d,verified:=mcp_worker_directory(h,view)
 	if !verified {route.reason=.Directory;return {error="decryption_unavailable"}}
@@ -120,7 +168,7 @@ mcp_device_transform :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View,op:^mc
 	}
 	job.deadline_ms=min(now+window,view.expires_ms)
 	job.payload=string(encoded);job.digest=vault.control_job_digest(job)
-	if !mcp.worker_begin(&h.workers,job) {route.reason=.Busy;return {error="decryption_unavailable"}}
+	if status:=mcp.worker_begin_status(&h.workers,job);status!=.Ok {route.reason=.Busy;return {error=mcp.device_begin_error(status)}}
 	defer mcp.worker_end(&h.workers,job.request_id,job.generation)
 	route.kind=.None
 	hint:=""
@@ -151,12 +199,18 @@ mcp_device_transform :: proc(h:^MCP_Control_Handlers,view:mcp.Access_View,op:^mc
 		if mcp.request_cancelled(&h.requests,handle) do return {error="cancelled"}
 		now,clock_ok=auth.now_unix_ms(h.delegation.auth)
 		if !clock_ok do return {error="decryption_unavailable"}
-		browser_open:=browser_can && now<job.deadline_ms && time.tick_since(device_started)<time.Duration(window)*time.Millisecond
+		// The browser window (N2) stays open only while some device of the owner holds a
+		// live worker registration: a browser takes jobs only after it registers (an
+		// explicit opt-in, renewed while the tab is up), so with none the wait cannot be
+		// answered and the read fails at once. Re-checked on every poll, so a
+		// registration that ends mid-window closes it; the signed deadline still bounds it.
+		browser_open:=browser_can && now<job.deadline_ms && time.tick_since(device_started)<time.Duration(window)*time.Millisecond && mcp.worker_owner_registered(&h.registrations,view.owner,now)
 		if waiting && time.tick_since(started)>=mcp_wake_wait do waiting=false
 		if (!browser_open && !waiting) || time.tick_since(started)>=29*time.Second {
-			// The cloud bridge's hint (C7b), only once the device fallback also failed.
-			if hint!="" do return {error=strings.concatenate({"decryption_unavailable: ",hint},context.temp_allocator)}
-			return {error="decryption_unavailable"}
+			// The cloud bridge's hint (C7b), only once the device fallback also failed;
+			// otherwise what happened to the job (REQ-NMU-5).
+			browser_registered:=browser_can && mcp.worker_owner_registered(&h.registrations,view.owner,now)
+			return {error=mcp.device_failure_error(&route,hint,browser_registered)}
 		}
 		if browser_open {
 			result,ok:=mcp.worker_result(&h.workers,job.request_id,job.generation)
@@ -244,7 +298,7 @@ mcp_worker_handler :: proc(ctx:rawptr,req:Request)->Response {
 	if json.unmarshal_string(req.body,&reply,.JSON,context.temp_allocator)!=nil || reply.device_id!=device.device_id do return mcp_oauth_error("invalid_request")
 	job,found:=mcp.worker_job(&h.workers,principal.user_id,device.device_id,reply.request_id,reply.generation,now,registration)
 	defer if job.payload!="" do crypto.zero_explicit(raw_data(job.payload),len(job.payload))
-	if !found || !mcp_verify_reply(job,reply,device.device_id,now) || !mcp.public_job_live(h.delegation.service,h.delegation.grant_directory,job) do return mcp_oauth_error("access_denied",403)
+	if !found || !mcp_verify_reply(job,reply,device.device_id,now,mcp_verify_cache(h.delegation)) || !mcp.public_job_live(h.delegation.service,h.delegation.grant_directory,job) do return mcp_oauth_error("access_denied",403)
 	// The outer native proof/session and inner result signature are both required.
 	// Final access/head checks still run in the waiting tool request.
 	if !mcp.worker_complete(&h.workers,principal.user_id,device.device_id,reply,now,registration) do return mcp_oauth_error("access_denied",403)

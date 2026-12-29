@@ -30,10 +30,16 @@ export function fetchMcpConsent(ticket: string): Promise<McpConsentRequest> {
 export function completeMcpConsent(body: McpConsentBody): Promise<{ redirect: string }> {
   return request('POST', '/consent', body);
 }
-/** scope is the signed granted scope; older Hubs omit it. */
-export interface McpConnection { grant: string; client: string; resource: string; mode: string; scope?: string; created_ms: number; revoked: boolean }
+/**
+ * scope is the signed granted scope; redirect is the client's registered
+ * callback (its host names the client); used_ms is the last token exchange
+ * (0 = never). Older Hubs omit scope, redirect and used_ms.
+ */
+export interface McpConnection { grant: string; client: string; resource: string; mode: string; scope?: string; redirect?: string; created_ms: number; used_ms?: number; revoked: boolean }
 export function fetchMcpConnections(): Promise<McpConnection[]> { return request('GET', '/connections'); }
 export function disconnectMcpConnection(grant: string): Promise<{ disconnected: boolean }> { return request('POST', '/disconnect', { grant }); }
+/** Disconnects several connections at once; the Hub revokes all or none. */
+export function disconnectMcpConnections(grants: string[]): Promise<{ disconnected: boolean; revoked?: string[] }> { return request('POST', '/disconnect', { grants }); }
 export function fetchMcpRecipients(): Promise<ConnectorRecipient[]> { return request('GET', '/recipients', undefined, 10000); }
 export function deliverMcpEpochWrap(body: ConnectorEpochDelivery): Promise<{ delivered: boolean }> { return request('POST', '/wraps', body, 10000); }
 export function fetchMcpWorkerJob(generation: string): Promise<McpWorkerJob | null> { return request('GET', `/jobs?generation=${encodeURIComponent(generation)}`, undefined, 3000); }

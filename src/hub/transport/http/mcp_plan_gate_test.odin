@@ -75,6 +75,7 @@ test_mcp_plan_gate_consent_refused_for_free_and_connections_stay_revocable :: pr
 	defer sqlite.close(&impl.conn)
 	testing.expect(t, sqlite.exec(&impl.conn, #load("../../repository/sqlite/migrations/175_mcp_delegated_credentials.sql", string)))
 	testing.expect(t, sqlite.exec(&impl.conn, #load("../../repository/sqlite/migrations/176_mcp_epoch_wraps.sql", string)))
+	testing.expect(t, sqlite.exec(&impl.conn, #load("../../repository/sqlite/migrations/mcp_revocations_001.sql", string)))
 	testing.expect(t, iface.mcp_transaction(&repo, mcp_http_seed, &state).code == .None)
 	keys: [1]mcp.Envelope_Key
 	keys[0].id = "plan-test"; keys[0].bytes[0] = 5

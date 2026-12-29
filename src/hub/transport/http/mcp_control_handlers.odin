@@ -43,6 +43,7 @@ MCP_Control_Handlers :: struct {
 	work:mcp.Work_Write_Proc,
 	work_pending:mcp.Work_Pending_Proc,
 	history:mcp.History_Proc,
+	answer:mcp.Answer_Proc,
 	inbox_read:mcp.External_Inbox_Read_Proc,
 	inbox_ack:mcp.External_Inbox_Ack_Proc,
 	inbox_send:mcp.External_Inbox_Send_Proc,
@@ -103,6 +104,7 @@ mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool
 	if mcp.work_tool(name) do return mcp_work_arguments(name,value)
 	if name=="work.pending" do return mcp_work_pending_arguments(value)
 	if mcp.history_tool(name) do return mcp_history_arguments(name,value)
+	if name==mcp.MESSAGES_ANSWER_TOOL do return mcp_answer_arguments(value)
 	if name=="recall.search" do return mcp_recall_arguments(value)
 	if mcp.inbox_tool(name) do return mcp_inbox_arguments(name,value)
 	if mcp.runtime_tool(name) do return mcp_runtime_arguments(name,value)
@@ -111,14 +113,14 @@ mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool
 	args:mcp.Control_Arguments
 	allowed,required:[]string
 	switch name {
-	case "chains.list":allowed=[]string{"cursor","limit"}
-	case "chains.get":allowed=[]string{"chain_id"};required=allowed
+	case "chains.list":allowed=[]string{"cursor","limit","full_descriptions"}
+	case "chains.get":allowed=[]string{"chain_id","task_limit","task_cursor","include_comments","full_descriptions"};required=[]string{"chain_id"}
 	case "chains.create":
 		allowed=[]string{"title","description","coordinator_agent_id","bridge_id","project_id","provider","provider_profile","model","provider_group_id","provider_group_strategy"}
 		required=[]string{"title","coordinator_agent_id","bridge_id"}
 	case "events.wait":allowed=[]string{"chain_id","timeout_ms","catalog_cursor","limit"};required=[]string{"chain_id"}
 	case "tasks.list":allowed=[]string{"chain_id","limit","cursor","state","assignee_agent_id"};required=[]string{"chain_id"}
-	case "tasks.get":allowed=[]string{"chain_id","task_id","include_comments","comment_limit","comment_cursor"};required=[]string{"chain_id","task_id"}
+	case "tasks.get":allowed=[]string{"chain_id","task_id","include_comments","comment_limit","comment_cursor","comment_id","body_offset"};required=[]string{"chain_id","task_id"}
 	case "tasks.comment":allowed=[]string{"chain_id","task_id","request_id","body"};required=allowed
 	case:return {refusal="unknown_tool"},false
 	}
@@ -181,12 +183,29 @@ mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool
 		case "include_comments":
 			b,typed:=v.(json.Boolean);if !typed do return mcp_bad_field(key)
 			args.include_comments=bool(b)
+		case "full_descriptions":
+			b,typed:=v.(json.Boolean);if !typed do return mcp_bad_field(key)
+			args.full_descriptions=bool(b)
+		case "task_limit":
+			// chains.get pages its tasks with the shared limit/cursor fields.
+			n,typed:=v.(json.Integer);if !typed || n<1 || n>mcp.CHAIN_TASK_PAGE_MAX do return mcp_bad_field(key)
+			args.limit=int(n)
+		case "task_cursor":
+			s,typed:=v.(json.String);if !typed || len(s)>20 do return mcp_bad_field(key)
+			args.cursor=string(s)
 		case "comment_limit":
 			n,typed:=v.(json.Integer);if !typed || n<1 || n>100 do return mcp_bad_field(key)
 			args.comment_limit=int(n)
 		case "comment_cursor":
 			s,typed:=v.(json.String);if !typed || len(s)>2048 do return mcp_bad_field(key)
 			args.comment_cursor=string(s)
+		case "comment_id":
+			s,typed:=v.(json.String);if !typed || len(s)<1 || len(s)>256 || !vault.valid_id_value(string(s)) do return mcp_bad_field(key)
+			args.comment_id=string(s)
+		case "body_offset":
+			// A plaintext byte offset; a chunked read never goes past the read limit.
+			n,typed:=v.(json.Integer);if !typed || n<0 || n>mcp.CONTROL_COMMENT_READ_MAX_BYTES do return mcp_bad_field(key)
+			args.body_offset=int(n)
 		case "limit":
 			n,typed:=v.(json.Integer);if !typed || n<1 || n>200 || name!="events.wait" && n>100 do return mcp_bad_field(key)
 			args.limit=int(n)
@@ -196,9 +215,13 @@ mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool
 		}
 	}
 	if field,missing:=mcp_missing_field(obj,..required);missing do return mcp_need_field(obj,field)
-	if name=="tasks.get" && !args.include_comments {
+	if name=="tasks.get" && (!args.include_comments || args.comment_id!="") {
+		// A chunked read (comment_id) reads one comment, never a page.
 		if args.comment_cursor!="" do return mcp_extra_field("comment_cursor")
 		if args.comment_limit!=0 do return mcp_extra_field("comment_limit")
+	}
+	if name=="tasks.get" && args.comment_id=="" {
+		if _,present:=obj["body_offset"];present do return mcp_need_field(obj,"comment_id")
 	}
 	if name=="chains.create" && !mcp.control_coordinator_id_ok(args.coordinator_agent_id) do return mcp_bad_field("coordinator_agent_id")
 	if name=="chains.create" && !mcp.control_bridge_id_ok(args.bridge_id) do return mcp_bad_field("bridge_id")
@@ -208,6 +231,30 @@ mcp_tool_result :: proc(id:json.Value,text:string,is_error:bool)->Response {
 	resp:=mcp_json(struct {jsonrpc:string,id:json.Value,result:struct {content:[]struct {type,text:string},isError:bool}}{"2.0",id,{[]struct {type,text:string}{{"text",text}},is_error}})
 	resp.sensitive=true
 	return resp
+}
+// U6: what a draft chain runs. Matches publish_chain_impl: publishing is the
+// kickoff that makes tasks ready; a draft task cannot be dispatched.
+MCP_CHAIN_DRAFT_NOTE :: "draft: the coordinator is running now and plans the work; no task is dispatched to a worker until the coordinator publishes the chain, and then publish_state is published"
+MCP_CHAIN_DRAFT_PENDING_NOTE :: "draft: the coordinator starts as soon as its cloud bridge is up (pending_start) and then plans the work; no task is dispatched to a worker until the coordinator publishes the chain, and then publish_state is published"
+MCP_CHAIN_DRAFT_NOT_LAUNCHED_NOTE :: "draft: the chain exists but its coordinator was not started (see error); nothing runs and no task is dispatched. Check coordinator_agent_instance_id with instances.get before starting it again; never re-create the chain"
+MCP_CHAIN_DRAFT_UNCONFIRMED_NOTE :: "draft: the coordinator's start was not confirmed (see error), so it may or may not be running. Check coordinator_agent_instance_id with instances.get before starting it again; no task is dispatched until the coordinator publishes the chain"
+// The note follows the launch outcome (mcp_chain_create.odin): a launch error
+// never comes with a note that says the coordinator runs.
+mcp_chain_create_state_note :: proc(created:mcp.Control_Created_Chain,code:string)->string {
+	if created.chain_id=="" || created.publish_state!="draft" do return ""
+	switch code {
+	case "":return MCP_CHAIN_DRAFT_PENDING_NOTE if created.pending_start!="" else MCP_CHAIN_DRAFT_NOTE
+	case "coordinator_launch_not_dispatched":return MCP_CHAIN_DRAFT_NOT_LAUNCHED_NOTE
+	case "coordinator_launch_unconfirmed":return MCP_CHAIN_DRAFT_UNCONFIRMED_NOTE
+	}
+	return ""
+}
+// A successful read, held to the result budget (U5, REQ-NMU-7): an oversized
+// text becomes a truncation marker with the result size and the next step.
+mcp_read_result :: proc(id:json.Value,tool,text:string)->Response {
+	bounded,allocated:=mcp.result_budget_text(tool,text)
+	defer if allocated do crypto.zero_explicit(raw_data(bounded),len(bounded))
+	return mcp_tool_result(id,bounded,false)
 }
 // A refused call: the codes that need it name the argument or read tool to use.
 mcp_tool_error :: proc(id:json.Value,tool,code:string)->Response {return mcp_tool_result(id,mcp.tool_error(tool,code),true)}
@@ -344,6 +391,7 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 	if mcp.work_tool(string(name)) do return mcp_work_call(h,id,raw,view,string(name),args.work,handle,started)
 	if string(name)=="work.pending" do return mcp_work_pending_call(h,id,raw,view,args.pending,handle,started)
 	if mcp.history_tool(string(name)) do return mcp_history_call(h,id,raw,view,string(name),args.history,handle,started)
+	if string(name)==mcp.MESSAGES_ANSWER_TOOL do return mcp_answer_call(h,id,raw,view,args.answer,handle,started)
 	if string(name)=="recall.search" do return mcp_recall_call(h,id,raw,view,args.recall,handle,started)
 	if mcp.inbox_tool(string(name)) do return mcp_inbox_call(h,id,raw,view,string(name),args.external,handle,started)
 	if mcp.runtime_tool(string(name)) {
@@ -462,6 +510,11 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 	if result.error=="invalid_token" do return mcp_unauthorized(h)
 	if result.error!="" {
 		if _,still_valid:=mcp.access_view(h.delegation.service,h.delegation.grant_directory,raw);!still_valid do return mcp_unauthorized(h)
+		// U4 (REQ-NMU-6): only a bridge's label needs decrypting, so bridges.list
+		// still answers with its hub-public fields and says the labels are sealed.
+		if string(name)=="bridges.list" && view.mode=="device" && result.error!="cancelled" {
+			if public,public_ok:=mcp.catalog_bridges_public(data,result.error);public_ok do return mcp_tool_result(id,public,false)
+		}
 		return mcp_tool_result(id,result.error,true)
 	}
 	if time.tick_since(started)>=30*time.Second || mcp.request_cancelled(&h.requests,handle) do return mcp_tool_result(id,"cancelled",true)
@@ -477,7 +530,10 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		created,code:=h.create(h.create_ctx,raw,view,args,title,description)
 		if code=="invalid_token" do return mcp_unauthorized(h)
 		if code!="" && created.chain_id=="" do return mcp_tool_error(id,string(name),code)
-		encoded,_:=json.marshal(struct {chain_id,title,description,status,publish_state,project_id,coordinator_agent_id,coordinator_agent_instance_id,error:string,pending_start:string `json:"pending_start,omitempty"`}{created.chain_id,args.title,args.description,created.status,created.publish_state,args.project_id,args.coordinator_agent_id,created.instance_id,code,created.pending_start},allocator=context.temp_allocator)
+		// U6: draft does not mean idle. The coordinator was launched and runs now;
+		// only the chain's tasks wait until it publishes the chain.
+		state_note:=mcp_chain_create_state_note(created,code)
+		encoded,_:=json.marshal(struct {chain_id,title,description,status,publish_state,project_id,coordinator_agent_id,coordinator_agent_instance_id,error:string,pending_start:string `json:"pending_start,omitempty"`,state_note:string `json:"state_note,omitempty"`}{created.chain_id,args.title,args.description,created.status,created.publish_state,args.project_id,args.coordinator_agent_id,created.instance_id,code,created.pending_start,state_note},allocator=context.temp_allocator)
 		defer if len(encoded)>0 do crypto.zero_explicit(raw_data(encoded),len(encoded))
 		return mcp_tool_result(id,string(encoded),code!="")
 	}
@@ -502,5 +558,27 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		if eerr!=nil do return mcp_tool_result(id,"request_failed",true)
 		return mcp_tool_result(id,string(encoded),false)
 	}
-	return mcp_tool_result(id,result.response,false)
+	if string(name)=="chains.list" || string(name)=="chains.get" {
+		// U5 (REQ-NMU-7): excerpts and the result budget, after verification.
+		start,_:=mcp.control_offset_cursor(args.cursor,max(int))
+		shaped,shaped_ok:=mcp.control_shape_chain_result(string(name),result.response,start,args.full_descriptions)
+		if !shaped_ok do return mcp_tool_result(id,"decryption_unavailable",true)
+		defer crypto.zero_explicit(raw_data(shaped),len(shaped))
+		return mcp_read_result(id,string(name),shaped)
+	}
+	if string(name)=="tasks.get" {
+		// P2a-2: an oversized comment stays readable, in parts. Shaped from the
+		// verified plaintext the Hub relays anyway; the decrypting path is unchanged.
+		if args.comment_id!="" {
+			chunk,code:=mcp.control_shape_comment_chunk(result.response,args.comment_id,args.body_offset)
+			if code!="" do return mcp_tool_result(id,code,true)
+			defer crypto.zero_explicit(raw_data(chunk),len(chunk))
+			return mcp_read_result(id,string(name),chunk)
+		}
+		hinted,allocated,hinted_ok:=mcp.control_hint_oversized_comments(result.response)
+		if !hinted_ok do return mcp_tool_result(id,"decryption_unavailable",true)
+		defer if allocated do crypto.zero_explicit(raw_data(hinted),len(hinted))
+		return mcp_read_result(id,string(name),hinted)
+	}
+	return mcp_read_result(id,string(name),result.response)
 }

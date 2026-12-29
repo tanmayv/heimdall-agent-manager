@@ -29,7 +29,7 @@ epoch_delivery_transaction :: proc(tx:iface.MCP_Transaction,ctx:rawptr)->domain.
 			live,lerr:=delegation_live(op.service,tx,grant_claim_bindings(g))
 			if lerr.code!=.None do return lerr
 			if !live do continue
-			_,verified,verr:=verified_grant_directory(op.directory,g)
+			_,verified,verr:=verified_grant_directory(op.directory,g,op.service.verify_cache)
 			if verr.code!=.None do return verr
 			if !verified do return domain.domain_error(.Forbidden,"connector grant verification failed")
 			append(&out,g)
@@ -42,7 +42,7 @@ epoch_delivery_transaction :: proc(tx:iface.MCP_Transaction,ctx:rawptr)->domain.
 	live,lerr:=delegation_live(op.service,tx,grant_claim_bindings(g))
 	if lerr.code!=.None do return lerr
 	if !live do return domain.domain_error(.Forbidden,"connector grant unavailable")
-	dir,verified,verr:=verified_grant_directory(op.directory,g)
+	dir,verified,verr:=verified_grant_directory(op.directory,g,op.service.verify_cache)
 	if verr.code!=.None do return verr
 	if !verified do return domain.domain_error(.Forbidden,"connector grant verification failed")
 	if dir.version!=op.input.directory_version || dir.head_hash!=op.input.directory_head do return domain.domain_error(.Conflict,"vault directory changed; refresh connector delivery")

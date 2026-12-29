@@ -33,8 +33,8 @@ Work_Arguments :: struct {
 	// work.start with task_id: the session an earlier work.start returned;
 	// only then does a task that session holds resume (one connection serves
 	// many conversations, so the connection alone does not prove it).
-	// work.finish: when sent, it must be the holding session. A routing
-	// check between the connection's conversations, not a credential.
+	// work.finish: required, and it must be the holding session (N3). A
+	// routing check between the connection's conversations, not a credential.
 	agent_instance_id: string,
 	user_review: bool,
 	// work.start with task_id: continue a task another external session holds.
@@ -80,6 +80,11 @@ Work_Result :: struct {
 	// session last acknowledged it; work.finish then needs requirements_revision.
 	requirements_changed: bool,
 	requirements_revision: i64,
+	// session_last_seen_at: resumed, the session's last call to Ninjy before
+	// this one (work.start, tasks.comment on its task, inbox). One connection
+	// serves many conversations and Ninjy cannot tell a session that ended from
+	// one still busy in another run; a recent time means it may still be busy (N6).
+	session_last_seen_at: string `json:"session_last_seen_at,omitempty"`,
 }
 
 // work_digest binds every argument, so a reused request_id with different
@@ -156,6 +161,10 @@ WORK_PENDING_BLOCKED :: "blocked"
 // queued: unclaimed work, or rework whose session left, while another session
 // of the same agent is attached in the chain: work.start allows one at a time.
 WORK_PENDING_QUEUED :: "queued"
+// takeover_pending: a work.start took the task from a Ninjy agent on a bridge,
+// whose stop is not confirmed yet (it waits while that bridge is offline).
+// work.start refuses it with the same code until then.
+WORK_PENDING_TAKEOVER_PENDING :: "takeover_pending"
 
 Work_Pending_Arguments :: struct {
 	// Filters, all optional. agent_instance_id: only the work a row names that

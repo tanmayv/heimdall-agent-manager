@@ -47,7 +47,7 @@ configure_mcp_delegation :: proc(graph: ^App_Graph) -> (bool, string) {
 	graph.mcp_vault_repo=sqlite.new_vault_directory_repository(&graph.mcp_vault_repo_impl,&graph.mcp_repository_impl.conn)
 	graph.mcp_vault_view=vd.Service{repo=&graph.mcp_vault_repo,clock=&graph.clock}
 	origin:=strings.trim_right(graph.config.ui_origin,"/")
-	graph.mcp_delegation={repo=&graph.mcp_repository,keys=keys,issuer=origin,resource=strings.concatenate({origin,"/api/v1/mcp"},runtime.heap_allocator()),clock=&graph.clock,authority_ctx=graph,authority=mcp_account_authority}
+	graph.mcp_delegation={repo=&graph.mcp_repository,keys=keys,issuer=origin,resource=strings.concatenate({origin,"/api/v1/mcp"},runtime.heap_allocator()),clock=&graph.clock,authority_ctx=graph,authority=mcp_account_authority,verify_cache=&graph.mcp_grant_directory_cache}
 	// Read outside the MCP write transaction (handlers call it before any MCP write).
 	graph.mcp_delegation.entitlements=billing_service.entitlement_lookup(&graph.billing)
 	mcp.init(&graph.mcp_spike) // bounded transient pre-login request handles only
@@ -68,6 +68,7 @@ configure_mcp_delegation :: proc(graph: ^App_Graph) -> (bool, string) {
 	graph.mcp_control_handlers.inbox_read=mcp_inbox_read
 	graph.mcp_control_handlers.work_pending=mcp_work_pending
 	graph.mcp_control_handlers.history=mcp_history_read
+	graph.mcp_control_handlers.answer=mcp_answer_question
 	graph.mcp_control_handlers.inbox_ack=mcp_inbox_ack
 	graph.mcp_control_handlers.inbox_send=mcp_inbox_send
 	graph.mcp_control_handlers.control.content=&graph.content
@@ -94,8 +95,9 @@ mcp_cleanup_once :: proc(graph: ^App_Graph) {
 	if graph.config.mcp_oauth_key_file == "" || graph.mcp_repository_impl.conn.db == nil do return
 	now, ok := auth_service.now_unix_ms(&graph.auth)
 	if !ok do return
-	// Fixed operation only: no database/body/credential values enter logs.
-	if err:=sqlite.mcp_cleanup(&graph.mcp_repository_impl, now);err.code!=.None do fmt.eprintln("hub: MCP metadata cleanup failed")
+	// Fixed words only: the step and SQLite's error kind (mcp_cleanup builds the
+	// message from constants); no database/body/credential values enter logs.
+	if err:=sqlite.mcp_cleanup(&graph.mcp_repository_impl, now);err.code!=.None do fmt.eprintfln("hub: MCP metadata cleanup failed: %s", err.message)
 }
 free_mcp_delegation :: proc(graph: ^App_Graph) {
 	mcp.worker_registrations_free(&graph.mcp_control_handlers.registrations)
@@ -103,5 +105,7 @@ free_mcp_delegation :: proc(graph: ^App_Graph) {
 	delete(graph.mcp_delegation.keys,runtime.heap_allocator());graph.mcp_delegation.keys=nil
 	if graph.mcp_delegation.resource!="" do delete(graph.mcp_delegation.resource,runtime.heap_allocator())
 	graph.mcp_delegation.resource=""
+	mcp.grant_directory_cache_destroy(&graph.mcp_grant_directory_cache)
+	graph.mcp_delegation.verify_cache=nil
 	sqlite.close(&graph.mcp_repository_impl.conn)
 }

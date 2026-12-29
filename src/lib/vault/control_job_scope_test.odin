@@ -65,7 +65,11 @@ test_control_pending_work_read_scope_and_kind :: proc(t:^testing.T) {
 	kind,known:=control_catalog_kind("pending_work")
 	testing.expect(t,known && kind==.Pending_Work)
 	fields,text:=control_record_fields(.Pending_Work)
-	testing.expect(t,len(fields)==15 && len(text)==4)
+	testing.expect(t,len(fields)==16 && len(text)==4)
+	// holder_last_seen_at is plain: a time, not sealed text (N6).
+	seen:=false;for f in fields do if f=="holder_last_seen_at" do seen=true
+	testing.expect(t,seen)
+	for f in text do testing.expect(t,f!="holder_last_seen_at")
 	testing.expect(t,control_catalog_data_ok("work.pending",{records_kind="pending_work"}))
 	testing.expect(t,!control_catalog_data_ok("work.pending",{records_kind="inbox_message"}))
 }

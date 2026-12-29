@@ -98,15 +98,27 @@ directory_cache_drop_locked :: proc(cache: ^Directory_Verify_Cache) {
 // lives in the caller's temp arena, like directory_verify's, so concurrent callers
 // never share a view that a later miss could free.
 directory_verify_cached :: proc(cache: ^Directory_Verify_Cache, input: Directory_Verification_Input, binding: u64) -> (Verified_Directory, bool) {
-	if cache == nil do return directory_verify(input)
+	verified, ok, _ := directory_verify_cached_hit(cache, input, binding)
+	return verified, ok
+}
+
+// directory_verify_cached_hit is directory_verify_cached that also reports
+// whether the result came from the cache (hit implies ok). A caller that took a
+// snapshot before verifying can skip its freshness recheck on a hit, because no
+// verification time passed (the Hub's MCP access checks, P2d).
+directory_verify_cached_hit :: proc(cache: ^Directory_Verify_Cache, input: Directory_Verification_Input, binding: u64) -> (Verified_Directory, bool, bool) {
+	if cache == nil {
+		verified, ok := directory_verify(input)
+		return verified, ok, false
+	}
 	key, key_ok := directory_cache_key(input, binding)
-	if !key_ok do return {}, false
+	if !key_ok do return {}, false, false
 	sync.mutex_lock(&cache.mu)
 	if cache.set && cache.key == key && cache.binding == binding && cache.head_hash == input.head_hash && cache.version == input.version && cache.current_epoch == input.current_epoch {
 		cache.hits += 1
 		out := verified_directory_clone(cache.verified, context.temp_allocator)
 		sync.mutex_unlock(&cache.mu)
-		return out, true
+		return out, true, true
 	}
 	cache.misses += 1
 	sync.mutex_unlock(&cache.mu)
@@ -114,7 +126,7 @@ directory_verify_cached :: proc(cache: ^Directory_Verify_Cache, input: Directory
 	// Verify outside the lock: it is the expensive part, and parallel workers
 	// with the same snapshot may both miss once before the entry is filled.
 	verified, ok := directory_verify(input)
-	if !ok do return {}, false
+	if !ok do return {}, false, false
 	heap := runtime.heap_allocator()
 	sync.mutex_lock(&cache.mu)
 	defer sync.mutex_unlock(&cache.mu)
@@ -124,7 +136,7 @@ directory_verify_cached :: proc(cache: ^Directory_Verify_Cache, input: Directory
 	cache.head_hash = strings.clone(input.head_hash, heap)
 	cache.version, cache.current_epoch, cache.binding = input.version, input.current_epoch, binding
 	cache.set = true
-	return verified, true
+	return verified, true, false
 }
 
 // directory_cache_stats reports cumulative hits and misses (tests, diagnostics).

@@ -67,4 +67,25 @@ test_mcp_job_names_the_connector_address_not_the_hub_api :: proc(t:^testing.T) {
 	}
 	pin.sign_pub[1]~=1
 	testing.expect_value(t,bridge_mcp_job_refusal(v.job,v.job.owner,v.bridge_device_id,"https://hub.example",&kr,&pin,v.now_ms),"not_verified")
+	// A job that reached the bridge after its signed deadline says so (incident U1:
+	// it used to be reported as not_verified).
+	testing.expect_value(t,bridge_mcp_job_refusal(v.job,v.job.owner,v.bridge_device_id,"https://hub.example",&kr,&pin,v.job.deadline_ms),"deadline_passed")
+}
+
+// REQ-NMU-5/6: the refusal frame carries the public job ids, the device, one fixed
+// word and the signature, and nothing from the payload or consent.
+@(test)
+test_nmu5_refusal_frame_is_fixed_words_and_public_ids :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	job:=vault.Control_Job{request_id="req_a",generation="gen_a",digest="abc",deadline_ms=1000,owner="usr_a",payload="private payload",consent=`{"private":"consent"}`,operation="read"}
+	frame,ok:=bridge_mcp_refusal_frame("req_a",job,"dev_b",.Vault_Locked,`{"alg":"ecdsa-p256-sha256","sig":"00"}`)
+	testing.expect(t,ok)
+	testing.expect_value(t,frame,`{"type":"mcp_transform_refused","command_id":"req_a","refusal":{"request_id":"req_a","generation":"gen_a","digest":"abc","device_id":"dev_b","reason":"vault_locked","signature":"{\"alg\":\"ecdsa-p256-sha256\",\"sig\":\"00\"}","deadline_ms":1000}}`)
+	testing.expect(t,!strings.contains(frame,"private"))
+	// Every word the bridge can send is one the hub knows.
+	for word in ([]string{"vault_locked","epoch_floor","resource_address","not_verified","transform_failed","deadline_passed"}) {_,known:=vault.control_refusal_reason(word);testing.expect(t,known,word)}
+	// A command id that does not match, or ids that are not id-shaped, get no frame.
+	_,ok=bridge_mcp_refusal_frame("req_other",job,"dev_b",.Vault_Locked,"sig");testing.expect(t,!ok)
+	bad:=job;bad.request_id="req a\nx";_,ok=bridge_mcp_refusal_frame(bad.request_id,bad,"dev_b",.Vault_Locked,"sig");testing.expect(t,!ok)
+	bad=job;bad.generation="";_,ok=bridge_mcp_refusal_frame("req_a",bad,"dev_b",.Vault_Locked,"sig");testing.expect(t,!ok)
 }

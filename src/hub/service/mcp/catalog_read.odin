@@ -3,6 +3,8 @@ package mcp
 
 import "core:encoding/json"
 import "core:slice"
+import "core:strings"
+import vault "odin_test:lib/vault"
 import agent "odin_test:hub/service/agent"
 import provider "odin_test:hub/service/provider"
 import domain "odin_test:hub/domain"
@@ -28,6 +30,32 @@ catalog_bridge_eligible :: proc(b:domain.Bridge)->bool {return b.status==.Online
 catalog_bridge_record :: proc(b:domain.Bridge)->json.Object {
 	state:="offline";if b.status==.Online do state="online";if b.status==.Revoked do state="revoked"
 	return json.Object{"owner_user_id"=json.String(b.owner_user_id),"bridge_id"=json.String(b.bridge_id),"label"=json.String(b.label),"status"=json.String(state),"machine_os"=json.String(b.machine_os),"machine_arch"=json.String(b.machine_arch),"version"=json.String(b.version),"plan_disabled"=json.Boolean(b.plan_disabled_at!=""),"enrollment_pending"=json.Boolean(b.enrollment_pending_until!=""),"eligible"=json.Boolean(catalog_bridge_eligible(b)),"created_at"=json.String(b.created_at),"last_seen_at"=json.String(b.last_seen_at)}
+}
+// catalog_bridges_public answers bridges.list without decrypting (REQ-NMU-6, U4):
+// when the device transform fails, the rows keep their hub-public fields (bridge_id,
+// status, version, machine_os/arch, plan_disabled, enrollment_pending, eligible,
+// created/last seen); a sealed label is omitted and the row says label_sealed:true,
+// and warning gives the device error. These fields are already plaintext on the hub,
+// so nothing new is exposed; ok=false if any sealed value would remain.
+catalog_bridges_public :: proc(data:Control_Data,cause:string)->(string,bool) {
+	if data.records_kind!="bridge" do return "",false
+	rows:=make(json.Array,0,len(data.records),context.temp_allocator)
+	for record in data.records {
+		row:=make(json.Object,len(record)+1,context.temp_allocator)
+		for key,value in record {
+			if key=="label" {
+				if text,typed:=value.(json.String);typed && vault.contains_token(string(text)) {row["label_sealed"]=json.Boolean(true);continue}
+			}
+			row[key]=value
+		}
+		append(&rows,row)
+	}
+	warning:=strings.concatenate({"bridge labels could not be decrypted, so they are left out (",cause,"); every other field is current"},context.temp_allocator)
+	body:=json.Object{"records_kind"=json.String("bridge"),"records"=rows,"warning"=json.String(warning)}
+	if data.next_cursor!="" do body["next_cursor"]=json.String(data.next_cursor)
+	encoded,err:=json.marshal(body,allocator=context.temp_allocator)
+	if err!=nil || vault.contains_token(string(encoded)) do return "",false
+	return string(encoded),true
 }
 control_read_catalog :: proc(s:^Control_Service,owner,tool:string,a:Catalog_Arguments)->(Control_Data,string) {
 	if s.agents==nil || s.agents.agents==nil || s.bridges==nil do return {},"request_failed"

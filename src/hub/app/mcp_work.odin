@@ -106,6 +106,8 @@ mcp_work_write :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, command:
 			domain.agent_instance_destroy(&inst)
 		}
 	}
+	// A resumed session called in: later work.pending rows show it as active.
+	if command.tool == "work.start" && result.resumed do agent.touch_external_instance(&g.agents, domain.User_ID(view.owner), result.agent_instance_id)
 	if result.taken_over_agent_instance_id != "" {
 		if inst, found, _ := iface.agent_get_instance(&g.repos.agents, result.taken_over_agent_instance_id); found {
 			http.publish_instance_changed(&g.event_bus, inst, "status_changed")
@@ -185,9 +187,12 @@ mcp_work_start :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.A
 			task = fresh
 		} else if task.state == .In_Progress {
 			if side, lease, mine := mcp_work_holder(g, view, task.task_id); mine {
-				if a.agent_instance_id != side.agent_instance_id do return {}, "conflict: task_in_progress: an unfinished session of this connection holds it; to continue that work, call work.start again with agent_instance_id set to the holder_agent_instance_id work.pending lists for this task, or the id an earlier work.start returned"
+				if a.agent_instance_id != side.agent_instance_id do return {}, "conflict: task_in_progress: an unfinished session of this connection holds it; to continue that work, call work.start again with agent_instance_id set to the holder_agent_instance_id work.pending lists for this task, or the id an earlier work.start returned; if its holder_last_seen_at is recent, another run may still be working on it: leave it"
 				current, known, rerr := tv2.requirements_acknowledged(&g.task_engine, task, lease);if rerr.code != .None do return {}, "request_failed"
-				return {task_id = string(task.task_id), chain_id = string(task.chain_id), agent_id = side.agent_id, agent_instance_id = side.agent_instance_id, resumed = true, requirements_changed = !known, requirements_revision = current}, ""
+				// session_last_seen_at: that session's last call before this one, so
+				// a run that found it in work.pending can tell an overlapping run
+				// that is still busy from one that ended (N6).
+				return {task_id = string(task.task_id), chain_id = string(task.chain_id), agent_id = side.agent_id, agent_instance_id = side.agent_instance_id, resumed = true, requirements_changed = !known, requirements_revision = current, session_last_seen_at = side.last_seen_at}, ""
 			}
 			if _, external := mcp_work_external_holder(g, view.owner, task.task_id); external do return {}, "conflict: task_in_progress: an external agent in another conversation or provider holds it; only if the user wants you to continue that work here, call work.start again with take_over true"
 		}
@@ -449,7 +454,9 @@ mcp_work_finish :: proc(g: ^App_Graph, chains: ^tc.Taskchain_Service, view: mcp.
 	if !owned || terr.code != .None do return {}, "not_found"
 	ext, lease, held := mcp_work_holder(g, view, task.task_id)
 	if !held do return {}, mcp_work_not_held(task)
-	if a.agent_instance_id != "" && a.agent_instance_id != ext.agent_instance_id do return {}, "conflict: work_not_held: another session of this connection holds this task; finish only the session you started or continued"
+	// The named session only (N3): an empty id is never a wildcard for "whichever
+	// session of this connection holds it" (the transport already requires it).
+	if a.agent_instance_id == "" || a.agent_instance_id != ext.agent_instance_id do return {}, "conflict: work_not_held: another session of this connection holds this task; finish only the session you started or continued"
 	chain, found, cerr := iface.taskchain_get_chain(&g.repos.taskchains, task.chain_id)
 	if !found || cerr.code != .None do return {}, "request_failed"
 	record := mcp_work_record_chain(g, chain, task)

@@ -71,7 +71,7 @@ mcp_inbox_read :: proc(ctx: rawptr, raw: string, view: mcp.Access_View, args: mc
 
 // The labels of a quick-reply question, from the message metadata: plain
 // labels as the sender stored them (never sealed text). Empty for others.
-@(private = "file")
+// inbox.read and messages.read share it.
 mcp_inbox_options :: proc(metadata: string) -> json.Array {
 	out := make(json.Array, 0, 0, context.temp_allocator)
 	for label in content.flat_question_labels(metadata) {

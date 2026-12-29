@@ -48,6 +48,22 @@ Settings → Devices → AI connections lists each connection's granted permissi
 To add permissions, disconnect there and reconnect the connector, then select
 them on the consent page.
 
+Each reconnect registers a new OAuth client and grant, and the old grant stays
+live until it is revoked. Settings lists every live grant with its client name
+and callback host (`redirect`), mode (hosted or device), `created_ms` and
+`used_ms` (the last code or refresh exchange; 0 = never), and can revoke one
+(`POST /disconnect {"grant"}`) or several at once (`{"grants":[...]}`, up to 64,
+all or nothing). When the same user already has live grants whose client shares
+the new one's redirect URI (one client family: claude.ai web, desktop and other
+workspaces share it), the consent page lists them (`others` in
+`GET /consent`) with an opt-in, off by default, to revoke them
+(`revoke_others` in the consent body). The Hub revokes them only in the same
+transaction as the new grant's first successful code exchange, re-checking the
+match (same owner, same redirect, still live); a failed or abandoned reconnect
+revokes nothing. Every revoked grant writes one row to `mcp_grant_revocations`
+(`reason` user or superseded, `by_grant`, mode, client, redirect), identically
+for hosted and device grants.
+
 The signed order of the capabilities is append-only: `mcp:apps:read` and
 `mcp:apps:write` come after `mcp:chains:message`, so every scope string signed
 before them stays valid with exactly the rights it listed. Existing connections do
@@ -142,6 +158,37 @@ A tool named there can need a permission the connection lacks. The `error_code` 
 `fleet_runtime_managed` stay separate codes. Native messages, titles and ids are
 never forwarded.
 
+### When a device cannot decrypt
+
+A device-mode call that no bridge or browser answered says what happened, as
+`<code>: <reason>; <next step>` in fixed words (REQ-NMU-5/6):
+
+| Code | Meaning |
+| --- | --- |
+| `device_timeout` | a bridge (or a registered browser) was asked and did not answer before the job's signed deadline; retry |
+| `bridge_refused:<reason>` | the bridge sent a signed refusal; `<reason>` is one of `vault_locked`, `epoch_floor`, `resource_address`, `not_verified`, `transform_failed`, `deadline_passed`, and the text says what to do |
+| `no_eligible_device` | no unlocked bridge or browser of the owner could take the job |
+| `owner_job_limit` | the owner already has the most device jobs open at once (8); retry in a few seconds |
+| `hub_busy` | every device job slot on the hub is in use; retry in a few seconds |
+| `decryption_unavailable: <hint>` | the cloud bridge's status, for example "your cloud bridge is starting; retry in a few seconds" or "your cloud bridge needs an update before it can do this" |
+
+A bridge refusal reaches the hub as a small `mcp_transform_refused` frame with the
+job's request id, generation, digest and deadline, the bridge's device id, one word
+from the list above and the bridge's signature over those fields and the hub's own
+copy of the job, under the domain `heimdall-mcp-worker-refused/v1` (never a result).
+The hub takes it only from the live connection of the bridge the job was sent to and
+only if that bridge's key in the job's device list signed it; any other word is
+dropped. It ends the wait at once. Without a refusal (an older bridge, or one whose
+identity cannot sign) the call ends as `device_timeout`. Bare `decryption_unavailable`
+remains for a result that does not check out and for the rare cases where nothing
+more is known (the bridge list or device list could not be read).
+
+`bridges.list` needs a device only for each bridge's `label`. If that fails, it still
+answers with the hub-public fields (`bridge_id`, `status`, `version`, `machine_os`,
+`machine_arch`, `plan_disabled`, `enrollment_pending`, `eligible`, `created_at`,
+`last_seen_at`), leaves out a sealed label with `label_sealed: true`, and adds a
+`warning` that names the device error.
+
 ## Artifact content and task results
 
 Artifact tools use native artifact records and stable `artifact://art_…` links.
@@ -222,7 +269,10 @@ Transport bounds, bundles only (every other tool and job keeps its old bound):
 | Bridge `mcp_transform` handler | same lane limit, then `control_job_verify` per operation/tool | |
 | WS chunk reassembly (both directions, `BRIDGE_WS_MAX_REASSEMBLY_BYTES`, `ws.CHUNK_MAX_*`) | 32 MiB message / 8192 chunks / 32 MiB buffered per connection (a ~24 MiB bundle job is ~4200 hub->bridge chunks of 6000 B) | per-command caps above apply after reassembly |
 
-Relay deadlines: ordinary jobs keep the 4 s signed / 5 s accepted window. Bundle
+Relay deadlines: ordinary jobs keep the 4 s signed / 5 s accepted window. After the
+bridges have failed, the Hub keeps that window open for a browser only while one of
+the owner's devices holds a live browser worker registration (checked on every poll);
+with none, the read fails at once instead of waiting out the window. Bundle
 jobs (a `seal_resource` carrying `content_base64`, or a `read` returning one bundle
 record) are signed with up to 19 s, bounded by the 24 s mark of the 30 s MCP request,
 and the Hub waits for the bridge or the unlocked browser until that deadline. At
@@ -747,11 +797,88 @@ can make a row repeat or go missing. Deduplicate by `chain_id` and restart witho
 cursor for a fresh list. `invalid_arguments: cursor is invalid` means the offset is
 not a number or is past the end.
 
+### Result size (U5, REQ-NMU-7)
+
+Large reads are paged or summarised by default, so one tool result fits a client's
+limit (one unpaged `chains.get` once returned 347,084 characters):
+
+- **Budget.** A list or page result (`chains.list`, `chains.get`, `tasks.list`,
+  `tasks.get`, `messages.read`) stays under 96 KiB of text
+  (`MCP_RESULT_BUDGET_BYTES`, `src/hub/service/mcp/result_budget.odin`).
+  Single-record reads are bounded by their own field caps, stated in their tool
+  text: for example `artifacts.get` (64 KiB of text, or an html-bundle download
+  as `content_base64`) and `agents.get` (64 KiB of instructions).
+- **Excerpts.** `chains.list` and `chains.get` cut every chain and task
+  `description` to 480 bytes (never inside a UTF-8 sequence) and mark it
+  `description_truncated: true` with `description_bytes`, the full size; the
+  result then has `descriptions: "excerpt: …"`. `full_descriptions: true` returns
+  full text.
+- **`chains.get` pages its tasks** in the chain's task order: `task_limit`
+  (1–100, default 20), `next_cursor` passed back as `task_cursor` (an offset,
+  like `chains.list`), and `chain.task_count`, the total. Comments are left out
+  unless `include_comments: true`, and then only those of this page's tasks, each
+  with `task_id`. A task's brief, latest handoff, decisions and full comment
+  history are in `tasks.get`.
+- **Fitting a page.** If a `chains.list` or `chains.get` page is still over the
+  budget (for example with `full_descriptions`), trailing rows (and a dropped
+  task's comments) are left out, `next_cursor` points at the first of them and
+  the result has `truncated: true` and a `hint`. The first row is never dropped,
+  so `next_cursor` always moves past the incoming cursor. If that one row is
+  still over the budget, it is shrunk instead: a `chains.get` page first leaves
+  its comments out (`comments_truncated: true`, read them with `tasks.get`
+  `include_comments`), then a full description becomes an excerpt that says where
+  the full text is (`tasks.get` for a task, `chains.get` for a chain).
+- **Last guard.** If one of those results is still over the budget (pages are
+  sized to fit, so only pathological text such as control characters, which JSON
+  escapes sixfold, gets here), it returns
+  `{"truncated":true,"result_bytes":…,"budget_bytes":…,"hint":…,"partial":…}`:
+  the size, the argument that narrows the read, and the first 48 KiB of the text,
+  plus the reply's `next_cursor` and `comments_next_cursor` when it had them, so
+  paging can go on past the cut.
+- **`tasks.get` comments** and **`messages.read`** pages end before their limit
+  once about 64 KiB of stored (sealed) bodies are on the page, with a cursor to
+  read on. At least one message is always returned.
+
+The Hub shapes the reply after it has verified the device's (or its own hosted)
+answer: it is the text the Hub already relays, so no new party sees plaintext.
+
 Task metadata is independent of comment volume. Comments are opt-in through
 `include_comments`, with `comment_limit` (1–100, default 50), `comment_cursor`
 and `comments_next_cursor`. Pages bind the owner/chain/task and contain at most
-1 MiB of stored bodies. A legacy body over 256 KiB returns metadata with
-`body_error: "comment_too_large"`, without its body; paging can continue.
+64 KiB of stored bodies. A body over 64 KiB stored returns metadata with
+`body_error: "comment_too_large"` and `body_bytes` (its stored size), without
+its body; paging can continue. The reply then also has a top-level
+`comment_body_hints: [{"comment_id", "body_hint"}]` saying how to read each such
+comment. It is added to the verified reply text as one field, without
+re-encoding the page: the browser worker relays raw UTF-8 that the Hub's JSON
+encoder would escape up to sixfold, so re-encoding could push a page that fits
+over the result budget. MCP-written comments (`tasks.comment`, at most 20,000
+characters) stay well under the limit.
+
+**Reading a large comment in parts.** Until U5 the single-comment limit was
+256 KiB and the page 1 MiB, so large handoff or test-output comments were
+readable through MCP. They still are, in parts: call `tasks.get` with
+`chain_id`, `task_id`, the row's `comment_id` and `body_offset: 0` (not with
+`comment_limit` or `comment_cursor`). The reply has only that comment:
+`{"comments":[{…, "body": <part>, "body_offset", "body_total_bytes",
+"body_complete", "body_next_offset"}]}`. Pass `body_next_offset` as the next
+`body_offset` until `body_complete` is `true`; the last part has no
+`body_next_offset`. Offsets are byte offsets into the UTF-8 text, and a part is
+at most 48 KiB both as text and once JSON-escaped (so text heavy in control
+characters or non-ASCII comes in smaller parts), never splitting a character.
+An offset that the previous part did not return (inside a character, past the
+end) is refused with `invalid_arguments: body_offset is invalid`; the end itself
+returns an empty, complete part. Comments are never edited, so offsets stay
+valid between calls.
+
+Comments up to 512 KiB stored (twice the old limit) can be read this way. A
+larger one returns `comment_too_large` and a `comment_body_hints` entry to read
+it in the app or with `ham-ctl`. The decrypting party is the same as for a page: the device
+(or hosted decryption) opens the whole sealed body in one job, unchanged, and
+the Hub cuts only the verified plaintext it already relays. No new party sees
+plaintext and a client never receives partial ciphertext. Each part costs one
+decryption of the whole comment, so a full read is quadratic in its size (about
+ten jobs at the 512 KiB limit); the limit is set with that in mind.
 Comment responses and reads preserve the delegated user, client and grant IDs,
 timestamp, and `author_kind: "delegated_user"`; no agent/reviewer is impersonated.
 Legacy chain snapshots keep their original
@@ -830,6 +957,17 @@ and the call returns `decryption_unavailable`.
 
 `chains.create`, `chains.get` and `chains.list` report `publish_state` (`draft` or `published`),
 since a draft chain's status is `active` until it is cancelled or archived. A device older than this field omits it.
+Draft does not mean nothing runs (U6). A `chains.create` with runner `bridge`
+launches its coordinator at once (or, with `pending_start`, once its cloud bridge is
+up), and that coordinator plans the work while the chain is a draft. No task is
+dispatched to a worker until the coordinator publishes the chain: a task cannot be
+published before its chain (`conflict: chain_draft`), and publishing is what makes
+the entry tasks ready. The `chains.create` result says this in `state_note`. When
+the chain was created but the launch failed, `state_note` follows the `error`:
+`coordinator_launch_not_dispatched` says the coordinator was not started and
+nothing runs, `coordinator_launch_unconfirmed` says its start is not confirmed;
+both say to check `coordinator_agent_instance_id` with `instances.get` before
+starting it again, and never to re-create the chain.
 
 To offload work, configure chain staffing with `chains.configure` action `fleet`,
 an owned durable `agent_id` and explicit owned online `bridge_id`. The bridge
@@ -946,10 +1084,15 @@ bridges first and the cloud bridge last. The bridge must advertise `mcp_recall_v
 unlocked. If the own bridge does not answer in time, the request starts the cloud bridge if it is asleep and sends it a new
 job. A cloud bridge too old to search answers at once with "your cloud bridge needs an update
 before it can do this". The bridge checks the kinds against the signed consent again. An approved browser cannot
-answer, and a connection with hosted decryption cannot search. Refusals:
+answer, and a connection with hosted decryption cannot search (a bridge serves only a
+device-mode consent; the consent page says so next to the hosted choice). Refusals:
 
 - `permission_denied`: `kinds` names something the grant may not read.
-- `recall_unavailable`: no bridge can answer now. The text gives the reason and the tools to use instead.
+- `recall_unavailable`: no bridge can answer now. The text gives the reason and one next step:
+  - "this connection uses hosted decryption; search needs device decryption: reconnect without 'Allow hosted decryption'";
+  - "your bridge did not answer in time; retry" when a bridge was asked and stayed silent or got the search after its deadline;
+  - "no unlocked Ninjy bridge that can search is online; use chains.list, tasks.list and tasks.get instead" only when no bridge was found;
+  - the bridge's signed refusal or the job limit in plain words, or the cloud bridge's status.
 
 `warnings` in a result can say that the index is incomplete (`index_warming`, `index_stale`,
 `index_unavailable`, `vault_locked`): then an empty list proves nothing.
@@ -959,6 +1102,57 @@ answer, and a connection with hosted decryption cannot search. Refusals:
 `messages.read` (`mcp:messages:read`) returns one conversation between the user and an agent, oldest
 message first. With `message_id` the page is that message and those around it. `next_cursor` leads to
 older messages. Messages between agents and tool activity are left out, and nothing is marked read.
+A page can end before `limit` once about 64 KiB of stored message bodies are on it; `next_cursor`
+reads on.
+
+A message can carry more than its body. `messages.read` returns it:
+
+| Field | When | Content |
+|---|---|---|
+| `questions` | grouped question (`chat send --questions-file`) | each question's `id`, `text`, `selection_mode` (`single` or `multiple`) and `options` (`id`, `label`) |
+| `options` | quick-reply question (`chat send --options`) | the labels, as stored (they are never sealed) |
+| `question_status` | either kind of question | `open`, `answered` (with `answer_message_id` and `answered_at`) or `stale` |
+| `action_cards` | cards attached with `chat send --action` | `card_id`, `kind`, `status`, `title`, `needs_ninjy_app: true` and a fixed note |
+
+`question_status` follows the chat's own read model. A question is answered once its answer is stored. It
+is open while it is the latest visible message and any task linked to it still waits for the answer.
+Otherwise it is stale. Cards of another owner, or cards that no longer exist, are left out. At most 8 cards
+are listed per message.
+
+Question text, option labels and card titles are sealed like the body and are opened the same way. The Hub
+sends each one to the decrypting party as one more `inbox_message` record of the page, a "part" whose body
+is that text. Then it puts the opened text back on its message and drops the parts. Bridges already in the
+field open the parts, because the record shape does not change. Ids, modes and states are plain and are
+added by the Hub.
+
+### Answering a question
+
+`messages.answer` answers an open question as the connected user. It needs `mcp:messages:read` and
+`mcp:chains:message`, and no new permission: a connection gains nothing it did not list. Arguments:
+`request_id`, `conversation_id`, `message_id`, and either `answers` (a grouped question: one entry per
+question, `question_id` with `option_ids` or `custom_text`) or `option` (a quick-reply question: one of its
+labels). `body` is optional. By default it is one line per answer with the chosen option ids, or the
+label.
+
+The answer takes the same path as the Ninjy app (`content.answer_questions`,
+`content.answer_flat_question`): the same validation, the same stored answer (`multi_question_answer` with
+its metadata), the same link to a task that waits for it, and the same notice to the agent. A stopped agent
+is started as for a UI answer. The answer text and every `custom_text` are sealed, one `seal_message` job
+each, with the `chains.message` capability that every deployed bridge already checks. Refusals:
+
+- `question_stale`: a newer message replaced the question, or its task no longer waits for it.
+- `question_answered`: the question already has an answer.
+- `question_invalid: <reason>`: an answer does not fit the question (unknown option, two options for a
+  `single` question, a question left out, or `option` sent for a grouped question).
+- `not_a_question`, or `needs_ninjy_app` when the message only carries action cards.
+- `idempotency_conflict`: `request_id` was used with other arguments.
+
+A retry with the same `request_id` and arguments returns the stored answer with `replayed: true`. The answer's
+idempotency key is derived from the connection and `request_id`, so a retry after an answer was stored
+without its receipt also finds its own answer.
+
+MCP gains no approval authority. `messages.answer` never accepts, rejects or discards an action card, and no
+MCP tool posts a review verdict. A task that waits for the user's approval is decided in the Ninjy app.
 
 `topics.read` (`mcp:topics:open`) returns a knowledge topic's question and answer as text. It is a
 separate permission from `mcp:topics:read`, which returns sealed topics only: connections approved for

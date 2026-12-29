@@ -76,8 +76,9 @@ http_request_db_observe :: proc(route, method: string, status: int, elapsed: tim
 }
 
 // format_db_slow_request builds the db_slow_request record. Only bounded
-// values: route PATTERN, mapped method, status class, timings, counts and
-// repository file:line of the top-3 calls. Never SQL text, query strings,
+// values: route PATTERN, mapped method, status class, timings, counts,
+// repository file:line of the top-3 calls and of the app-lock holder it waited
+// for longest (lock_holder, dbtelemetry/lock_holder.odin). Never SQL text, query strings,
 // bodies, path parameters or user/agent ids; request_id is client-supplied, so
 // it is truncated to 64 bytes and restricted to [A-Za-z0-9_.:-].
 format_db_slow_request :: proc(route, method, status_class: string, request_ns: i64, request_id: string, t: dbt.Scope_Totals, d: dbt.Slow_Decision, allocator := context.allocator) -> string {
@@ -103,6 +104,7 @@ format_db_slow_request :: proc(route, method, status_class: string, request_ns: 
 		fmt.sbprintf(&b, " top%d=%s/%s/%s:%d/exec_ns=%d/wait_ns=%d", i + 1, top.conn, top.op, file, top.line, top.exec_ns, top.wait_ns)
 	}
 	dbt.format_phases(&b, t.phase)
+	dbt.format_holder_wait(&b, t.holder_wait)
 	return strings.to_string(b)
 }
 

@@ -22,6 +22,12 @@ consent_message :: proc(canonical: string) -> string {
 
 Consent_Input :: struct {
 	request, consent, signature, wrap_json, private_capability: string,
+	// Opt-in (default empty): the user's other live grants of this client
+	// family, as listed on the consent page, to revoke once this grant's first
+	// token exchange succeeds. Not part of the signed consent; the request
+	// itself is device-signed. Filtered to the narrow match at consent and
+	// re-checked at exchange (grant_revocation.odin).
+	revoke_others: []string,
 }
 
 // An approved grant is revoked by disconnect, directory reset, client/account
@@ -117,14 +123,26 @@ consent_transaction :: proc(tx: iface.MCP_Transaction, ctx: rawptr) -> domain.Do
 	_, exists, eerr := tx.get(tx.ctx, "grant", c.grant)
 	if eerr.code != .None do return eerr
 	if exists do return domain.domain_error(.Conflict, "connector consent already completed")
-	g := domain.MCP_Record{kind = "grant", id = c.grant, owner = c.owner, client = c.client, resource = c.resource, scope = c.scope, grant = c.grant, family = c.family, vault_id = c.vault_id, recipient = c.recipient, recipient_public_key = c.recipient_public_key, mode = c.mode, approver = c.approver, consent = op.input.consent, signature = op.input.signature, wrap_json = op.input.wrap_json, revision = c.revision, directory_version = c.directory_version, directory_head = c.directory_head, epoch = c.epoch, created_ms = op.now}
+	if len(op.input.revoke_others) > REVOKE_BATCH_MAX do return domain.domain_error(.Validation_Failed, "too many connections to revoke")
+	supersedes := make([dynamic]string, context.temp_allocator)
+	if len(op.input.revoke_others) > 0 {
+		family, ferr := same_family_live_grants(tx, op.owner, p.redirect, c.grant)
+		if ferr.code != .None do return ferr
+		for id in op.input.revoke_others {
+			match, seen := false, false
+			for other in family do if other.id == id do match = true
+			for prior in supersedes do if prior == id do seen = true
+			if match && !seen do append(&supersedes, id)
+		}
+	}
+	g := domain.MCP_Record{kind = "grant", id = c.grant, owner = c.owner, client = c.client, resource = c.resource, scope = c.scope, grant = c.grant, family = c.family, vault_id = c.vault_id, recipient = c.recipient, recipient_public_key = c.recipient_public_key, mode = c.mode, approver = c.approver, consent = op.input.consent, signature = op.input.signature, wrap_json = op.input.wrap_json, revision = c.revision, directory_version = c.directory_version, directory_head = c.directory_head, epoch = c.epoch, created_ms = op.now, supersedes = supersedes[:]}
 	jti, random_ok := auth.random_token()
 	if !random_ok do return domain.domain_error(.Internal_Error, "MCP entropy unavailable")
 	claims := Credential_Claims{kind = "code", issuer = op.service.issuer, owner = c.owner, client = c.client, resource = c.resource, scope = c.scope, grant = c.grant, family = c.family, vault_id = c.vault_id, recipient = c.recipient, revision = c.revision, issued_ms = op.now, expires_ms = op.now+CODE_TTL, redirect = p.redirect, challenge = p.challenge, jti = jti, private_capability = op.input.private_capability}
 	code, sealed := credential_seal(&op.service.keys[0], claims)
 	if !sealed do return domain.domain_error(.Internal_Error, "MCP sealing unavailable")
 	if ge := tx.put(tx.ctx, g); ge.code != .None do return ge
-	family := g; family.kind = "family"; family.id = c.family; family.consent = ""; family.signature = ""; family.wrap_json = ""
+	family := g; family.kind = "family"; family.id = c.family; family.consent = ""; family.signature = ""; family.wrap_json = ""; family.supersedes = nil
 	if fe := tx.put(tx.ctx, family); fe.code != .None do return fe
 	if ce := tx.put(tx.ctx, credential_metadata(claims, code)); ce.code != .None do return ce
 	p.consumed = true

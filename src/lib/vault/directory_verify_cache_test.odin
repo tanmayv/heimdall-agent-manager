@@ -73,4 +73,14 @@ test_directory_verify_cache_hits_and_invalidates :: proc(t:^testing.T) {
 	// Without a cache it is plain directory_verify.
 	_,ok=directory_verify_cached(nil,d,8)
 	testing.expect(t,ok)
+
+	// The _hit variant reports where the result came from: never a hit without a
+	// cache, a hit for the verified snapshot, and a miss (no hit) for a failure.
+	was_hit:bool
+	_,ok,was_hit=directory_verify_cached_hit(nil,d,8)
+	testing.expect(t,ok && !was_hit,"no cache: verified, not a hit")
+	_,ok,was_hit=directory_verify_cached_hit(&cache,d,8)
+	testing.expect(t,ok && was_hit,"the verified snapshot is a hit")
+	_,ok,was_hit=directory_verify_cached_hit(&cache,new_epoch,8)
+	testing.expect(t,!ok && !was_hit,"a failing snapshot is neither ok nor a hit")
 }

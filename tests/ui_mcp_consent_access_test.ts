@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { McpConsentAccess, type McpAccessChoice } from '../src/ui/components/devices/McpConsentAccess.tsx';
+import { MCP_HOSTED_RECALL_NOTE, McpConsentAccess, McpHostedDecryption, type McpAccessChoice } from '../src/ui/components/devices/McpConsentAccess.tsx';
 import { MCP_CAPABILITIES, selectedMcpScopes } from '../src/ui/utils/mcpCapabilities.ts';
 import { MCP_AREAS, MCP_CLAIMS_SCOPE, mcpAccessScopes, mcpClientName, mcpCommonLevel, mcpConsentOffer, mcpLevelsAt } from '../src/ui/utils/mcpConsentAccess.ts';
 
@@ -55,6 +55,17 @@ test('the page shows the area list only for Choose by area, and never says every
   assert.match(custom, /Needs Tasks set to Write/);
   const partial = render(mcpConsentOffer('mcp:chains mcp:tasks:read'), { preset: 'read', levels: {}, claims: false });
   assert.doesNotMatch(partial, /everything|mcp-consent-access-write/i);
+});
+
+test('the hosted choice says before it is ticked that hosted connections cannot use recall.search (U3)', () => {
+  const render = (hosted: boolean) => renderToStaticMarkup(React.createElement(McpHostedDecryption, { hosted, disabled: false, onChange: () => {} }));
+  const off = render(false);
+  assert.ok(off.includes('data-debug-id="mcp-consent-hosted"'));
+  assert.ok(off.includes(MCP_HOSTED_RECALL_NOTE) && /cannot use recall\.search/.test(MCP_HOSTED_RECALL_NOTE));
+  assert.doesNotMatch(off, /hosted service can read your results/);
+  const on = render(true);
+  assert.match(on, /hosted service can read your results/);
+  assert.match(on, /cannot use recall\.search/);
 });
 
 test('the app is named only by an exact callback host', () => {

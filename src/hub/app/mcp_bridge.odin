@@ -2,7 +2,7 @@ package app
 
 import "core:crypto"
 import "core:encoding/json"
-import "core:log"
+import "core:fmt"
 import "core:time"
 import contracts "odin_test:contracts"
 import bridge "odin_test:hub/service/bridge"
@@ -35,7 +35,7 @@ mcp_bridge_transform :: proc(ctx:rawptr,job:vault.Control_Job,route:^mcp.Bridge_
 	s:=mcp_bridge_scan(g,job,true,route)
 	if !s.listed {mcp_route_set(route,.None,.List_Failed);return "",false,""}
 	if s.found {
-		reason:=mcp.Bridge_Route_Reason.Answered if s.ok else (.Handed_Over if s.handed_over else .Failed)
+		reason:=mcp.Bridge_Route_Reason.Answered if s.ok else (.Handed_Over if s.handed_over else (.Refused if route!=nil && route.refused else .Failed))
 		mcp_route_set(route,.Remote if s.remote else .Local,reason)
 		// Answered, handed over, the cloud bridge itself failed, or no cloud bridge to
 		// fall through to: unchanged (no hint, no start).
@@ -49,7 +49,7 @@ mcp_bridge_transform :: proc(ctx:rawptr,job:vault.Control_Job,route:^mcp.Bridge_
 	st,serr:=remote_bridge_ensure_started(g,domain.User_ID(job.owner))
 	if serr.code!=.None {
 		if route!=nil do route.start="error"
-		log.warnf("mcp: cloud bridge start check failed code=%v",serr.code)
+		mcp.diag_line(.Warning,mcp_cloud_check_failed_line("start",serr.code))
 		return "",false,""
 	}
 	if route!=nil do route.start=MCP_START_KIND_TEXT[st.kind]
@@ -78,7 +78,7 @@ mcp_bridge_wait :: proc(ctx:rawptr,job:vault.Control_Job,route:^mcp.Bridge_Route
 	if !s.has_remote do return false,false,""
 	st,serr:=remote_bridge_service.start_preview(&g.remote_bridges,domain.User_ID(job.owner),&g.remote_worker,.After_Backoff)
 	if serr.code!=.None {
-		log.warnf("mcp: cloud bridge wait check failed code=%v",serr.code)
+		mcp.diag_line(.Warning,mcp_cloud_check_failed_line("wait",serr.code))
 		return false,false,""
 	}
 	if st.kind==.Ready && s.remote_outdated {
@@ -87,6 +87,12 @@ mcp_bridge_wait :: proc(ctx:rawptr,job:vault.Control_Job,route:^mcp.Bridge_Route
 	}
 	if st.kind==.Ready && s.remote_tried do return false,false,mcp_bridge_hint(st.kind, st.failure)
 	return false,st.kind==.Starting || st.kind==.Ready,mcp_bridge_hint(st.kind, st.failure)
+}
+
+// mcp_cloud_check_failed_line names a failed cloud bridge start/wait check: the
+// fixed check word and the error code enum only, never the Worker's text.
+mcp_cloud_check_failed_line :: proc(check:string,code:domain.Error_Code)->string {
+	return fmt.tprintf("mcp: cloud bridge %s check failed code=%v",check,code)
 }
 
 @(private="file")
@@ -161,6 +167,14 @@ mcp_bridge_scan :: proc(g:^App_Graph,job:vault.Control_Job,dispatch:bool,route:^
 			if !mcp.bridge_route_add(route,b.bridge_id) {s.found=false;return}
 			send:=mcp_bridge_dispatch_hook if mcp_bridge_dispatch_hook!=nil else mcp_bridge_dispatch
 			s.result,s.ok,s.handed_over=send(g,job,b,device,generation)
+			// The latest attempt's signed refusal, if it sent one (REQ-NMU-5): the request
+			// says why, and a refusal is a real failure (REQ-NMU-4 falls through).
+			if route!=nil {
+				route.refused=false
+				if !s.ok && !s.handed_over {
+					if reason,refused:=mcp.worker_refused(&g.mcp_control_handlers.workers,job.request_id,job.generation);refused do route.refused,route.refusal=true,reason
+				}
+			}
 			// One candidate per job: leave the remaining budget for an unlocked browser.
 			return
 		}
@@ -295,6 +309,8 @@ mcp_bridge_await :: proc(g:^App_Graph,job:vault.Control_Job,bridge_id:string,gen
 		if project.bridge_runtime_registry_generation(&g.bridge_runtime_registry,bridge_id)!=generation do return "",false,false
 		reply,done:=mcp.worker_result(&g.mcp_control_handlers.workers,job.request_id,job.generation)
 		if done do return reply,true,false
+		// A signed refusal (REQ-NMU-5): the bridge will not answer, so stop waiting.
+		if _,refused:=mcp.worker_refused(&g.mcp_control_handlers.workers,job.request_id,job.generation);refused do return "",false,false
 		if !long && time.tick_since(started)>=MCP_BRIDGE_SPLIT && mcp.worker_owner_registered(&g.mcp_control_handlers.registrations,job.owner,mcp_bridge_now_ms()) do return "",false,true
 		time.sleep(20*time.Millisecond)
 	}

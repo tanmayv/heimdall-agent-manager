@@ -77,6 +77,12 @@ parse_db_lock :: proc(value: string) -> (use_mutex, ok: bool) {
 
 @(private)
 tx_gate_lock :: proc(gate: ^Tx_Gate) -> dbt.Lock_Token {
+	// An MCP read snapshot holds the MCP connection's mutex, and the MCP write
+	// path takes the gate BEFORE that mutex: taking the gate here would invert
+	// the order (and put the gate back on the MCP access path, P2d).
+	when ODIN_TEST || ODIN_DEBUG {
+		assert(!tl_mcp_read_snapshot, "the unit-of-work gate was taken inside an MCP read snapshot")
+	}
 	if gate.use_mutex do return dbt.timed_lock(&gate.mutex, .Uow_Tx)
 	return dbt.timed_fair_lock(&gate.fair, .Uow_Tx)
 }
@@ -407,12 +413,15 @@ tx_repository_enter :: proc(mode := Repository_Tx_Mode.Auto, loc := #caller_loca
 }
 
 @(private)
-repository_scope_lock :: proc() {
+repository_scope_lock :: proc(loc: runtime.Source_Code_Location) {
 	s := &repository_scope
 	if s.locked do return
 	lockorder.assert_tx_mutex_allowed()
 	profile_t0 := dbt.profile_start()
+	// The gate's holder is the repository call that needed it (N2 attribution).
+	dbt.lock_site_note(loc)
 	s.token = tx_gate_lock(&tx_gate)
+	dbt.lock_site_clear()
 	s.profile_acquired = dbt.profile_acquired(.Uow_Tx, profile_t0)
 	s.locked = true
 }
@@ -432,7 +441,7 @@ repository_scope_write :: proc(loc: runtime.Source_Code_Location) -> bool {
 	s := &repository_scope
 	if s.depth == 0 do return true
 	if s.write do return !s.stale
-	repository_scope_lock()
+	repository_scope_lock(loc)
 	s.write = true
 	if s.read_pool != nil {
 		s.stale = !s.snapshot_certain || sync.atomic_load(&s.read_pool.generation) != s.generation

@@ -1,5 +1,5 @@
 import React, { useId } from 'react';
-import { Checkbox, Radio, Text } from '@ui';
+import { Alert, Checkbox, Radio, Text } from '@ui';
 import { mcpCommonLevel, mcpLevelsAt, type McpAccessLevel, type McpAccessPreset, type McpAreaLevels, type McpOffer } from '../../utils/mcpConsentAccess';
 
 export interface McpAccessChoice { preset: McpAccessPreset; levels: McpAreaLevels; claims: boolean }
@@ -72,4 +72,16 @@ export function McpConsentAccess({ offer, value, disabled, onChange }: {
       </div>}
     </div>
   </fieldset>;
+}
+
+// Hosted decryption is opt-in (device is the default). The note is shown before the
+// box is ticked: a hosted connection cannot use recall.search (REQ-NMU-6, U3).
+export const MCP_HOSTED_RECALL_NOTE = 'Hosted connections cannot use recall.search, so they cannot search your earlier work. Leave this off to keep search.';
+
+export function McpHostedDecryption({ hosted, disabled, onChange }: { hosted: boolean; disabled: boolean; onChange: (hosted: boolean) => void }) {
+  return <div className="space-y-3">
+    <Checkbox data-debug-id="mcp-consent-hosted" checked={hosted} onChange={onChange} label="Allow hosted decryption for this connection" disabled={disabled} />
+    <Text as="p" role="body-sm" tone="muted" data-debug-id="mcp-consent-hosted-recall">{MCP_HOSTED_RECALL_NOTE}</Text>
+    {hosted && <Alert tone="warning" title="The hosted service can read your results">The service will receive decryption access in memory and send readable results to your AI provider. This connection can work while your devices are offline, but it cannot use recall.search. Disconnecting stops future access; it cannot erase data already shared.</Alert>}
+  </div>;
 }

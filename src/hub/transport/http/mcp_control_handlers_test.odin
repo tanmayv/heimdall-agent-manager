@@ -109,7 +109,9 @@ test_mcp_control_hosted_four_tools_ownership_creation_and_stateless_restart :: p
 	testing.expect(t,init.status==200 && strings.contains(init.body,"2025-06-18"))
 	list:=mcp_control_request(&f.h,f.token,`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
 	testing.expect(t,strings.contains(list.body,"chains.list") && strings.contains(list.body,"chains.get") && !strings.contains(list.body,"chains.create") && strings.contains(list.body,"events.wait") && !strings.contains(list.body,"lease.next"))
-	testing.expect(t,!strings.contains(list.body,"tasks.get") && !strings.contains(list.body,"tasks.create") && !strings.contains(list.body,"chains.configure") && !strings.contains(list.body,"chains.update\""))
+	// Tool names, not mentions: chains.get's text points to tasks.get (U5).
+	for hidden in ([]string{"tasks.get","tasks.create","chains.configure","chains.update"}) do testing.expectf(t,!strings.contains(list.body,fmt.tprintf(`"name":"%s"`,hidden)),"%s is listed",hidden)
+	testing.expect(t,strings.contains(list.body,`"name":"chains.get"`),"tool names are matched as listed")
 	for name in ([]string{"agents.list","instances.list","bridges.list","providers.list","instances.create","instances.start","instances.stop","instances.reconfigure","instances.operations"}) do testing.expect(t,!strings.contains(list.body,name))
 	for call in ([]string{
 		`{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"tasks.get","arguments":{"chain_id":"chain_fixture","task_id":"task_fixture"}}}`,
@@ -133,7 +135,8 @@ test_mcp_control_hosted_four_tools_ownership_creation_and_stateless_restart :: p
 	}) {
 		testing.expect(t,strings.contains(mcp_control_request(&f.h,f.token,call).body,"scope_missing"))
 	}
-	read:=mcp_control_request(&f.h,f.token,`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"chains.get","arguments":{"chain_id":"chain_fixture"}}}`)
+	// Comments are opt-in since U5 (REQ-NMU-7).
+	read:=mcp_control_request(&f.h,f.token,`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"chains.get","arguments":{"chain_id":"chain_fixture","include_comments":true}}}`)
 	testing.expectf(t,read.status==200 && strings.contains(read.body,"usr_alice_fixture secret") && strings.contains(read.body,"embedded secret") && strings.contains(read.body,"comments") && !strings.contains(read.body,"vault:v2:") && !strings.contains(read.body,"private nested brief"),"read response: %s",read.body)
 	// Real foreign-owner row exists: still indistinguishable from missing.
 	_,_,_=iface.taskchain_save_chain(&f.trepo,{chain_id="chain_foreign",owner_user_id="alice",title="other owner secret",description="",kind="mixed_work",defaults_json="{}",created_at=mcp_test_now(nil),updated_at=mcp_test_now(nil)})
@@ -277,7 +280,8 @@ test_mcp_control_default_worker_route_unavailable_and_revoke :: proc(t:^testing.
 	f.h.bridge_transform=nil
 	started:=time.tick_now()
 	missing:=mcp_control_request(&f.h,f.token,body)
-	testing.expect(t,strings.contains(missing.body,"decryption_unavailable") && !strings.contains(missing.body,"pairing") && time.tick_since(started)<5*time.Second)
+	// No bridge and no browser: said as such (REQ-NMU-5), no longer a bare decryption_unavailable.
+	testing.expectf(t,strings.contains(missing.body,mcp.MCP_NO_ELIGIBLE_DEVICE) && !strings.contains(missing.body,"pairing") && time.tick_since(started)<5*time.Second,"missing: %s",missing.body)
 	for slot in f.h.workers.slots do testing.expect(t,!slot.active && slot.job=="" && slot.result=="")
 	f.h.bridge_transform=mcp_device_test_transform;op.revoke=&f.service
 	revoked:=mcp_control_request(&f.h,f.token,body)
@@ -474,8 +478,16 @@ mcp_catalog_tracked_request :: proc(t:^testing.T,h:^MCP_Control_Handlers,token,b
 	return tracked_catalog_handler_request(t,mcp_control_handler,h,{method="POST",path=MCP_PATH,body=body,headers=headers})
 }
 
+// mcp_test_register_browser registers dev_browser_fixture as a live browser worker,
+// as a real tab does before it can take jobs. N2: the hub holds the browser window
+// open only while such a registration exists.
+mcp_test_register_browser :: proc(t:^testing.T,f:^MCP_Control_Fixture) {
+	now,clock_ok:=auth.now_unix_ms(f.h.delegation.auth)
+	testing.expect(t,clock_ok && mcp.worker_register(&f.h.registrations,f.state.vector.request.owner,"dev_browser_fixture","tab_browser_fixture",true,now+30000,now))
+}
+
 // C7b: a bridge hint is shown only after the device fallback also failed; it never
-// replaces the 401 answer; with no hint the bare decryption_unavailable is unchanged.
+// replaces the 401 answer; with no hint the error names what happened (REQ-NMU-5).
 MCP_Hint_Test :: struct {revoke:^mcp.Delegation_Service,calls:int}
 mcp_hint_test_transform :: proc(ctx:rawptr,job:vault.Control_Job,route:^mcp.Bridge_Route)->(string,bool,string) {
 	p:=(^MCP_Hint_Test)(ctx);p.calls+=1
@@ -489,9 +501,16 @@ test_mcp_control_bridge_hint_after_the_device_fallback_and_401_unchanged :: proc
 	p:=MCP_Hint_Test{}
 	f.h.bridge_ctx=&p;f.h.bridge_transform=mcp_hint_test_transform
 	body:=`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"chains.get","arguments":{"chain_id":"chain_fixture"}}}`
+	// No browser registered (N2): the device fallback cannot answer, so the hint comes at once.
 	started:=time.tick_now()
 	resp:=mcp_control_request(&f.h,f.token,body)
 	testing.expectf(t,p.calls==1 && strings.contains(resp.body,"decryption_unavailable: your cloud bridge is starting; retry in about 30 seconds"),"hinted: %s",resp.body)
+	testing.expect(t,time.tick_since(started)<time.Second,"no browser: no device window to wait out")
+	// With a registered browser the hint still comes only after its full window.
+	mcp_test_register_browser(t,f)
+	started=time.tick_now()
+	resp=mcp_control_request(&f.h,f.token,body)
+	testing.expectf(t,p.calls==2 && strings.contains(resp.body,"decryption_unavailable: your cloud bridge is starting; retry in about 30 seconds"),"hinted: %s",resp.body)
 	testing.expect(t,time.tick_since(started)>=3*time.Second,"after the full device window, not instead of it")
 	testing.expect(t,!strings.contains(resp.body,"pairing"))
 	// The 401 path wins over a pending hint.
@@ -528,6 +547,7 @@ test_mcp_control_device_answer_wins_over_a_hint_and_cancelled_is_unchanged :: pr
 	kr,ok:=vault.keyring_parse(bytes,f.state.vector.request.owner);testing.expect(t,ok);defer vault.keyring_wipe(&kr)
 	p:=MCP_Hint_Race{op={keyring=kr,device_id=v.bridge_device_id},h=&f.h,cancel_key=auth.sha256_hex(f.token)}
 	f.h.bridge_ctx=&p;f.h.bridge_transform=mcp_hint_race_transform
+	mcp_test_register_browser(t,f)
 	body:=`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"chains.get","arguments":{"chain_id":"chain_fixture"}}}`
 	served:=mcp_control_request(&f.h,f.token,body)
 	testing.expectf(t,p.calls==1 && strings.contains(served.body,"worker secret title") && !strings.contains(served.body,"decryption_unavailable"),"device answer wins: %s",served.body)
@@ -625,9 +645,19 @@ test_m0_a_hold_or_failed_start_stops_waiting_with_its_phrase :: proc(t:^testing.
 	f:=mcp_control_fixture(t,true);defer mcp_control_close(f)
 	p:=MCP_Wake_Test{waiting=false,probe_hint="your cloud bridge cannot take new work right now"}
 	kr:=mcp_wake_fixture(t,f,&p);defer vault.keyring_wipe(&kr)
+	// No browser registered (N2): the hold phrase comes at once.
 	started:=time.tick_now()
 	resp:=mcp_control_request(&f.h,f.token,MCP_WAKE_BODY)
 	elapsed:=time.tick_since(started)
+	testing.expectf(t,strings.contains(resp.body,"decryption_unavailable: your cloud bridge cannot take new work right now"),"hold phrase: %s",resp.body)
+	testing.expect(t,p.probes==1 && p.calls==1,"one probe, then no more waiting")
+	testing.expect(t,elapsed<time.Second,"no browser: no window to keep")
+	// A registered browser keeps its full window, no longer.
+	mcp_test_register_browser(t,f)
+	p.calls,p.probes=0,0
+	started=time.tick_now()
+	resp=mcp_control_request(&f.h,f.token,MCP_WAKE_BODY)
+	elapsed=time.tick_since(started)
 	testing.expectf(t,strings.contains(resp.body,"decryption_unavailable: your cloud bridge cannot take new work right now"),"hold phrase: %s",resp.body)
 	testing.expect(t,p.probes==1 && p.calls==1,"one probe, then no more waiting")
 	testing.expect(t,elapsed>=3*time.Second && elapsed<6*time.Second,"the browser keeps its full window, no longer")
@@ -639,6 +669,7 @@ test_m0_browser_answer_wins_while_the_bridge_wakes :: proc(t:^testing.T) {
 	f:=mcp_control_fixture(t,true);defer mcp_control_close(f)
 	p:=MCP_Wake_Test{waiting=true,browser=true,probe_hint="your cloud bridge is starting; retry in a few seconds"}
 	kr:=mcp_wake_fixture(t,f,&p);defer vault.keyring_wipe(&kr)
+	mcp_test_register_browser(t,f)
 	resp:=mcp_control_request(&f.h,f.token,MCP_WAKE_BODY)
 	testing.expectf(t,strings.contains(resp.body,"worker secret title"),"browser answer: %s",resp.body)
 	testing.expect(t,p.calls==1,"no fresh bridge job after the browser answered")

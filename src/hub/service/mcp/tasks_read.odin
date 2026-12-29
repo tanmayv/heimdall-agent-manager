@@ -16,6 +16,16 @@ control_read_tasks :: proc(s:^Control_Service,owner,name:string,args:Control_Arg
 	if name=="tasks.get" {
 		task,found,err:=tc.get_task_for_read(s.chains,principal,domain.Task_ID(args.task_id))
 		if !found || err.code!=.None || string(task.chain_id)!=args.chain_id do return {},"not_found"
+		if string(task.owner_user_id)!=owner do return {},"request_failed"
+		// A chunked comment read (comment_id) carries only that comment: the Hub
+		// cuts its verified plaintext into body_offset chunks afterwards.
+		if args.comment_id!="" {
+			row,code:=control_comment_read(s,owner,args)
+			if code!="" do return {},code
+			out.comments=make([]json.Object,1,context.temp_allocator)
+			out.comments[0]=row
+			return out,""
+		}
 		rows=[]domain.Task{task}
 	} else {
 		chain,found,err:=tc.get_chain_for_read(s.chains,principal,domain.Task_Chain_ID(args.chain_id))
