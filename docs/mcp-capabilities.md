@@ -830,12 +830,39 @@ Task metadata is independent of comment volume. Comments are opt-in through
 `include_comments`, with `comment_limit` (1–100, default 50), `comment_cursor`
 and `comments_next_cursor`. Pages bind the owner/chain/task and contain at most
 64 KiB of stored bodies. A body over 64 KiB stored returns metadata with
-`body_error: "comment_too_large"` and `body_bytes`, without its body; paging can
-continue. Read such a comment in the app or with `ham-ctl`. This narrows what
-MCP can reach, deliberately: until U5 the single-comment limit was 256 KiB and
-the page 1 MiB, so a comment of 64–256 KiB stored that MCP returned before now
-returns `comment_too_large`. MCP-written comments (`tasks.comment`, at most 20,000
-characters) stay well under it.
+`body_error: "comment_too_large"` and `body_bytes` (its stored size), without
+its body; paging can continue. The reply then also has a top-level
+`comment_body_hints: [{"comment_id", "body_hint"}]` saying how to read each such
+comment. It is added to the verified reply text as one field, without
+re-encoding the page: the browser worker relays raw UTF-8 that the Hub's JSON
+encoder would escape up to sixfold, so re-encoding could push a page that fits
+over the result budget. MCP-written comments (`tasks.comment`, at most 20,000
+characters) stay well under the limit.
+
+**Reading a large comment in parts.** Until U5 the single-comment limit was
+256 KiB and the page 1 MiB, so large handoff or test-output comments were
+readable through MCP. They still are, in parts: call `tasks.get` with
+`chain_id`, `task_id`, the row's `comment_id` and `body_offset: 0` (not with
+`comment_limit` or `comment_cursor`). The reply has only that comment:
+`{"comments":[{…, "body": <part>, "body_offset", "body_total_bytes",
+"body_complete", "body_next_offset"}]}`. Pass `body_next_offset` as the next
+`body_offset` until `body_complete` is `true`; the last part has no
+`body_next_offset`. Offsets are byte offsets into the UTF-8 text, and a part is
+at most 48 KiB both as text and once JSON-escaped (so text heavy in control
+characters or non-ASCII comes in smaller parts), never splitting a character.
+An offset that the previous part did not return (inside a character, past the
+end) is refused with `invalid_arguments: body_offset is invalid`; the end itself
+returns an empty, complete part. Comments are never edited, so offsets stay
+valid between calls.
+
+Comments up to 512 KiB stored (twice the old limit) can be read this way. A
+larger one returns `comment_too_large` and a `comment_body_hints` entry to read
+it in the app or with `ham-ctl`. The decrypting party is the same as for a page: the device
+(or hosted decryption) opens the whole sealed body in one job, unchanged, and
+the Hub cuts only the verified plaintext it already relays. No new party sees
+plaintext and a client never receives partial ciphertext. Each part costs one
+decryption of the whole comment, so a full read is quadratic in its size (about
+ten jobs at the 512 KiB limit); the limit is set with that in mind.
 Comment responses and reads preserve the delegated user, client and grant IDs,
 timestamp, and `author_kind: "delegated_user"`; no agent/reviewer is impersonated.
 Legacy chain snapshots keep their original

@@ -45,6 +45,7 @@ new_taskchain_repository :: proc(impl: ^Taskchain_Repo_SQLite, conn: ^Conn) -> i
 		list_comments_by_task = task_comment_list_by_task_sqlite,
 		list_comments_page = task_comment_page_sqlite,
 		get_comment = task_comment_get_sqlite,
+		read_comment = task_comment_read_sqlite,
 		comment_summary_by_task = task_comment_summary_sqlite,
 		comment_rollups = taskchain_comment_rollups_sqlite,
 		read_members = taskchain_read_members_sqlite,

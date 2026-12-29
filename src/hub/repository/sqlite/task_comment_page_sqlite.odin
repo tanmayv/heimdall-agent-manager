@@ -14,6 +14,21 @@ task_comment_get_sqlite :: proc(ctx:rawptr,id:string,owner:domain.User_ID)->(dom
 	return task_comment_from_stmt(stmt),true,{}
 }
 
+// One comment of an owned task (MCP chunked comment reads). Like the page, a body
+// over max_body_bytes stored is never materialized: only its size is returned.
+task_comment_read_sqlite :: proc(ctx:rawptr,task_id:domain.Task_ID,owner:domain.User_ID,comment_id:string,max_body_bytes:int)->(domain.Task_Comment_Page_Item,bool,domain.Domain_Error) {
+	impl:=(^Taskchain_Repo_SQLite)(ctx)
+	query:="SELECT comment_id,task_id,chain_id,owner_user_id,author_agent_instance_id,CASE WHEN length(CAST(body AS BLOB))<=? THEN body ELSE '' END,created_at,updated_at,delegated_client_id,delegated_grant_id,content_origin,length(CAST(body AS BLOB)) FROM task_comments WHERE comment_id=? AND task_id=? AND owner_user_id=?;"
+	stmt:sqlite3_stmt
+	if sqlite3_prepare_v2(impl.conn.db,strings.clone_to_cstring(query,context.temp_allocator),-1,&stmt,nil)!=SQLITE_OK do return {},false,domain.domain_error(.Internal_Error,"cannot prepare comment read")
+	defer sqlite3_finalize(stmt)
+	sqlite3_bind_int64(stmt,1,i64(max_body_bytes));bind_text(stmt,2,comment_id);bind_text(stmt,3,string(task_id));bind_text(stmt,4,string(owner))
+	rc:=sqlite3_step(stmt)
+	if rc==SQLITE_DONE do return {},false,{}
+	if rc!=SQLITE_ROW do return {},false,domain.domain_error(.Internal_Error,"cannot read comment")
+	return domain.Task_Comment_Page_Item{comment=task_comment_from_stmt(stmt),body_bytes=int(sqlite3_column_int64(stmt,11))},true,{}
+}
+
 // Read only the selected page, and never materialize an oversized body in RAM.
 task_comment_page_sqlite :: proc(ctx:rawptr,task_id:domain.Task_ID,owner:domain.User_ID,after_created,after_id:string,limit,max_body_bytes,max_page_bytes:int)->([]domain.Task_Comment_Page_Item,domain.Domain_Error) {
 	impl:=(^Taskchain_Repo_SQLite)(ctx)

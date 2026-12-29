@@ -118,7 +118,7 @@ mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool
 		required=[]string{"title","coordinator_agent_id","bridge_id"}
 	case "events.wait":allowed=[]string{"chain_id","timeout_ms","catalog_cursor","limit"};required=[]string{"chain_id"}
 	case "tasks.list":allowed=[]string{"chain_id","limit","cursor","state","assignee_agent_id"};required=[]string{"chain_id"}
-	case "tasks.get":allowed=[]string{"chain_id","task_id","include_comments","comment_limit","comment_cursor"};required=[]string{"chain_id","task_id"}
+	case "tasks.get":allowed=[]string{"chain_id","task_id","include_comments","comment_limit","comment_cursor","comment_id","body_offset"};required=[]string{"chain_id","task_id"}
 	case "tasks.comment":allowed=[]string{"chain_id","task_id","request_id","body"};required=allowed
 	case:return {refusal="unknown_tool"},false
 	}
@@ -197,6 +197,13 @@ mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool
 		case "comment_cursor":
 			s,typed:=v.(json.String);if !typed || len(s)>2048 do return mcp_bad_field(key)
 			args.comment_cursor=string(s)
+		case "comment_id":
+			s,typed:=v.(json.String);if !typed || len(s)<1 || len(s)>256 || !vault.valid_id_value(string(s)) do return mcp_bad_field(key)
+			args.comment_id=string(s)
+		case "body_offset":
+			// A plaintext byte offset; a chunked read never goes past the read limit.
+			n,typed:=v.(json.Integer);if !typed || n<0 || n>mcp.CONTROL_COMMENT_READ_MAX_BYTES do return mcp_bad_field(key)
+			args.body_offset=int(n)
 		case "limit":
 			n,typed:=v.(json.Integer);if !typed || n<1 || n>200 || name!="events.wait" && n>100 do return mcp_bad_field(key)
 			args.limit=int(n)
@@ -206,9 +213,13 @@ mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool
 		}
 	}
 	if field,missing:=mcp_missing_field(obj,..required);missing do return mcp_need_field(obj,field)
-	if name=="tasks.get" && !args.include_comments {
+	if name=="tasks.get" && (!args.include_comments || args.comment_id!="") {
+		// A chunked read (comment_id) reads one comment, never a page.
 		if args.comment_cursor!="" do return mcp_extra_field("comment_cursor")
 		if args.comment_limit!=0 do return mcp_extra_field("comment_limit")
+	}
+	if name=="tasks.get" && args.comment_id=="" {
+		if _,present:=obj["body_offset"];present do return mcp_need_field(obj,"comment_id")
 	}
 	if name=="chains.create" && !mcp.control_coordinator_id_ok(args.coordinator_agent_id) do return mcp_bad_field("coordinator_agent_id")
 	if name=="chains.create" && !mcp.control_bridge_id_ok(args.bridge_id) do return mcp_bad_field("bridge_id")
@@ -551,6 +562,20 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		if !shaped_ok do return mcp_tool_result(id,"decryption_unavailable",true)
 		defer crypto.zero_explicit(raw_data(shaped),len(shaped))
 		return mcp_read_result(id,string(name),shaped)
+	}
+	if string(name)=="tasks.get" {
+		// P2a-2: an oversized comment stays readable, in parts. Shaped from the
+		// verified plaintext the Hub relays anyway; the decrypting path is unchanged.
+		if args.comment_id!="" {
+			chunk,code:=mcp.control_shape_comment_chunk(result.response,args.comment_id,args.body_offset)
+			if code!="" do return mcp_tool_result(id,code,true)
+			defer crypto.zero_explicit(raw_data(chunk),len(chunk))
+			return mcp_read_result(id,string(name),chunk)
+		}
+		hinted,allocated,hinted_ok:=mcp.control_hint_oversized_comments(result.response)
+		if !hinted_ok do return mcp_tool_result(id,"decryption_unavailable",true)
+		defer if allocated do crypto.zero_explicit(raw_data(hinted),len(hinted))
+		return mcp_read_result(id,string(name),hinted)
 	}
 	return mcp_read_result(id,string(name),result.response)
 }

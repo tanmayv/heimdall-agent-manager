@@ -35,7 +35,7 @@ result_budget_hint :: proc(tool:string)->string {
 	case "chains.list":return "pass next_cursor as cursor for the next rows, or a smaller limit"
 	case "chains.get":return "pass next_cursor as task_cursor for the next tasks, a smaller task_limit, or read one task with tasks.get"
 	case "tasks.list":return "pass a smaller limit and page with cursor"
-	case "tasks.get":return "pass a smaller comment_limit and page with comment_cursor"
+	case "tasks.get":return "pass a smaller comment_limit and page with comment_cursor, or read one comment in parts with comment_id and body_offset"
 	case "messages.read":return "pass a smaller limit and page with cursor"
 	}
 	return "narrow the request: a smaller limit, a cursor, or fewer included fields"

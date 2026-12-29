@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mcpWorkerFixture } from './helpers/mcpWorkerFixture.ts';
 import { verifyMcpWorkerJob, transformMcpWorkerJob, mcpJobDigest, mcpJobScopeAllowed, mcpJobDeadlineMaxMs, MCP_JOB_ARTIFACT_DEADLINE_MAX_MS, MCP_JOB_DEADLINE_MAX_MS } from '../src/ui/utils/mcpWorker.ts';
-import { decryptVaultBytes } from '../src/ui/utils/vaultContent.ts';
+import { decryptVaultBytes, encryptVaultText } from '../src/ui/utils/vaultContent.ts';
 
 test('requirement changes seal their reason and extended reads decrypt history without changing acknowledgement metadata', async () => {
   const f = await mcpWorkerFixture(Date.now(), 'mcp:chains mcp:tasks:read mcp:tasks:write');
@@ -130,6 +130,28 @@ test('task detail worker retains typed hold, attempt, provenance and comment pag
   assert.equal(output.comments_next_cursor, input.comments_next_cursor);
   input.tasks[0].hold_reason = 'vault:v2:broken';
   await assert.rejects(transformMcpWorkerJob({ ...job, payload: JSON.stringify(input) }, f.keyring));
+});
+
+test('chunked tasks.get comment read: the worker opens a comment-only payload with a large sealed body', async () => {
+  // P2a-2: tasks.get with comment_id sends only that comment (no tasks). The Hub
+  // cuts the verified plaintext into parts; the worker relays it as raw UTF-8.
+  const f = await mcpWorkerFixture(Date.now(), 'mcp:chains mcp:tasks:read');
+  const plain = 'handoff é€😀 line\n'.repeat(15000); // ~300 KiB of UTF-8
+  const body = await encryptVaultText(plain, f.keyring);
+  assert.ok(body.length > 256 * 1024);
+  const input = { comments: [{ owner_user_id: f.job.owner, comment_id: 'cmt_big', task_id: 'task_a', chain_id: 'chain_a', body, author_kind: 'agent', created_at: '2026-12-29T00:00:00Z' }] };
+  const job = { ...f.job, tool: 'tasks.get', payload: JSON.stringify(input) };
+  const text = await transformMcpWorkerJob(job, f.keyring);
+  const output = JSON.parse(text);
+  assert.equal(output.tasks, undefined);
+  assert.equal(output.comments.length, 1);
+  assert.equal(output.comments[0].comment_id, 'cmt_big');
+  assert.equal(output.comments[0].body, plain);
+  assert.ok(!text.includes('vault:v2:'));
+  assert.ok(text.includes('é€😀'), 'the browser worker relays raw UTF-8, which the Hub must not re-escape');
+  const over = { comments: [{ owner_user_id: f.job.owner, comment_id: 'cmt_over', body_error: 'comment_too_large', body_bytes: 600000 }] };
+  const overOut = JSON.parse(await transformMcpWorkerJob({ ...job, payload: JSON.stringify(over) }, f.keyring));
+  assert.deepEqual(overOut.comments, [{ comment_id: 'cmt_over', body_error: 'comment_too_large', body_bytes: 600000 }]);
 });
 import { importKeyring } from '../src/ui/utils/vaultKeyring.ts';
 import { FakeHub, newBrowser, hubApi, recorder, USER } from './helpers/vaultDirectoryFixture.ts';

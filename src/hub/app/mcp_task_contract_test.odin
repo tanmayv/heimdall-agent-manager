@@ -13,6 +13,7 @@ import mcp "odin_test:hub/service/mcp"
 import tc "odin_test:hub/service/taskchain"
 import tv2 "odin_test:hub/service/taskv2"
 import http "odin_test:hub/transport/http"
+import vault "odin_test:lib/vault"
 
 // Runs inside the real SQLite/consent/hosted-worker integration fixture, before
 // the fixture revokes its grant. Direct repository seeds model legacy history.
@@ -197,6 +198,119 @@ mcp_task_test_pages :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handle
 		get["comment_cursor"]=next
 	}
 	testing.expect(t,count==25 && oversized==1)
+	mcp_task_test_chunks(t,g,h,headers,view)
+}
+
+// P2a-2: a comment too large for a page is read in parts through tasks.get
+// comment_id + body_offset, decrypted by the same hosted path as a page.
+MCP_Task_Test_Seal :: struct {body:string}
+mcp_task_test_seal :: proc(ctx:rawptr,kr:^vault.Vault_Keyring)->(string,bool) {
+	return vault.seal_string((^MCP_Task_Test_Seal)(ctx).body,kr,context.temp_allocator)
+}
+mcp_task_test_text :: proc(n:int,prefix,fill:string)->string {
+	b:=strings.builder_make(context.temp_allocator)
+	strings.write_string(&b,prefix)
+	for strings.builder_len(b)<n do strings.write_string(&b,fill)
+	return strings.to_string(b)
+}
+mcp_task_test_tool_text :: proc(response:http.Response)->(text:string,is_error:bool) {
+	outer:struct {result:struct {content:[]struct {text:string},isError:bool}}
+	if json.unmarshal_string(response.body,&outer,.JSON,context.temp_allocator)!=nil || len(outer.result.content)!=1 do return "",true
+	return outer.result.content[0].text,outer.result.isError
+}
+mcp_task_test_chunks :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers,headers:[]contracts.HTTP_Header,view:mcp.Access_View) {
+	now:=mcp_task_test_now(nil);owner:=domain.User_ID(view.owner)
+	raw:=strings.trim_prefix(headers[0].value,"Bearer ")
+	_,ok,_:=iface.taskchain_save_task(&g.repos.taskchains,{task_id="task_chunks",chain_id="chain_other",owner_user_id=owner,title="Large comments",brief_json="{}",created_at=now,updated_at=now})
+	if !testing.expect(t,ok) do return
+	// 100 KiB (64-256 KiB band) and 300 KiB (over the pre-U5 256 KiB limit)
+	// plaintext; multi-byte characters straddle the 48 KiB boundaries.
+	plain:=[3]string{
+		mcp_task_test_text(100*1024,"","handoff é€😀 \"quoted\" line\n"),
+		mcp_task_test_text(300*1024,"ab","€"),
+		mcp_task_test_text(420*1024,"","z"),
+	}
+	ids:=[3]string{"chunk_100","chunk_300","chunk_over"}
+	stored:[3]int
+	for body,i in plain {
+		op:=MCP_Task_Test_Seal{body=body}
+		sealed:=mcp.hosted_with_access(h.delegation.service,h.delegation.grant_directory,raw,view.client,mcp_task_test_seal,&op)
+		if !testing.expectf(t,sealed.error=="" && strings.has_prefix(sealed.response,"vault:"),"seal %s: %s",ids[i],sealed.error) do return
+		stored[i]=len(sealed.response)
+		_,saved,_:=iface.taskchain_save_comment(&g.repos.taskchains,{comment_id=ids[i],chain_id="chain_other",task_id="task_chunks",owner_user_id=owner,body=sealed.response,created_at=now,updated_at=now})
+		testing.expect(t,saved)
+	}
+	testing.expectf(t,stored[0]>64*1024 && stored[0]<=256*1024 && stored[1]>256*1024 && stored[1]<=mcp.CONTROL_COMMENT_READ_MAX_BYTES && stored[2]>mcp.CONTROL_COMMENT_READ_MAX_BYTES,"stored sizes %v",stored)
+
+	// The page lists all three without bodies and names how to read each.
+	page:=mcp_task_test_output(t,mcp_task_test_call(h,headers,"tasks.get",json.Object{"chain_id"=json.String("chain_other"),"task_id"=json.String("task_chunks"),"include_comments"=json.Boolean(true)}))
+	if page==nil do return
+	rows,_:=page["comments"].(json.Array)
+	if !testing.expect_value(t,len(rows),3) do return
+	hints,_:=page["comment_body_hints"].(json.Array)
+	testing.expect_value(t,len(hints),3)
+	for item,i in rows {
+		row,_:=item.(json.Object)
+		testing.expect(t,row["body"]==nil && row["body_error"].(json.String)=="comment_too_large" && int(row["body_bytes"].(json.Integer))==stored[i])
+		if i<len(hints) {
+			hint,_:=hints[i].(json.Object)
+			testing.expect(t,hint["comment_id"].(json.String)==json.String(ids[i]))
+			testing.expect_value(t,string(hint["body_hint"].(json.String)),mcp.MCP_COMMENT_CHUNK_HINT if i<2 else mcp.MCP_COMMENT_OVER_LIMIT_HINT)
+		}
+	}
+
+	// Both readable comments reassemble exactly from their parts.
+	for i in 0..<2 {
+		b:=strings.builder_make(context.temp_allocator)
+		offset:=0;parts:=0
+		for parts<64 {
+			response:=mcp_task_test_call(h,headers,"tasks.get",json.Object{"chain_id"=json.String("chain_other"),"task_id"=json.String("task_chunks"),"comment_id"=json.String(ids[i]),"body_offset"=json.Integer(offset)})
+			testing.expect(t,!strings.contains(response.body,"vault:v2:"))
+			data:=mcp_task_test_output(t,response)
+			if data==nil do return
+			testing.expect(t,data["tasks"]==nil && data["comments_next_cursor"]==nil)
+			list,_:=data["comments"].(json.Array)
+			if !testing.expect_value(t,len(list),1) do return
+			row,_:=list[0].(json.Object)
+			chunk:=string(row["body"].(json.String))
+			parts+=1
+			testing.expect(t,len(chunk)<=mcp.MCP_COMMENT_CHUNK_BYTES && int(row["body_offset"].(json.Integer))==offset && int(row["body_total_bytes"].(json.Integer))==len(plain[i]))
+			testing.expect(t,row["author_kind"]!=nil && string(row["comment_id"].(json.String))==ids[i])
+			strings.write_string(&b,chunk)
+			if bool(row["body_complete"].(json.Boolean)) {testing.expect(t,row["body_next_offset"]==nil);break}
+			next,has_next:=row["body_next_offset"].(json.Integer)
+			if !testing.expect(t,has_next && int(next)==offset+len(chunk)) do return
+			offset=int(next)
+		}
+		testing.expectf(t,strings.to_string(b)==plain[i],"%s must reassemble exactly (%d parts)",ids[i],parts)
+		testing.expect(t,parts>=3)
+	}
+
+	// Over the read limit: metadata and where to read it, never ciphertext.
+	over:=mcp_task_test_call(h,headers,"tasks.get",json.Object{"chain_id"=json.String("chain_other"),"task_id"=json.String("task_chunks"),"comment_id"=json.String("chunk_over")})
+	testing.expect(t,!strings.contains(over.body,"vault:v2:"))
+	if data:=mcp_task_test_output(t,over);data!=nil {
+		list,_:=data["comments"].(json.Array);row,_:=list[0].(json.Object)
+		hints,_:=data["comment_body_hints"].(json.Array)
+		testing.expect(t,row["body"]==nil && int(row["body_bytes"].(json.Integer))==stored[2] && len(hints)==1)
+		if len(hints)==1 {hint,_:=hints[0].(json.Object);testing.expect(t,hint["body_hint"].(json.String)==mcp.MCP_COMMENT_OVER_LIMIT_HINT)}
+	}
+
+	// Refusals: an offset inside a character, an unknown or foreign comment,
+	// body_offset without comment_id, and comment_id mixed with page arguments.
+	text,is_error:=mcp_task_test_tool_text(mcp_task_test_call(h,headers,"tasks.get",json.Object{"chain_id"=json.String("chain_other"),"task_id"=json.String("task_chunks"),"comment_id"=json.String("chunk_300"),"body_offset"=json.Integer(3)}))
+	testing.expectf(t,is_error && text==mcp.MCP_BODY_OFFSET_INVALID,"mid-character offset: %s",text)
+	for id in ([]string{"chunk_missing","bytes_01"}) {
+		text,is_error=mcp_task_test_tool_text(mcp_task_test_call(h,headers,"tasks.get",json.Object{"chain_id"=json.String("chain_other"),"task_id"=json.String("task_chunks"),"comment_id"=json.String(id)}))
+		testing.expectf(t,is_error && text==mcp.CONTROL_COMMENT_NOT_FOUND,"%s: %s",id,text)
+	}
+	// Argument refusals are JSON-RPC errors (-32602) naming the field.
+	alone:=mcp_task_test_call(h,headers,"tasks.get",json.Object{"chain_id"=json.String("chain_other"),"task_id"=json.String("task_chunks"),"body_offset"=json.Integer(0)}).body
+	testing.expectf(t,strings.contains(alone,"-32602") && strings.contains(alone,"comment_id is required"),"body_offset alone: %s",alone)
+	mixed:=mcp_task_test_call(h,headers,"tasks.get",json.Object{"chain_id"=json.String("chain_other"),"task_id"=json.String("task_chunks"),"include_comments"=json.Boolean(true),"comment_limit"=json.Integer(5),"comment_id"=json.String("chunk_100")}).body
+	testing.expectf(t,strings.contains(mixed,"-32602") && strings.contains(mixed,"comment_limit is not accepted"),"comment_id with comment_limit: %s",mixed)
+	_,args_ok:=http.mcp_arguments("tasks.get",json.Object{"chain_id"=json.String("chain_other"),"task_id"=json.String("task_chunks"),"comment_id"=json.String("chunk_100"),"body_offset"=json.Integer(mcp.CONTROL_COMMENT_READ_MAX_BYTES+1)})
+	testing.expect(t,!args_ok)
 }
 
 mcp_task_test_outcomes :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers,headers:[]contracts.HTTP_Header,view:mcp.Access_View,id:domain.Task_ID) {
