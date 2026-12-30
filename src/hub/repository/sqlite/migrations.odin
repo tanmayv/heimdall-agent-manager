@@ -1095,6 +1095,8 @@ MIGRATION_402_EXTENSION_VERSION_SYNC :: #load("migrations/402_extension_version_
 
 MIGRATION_403_EXTENSION_VERSION_SYNC :: #load("migrations/403_extension_version_sync_0_5_176.sql", string)
 
+MIGRATION_404_EXTENSION_VERSION_SYNC :: #load("migrations/404_extension_version_sync_0_5_177.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1586,6 +1588,7 @@ migration_order :: [?]string {
 	"402_extension_version_sync_0_5_175.sql",
 	"403_extension_version_sync_0_5_176.sql",
 	"mcp_revocations_001.sql",
+	"404_extension_version_sync_0_5_177.sql",
 }
 
 // Test hubs on the sandboxed-agents line applied these under their old numbered
@@ -2331,6 +2334,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "404_extension_version_sync_0_5_177.sql" do return strings.clone(MIGRATION_404_EXTENSION_VERSION_SYNC)
 	if name == "403_extension_version_sync_0_5_176.sql" do return strings.clone(MIGRATION_403_EXTENSION_VERSION_SYNC)
 	if name == "402_extension_version_sync_0_5_175.sql" do return strings.clone(MIGRATION_402_EXTENSION_VERSION_SYNC)
 	if name == "401_extension_version_sync_0_5_174.sql" do return strings.clone(MIGRATION_401_EXTENSION_VERSION_SYNC)
