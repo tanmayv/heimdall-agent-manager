@@ -288,3 +288,40 @@ test('ShellTerminalPane routes the bar through its input sink and hides it when 
   assert.match(src, /hidden=\{readOnly \|\| vaultLock\.locked \|\| !isRunning \|\| !entitlements\.shells_enabled\}/);
   assert.match(src, /const sendKeyBarInput = useCallback\(\(data: string\) => \{\s*if \(vaultLockedRef\.current\) return;\s*handleInputRef\.current\(data\);/);
 });
+
+// ---------------------------------------------------------------------------------------------
+// External keyboard pill (REQ-KEYBAR-9) and agent pane wiring
+// ---------------------------------------------------------------------------------------------
+
+test('with the external keyboard setting on, the bar starts as a pill that expands and collapses', async () => {
+  window.localStorage.clear();
+  window.localStorage.setItem(INPUT_PREFERENCES_STORAGE_KEY, JSON.stringify({ useExternalKeyboard: true }));
+  const m = await mount('agent');
+  assert.equal(m.container.querySelector('[role="toolbar"]'), null, 'collapsed to the pill');
+  const pill = q(m, 'pill')!;
+  assert.ok(pill);
+  assert.equal(pill.getAttribute('aria-label'), 'Expand terminal keys');
+  await act(async () => pill.click());
+  assert.ok(m.container.querySelector('[role="toolbar"]'));
+  await tap(key(m, 'esc'));
+  assert.deepEqual(m.sent, ['\x1b']);
+  await tap(q(m, 'collapse')!);
+  assert.ok(q(m, 'pill'));
+  window.localStorage.clear();
+});
+
+test('without the external keyboard setting there is no pill and no collapse button', async () => {
+  window.localStorage.clear();
+  const m = await mount('agent');
+  assert.equal(q(m, 'pill'), null);
+  assert.equal(q(m, 'collapse'), null);
+});
+
+test('AgentPaneComposerPanel routes the bar through its input sink and hides it when input is refused', () => {
+  const src = fs.readFileSync(path.join(process.cwd(), 'src/ui/components/chat/AgentPaneComposerPanel.tsx'), 'utf8');
+  assert.match(src, /handleInputRef\.current\(keyBarRef\.current\?\.transformInput\(data\) \?\? data\)/, 'system-keyboard input passes through the armed modifier');
+  assert.match(src, /<TerminalKeyBar[\s\S]*?paneKind="agent"[\s\S]*?onInput=\{sendKeyBarInput\}/);
+  assert.match(src, /hidden=\{!isExpanded \|\| readOnly \|\| vaultLock\.locked \|\| streamRuntimeStopped\}/);
+  // handleInput itself refuses read-only and vault-locked input, so the bar needs no extra guard.
+  assert.match(src, /const handleInput = useCallback\(\s*\(data: string\) => \{\s*if \(readOnlyRef\.current\) return;[\s\S]{0,200}if \(vaultLockedRef\.current\) return;/);
+});

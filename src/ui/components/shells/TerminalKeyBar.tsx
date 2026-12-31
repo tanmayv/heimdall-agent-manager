@@ -33,6 +33,7 @@ import {
 import {
   selectEnabledTerminalKeyGroups,
   selectTerminalKeyBarVisibility,
+  selectUseExternalKeyboard,
   terminalKeyBarVisibilitySet,
   terminalKeyGroupToggled,
   terminalKeysReset,
@@ -215,6 +216,11 @@ export const TerminalKeyBar = forwardRef<TerminalKeyBarHandle, TerminalKeyBarPro
   const visibilityOverride = useSelector(selectTerminalKeyBarVisibility);
   const coarse = useCoarsePointer(isTouchDevice);
   const visible = visibilityOverride ?? coarse;
+  // REQ-KEYBAR-9: with the device's "external keyboard" setting on, the bar starts as a compact
+  // pill; tapping it expands the full row for this pane until collapsed again.
+  const useExternalKeyboard = useSelector(selectUseExternalKeyboard);
+  const [pillExpanded, setPillExpanded] = useState(false);
+  const compact = useExternalKeyboard && !pillExpanded;
 
   const [ctrl, setCtrl] = useState<ModifierState>(MODIFIER_OFF);
   const [alt, setAlt] = useState<ModifierState>(MODIFIER_OFF);
@@ -338,6 +344,24 @@ export const TerminalKeyBar = forwardRef<TerminalKeyBarHandle, TerminalKeyBarPro
     );
   }
 
+  if (compact) {
+    return (
+      <div className="flex shrink-0 justify-end border-t border-subtle bg-canvas px-2 py-1">
+        <button
+          type="button"
+          tabIndex={-1}
+          data-debug-id={`${debugId}-pill`}
+          aria-label="Expand terminal keys"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => setPillExpanded(true)}
+          className="inline-flex h-7 items-center gap-1 rounded-pill border border-strong px-3 text-xs text-muted"
+        >
+          ⌨ Esc · Ctrl · ⎘ · ↑↓
+        </button>
+      </div>
+    );
+  }
+
   const groups = TERMINAL_KEY_GROUPS.filter((g) => enabled.includes(g.id));
   const scrolling = groups.filter((g) => g.id !== 'arrows');
   const arrows = groups.find((g) => g.id === 'arrows');
@@ -386,6 +410,15 @@ export const TerminalKeyBar = forwardRef<TerminalKeyBarHandle, TerminalKeyBarPro
           {scrolling.map(renderGroup)}
         </div>
         {arrows ? <div className="flex shrink-0 items-center gap-1">{renderGroup(arrows)}</div> : null}
+        {useExternalKeyboard ? (
+          <BarKey
+            label="⌄"
+            ariaLabel="Collapse terminal keys"
+            variant="ghost"
+            debugId={`${debugId}-collapse`}
+            onFire={() => setPillExpanded(false)}
+          />
+        ) : null}
         <BarKey
           label="⋯"
           ariaLabel="Customize terminal keys"

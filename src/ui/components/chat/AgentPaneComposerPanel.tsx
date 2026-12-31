@@ -26,6 +26,7 @@ import { useAgentStream } from './useAgentStream';
 import { usePaneVaultLock } from '../shells/usePaneVaultLock';
 import { TERMINAL_FONT_FAMILY, remeasureTerminalFont, whenTerminalFontsReady } from '../shells/terminalFont';
 import VaultLockedOverlay from '../shells/VaultLockedOverlay';
+import TerminalKeyBar, { type TerminalKeyBarHandle, type TerminalModes } from '../shells/TerminalKeyBar';
 import { useTheme } from '../../store/themeSlice';
 import { usePaneVisible } from '../workbench/paneVisibility';
 import { useListBridgeProvidersQuery, selectBridgeProvider } from '../../api/endpoints/bridgeSupport';
@@ -435,6 +436,20 @@ function PtyAgentPane({
     handleInputRef.current = handleInput;
   }, [handleInput]);
 
+  // REQ-KEYBAR-6: the touch key bar sends through the same sink as term.onData (handleInput keeps
+  // the read-only and vault-lock refusals); it reads xterm's modes live.
+  const keyBarRef = useRef<TerminalKeyBarHandle | null>(null);
+  const sendKeyBarInput = useCallback((data: string) => {
+    handleInputRef.current(data);
+  }, []);
+  const getTerminalModes = useCallback((): TerminalModes => {
+    const modes = terminalRef.current?.modes;
+    return {
+      applicationCursor: Boolean(modes?.applicationCursorKeysMode),
+      bracketedPaste: Boolean(modes?.bracketedPasteMode),
+    };
+  }, []);
+
   const handleResizeRef = useRef(handleResize);
   useEffect(() => {
     handleResizeRef.current = handleResize;
@@ -524,7 +539,8 @@ function PtyAgentPane({
     const dataDisposable = term.onData((data) => {
       // Suppress synthetic terminal query responses triggered during a repaint write.
       if (pendingReplaysRef.current > 0) return;
-      handleInputRef.current(data);
+      // REQ-KEYBAR-4: an armed Ctrl/Alt on the touch key bar applies to system-keyboard input too.
+      handleInputRef.current(keyBarRef.current?.transformInput(data) ?? data);
     });
 
     // Terminal resize hook: dispatch to unified handleResizeRef
@@ -750,6 +766,16 @@ function PtyAgentPane({
             </div>
           )}
         </div>
+
+        {/* Touch key bar (REQ-KEYBAR-1..10); Shift+Tab is on by default for agent panes. */}
+        <TerminalKeyBar
+          ref={keyBarRef}
+          paneKind="agent"
+          onInput={sendKeyBarInput}
+          getTerminalModes={getTerminalModes}
+          hidden={!isExpanded || readOnly || vaultLock.locked || streamRuntimeStopped}
+          debugId="agent-pane-key-bar"
+        />
 
         {/* T10: locked-vault overlay over the terminal; scrollback stays visible beneath. */}
         {vaultLock.locked ? (
