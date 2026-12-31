@@ -310,6 +310,25 @@ test('with the external keyboard setting on, the bar starts as a pill that expan
   window.localStorage.clear();
 });
 
+test('collapsing to the pill drops an armed or locked Ctrl so hardware-keyboard input is untouched', async () => {
+  window.localStorage.clear();
+  window.localStorage.setItem(INPUT_PREFERENCES_STORAGE_KEY, JSON.stringify({ useExternalKeyboard: true }));
+  for (const taps of [1, 2]) {
+    const m = await mount('shell');
+    await act(async () => q(m, 'pill')!.click());
+    for (let i = 0; i < taps; i++) await tap(key(m, 'ctrl'));
+    assert.equal(key(m, 'ctrl').getAttribute('aria-pressed'), 'true');
+    await tap(q(m, 'collapse')!);
+    assert.ok(q(m, 'pill'), 'shell pane shows the pill too');
+    assert.equal(m.handle.current!.transformInput('c'), 'c', `${taps === 1 ? 'armed' : 'locked'} Ctrl does not survive collapsing`);
+    await act(async () => q(m, 'pill')!.click());
+    assert.equal(key(m, 'ctrl').getAttribute('aria-pressed'), 'false', 'Ctrl is off after expanding again');
+    await m.unmount();
+    mounted.splice(mounted.indexOf(m), 1);
+  }
+  window.localStorage.clear();
+});
+
 test('without the external keyboard setting there is no pill and no collapse button', async () => {
   window.localStorage.clear();
   const m = await mount('agent');

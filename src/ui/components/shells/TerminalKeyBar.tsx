@@ -251,8 +251,12 @@ export const TerminalKeyBar = forwardRef<TerminalKeyBarHandle, TerminalKeyBarPro
     setAlt(nextAlt);
   };
 
-  // A hidden or disabled bar must not leave a modifier armed for the system keyboard.
-  const active = visible && !hidden;
+  // A hidden, disabled or collapsed (pill) bar must not leave a modifier armed for the system
+  // keyboard: nothing on screen would show it. The ref makes transformInput ignore modifiers at
+  // once, before the effect below has cleared them.
+  const active = visible && !hidden && !compact;
+  const activeRef = useRef(active);
+  activeRef.current = active;
   useEffect(() => {
     if (!active) {
       ctrlRef.current = MODIFIER_OFF;
@@ -265,6 +269,7 @@ export const TerminalKeyBar = forwardRef<TerminalKeyBarHandle, TerminalKeyBarPro
 
   useImperativeHandle(ref, () => ({
     transformInput(data: string) {
+      if (!activeRef.current) return data;
       const mods = { ctrl: isModifierActive(ctrlRef.current), alt: isModifierActive(altRef.current) };
       if (!data || (!mods.ctrl && !mods.alt)) return data;
       // xterm also emits its own replies (device attributes, cursor reports) through onData; leave
