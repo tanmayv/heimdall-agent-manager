@@ -344,3 +344,27 @@ test('AgentPaneComposerPanel routes the bar through its input sink and hides it 
   // handleInput itself refuses read-only and vault-locked input, so the bar needs no extra guard.
   assert.match(src, /const handleInput = useCallback\(\s*\(data: string\) => \{\s*if \(readOnlyRef\.current\) return;[\s\S]{0,200}if \(vaultLockedRef\.current\) return;/);
 });
+
+// ---------------------------------------------------------------------------------------------
+// Device-check fixes (step 4)
+// ---------------------------------------------------------------------------------------------
+
+test('the paste key is labelled with readable text', async () => {
+  const m = await mount();
+  assert.equal(key(m, 'paste').textContent, 'Paste');
+});
+
+test('the scrolling part fades its right edge only while keys are hidden beyond it', async () => {
+  const m = await mount();
+  const scroll = q(m, 'scroll')!;
+  assert.equal(scroll.dataset.moreToRight, undefined, 'no fade when everything fits');
+  const size = { scrollWidth: 400, clientWidth: 200, scrollLeft: 0 };
+  for (const prop of Object.keys(size) as Array<keyof typeof size>) {
+    Object.defineProperty(scroll, prop, { configurable: true, get: () => size[prop] });
+  }
+  await act(async () => { scroll.dispatchEvent(new window.Event('scroll')); });
+  assert.equal(scroll.dataset.moreToRight, 'true', 'fades while keys are beyond the edge');
+  size.scrollLeft = 200;
+  await act(async () => { scroll.dispatchEvent(new window.Event('scroll')); });
+  assert.equal(scroll.dataset.moreToRight, undefined, 'no fade once scrolled to the end');
+});
