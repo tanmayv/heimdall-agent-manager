@@ -229,6 +229,13 @@ export const TerminalKeyBar = forwardRef<TerminalKeyBarHandle, TerminalKeyBarPro
   ctrlRef.current = ctrl;
   altRef.current = alt;
   const [sheet, setSheet] = useState<Sheet>(null);
+  // Fade the scrolling part's right edge while keys are hidden beyond it, so it reads as scrollable.
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [moreToRight, setMoreToRight] = useState(false);
+  const measureScroll = useCallback(() => {
+    const el = scrollRef.current;
+    setMoreToRight(Boolean(el && el.scrollLeft + el.clientWidth < el.scrollWidth - 1));
+  }, []);
   const [manualText, setManualText] = useState('');
   const [bracketed, setBracketed] = useState(true);
 
@@ -257,6 +264,16 @@ export const TerminalKeyBar = forwardRef<TerminalKeyBarHandle, TerminalKeyBarPro
   const active = visible && !hidden && !compact;
   const activeRef = useRef(active);
   activeRef.current = active;
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return undefined;
+    measureScroll();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(measureScroll);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [measureScroll, active, enabled]);
   useEffect(() => {
     if (!active) {
       ctrlRef.current = MODIFIER_OFF;
@@ -388,7 +405,7 @@ export const TerminalKeyBar = forwardRef<TerminalKeyBarHandle, TerminalKeyBarPro
     }
     if (group.kind === 'paste') {
       return (
-        <BarKey key={group.id} label="⎘" ariaLabel="Paste" debugId={`${debugId}-key-paste`} onFire={startPaste} />
+        <BarKey key={group.id} label="Paste" ariaLabel="Paste" debugId={`${debugId}-key-paste`} onFire={startPaste} />
       );
     }
     return group.keys.map((k) => (
@@ -411,7 +428,15 @@ export const TerminalKeyBar = forwardRef<TerminalKeyBarHandle, TerminalKeyBarPro
         data-debug-id={debugId}
         className="flex shrink-0 items-center gap-1.5 border-t border-strong bg-surface-raised px-1.5 py-1.5"
       >
-        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto [scrollbar-width:none]">
+        <div
+          ref={scrollRef}
+          onScroll={measureScroll}
+          data-debug-id={`${debugId}-scroll`}
+          data-more-to-right={moreToRight ? 'true' : undefined}
+          className={`flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto [scrollbar-width:none] ${
+            moreToRight ? '[mask-image:linear-gradient(to_right,black_calc(100%-28px),transparent)]' : ''
+          }`}
+        >
           {scrolling.map(renderGroup)}
         </div>
         {arrows ? <div className="flex shrink-0 items-center gap-1">{renderGroup(arrows)}</div> : null}
