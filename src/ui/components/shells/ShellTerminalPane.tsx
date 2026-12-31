@@ -19,6 +19,7 @@ import {
 } from './streamingMode';
 import { createTerminalResizeDispatcher } from './terminalResizeDispatch';
 import { TERMINAL_FONT_FAMILY, remeasureTerminalFont, whenTerminalFontsReady } from './terminalFont';
+import TerminalKeyBar, { type TerminalKeyBarHandle, type TerminalModes } from './TerminalKeyBar';
 
 const xtermObj = xtermModule as Record<string, any>;
 const Terminal = (xtermObj.Terminal || xtermObj['default']?.Terminal || xtermObj['default']) as typeof TerminalType;
@@ -397,6 +398,21 @@ export function ShellTerminalPane({
     handleInputRef.current = handleInput;
   }, [handleInput]);
 
+  // REQ-KEYBAR-6: the touch key bar sends through the same sink as term.onData, with the same
+  // vault-lock refusal; it reads xterm's modes live so app-driven mode switches are honoured.
+  const keyBarRef = useRef<TerminalKeyBarHandle | null>(null);
+  const sendKeyBarInput = useCallback((data: string) => {
+    if (vaultLockedRef.current) return;
+    handleInputRef.current(data);
+  }, []);
+  const getTerminalModes = useCallback((): TerminalModes => {
+    const modes = terminalRef.current?.modes;
+    return {
+      applicationCursor: Boolean(modes?.applicationCursorKeysMode),
+      bracketedPaste: Boolean(modes?.bracketedPasteMode),
+    };
+  }, []);
+
   const handleResizeRef = useRef(handleResize);
   useEffect(() => {
     handleResizeRef.current = handleResize;
@@ -466,7 +482,8 @@ export function ShellTerminalPane({
       if (pendingReplaysRef.current > 0) return;
       // T10: input is refused while the bridge vault is locked — the overlay says so.
       if (vaultLockedRef.current) return;
-      handleInputRef.current(data);
+      // REQ-KEYBAR-4: an armed Ctrl/Alt on the touch key bar applies to system-keyboard input too.
+      handleInputRef.current(keyBarRef.current?.transformInput(data) ?? data);
     });
 
     const resizeDisposable = term.onResize(({ cols, rows }) => {
@@ -793,6 +810,17 @@ export function ShellTerminalPane({
         aria-label="Shell Terminal"
         style={{ backgroundColor: theme.terminal.background }}
         className="chat-scrollbar relative flex-1 min-h-0 w-full overflow-x-auto p-2 font-mono text-xs cursor-text touch-manipulation focus:outline-none"
+      />
+
+      {/* Touch key bar (REQ-KEYBAR-1..10). It takes its height from the flex column, so the xterm
+          container's ResizeObserver refits and the PTY is told the new size (REQ-KEYBAR-8). */}
+      <TerminalKeyBar
+        ref={keyBarRef}
+        paneKind="shell"
+        onInput={sendKeyBarInput}
+        getTerminalModes={getTerminalModes}
+        hidden={readOnly || vaultLock.locked || !isRunning || !entitlements.shells_enabled}
+        debugId={`shell-terminal-key-bar-${session.session_id}`}
       />
     </div>
   );
