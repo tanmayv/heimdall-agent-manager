@@ -20,6 +20,8 @@ import {
 import { createTerminalResizeDispatcher } from './terminalResizeDispatch';
 import { TERMINAL_FONT_FAMILY, remeasureTerminalFont, whenTerminalFontsReady } from './terminalFont';
 import TerminalKeyBar, { type TerminalKeyBarHandle, type TerminalModes } from './TerminalKeyBar';
+import { OSC52_IDENT, createOsc52Handler } from './osc52';
+import { useOsc52Clipboard } from './useOsc52Clipboard';
 
 const xtermObj = xtermModule as Record<string, any>;
 const Terminal = (xtermObj.Terminal || xtermObj['default']?.Terminal || xtermObj['default']) as typeof TerminalType;
@@ -413,6 +415,12 @@ export function ShellTerminalPane({
     };
   }, []);
 
+  // OSC 52: a program's copy request lands on the device clipboard, or behind a one-tap Copy bar
+  // when the browser refuses a write outside a gesture (iOS/iPadOS Safari).
+  const osc52 = useOsc52Clipboard(`shell-terminal-osc52-${session.session_id}`);
+  const osc52CopyRef = useRef(osc52.copy);
+  osc52CopyRef.current = osc52.copy;
+
   const handleResizeRef = useRef(handleResize);
   useEffect(() => {
     handleResizeRef.current = handleResize;
@@ -489,6 +497,15 @@ export function ShellTerminalPane({
     const resizeDisposable = term.onResize(({ cols, rows }) => {
       resizeDispatcherRef.current?.schedule(rows, cols);
     });
+
+    // Copy requests replayed from a snapshot are history, and a read-only viewer did not ask.
+    const osc52Disposable = term.parser.registerOscHandler(
+      OSC52_IDENT,
+      createOsc52Handler({
+        onCopy: (text) => osc52CopyRef.current(text),
+        shouldIgnore: () => pendingReplaysRef.current > 0 || readOnlyRef.current,
+      }),
+    );
 
     // Track manual scroll-up so a repaint does not yank the viewport back down.
     term.onScroll(() => {
@@ -622,6 +639,7 @@ export function ShellTerminalPane({
       resizeObserver.disconnect();
       dataDisposable.dispose();
       resizeDisposable.dispose();
+      osc52Disposable.dispose();
 
       const currentSessionId = sessionIdRef.current;
       if (currentSessionId) {
@@ -822,6 +840,7 @@ export function ShellTerminalPane({
         hidden={readOnly || vaultLock.locked || !isRunning || !entitlements.shells_enabled}
         debugId={`shell-terminal-key-bar-${session.session_id}`}
       />
+      {osc52.prompt}
     </div>
   );
 }

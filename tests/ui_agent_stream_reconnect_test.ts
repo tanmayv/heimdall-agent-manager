@@ -53,6 +53,7 @@ registerHooks({
           open(container) { this.container = container; }
           loadAddon() {} onScroll() {} onData() { return {dispose() {}}; }
           onResize() { return {dispose() {}}; } resize() {} scrollToBottom() {} focus() {}
+          parser = {registerOscHandler() { return {dispose() {}}; }};
           write(text, done) { this.text += text; this.container.textContent = this.text; done?.(); }
           reset() { this.resets++; this.text = ""; this.container.textContent = ""; }
           dispose() { this.disposed = true; }

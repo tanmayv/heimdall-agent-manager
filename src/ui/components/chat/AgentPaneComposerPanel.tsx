@@ -27,6 +27,8 @@ import { usePaneVaultLock } from '../shells/usePaneVaultLock';
 import { TERMINAL_FONT_FAMILY, remeasureTerminalFont, whenTerminalFontsReady } from '../shells/terminalFont';
 import VaultLockedOverlay from '../shells/VaultLockedOverlay';
 import TerminalKeyBar, { type TerminalKeyBarHandle, type TerminalModes } from '../shells/TerminalKeyBar';
+import { OSC52_IDENT, createOsc52Handler } from '../shells/osc52';
+import { useOsc52Clipboard } from '../shells/useOsc52Clipboard';
 import { useTheme } from '../../store/themeSlice';
 import { usePaneVisible } from '../workbench/paneVisibility';
 import { useListBridgeProvidersQuery, selectBridgeProvider } from '../../api/endpoints/bridgeSupport';
@@ -450,6 +452,12 @@ function PtyAgentPane({
     };
   }, []);
 
+  // OSC 52: a program's copy request lands on the device clipboard, or behind a one-tap Copy bar
+  // when the browser refuses a write outside a gesture (iOS/iPadOS Safari).
+  const osc52 = useOsc52Clipboard('agent-pane-osc52');
+  const osc52CopyRef = useRef(osc52.copy);
+  osc52CopyRef.current = osc52.copy;
+
   const handleResizeRef = useRef(handleResize);
   useEffect(() => {
     handleResizeRef.current = handleResize;
@@ -548,6 +556,17 @@ function PtyAgentPane({
       handleResizeRef.current(rows, cols);
     });
 
+    // Copy requests in repaints or in output buffered before this mount are history, and a
+    // read-only viewer did not ask for them.
+    let writingHistory = false;
+    const osc52Disposable = term.parser.registerOscHandler(
+      OSC52_IDENT,
+      createOsc52Handler({
+        onCopy: (text) => osc52CopyRef.current(text),
+        shouldIgnore: () => writingHistory || pendingReplaysRef.current > 0 || readOnlyRef.current,
+      }),
+    );
+
     // Dispatch initial resize immediately after initial fitAddon.fit() on mount/expansion
     dispatchResize();
 
@@ -580,9 +599,11 @@ function PtyAgentPane({
       if (term.options.convertEol) {
         term.options.convertEol = false;
       }
-      for (const chunk of drainAgentPaneOutput(streamBufferRef.current)) {
-        term.write(chunk);
-      }
+      const chunks = drainAgentPaneOutput(streamBufferRef.current);
+      chunks.forEach((chunk, index) => {
+        if (index === 0) writingHistory = true;
+        term.write(chunk, index === chunks.length - 1 ? () => { writingHistory = false; } : undefined);
+      });
       const buffer = term.buffer.active;
       if (!userScrolledUpRef.current && buffer.type !== 'alternate' && buffer.baseY > 0) {
         term.scrollToBottom();
@@ -590,7 +611,9 @@ function PtyAgentPane({
     } else if (!isStreamingActive && output) {
       term.options.convertEol = true;
       term.reset();
+      writingHistory = true;
       term.write('\x1b[?25l' + output, () => {
+        writingHistory = false;
         const buffer = term.buffer.active;
         if (!userScrolledUpRef.current && buffer.baseY > 0) {
           term.scrollToBottom();
@@ -615,6 +638,7 @@ function PtyAgentPane({
       resizeObserver.disconnect();
       dataDisposable.dispose();
       resizeDisposable.dispose();
+      osc52Disposable.dispose();
       term.dispose();
       terminalRef.current = null;
       fitAddonRef.current = null;
@@ -776,6 +800,8 @@ function PtyAgentPane({
           hidden={!isExpanded || readOnly || vaultLock.locked || streamRuntimeStopped}
           debugId="agent-pane-key-bar"
         />
+
+        {osc52.prompt}
 
         {/* T10: locked-vault overlay over the terminal; scrollback stays visible beneath. */}
         {vaultLock.locked ? (

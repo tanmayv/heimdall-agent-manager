@@ -8,7 +8,9 @@
  *   `inputPreferences` slice (per-device key choices, external-keyboard setting) and the app's
  *   `--app-viewport-height` sync, so the bar rides above the iOS keyboard as it does in the app.
  * - STUBBED: the PTY. A tiny local line editor echoes what you type and shows every chunk of
- *   bytes the pane would send, escaped, so each key can be checked by eye.
+ *   bytes the pane would send, escaped, so each key can be checked by eye. Typing
+ *   `copy <text>` makes the stub PTY send an OSC 52 copy request for <text> (`copy` alone sends a
+ *   two-line sample), handled by the panes' real OSC 52 code (osc52.ts + useOsc52Clipboard).
  *
  * URL presets:
  *   ?pane=agent       agent pane defaults (Shift+Tab on) instead of the shell pane
@@ -34,6 +36,8 @@ import { getTheme } from '../theme/registry';
 import { installAppViewportHeightSync } from '../utils/appViewportHeight';
 import TerminalKeyBar, { type TerminalKeyBarHandle, type TerminalModes } from '../components/shells/TerminalKeyBar';
 import { TERMINAL_FONT_FAMILY } from '../components/shells/terminalFont';
+import { OSC52_IDENT, createOsc52Handler } from '../components/shells/osc52';
+import { useOsc52Clipboard } from '../components/shells/useOsc52Clipboard';
 import '../styles.css';
 
 const params = new URLSearchParams(window.location.search);
@@ -73,6 +77,9 @@ function Demo() {
   });
   const [modes, setModes] = useState<TerminalModes>(modesRef.current);
   const [log, setLog] = useState<string[]>([]);
+  const osc52 = useOsc52Clipboard('demo-osc52');
+  const osc52CopyRef = useRef(osc52.copy);
+  osc52CopyRef.current = osc52.copy;
 
   const prompt = useCallback(() => termRef.current?.write('\r\n\x1b[32mdemo\x1b[0m:\x1b[34m~\x1b[0m$ '), []);
 
@@ -90,7 +97,12 @@ function Demo() {
       if (ch === '\r') {
         const line = lineRef.current;
         lineRef.current = '';
-        if (line) term.write(`\r\nyou typed: ${line}`);
+        const copyMatch = /^copy(?:\s+(.*))?$/.exec(line);
+        if (copyMatch) {
+          const text = copyMatch[1] || 'copied from the demo PTY\nsecond line';
+          const b64 = btoa(String.fromCharCode(...new TextEncoder().encode(text)));
+          term.write(`\x1b]52;c;${b64}\x07\r\nsent OSC 52 copy (${Array.from(text).length} chars)`);
+        } else if (line) term.write(`\r\nyou typed: ${line}`);
         prompt();
       } else if (ch === '\x7f') {
         if (lineRef.current) {
@@ -117,14 +129,16 @@ function Demo() {
     term.open(containerRef.current!);
     termRef.current = term;
     term.write('Touch key bar demo. Tap the keys below; the log shows the exact bytes sent.\r\n');
-    term.write('\x1b[2mCtrl: tap = next key only, double-tap = lock. Hold an arrow to repeat.\x1b[0m');
+    term.write('\x1b[2mCtrl: tap = next key only, double-tap = lock. Hold an arrow to repeat.\x1b[0m\r\n');
+    term.write('\x1b[2mType "copy hello" + Enter: the PTY asks to copy "hello" to your clipboard (OSC 52).\x1b[0m');
     prompt();
     const data = term.onData((d) => send(keyBarRef.current?.transformInput(d) ?? d));
+    const osc = term.parser.registerOscHandler(OSC52_IDENT, createOsc52Handler({ onCopy: (t) => osc52CopyRef.current(t) }));
     const refit = () => { try { fit.fit(); } catch { /* not laid out yet */ } };
     const observer = new ResizeObserver(refit);
     observer.observe(containerRef.current!);
     refit();
-    return () => { observer.disconnect(); data.dispose(); term.dispose(); termRef.current = null; };
+    return () => { observer.disconnect(); data.dispose(); osc.dispose(); term.dispose(); termRef.current = null; };
   }, [prompt, send]);
 
   const toggleMode = (key: keyof TerminalModes) => {
@@ -167,6 +181,7 @@ function Demo() {
           isTouchDevice={forceTouch}
           debugId="demo-key-bar"
         />
+        {osc52.prompt}
       </div>
     </div>
   );
