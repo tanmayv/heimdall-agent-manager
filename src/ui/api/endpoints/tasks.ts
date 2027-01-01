@@ -459,6 +459,7 @@ export type ChainListItem = {
   status: string;
   kind?: string;
   updatedAt: string;
+  createdAt?: string;
   coordinatorAgentInstanceId: string;
   coordinatorName?: string;
   taskCountsByState?: Partial<Record<string, number>>;
@@ -491,6 +492,7 @@ function normalizeChainListItem(c: any): ChainListItem {
     status: String(c?.status ?? ''),
     kind: String(c?.kind || 'ticket'),
     updatedAt: String(c?.updated_at ?? c?.updatedAt ?? ''),
+    createdAt: String(c?.created_at ?? c?.createdAt ?? ''),
     coordinatorAgentInstanceId: String(c?.coordinator_agent_instance_id ?? c?.coordinatorAgentInstanceId ?? ''),
     coordinatorName: String(c?.coordinator_name ?? ''),
     taskCountsByState: c?.task_counts_by_state,
@@ -628,9 +630,9 @@ function normalizeSidebarChainGroup(raw: any): SidebarChainGroup {
  * and returns only the named group. Keep encrypted labels reactive via VaultText.
  */
 export async function fetchSidebarChainGroups(
-  query: SidebarChainQuery, signal: AbortSignal, page?: { key: string; cursor: string },
+  query: SidebarChainQuery, signal: AbortSignal, page?: { key: string; cursor: string }, perGroup = 5,
 ): Promise<SidebarChainGroup[]> {
-  const params = new URLSearchParams({ group_by: query.mode, per_group: '5' });
+  const params = new URLSearchParams({ group_by: query.mode, per_group: String(perGroup) });
   if (query.filters.length) params.set('filter', query.filters.join(','));
   if (query.projects.length) params.set('project', query.projects.join(','));
   if (page) {

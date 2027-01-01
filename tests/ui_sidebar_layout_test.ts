@@ -54,7 +54,7 @@ test('sidebar chains share the navigation scroller; legacy chain tree and pinned
   assert.doesNotMatch(source, /ProjectChainTree|CollapsedPinnedChains/);
   assert.match(source, /data-debug-id="shell-sidebar-scroll" className="min-h-0 flex-1 overflow-y-auto px-2 py-2"/);
   // REQ-WEB-4: the Bot entry sits between the primary nav and the task chains.
-  assert.match(source, /<\/nav>\s*<SidebarBot\b[^\n]*\/>\s*<SidebarTaskChains/);
+  assert.match(source, /<\/nav>\s*<SidebarBot\b[^\n]*\/>\s*<SidebarProjects\b[^\n]*\/>\s*<SidebarTaskChains/);
   assert.match(source, /data-debug-id="shell-sidebar-account" className={`shrink-0 border-t/);
   assert.doesNotMatch(source, /useFetchTaskChainGroupsQuery/);
   assert.equal(fs.existsSync(path.join(REPO_ROOT, 'src/ui/components/chains/ProjectChainTree.tsx')), false);

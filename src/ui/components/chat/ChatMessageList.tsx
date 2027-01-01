@@ -341,6 +341,8 @@ export default function ChatMessageList({
   onSendActionFeedback,
   onAnswerQuestions,
   renderMessageTop,
+  renderMessageBelow,
+  agentBubbles = false,
   renderMessageBody,
   formatTimestamp = () => EMPTY_TIMESTAMP,
   renderMessageMeta,
@@ -376,6 +378,10 @@ export default function ChatMessageList({
   onSendActionFeedback?: (body: string) => Promise<void>;
   onAnswerQuestions?: (sourceMessageId: string, submission: QuestionSubmission) => Promise<unknown>;
   renderMessageTop?: (args: { message: ChatMessage; index: number; messages: ChatMessage[] }) => React.ReactNode;
+  /** Directly under the bubble, above options and the action row (a project chat's started chains). */
+  renderMessageBelow?: (message: ChatMessage) => React.ReactNode;
+  /** Give agent replies a quiet bubble, so what hangs off them has an edge to join. */
+  agentBubbles?: boolean;
   /** `reveal` is set for an agent reply that arrived live (replyMotion.ts); pass it to Markdown. */
   renderMessageBody?: (args: { message: ChatMessage; onReply: (reply: string) => void; reveal?: StreamRevealOptions }) => React.ReactNode;
   formatTimestamp?: (unixMs: number) => ChatTimestamp;
@@ -1290,6 +1296,7 @@ export default function ChatMessageList({
             ));
             // tool_activity is a lean marker (REQ-EXT-CONV-2): no copy/time row.
             const hideCardChrome = isDivider || message.messageType === 'tool_activity_group' || message.messageType === 'tool_activity';
+            const inBubble = agentBubbles && !message.isUser && !hideCardChrome && message.messageType !== 'pane_capture';
             const eligible = messageOptionsEligible(message, revision);
             // §2.4.2: options waiting for the fetch that re-stamps them keep their layout, inert.
             const optionsPending = !eligible && messageOptionsPending(message, revision);
@@ -1306,7 +1313,7 @@ export default function ChatMessageList({
             const bubble = (
                   <div data-chat-body=""
                     data-voice-reply-id={!message.isUser && !interrupted && (!message.messageType || message.messageType === 'text') ? message.messageId : undefined}
-                    className={`min-w-0 max-w-full overflow-hidden break-words [overflow-wrap:anywhere] ${message.isUser ? `rounded-[15px] border border-subtle bg-surface-raised px-[14px] py-[10px] text-primary transition-opacity duration-300 ${message.sending ? 'opacity-55' : ''}` : 'w-full text-primary'}`}>
+                    className={`min-w-0 max-w-full overflow-hidden break-words [overflow-wrap:anywhere] ${message.isUser ? `rounded-[15px] border border-subtle bg-surface-raised px-[14px] py-[10px] text-primary transition-opacity duration-300 ${message.sending ? 'opacity-55' : ''}` : inBubble ? 'w-fit rounded-[15px] border border-subtle bg-surface px-[14px] py-[10px] text-primary' : 'w-full text-primary'}`}>
                     {message.channelQuote && <ChannelQuotePreview quote={message.channelQuote} />}
                     {interrupted ? <InterruptedVoiceBody body={message.body} heard={heardUntil} vault={activeKey} /> :
                       renderMessageBody ? renderMessageBody({ message, onReply: reply, reveal }) : <DefaultMessageBody body={message.body} reveal={reveal} />}
@@ -1339,6 +1346,7 @@ export default function ChatMessageList({
                       <div className="absolute -bottom-3.5 right-3 z-[1]">{reaction}</div>
                     </div>
                   ) : bubble}
+                  {renderMessageBelow ? renderMessageBelow(message) : null}
                   {options.length > 0 && !message.isUser && (
                     <div data-debug-id={`${debugPrefix}-message-options-${message.messageId}`} data-options-pending={optionsPending || undefined}
                       aria-busy={optionsPending || undefined} className="mt-2 flex flex-wrap gap-1.5">

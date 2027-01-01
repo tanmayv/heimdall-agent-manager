@@ -1,7 +1,11 @@
 import { CallButton, CallMenuItem, CallStrip } from '../voice/CallControls';
 import { ChainSidePanel, OverviewBadgeDot, useChainPanelData } from '../chat/ChainSidePanel';
+import { ProjectChainsPanel } from '../projects/ProjectChainsPanel';
+import { ChainLines } from '../projects/ChainLines';
+import { useChainGroups } from '../projects/useChainGroups';
+import { chainsByMessage, groupProjectChains, messagesForChain, projectChainGroup } from '../projects/projectChains';
 import { setChainPanelOpen, showChainPanelForChain, toggleChainPanel, useChainPanelOpen } from '../chat/chainPanelState';
-import { overviewButtonLabel } from '../chat/chainPanelModel';
+import { overviewBadge, overviewButtonLabel } from '../chat/chainPanelModel';
 import { useCallManager, voiceSentId } from '../voice/CallProvider';
 import type { VoiceInput } from '../../services/voice/CallManager';
 import { FloatingComposerDock, FloatingComposerForm, FloatingComposerCard } from '../chat/FloatingComposerDock';
@@ -26,6 +30,7 @@ import { useDispatch, useSelector, useStore } from 'react-redux';
 import { desktopUpdateFrozen, desktopUpdatePreparation } from '../../utils/desktopUpdatePreparation';
 import { writeClientStorageChecked, writeComposerDraftChecked } from '../../utils/clientPersistence';
 import {
+  Button,
   CommandPalette,
   Menu,
   Modal,
@@ -75,6 +80,7 @@ import {
   useLazyFetchTaskChainConversationQuery,
   useFetchTaskChainSummaryQuery,
   useUpdateTaskChainMutation,
+  type SidebarChainQuery,
 } from '../../api/endpoints/tasks';
 import { chainTargetId } from '../../utils/paneTarget';
 import { selectActiveVaultKey } from '../../store/vaultSlice';
@@ -1578,6 +1584,46 @@ export function AgentChatPane({
       (member.role === 'coordinator' || member.isCoordinator === true))
   );
 
+  // The project's own chat: this agent coordinates the whole project from its home
+  // chain. The panel lists the project's chains, and replies name the one they are about.
+  const isProjectChat = !isAuxSubagent && isChainCoordinator && Boolean(projectId)
+    && String(projectQuery.data?.project?.coordinator_chain_id || '') === chainId;
+  const projectChainQuery = useMemo<SidebarChainQuery>(() => ({ mode: 'project', filters: [], projects: projectId ? [projectId] : [] }), [projectId]);
+  const projectChains = useChainGroups(projectChainQuery, { enabled: isProjectChat, perGroup: 100 });
+  const [chainFilter, setChainFilter] = useState('');
+  const [chainFocus, setChainFocus] = useState<{ chainId: string; nonce: number } | null>(null);
+  // Another conversation, or a link to one message, shows the whole chat.
+  useEffect(() => { setChainFilter(''); setChainFocus(null); }, [conversationId, focusMessageId]);
+  const filterChainId = isProjectChat ? chainFilter : '';
+  const filterChain = filterChainId ? projectChains.chainsById.get(filterChainId) : undefined;
+  const shownMessages = useMemo(
+    () => (filterChainId ? messagesForChain(transcriptMessages, filterChainId) : transcriptMessages),
+    [filterChainId, transcriptMessages],
+  );
+  const messageChains = useMemo(
+    () => (isProjectChat ? chainsByMessage(transcriptMessages, [...projectChains.chainsById.values()].filter(c => c.chainId !== chainId)) : null),
+    [isProjectChat, transcriptMessages, projectChains.chainsById, chainId],
+  );
+  const renderChainLines = (messageId: string, place: 'above' | 'below') => {
+    const ids = messageChains?.get(messageId)?.[place === 'above' ? 'about' : 'started'] ?? [];
+    if (!ids.length) return null;
+    return (
+      <ChainLines messageId={messageId} place={place} isMobile={isMobile}
+        lines={ids.map(id => {
+          const chain = projectChains.chainsById.get(id)!;
+          return { chainId: id, title: chain.title, working: place === 'below' && projectChainGroup(chain, projectChains.indicatorsOf(chain)) === 'working' };
+        })}
+        onOpen={id => { setChainFocus({ chainId: id, nonce: Date.now() }); setChainPanelOpen(isMobile, true); }} />
+    );
+  };
+  const overview = useMemo(() => {
+    if (!isProjectChat) return chainPanel.badge;
+    const groups = groupProjectChains([...projectChains.chainsById.values()], projectChains.indicatorsOf, chainId);
+    const count = (id: string) => groups.find(group => group.id === id)?.rows.length ?? 0;
+    return overviewBadge(count('waiting'), count('working'));
+  }, [isProjectChat, projectChains.chainsById, projectChains.indicatorsOf, chainId, chainPanel.badge]);
+  const overviewLabel = overviewButtonLabel(chainPanelOpen, overview);
+
   const hasUploadingAttachments = attachments.some((item) => item.status === 'uploading');
   const hasFailedAttachments = attachments.some((item) => item.status === 'error');
   const uploadedAttachments = attachments.filter(
@@ -1770,6 +1816,7 @@ export function AgentChatPane({
     (local as any).artifact_ids_json = JSON.stringify(attachmentIds);
     setError('');
     if (submittedQuotes.length) (local as any).hasQuoteContext = true;
+    if (filterChainId) (local as any).metadata = { chain_ids: [filterChainId] };
     trackPendingSend(localId);
     setLocalMessages((current) => [...current, local]);
     // REQ-PIN-1: release the message at t=0. The input clears now (a failed send puts
@@ -1785,6 +1832,7 @@ export function AgentChatPane({
         body: sendBody,
         voice: voiceInput,
         artifactIds: attachmentIds,
+        ...(filterChainId ? { chainIds: [filterChainId] } : {}),
         ...(submittedQuotes.length ? { quoteTarget: { chainId, coordinatorAgentInstanceId: agentInstanceId, epoch: submittedEpoch } } : {}),
       });
       if (voiceInput) callManager?.register(conversationId, voiceInput, voiceSentId(result));
@@ -1847,6 +1895,7 @@ export function AgentChatPane({
     if (!sendBody || !conversationId) return;
     const local = optimisticUserMessage(conversationId, sendBody);
     const localId = msgId(local, 0);
+    if (filterChainId) (local as any).metadata = { chain_ids: [filterChainId] };
     setError('');
     trackPendingSend(localId);
     setLocalMessages((current) => [...current, local]);
@@ -1855,6 +1904,7 @@ export function AgentChatPane({
         conversationId,
         body: sendBody,
         artifactIds: [],
+        ...(filterChainId ? { chainIds: [filterChainId] } : {}),
         ...(actionCardId ? { actionCardId } : {}),
       });
       const sent = sentMessageFromResult(result);
@@ -2219,6 +2269,8 @@ export function AgentChatPane({
         placeholder={
           voiceRecordingInline
             ? 'Listening…'
+            : filterChain
+            ? `Message about ${maskVaultArmored(filterChain.title)}`
             : isMobile
             ? 'Message the agent…'
             : 'Message the agent… (Cmd/Ctrl+Enter to send)'
@@ -2915,16 +2967,16 @@ export function AgentChatPane({
             <button
               type="button"
               data-debug-id="conversation-chain-overview-btn"
-              aria-label={overviewButtonLabel(chainPanelOpen, chainPanel.badge)}
-              title={overviewButtonLabel(chainPanelOpen, chainPanel.badge)}
+              aria-label={overviewLabel}
+              title={overviewLabel}
               aria-pressed={chainPanelOpen}
               onClick={() => toggleChainPanel(isMobile)}
               className={`relative grid ${chromeIconButtonSizeClass(isMobile)} shrink-0 place-items-center transition-colors ${
                 chainPanelOpen && !isMobile ? 'bg-neutral-soft text-primary' : 'text-muted hover:bg-neutral-soft hover:text-primary'
               }`}
             >
-              <Icon name="activity" size={isMobile ? 20 : 17} className={chainPanel.badge?.tone === 'attention' ? 'chain-overview-pulse text-accent' : undefined} />
-              <OverviewBadgeDot badge={chainPanel.badge} />
+              <Icon name="activity" size={isMobile ? 20 : 17} className={overview?.tone === 'attention' ? 'chain-overview-pulse text-accent' : undefined} />
+              <OverviewBadgeDot badge={overview} />
             </button>
           ) : null}
           {/* Jetski: in split view the focused pane shows a close ✕. */}
@@ -2951,9 +3003,18 @@ export function AgentChatPane({
         data-debug-id="conversation-thread-transcript"
         className={`relative flex w-full min-h-0 min-w-0 max-w-full flex-1 flex-col overflow-x-hidden p-0 sm:px-4 sm:py-3`}
       >
+        {filterChainId ? (
+          <div data-debug-id="conversation-chain-filter" className="flex shrink-0 items-center justify-between gap-3 border-b border-subtle bg-surface px-3 py-1">
+            <span className="min-w-0 truncate text-body-sm text-primary">Only <VaultText value={filterChain?.title || ''} fallback="this chain" as="span" /></span>
+            <Button size={isMobile ? 'md' : 'sm'} variant="ghost" data-debug-id="conversation-chain-filter-clear" onClick={() => setChainFilter('')}>Show all</Button>
+          </div>
+        ) : null}
         <ChatMessageList
           conversationKey={conversationId}
-          messages={transcriptMessages}
+          messages={shownMessages}
+          agentBubbles={isProjectChat}
+          renderMessageTop={isProjectChat ? ({ message }) => renderChainLines(message.messageId, 'above') : undefined}
+          renderMessageBelow={isProjectChat ? (message) => renderChainLines(message.messageId, 'below') : undefined}
           debugPrefix="conversation-thread"
           focusMessageId={focusMessageId}
           hasMore={olderHasMore && Boolean(olderCursor)}
@@ -3050,7 +3111,20 @@ export function AgentChatPane({
           {renderComposer()}
         </FloatingComposerDock>
       </div>
-      {!isAuxSubagent && chainId ? (
+      {isProjectChat ? (
+        <ProjectChainsPanel
+          projectId={projectId}
+          homeChainId={chainId}
+          data={projectChains}
+          isMobile={isMobile}
+          open={chainPanelOpen}
+          onOpenChange={(open) => setChainPanelOpen(isMobile, open)}
+          onOpenTab={openAux}
+          filterChainId={filterChainId}
+          onFilter={setChainFilter}
+          focus={chainFocus}
+        />
+      ) : !isAuxSubagent && chainId ? (
         <ChainSidePanel
           chainId={chainId}
           isMobile={isMobile}

@@ -16,6 +16,7 @@ import { apiErrorText } from '../../api/cookieFetch';
 import { artifactKindForFile, artifactLinkFromResponse, artifactMimeForFile, artifactUploadName, clipboardFilesFromEvent } from '../../utils/artifactUpload';
 import { composerBridgeIsOnline } from '../../utils/composerBridgeOptions';
 import { getActiveVaultKey } from '../../utils/vaultContent';
+import { VaultText } from '../vault/VaultText';
 import { MAX_UPLOAD_BYTES, UPLOAD_TOO_LARGE_ERROR } from '../ArtifactUpload';
 import ModelCatalogRefresh from '../providers/ModelCatalogRefresh';
 import { useIsMobile } from '../shell/responsive';
@@ -90,6 +91,12 @@ export interface NewConversationPageProps {
   launchIntent?: LauncherIntent;
 }
 
+/** The project this launch makes a coordinator for (`?project_id=…&coordinator=1`), else ''. */
+function routeCoordinatorProject(): string {
+  const params = new URLSearchParams(getRouteSearch());
+  return params.get('coordinator') === '1' ? params.get('project_id') || '' : '';
+}
+
 /**
  * The new conversation page (spec §3): a sentence headline whose nouns are the
  * mode / project / bridge controls, the meta line, the shared composer (agent and
@@ -153,14 +160,20 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
   const writeTail = useRef<Promise<unknown>>(Promise.resolve());
   const latestSelections = useRef<Record<string, string>>({});
   const [routeProject, setRouteProject] = useState(() => new URLSearchParams(getRouteSearch()).get('project_id') || '');
+  // `coordinator=1` with a project: the agent started here becomes that project's
+  // own coordinator. Picking another project, or arriving without it, drops the mode.
+  const [coordinatorProject, setCoordinatorProject] = useState(() => routeCoordinatorProject());
   useEffect(() => {
-    const syncRoute = () => setRouteProject(new URLSearchParams(getRouteSearch()).get('project_id') || '');
+    const syncRoute = () => {
+      setRouteProject(new URLSearchParams(getRouteSearch()).get('project_id') || '');
+      setCoordinatorProject(routeCoordinatorProject());
+    };
     window.addEventListener('hashchange', syncRoute);
     return () => window.removeEventListener('hashchange', syncRoute);
   }, []);
   function consumeProjectPreselection() {
     if (!routeProject) return;
-    const params = new URLSearchParams(getRouteSearch()); params.delete('project_id');
+    const params = new URLSearchParams(getRouteSearch()); params.delete('project_id'); params.delete('coordinator');
     window.history.replaceState(window.history.state, '', buildRouteHash(getRoutePathname(), params.toString()));
     setRouteProject('');
   }
@@ -329,7 +342,7 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
     }
     try {
       const selection = { projectId: projectId || undefined, bridgeId: runtime.bridgeId, provider: runtime.provider, providerProfile: runtime.providerProfile, model: runtime.model, providerGroupId: runtime.providerGroupId || undefined, providerGroupStrategy: runtime.providerGroupStrategy || undefined };
-      const result = await launch({ agentId, ...selection, body: draft.trim() || 'Please review the attached files.', artifactIds: attachments.map(a => a.id!).filter(Boolean) }).unwrap();
+      const result = await launch({ agentId, ...selection, ...(startsCoordinator ? { projectCoordinator: true } : {}), body: draft.trim() || 'Please review the attached files.', artifactIds: attachments.map(a => a.id!).filter(Boolean) }).unwrap();
       const id = result.instance?.agent_instance_id || result.conversation?.agent_instance_id;
       if (!id) throw new Error('Launch did not return an agent instance ID.');
       await launchAnimation.current?.finished.catch(() => undefined);
@@ -356,6 +369,7 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
     await projectsQuery.refetch(); if (createdId) chooseProject(createdId); setProjectOpen(false);
   }
 
+  const startsCoordinator = paneMode === 'agent' && Boolean(projectId) && coordinatorProject === projectId;
   const bridgeName = bridgeDisplayName(selectedBridgeRow, '');
   const profileId = runtime.providerProfile || runtime.provider;
   // With the banner up it carries the bridge problem; the quiet line would repeat it.
@@ -460,6 +474,10 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
         <input ref={fileRef} data-debug-id="new-convo-upload-input" type="file" multiple className="hidden" onChange={e => { if (!disabled) Array.from(e.target.files || []).forEach(f => void upload(f)); e.target.value = ''; }} />
       </div>
       <div data-debug-id="new-convo-launch-status" className={`-mt-3 flex flex-col gap-2 ${transitioning ? 'pointer-events-none opacity-0' : ''}`}>
+        {startsCoordinator ? <div data-debug-id="new-convo-coordinator-note" className="flex flex-wrap items-center gap-x-2">
+          <Text as="span" role="body-sm" tone="muted" className="m-0">This starts the coordinator for <VaultText value={String(selectedProject?.name || '')} fallback="this project" />. It runs all the project's chains from one chat.</Text>
+          <Button variant="ghost" size="sm" className="max-md:min-h-11" data-debug-id="new-convo-coordinator-off-btn" disabled={sending} onClick={() => setCoordinatorProject('')}>Start a normal chat instead</Button>
+        </div> : null}
         <div role="status" data-debug-id="new-convo-launch-issues" className="flex flex-col gap-1 empty:hidden">
           {statusLines.map(line => <Text key={line} role="body-sm" tone="muted" className="m-0">{line}</Text>)}
         </div>

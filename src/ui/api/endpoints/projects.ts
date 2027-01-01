@@ -26,6 +26,10 @@ export type Project = {
   bridge_paths?: ProjectBridgePath[];
   /** REQ-SBX-1: user-set; 'host' when absent. */
   execution_mode?: 'host' | 'sandbox';
+  /** The chain whose conversation is the project's own chat ('' when it has no coordinator). */
+  coordinator_chain_id?: string;
+  /** That chain's coordinator instance ('' when it has none). */
+  coordinator_agent_instance_id?: string;
 };
 
 function projectTagId(project: any, fallback = '') {

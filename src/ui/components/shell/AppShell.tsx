@@ -10,6 +10,7 @@ import { PRIMARY_NAV_EXPANDED_KEY, splitPrimaryNav } from './primaryNav';
 import { SidebarTaskChains } from './SidebarTaskChains';
 import { mergePaletteChainGroups } from './paletteChainGroups';
 import { BOT_CHAT_ROUTE, SidebarBot } from './SidebarBot';
+import { SidebarProjects, useSidebarProjects } from './SidebarProjects';
 import {
   LOGIN_PATH,
   authErrorMessage,
@@ -1345,6 +1346,8 @@ function RouteOutlet({
 function AuthenticatedShell({ user }: { user: AuthUser }) {
   const [sidebarScrollRoot, setSidebarScrollRoot] = useState<HTMLDivElement | null>(null);
   const [sidebarChains, setSidebarChains] = useState<ChainListItem[]>([]);
+  const railProjects = useSidebarProjects();
+  const coordinatedProjectIds = useMemo(() => new Set(railProjects.filter(p => p.coordinator_chain_id).map(p => p.project_id)), [railProjects]);
   const [palettePreviewGroups, setPalettePreviewGroups] = useState<ChainProjectGroup[]>([]);
   const creationRevision = useSyncExternalStore(subscribeTaskChainCreation, taskChainCreationRevision);
   useEffect(() => {
@@ -2127,8 +2130,10 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
             )}
           </nav>
           <SidebarBot currentPath={path} onNavigate={isMobile ? () => setDrawerOpen(false) : undefined} />
+          <SidebarProjects currentPath={path} mobile={isMobile} onNavigate={isMobile ? () => setDrawerOpen(false) : undefined} />
           <SidebarTaskChains
             onChainsChange={setSidebarChains}
+            coordinatedProjectIds={coordinatedProjectIds}
             scrollRoot={sidebarScrollRoot}
             mobile={isMobile}
             active={!isEffectiveCollapsed}
