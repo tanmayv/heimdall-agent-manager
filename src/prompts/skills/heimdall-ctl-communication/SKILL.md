@@ -20,6 +20,7 @@ Once you are initialized and ready to work, run `./bin/ham-ctl start-success` (i
 ## 3. Send
 ```bash
 ./bin/ham-ctl chat send --to user --body "<message>"                    # to the user
+./bin/ham-ctl chat send --to user --chain <chain-id> --body "<message>" # project coordinator: names the chain it is about
 ./bin/ham-ctl chat send --to <agent-instance-id> --body "<message>"     # agent to agent
 ```
 - `--to` is REQUIRED: `user`, or an exact instance id (`inst_...`), never a display name or slug. `--stdin` reads the body from stdin. `--actions <id,...>` attaches action cards (see `action-cards`).

@@ -7,14 +7,19 @@ import iface "odin_test:hub/repository/iface"
 
 Project_Repo_SQLite :: struct { conn: ^Conn }
 
+// The home chain counts only while it is active, has a coordinator instance and
+// still belongs to this project.
+PROJECT_COORDINATOR_CHAIN :: " FROM task_chains c WHERE c.chain_id=projects.coordinator_chain_id AND c.owner_user_id=projects.owner_user_id AND c.status='active' AND c.work_project_id=projects.project_id AND c.coordinator_agent_instance_id<>''"
+PROJECT_SELECT :: "SELECT project_id, owner_user_id, name, slug, description, repo_url, vcs_kind, default_path, state, created_at, updated_at, execution_mode, coalesce((SELECT c.chain_id" + PROJECT_COORDINATOR_CHAIN + "),''), coalesce((SELECT c.coordinator_agent_instance_id" + PROJECT_COORDINATOR_CHAIN + "),'') FROM projects"
+
 new_project_repository :: proc(impl: ^Project_Repo_SQLite, conn: ^Conn) -> iface.Project_Repository {
 	impl.conn = conn
-	return iface.Project_Repository{ctx = rawptr(impl), get = project_get_sqlite, save = project_save_sqlite, update = project_save_sqlite, list_by_owner = project_list_by_owner_sqlite, save_bridge_path = project_save_bridge_path_sqlite, get_bridge_path = project_get_bridge_path_sqlite, list_bridge_paths = project_list_bridge_paths_sqlite, delete_bridge_path = project_delete_bridge_path_sqlite}
+	return iface.Project_Repository{ctx = rawptr(impl), get = project_get_sqlite, save = project_save_sqlite, update = project_save_sqlite, set_coordinator = project_set_coordinator_sqlite, list_by_owner = project_list_by_owner_sqlite, save_bridge_path = project_save_bridge_path_sqlite, get_bridge_path = project_get_bridge_path_sqlite, list_bridge_paths = project_list_bridge_paths_sqlite, delete_bridge_path = project_delete_bridge_path_sqlite}
 }
 
 project_get_sqlite :: proc(ctx: rawptr, project_id: domain.Project_ID) -> (domain.Project, bool, domain.Domain_Error) {
 	impl := (^Project_Repo_SQLite)(ctx); stmt: sqlite3_stmt = nil
-	q := "SELECT project_id, owner_user_id, name, slug, description, repo_url, vcs_kind, default_path, state, created_at, updated_at, execution_mode FROM projects WHERE project_id = ?;"
+	q := PROJECT_SELECT + " WHERE project_id = ?;"
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(q)), -1, &stmt, nil) != SQLITE_OK do return domain.Project{}, false, domain.domain_error(.Internal_Error, "failed to prepare project lookup")
 	defer sqlite3_finalize(stmt); bind_text(stmt, 1, string(project_id))
 	if sqlite3_step(stmt) != SQLITE_ROW do return domain.Project{}, false, domain.domain_error(.Not_Found, "project not found")
@@ -24,8 +29,8 @@ project_get_sqlite :: proc(ctx: rawptr, project_id: domain.Project_ID) -> (domai
 project_list_by_owner_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID, limit: int, cursor: string) -> ([]domain.Project, domain.Domain_Error) {
 	impl := (^Project_Repo_SQLite)(ctx); stmt: sqlite3_stmt = nil
 	effective_limit := limit; if effective_limit <= 0 do effective_limit = 50
-	q := "SELECT project_id, owner_user_id, name, slug, description, repo_url, vcs_kind, default_path, state, created_at, updated_at, execution_mode FROM projects WHERE owner_user_id = ? ORDER BY created_at DESC, project_id DESC LIMIT ?;"
-	if cursor != "" do q = "SELECT project_id, owner_user_id, name, slug, description, repo_url, vcs_kind, default_path, state, created_at, updated_at, execution_mode FROM projects WHERE owner_user_id = ? AND created_at < ? ORDER BY created_at DESC, project_id DESC LIMIT ?;"
+	q := PROJECT_SELECT + " WHERE owner_user_id = ? ORDER BY created_at DESC, project_id DESC LIMIT ?;"
+	if cursor != "" do q = PROJECT_SELECT + " WHERE owner_user_id = ? AND created_at < ? ORDER BY created_at DESC, project_id DESC LIMIT ?;"
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(q)), -1, &stmt, nil) != SQLITE_OK do return nil, domain.domain_error(.Internal_Error, "failed to prepare project list")
 	defer sqlite3_finalize(stmt); bind_text(stmt, 1, string(owner_user_id))
 	if cursor != "" {
@@ -52,6 +57,20 @@ project_save_sqlite :: proc(ctx: rawptr, project: domain.Project) -> (domain.Pro
 	// description) of any agent bound to it; invalidate the manifest cache.
 	bootcache.bump_content_epoch()
 	return project, true, domain.Domain_Error{}
+}
+
+// project_set_coordinator_sqlite names the project's home chain. It changes
+// nothing, and returns false, when the project already has a live coordinator.
+project_set_coordinator_sqlite :: proc(ctx: rawptr, project_id: domain.Project_ID, owner_user_id: domain.User_ID, chain_id: string) -> (bool, domain.Domain_Error) {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	impl := (^Project_Repo_SQLite)(ctx); stmt: sqlite3_stmt = nil
+	q := "UPDATE projects SET coordinator_chain_id=? WHERE project_id=? AND owner_user_id=? AND NOT EXISTS(SELECT 1" + PROJECT_COORDINATOR_CHAIN + ");"
+	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(q)), -1, &stmt, nil) != SQLITE_OK do return false, domain.domain_error(.Internal_Error, "failed to prepare project coordinator save")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, chain_id); bind_text(stmt, 2, string(project_id)); bind_text(stmt, 3, string(owner_user_id))
+	if sqlite3_step(stmt) != SQLITE_DONE do return false, domain.domain_error(.Internal_Error, "project coordinator could not be saved")
+	return sqlite3_changes(impl.conn.db) == 1, {}
 }
 
 project_save_bridge_path_sqlite :: proc(ctx: rawptr, path: domain.Project_Bridge_Path) -> (domain.Project_Bridge_Path, bool, domain.Domain_Error) {
@@ -94,7 +113,7 @@ project_delete_bridge_path_sqlite :: proc(ctx: rawptr, project_id: domain.Projec
 	return true, domain.Domain_Error{}
 }
 
-project_from_stmt :: proc(stmt: sqlite3_stmt) -> domain.Project { return domain.Project{project_id = domain.Project_ID(column_text(stmt, 0)), owner_user_id = domain.User_ID(column_text(stmt, 1)), name = column_text(stmt, 2), slug = column_text(stmt, 3), description = column_text(stmt, 4), repo_url = column_text(stmt, 5), vcs_kind = column_text(stmt, 6), default_path = column_text(stmt, 7), state = project_state_from_string(column_text(stmt, 8)), created_at = column_text(stmt, 9), updated_at = column_text(stmt, 10), execution_mode = domain.normalize_project_execution_mode(column_text(stmt, 11))} }
+project_from_stmt :: proc(stmt: sqlite3_stmt) -> domain.Project { return domain.Project{project_id = domain.Project_ID(column_text(stmt, 0)), owner_user_id = domain.User_ID(column_text(stmt, 1)), name = column_text(stmt, 2), slug = column_text(stmt, 3), description = column_text(stmt, 4), repo_url = column_text(stmt, 5), vcs_kind = column_text(stmt, 6), default_path = column_text(stmt, 7), state = project_state_from_string(column_text(stmt, 8)), created_at = column_text(stmt, 9), updated_at = column_text(stmt, 10), execution_mode = domain.normalize_project_execution_mode(column_text(stmt, 11)), coordinator_chain_id = column_text(stmt, 12), coordinator_agent_instance_id = column_text(stmt, 13)} }
 project_state_from_string :: proc(state: string) -> domain.Project_State { if state == "archived" do return .Archived; return .Active }
 path_from_stmt :: proc(stmt: sqlite3_stmt) -> domain.Project_Bridge_Path { return domain.Project_Bridge_Path{project_id = domain.Project_ID(column_text(stmt, 0)), bridge_id = column_text(stmt, 1), owner_user_id = domain.User_ID(column_text(stmt, 2)), path = column_text(stmt, 3), is_validated = column_text(stmt, 4) == "1", last_validated_at = column_text(stmt, 5), validation_error = column_text(stmt, 6), validation_details_json = column_text(stmt, 7), created_at = column_text(stmt, 8), updated_at = column_text(stmt, 9)} }
 bind_path :: proc(stmt: sqlite3_stmt, p: domain.Project_Bridge_Path) { bind_text(stmt, 1, string(p.project_id)); bind_text(stmt, 2, p.bridge_id); bind_text(stmt, 3, string(p.owner_user_id)); bind_text(stmt, 4, p.path); bind_text(stmt, 5, "1" if p.is_validated else "0"); bind_text(stmt, 6, p.last_validated_at); bind_text(stmt, 7, p.validation_error); bind_text(stmt, 8, p.validation_details_json); bind_text(stmt, 9, p.created_at); bind_text(stmt, 10, p.updated_at) }

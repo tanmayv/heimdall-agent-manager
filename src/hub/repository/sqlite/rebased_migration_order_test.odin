@@ -129,6 +129,7 @@ test_rebased_migration_numbers_after_102_are_unique :: proc(t: ^testing.T) {
 		if strings.has_prefix(name, "artifacts_") do continue
 		if strings.has_prefix(name, "external_agents_") do continue
 		if strings.has_prefix(name, "provider_groups_") do continue
+		if strings.has_prefix(name, "projects_") do continue
 		if strings.has_prefix(name, "skills_") do continue
 		if strings.has_prefix(name, "task_token_usage_") do continue
 		if strings.has_prefix(name, "cloud_bridge_") do continue

@@ -14,6 +14,8 @@ Any authenticated agent instance of the same owner may do these coordinator oper
 ## 1. Choose the next work item, not a chain type
 Every task chain is `mixed_work`; you stay coordinator of the same chain, team and directories throughout. Add ordinary tickets when their briefs are known; add workflow runs for recurring recipes or discovery followed by fan-out. Reassess as work evolves; neither choice creates a second chain.
 
+**Project coordinators are the exception.** When your bootstrap says you are the project's coordinator, open one small chain per outcome (about 3 to 8 tickets, only the agents it needs) with `task-chain create --title … --description …` and no `--coordinator`, publish it, and complete it when the outcome ships. Keep tickets out of your home chain and never complete it. `task-chain coordinated` lists the chains you run, `lease next` hands you your own tasks from any of them, and most other commands need `--chain <chain-id>`.
+
 Ordinary tickets remain editable. Workflow-generated stage tasks are engine-managed: inspect their run and use whole-run retry/cancel rather than editing stage identities. Name the assignee and reviewer agents in the run's inputs (recipes take an `assignee` input); a run whose stage has no assignee is refused at start with the stages listed.
 
 ```bash

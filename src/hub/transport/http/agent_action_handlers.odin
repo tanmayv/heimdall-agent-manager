@@ -364,6 +364,17 @@ agent_action_chat_send_to_user_handler :: proc(ctx: rawptr, req: Request) -> Res
 	} else if meta_str := json_string(params, "metadata_json"); meta_str != "" {
 		metadata_json = meta_str
 	}
+	// chain_ids: the chains this message is about, shown beside it in a project chat.
+	parsed_params, _ := json.parse_string(params, allocator = context.temp_allocator)
+	params_obj, _ := parsed_params.(json.Object)
+	chain_ids, chains_ok := message_chain_ids(params_obj["chain_ids"])
+	if !chains_ok do return respond_error(domain.domain_error(.Validation_Failed, "chain_ids must list up to 20 task chain ids"), req.request_id)
+	for id in chain_ids {
+		if h.taskchains == nil do break
+		chain, found, _ := iface.taskchain_get_chain(h.taskchains.repo, domain.Task_Chain_ID(id))
+		if !found || chain.owner_user_id != inst.owner_user_id do return respond_error(domain.domain_error(.Not_Found, fmt.tprintf("task chain %s not found", id)), req.request_id)
+	}
+	metadata_json = message_metadata_with_chains(metadata_json, chain_ids)
 	// Re-read of the assignment after auth must still describe the authenticated
 	// launch. The content transaction checks this same snapshot before saving.
 	if inst.bridge_id != auth.bridge_id do return respond_error(domain.domain_error(.Conflict, "reply belongs to a superseded assignment"), req.request_id)

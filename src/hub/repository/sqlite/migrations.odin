@@ -1050,6 +1050,7 @@ MIGRATION_399_AGENT_PENDING_START :: #load("migrations/remote_bridge_006_agent_p
 MIGRATION_402_REMOTE_BRIDGE_ENROL_MARKER :: #load("migrations/remote_bridge_007_enrol_marker.sql", string)
 MIGRATION_CLOUD_BRIDGE_001_HOBBYIST :: #load("migrations/cloud_bridge_001_hobbyist.sql", string)
 MIGRATION_MCP_PLAN_001_HOBBYIST :: #load("migrations/mcp_plan_001_hobbyist.sql", string)
+MIGRATION_PROJECTS_001_COORDINATOR :: #load("migrations/projects_001_coordinator.sql", string)
 MIGRATION_MCP_REVOCATIONS_001 :: #load("migrations/mcp_revocations_001.sql", string)
 MIGRATION_REMOTE_BRIDGE_008_RUNS_SETTINGS :: #load("migrations/remote_bridge_008_runs_settings.sql", string)
 MIGRATION_REMOTE_BRIDGE_009_SWITCH :: #load("migrations/remote_bridge_009_switch.sql", string)
@@ -1589,6 +1590,7 @@ migration_order :: [?]string {
 	"403_extension_version_sync_0_5_176.sql",
 	"mcp_revocations_001.sql",
 	"404_extension_version_sync_0_5_177.sql",
+	"projects_001_coordinator.sql",
 }
 
 // Test hubs on the sandboxed-agents line applied these under their old numbered
@@ -2367,6 +2369,7 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "remote_bridge_007_enrol_marker.sql" do return strings.clone(MIGRATION_402_REMOTE_BRIDGE_ENROL_MARKER)
 	if name == "cloud_bridge_001_hobbyist.sql" do return strings.clone(MIGRATION_CLOUD_BRIDGE_001_HOBBYIST)
 	if name == "mcp_plan_001_hobbyist.sql" do return strings.clone(MIGRATION_MCP_PLAN_001_HOBBYIST)
+	if name == "projects_001_coordinator.sql" do return strings.clone(MIGRATION_PROJECTS_001_COORDINATOR)
 	if name == "mcp_revocations_001.sql" do return strings.clone(MIGRATION_MCP_REVOCATIONS_001)
 	if name == "remote_bridge_008_runs_settings.sql" do return strings.clone(MIGRATION_REMOTE_BRIDGE_008_RUNS_SETTINGS)
 	if name == "remote_bridge_009_switch.sql" do return strings.clone(MIGRATION_REMOTE_BRIDGE_009_SWITCH)

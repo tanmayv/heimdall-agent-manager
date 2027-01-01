@@ -17,6 +17,7 @@ import agent_service "odin_test:hub/service/agent"
 import content_service "odin_test:hub/service/content"
 import bots_service "odin_test:hub/service/bots"
 import events "odin_test:hub/service/events"
+import "core:slice"
 import jsonx "odin_test:lib/jsonx"
 import vault "odin_test:lib/vault"
 
@@ -194,7 +195,7 @@ create_chat_handler :: proc(ctx:rawptr, req:Request)->Response{
 		if h.agents==nil do return respond_error(domain.domain_error(.Internal_Error,"agent service is not configured"),req.request_id)
 		initial:=content_service.Message_Input{body=input.initial_body,artifact_ids_json=input.artifact_ids_json}
 		if strings.trim_space(input.initial_body)!="" { if msg_ok,msg_err:=content_service.validate_initial_message(h.content,auth,initial); !msg_ok do return respond_error(msg_err,req.request_id) }
-		inst,created,create_err:=agent_service.create_instance(h.agents,auth,agent_service.Create_Instance_Input{agent_id=input.agent_id,bridge_id=input.bridge_id,provider=input.provider,provider_profile=input.provider_profile,model=input.model,project_id=input.project_id,chain_id=input.chain_id,provider_group_id=input.provider_group_id,provider_group_strategy=input.provider_group_strategy})
+		inst,created,create_err:=agent_service.create_instance(h.agents,auth,agent_service.Create_Instance_Input{agent_id=input.agent_id,bridge_id=input.bridge_id,provider=input.provider,provider_profile=input.provider_profile,model=input.model,project_id=input.project_id,chain_id=input.chain_id,provider_group_id=input.provider_group_id,provider_group_strategy=input.provider_group_strategy,project_coordinator=jsonx.extract_bool(req.body,"project_coordinator",false,true)})
 		if !created do return respond_error(create_err,req.request_id)
 		c,found,find_err:=content_service.get_conversation_by_instance(h.content,auth,inst.agent_instance_id)
 		if !found do return respond_error(find_err,req.request_id)
@@ -282,7 +283,7 @@ send_chat_message :: proc(h: ^Content_Handlers, req: Request, auth: contracts.Au
     if err.code != .None do return respond_error(err, req.request_id)
     if created {
         publish_user_message_created(h, auth, cid, m)
-        if h.voice_calls != nil && metadata != "" do voice_calls.call_count_message(&h.voice_calls.live.calls, auth.user_id, cid, time.now())
+        if h.voice_calls != nil && len(client_voice_metadata(metadata)) > 0 do voice_calls.call_count_message(&h.voice_calls.live.calls, auth.user_id, cid, time.now())
     }
     b := strings.builder_make(allocator=context.temp_allocator)
     write_message_json(&b, m, h.content)
@@ -827,6 +828,8 @@ message_input :: proc(body:string)->content_service.Message_Input{ return conten
 // Keep server-authored markers (e.g. action_card_outcome and reply_origin)
 // out of browser writes. Voice routing fields are structural, like artifact
 // IDs. Playback text is supplied already vaulted, just like the body.
+// chain_ids names the chains the message is about (a project chat filtered to
+// one chain); the ids are only labels, so their form is all that is checked.
 user_message_metadata :: proc(body: string) -> (string, bool) {
     parsed, err := json.parse_string(body, parse_integers = true, allocator = context.temp_allocator)
     obj, ok := parsed.(json.Object)
@@ -835,8 +838,10 @@ user_message_metadata :: proc(body: string) -> (string, bool) {
     if !present do return "", true
     metadata, object := raw.(json.Object)
     if !object do return "", true // legacy clients' non-voice fields are ignored
+    chain_ids, chains_ok := message_chain_ids(metadata["chain_ids"])
+    if !chains_ok do return "", false
     voice_value, has_voice := metadata["voice"]
-    if !has_voice do return "", true
+    if !has_voice do return message_metadata_with_chains("", chain_ids), true
     voice, voice_object := voice_value.(json.Object)
     if !voice_object do return "", false
     source, _ := voice["source"].(json.String)
@@ -866,7 +871,36 @@ user_message_metadata :: proc(body: string) -> (string, bool) {
         }
     }
     encoded, merr := json.marshal(struct{voice:json.Object}{voice}, allocator = context.temp_allocator)
-    return string(encoded), merr == nil
+    return message_metadata_with_chains(string(encoded), chain_ids), merr == nil
+}
+
+MESSAGE_CHAIN_IDS_MAX :: 20
+
+// message_chain_ids reads a chain_ids list: unique, well-formed ids in the
+// given order. Absent is an empty list; any other shape is refused.
+message_chain_ids :: proc(value: json.Value) -> ([]string, bool) {
+	if value == nil do return nil, true
+	list, is_list := value.(json.Array)
+	if !is_list || len(list) > MESSAGE_CHAIN_IDS_MAX do return nil, false
+	out := make([dynamic]string, 0, len(list), context.temp_allocator)
+	for entry in list {
+		id, is_text := entry.(json.String)
+		if !is_text || !strings.has_prefix(string(id), "chain_") || len(id) > 128 do return nil, false
+		for c in transmute([]byte)string(id) do if !(c == '_' || c == '-' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) do return nil, false
+		if !slice.contains(out[:], string(id)) do append(&out, string(id))
+	}
+	return out[:], true
+}
+
+// message_metadata_with_chains adds chain_ids to a metadata object text ("" is
+// an empty object). The ids are checked by message_chain_ids, so none needs
+// escaping. Any earlier chain_ids in the text is the caller's to avoid.
+message_metadata_with_chains :: proc(metadata: string, chain_ids: []string) -> string {
+	if len(chain_ids) == 0 do return metadata
+	field := strings.concatenate({`"chain_ids":["`, strings.join(chain_ids, `","`, context.temp_allocator), `"]`}, context.temp_allocator)
+	trimmed := strings.trim_space(metadata)
+	if len(trimmed) < 2 || trimmed[len(trimmed)-1] != '}' || strings.trim_space(trimmed[1:len(trimmed)-1]) == "" do return strings.concatenate({"{", field, "}"}, context.temp_allocator)
+	return strings.concatenate({trimmed[:len(trimmed)-1], ",", field, "}"}, context.temp_allocator)
 }
 pane_capture_input :: proc(body:string)->content_service.Pane_Capture_Input{ return content_service.Pane_Capture_Input{width=json_body_int(body,"width",80),settle_ms=json_body_int(body,"settle_ms",3000),line_limit=json_body_int(body,"line_limit",120)} }
 artifact_input :: proc(body:string)->content_service.Artifact_Input{

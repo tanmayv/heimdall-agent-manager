@@ -433,3 +433,16 @@ bt_file_set_decrypts_vault_tokens :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, seen_agents && seen_mem && seen_skill, "AGENTS_MD, MEMORY_MD and SKILL files must all be present")
 }
+
+// Only a coordinator that is its project's own gets the many-chains rules.
+@(test)
+test_bt3_project_coordinator_section :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	tpl := "H\n{{#is_coordinator}}\nCOORD\n{{/is_coordinator}}{{#is_project_coordinator}}\nPROJECT\n{{/is_project_coordinator}}T"
+	testing.expect_value(t, bridge_bootstrap_eval_role_sections(tpl, true, false, false, true), "H\nCOORD\nPROJECT\nT")
+	testing.expect_value(t, bridge_bootstrap_eval_role_sections(tpl, true, false, false), "H\nCOORD\nT")
+	cmd := bridge_wake_launch_command_json("cmd", "inst", "", "coordinator", "claude", "opus", "agt", "A", "chain", "C", "inst", "proj", "", project_coordinator = true)
+	testing.expect(t, bridge_bootstrap_descriptor_from_launch(cmd).project_coordinator)
+	plain := bridge_wake_launch_command_json("cmd", "inst", "", "coordinator", "claude", "opus", "agt", "A", "chain", "C", "inst", "proj", "")
+	testing.expect(t, !bridge_bootstrap_descriptor_from_launch(plain).project_coordinator)
+}

@@ -1671,6 +1671,17 @@ ctl_chat_send_reply_to :: proc(to: string, args: []string) -> (id: string, inval
 	return id, ""
 }
 
+// ctl_chat_send_chains reads --chain <chain_id> (repeatable or comma-separated):
+// the task chains a message to the user is about.
+ctl_chat_send_chains :: proc(to: string, args: []string) -> (ids: [dynamic]string, invalid: string) {
+	if !has_flag(args, "--chain") do return
+	ids = collect_multi_values(args, "--chain")
+	if to != "user" do return ids, "--chain applies only to --to user"
+	if len(ids) == 0 do return ids, "--chain requires a task chain id"
+	for id in ids do if !strings.has_prefix(id, "chain_") do return ids, "--chain requires a task chain id (chain_...)"
+	return ids, ""
+}
+
 // ctl_json_object_add_field appends one encoded field to a JSON object text.
 ctl_json_object_add_field :: proc(object, field: string) -> string {
 	trimmed := strings.trim_space(object)
@@ -1687,6 +1698,13 @@ ctl_agentmode_chat_send_params :: proc(to: string, body: string, args: []string)
 	}
 	params := ctl_agentmode_chat_send_params_body(to, body, args)
 	if reply_to != "" do params = ctl_json_object_add_field(params, json_kv("reply_to", reply_to))
+	chains, chain_invalid := ctl_chat_send_chains(to, args)
+	defer delete(chains)
+	if chain_invalid != "" {
+		fmt.println(json_object(json_kv_raw("ok", "false"), json_kv("message", chain_invalid)))
+		os.exit(1)
+	}
+	if len(chains) > 0 do params = ctl_json_object_add_field(params, json_string_array_field("chain_ids", chains[:]))
 	return params
 }
 
@@ -2537,6 +2555,8 @@ print_help_chat :: proc() {
 	fmt.println("      [--questions-file <path.json>]  Version 1 grouped questions (user only; cannot combine with flat options).")
 	fmt.println("      [--reply-to <message-id>]  The user message this reply answers (user only). Default: the messages")
 	fmt.println("                                 you consumed since your previous reply.")
+	fmt.println("      [--chain <chain-id>]...  The task chains this message is about (user only), named beside it in a")
+	fmt.println("                               project chat. Omit for a message about the whole project.")
 	fmt.println("      Question text and option labels are vault-encrypted; each question also accepts custom text.")
 	fmt.println("      --to is REQUIRED: `user` for the bound user, or an agent-instance-id.")
 	fmt.println("  set-title <title>                                              DEPRECATED: conversation titles are unused;")

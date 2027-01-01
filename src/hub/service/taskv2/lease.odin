@@ -913,6 +913,13 @@ on_start_success :: proc(svc: ^Service, inst: domain.Agent_Instance) {
 			// Came up with nothing to do: it still gets a grace window (REQ-SCHED-27).
 			if acted do ensure_idle_timer_in_uow(svc, &u, chain, inst.agent_instance_id)
 		}
+		// The other chains it runs may hold items blocked on it not running.
+		for other in other_coordinated_chains(svc, current) {
+			if !acted do break
+			answered: bool
+			answered, acted = answer_ready_agent_blocks_in_uow(svc, &u, other, current)
+			if acted && answered do acted, _ = after_chain_change(svc, &u, other.chain_id, other.owner_user_id, .Start_Success)
+		}
 	}
 	_, _ = end_uow(svc, &u, acted)
 	// A (re)started coordinator re-arms its idle timers from its existing
