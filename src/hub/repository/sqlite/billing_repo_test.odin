@@ -236,7 +236,8 @@ test_plan_enforcement_migration_upgrades_snapshots_defaults_and_preserves_overri
 			testing.expect_value(t, plan.entitlements.max_concurrent_streams, 2)
 		}
 		if plan.plan_id == "hobbyist" {
-			testing.expect_value(t, plan.entitlements.max_bridges, 2)
+			// 103 set two; bridge_plan_001_hobbyist_three.sql raised it to three.
+			testing.expect_value(t, plan.entitlements.max_bridges, 3)
 			testing.expect(t, plan.entitlements.terminal_input_enabled && plan.entitlements.shells_enabled)
 			testing.expect_value(t, plan.entitlements.max_concurrent_streams, -1)
 		}
@@ -329,7 +330,7 @@ test_billing_get_account_computes_grace_and_overrides_at_read_time :: proc(t: ^t
 		UPDATE account_entitlements SET max_bridges = 1, terminal_input_enabled = 0, shells_enabled = 0, max_concurrent_streams = 2 WHERE user_id = 'alice';`))
 	before := billing_row_counts(&impl)
 	in_grace, _ := repo.get_account(repo.ctx, "alice", "2026-10-11T09:59:59Z")
-	testing.expect_value(t, in_grace.entitlements.max_bridges, 2)
+	testing.expect_value(t, in_grace.entitlements.max_bridges, 3)
 	testing.expect(t, in_grace.entitlements.terminal_input_enabled && in_grace.entitlements.shells_enabled)
 	testing.expect_value(t, in_grace.entitlements.max_concurrent_streams, -1)
 	testing.expect_value(t, in_grace.plan_label, "Hobbyist")
