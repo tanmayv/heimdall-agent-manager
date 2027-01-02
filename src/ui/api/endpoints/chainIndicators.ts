@@ -22,6 +22,9 @@ export type ChainIndicators = {
   unreadOther: number;
   /** Repo-task work not yet landed. */
   toLand: number;
+  /** What the chain produced. */
+  artifacts: number;
+  prs: number;
   lastActivityAt: string;
 };
 
@@ -62,6 +65,8 @@ export function normalizeChainIndicators(raw: any): ChainIndicators | undefined 
     unread: count(raw.unread),
     unreadOther: count(raw.unread_other),
     toLand: count(raw.to_land),
+    artifacts: count(raw.artifacts),
+    prs: count(raw.prs),
     lastActivityAt: text(raw.last_activity_at),
   };
 }

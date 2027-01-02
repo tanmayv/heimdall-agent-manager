@@ -62,6 +62,18 @@ WHERE owner_user_id=?1 AND chain_id IN (SELECT value FROM json_each(?2))
 GROUP BY chain_id
 `
 
+CI_ARTIFACTS :: `
+SELECT chain_id, COUNT(*) FROM artifacts
+WHERE owner_user_id=?1 AND chain_id IN (SELECT value FROM json_each(?2)) AND (deleted_at IS NULL OR deleted_at = '')
+GROUP BY chain_id
+`
+
+CI_PRS :: `
+SELECT chain_id, COUNT(*) FROM chain_prs
+WHERE owner_user_id=?1 AND chain_id IN (SELECT value FROM json_each(?2))
+GROUP BY chain_id
+`
+
 CI_CHAINS :: `
 SELECT chain_id, CASE WHEN last_activity_at<>'' THEN last_activity_at ELSE updated_at END, coordinator_agent_instance_id
 FROM task_chains WHERE owner_user_id=?1 AND chain_id IN (SELECT value FROM json_each(?2))
@@ -139,6 +151,22 @@ chain_indicators :: proc(conn: ^Conn, owner: string, chain_ids: []string) -> (ma
 	for sqlite3_step(stmt) == SQLITE_ROW {
 		row, found := &out[wd_column(stmt, 0)]
 		if found do row.to_land = int(sqlite3_column_int64(stmt, 1))
+	}
+	sqlite3_finalize(stmt)
+
+	stmt, err = wd_prepare(conn, CI_ARTIFACTS, {owner, ids})
+	if err.code != .None do return out, err
+	for sqlite3_step(stmt) == SQLITE_ROW {
+		row, found := &out[wd_column(stmt, 0)]
+		if found do row.artifacts = int(sqlite3_column_int64(stmt, 1))
+	}
+	sqlite3_finalize(stmt)
+
+	stmt, err = wd_prepare(conn, CI_PRS, {owner, ids})
+	if err.code != .None do return out, err
+	for sqlite3_step(stmt) == SQLITE_ROW {
+		row, found := &out[wd_column(stmt, 0)]
+		if found do row.prs = int(sqlite3_column_int64(stmt, 1))
 	}
 	sqlite3_finalize(stmt)
 	return out, {}

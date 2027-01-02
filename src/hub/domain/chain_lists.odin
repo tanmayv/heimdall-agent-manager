@@ -87,6 +87,8 @@ Chain_Indicators :: struct {
 	unread, unread_other: int,
 	// Repo-task work not yet landed: uncommitted, not pushed, pushed, attention.
 	to_land: int,
+	// What the chain produced: artifacts not deleted, and its pull requests.
+	artifacts, prs: int,
 	last_activity_at: string,
 }
 

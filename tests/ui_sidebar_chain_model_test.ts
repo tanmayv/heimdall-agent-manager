@@ -9,7 +9,7 @@ import type { ChainIndicators } from '../src/ui/api/endpoints/chainIndicators.ts
 const NOW = Date.parse('2026-12-10T12:00:00Z');
 const tasks = { total: 0, done: 0, inReview: 0, inProgress: 0, ready: 0, backlog: 0, blocked: 0, cancelled: 0 };
 const ind = (over: Partial<ChainIndicators> & { t?: Partial<typeof tasks> } = {}): ChainIndicators => ({
-  chainId: 'c', needsYou: 0, agentsRunning: 0, agentsStopped: 0, unread: 0, unreadOther: 0, toLand: 0,
+  chainId: 'c', needsYou: 0, agentsRunning: 0, agentsStopped: 0, unread: 0, unreadOther: 0, toLand: 0, artifacts: 0, prs: 0,
   lastActivityAt: '2026-12-10T11:56:00Z', ...over, tasks: { ...tasks, ...over.t },
 });
 

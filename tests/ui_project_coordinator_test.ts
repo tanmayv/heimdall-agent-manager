@@ -19,7 +19,7 @@ const facts = (id: string, tasks: Partial<ChainIndicators['tasks']> = {}, extra:
   chainId: id,
   tasks: { total: 0, done: 0, inReview: 0, inProgress: 0, ready: 0, backlog: 0, blocked: 0, cancelled: 0, ...tasks },
   // The project's coordinator runs every chain, so at least one agent is always up.
-  needsYou: 0, agentsRunning: 1, agentsStopped: 0, unread: 0, unreadOther: 0, toLand: 0, lastActivityAt: '2026-12-31T11:56:00Z', ...extra,
+  needsYou: 0, agentsRunning: 1, agentsStopped: 0, unread: 0, unreadOther: 0, toLand: 0, artifacts: 0, prs: 0, lastActivityAt: '2026-12-31T11:56:00Z', ...extra,
 });
 const chain = (id: string, indicators: ChainIndicators, extra: Partial<ChainListItem> = {}): ChainListItem => ({
   chainId: id, title: `Title ${id}`, status: 'active', updatedAt: '2026-12-31T11:00:00Z', createdAt: '2026-12-31T10:00:00Z',
@@ -208,5 +208,21 @@ test('a message lists three chains, then a count, and opens the one tapped', asy
     assert.deepEqual(opened, ['b']);
     await f.click('conversation-chain-lines-more-m1');
     assert.equal(f.doc.querySelectorAll('[data-debug-id^="conversation-chain-line-m1-"]').length, 5);
+  });
+});
+
+test('the chains panel asks for no lists until a chain is opened, however many chains made something', async () => {
+  const { ProjectChainsPanel } = await import('../src/ui/components/projects/ProjectChainsPanel.tsx');
+  const chains = Array.from({ length: 30 }, (_, i) => chain(`c${i}`, facts(`c${i}`, { total: 1, inProgress: 1 }, { artifacts: 3, prs: 2 })));
+  const data: any = { status: 'ready', groups: [], chainsById: new Map(chains.map(c => [c.chainId, c])), indicatorsOf: (c: any) => c.indicators, reload: () => {} };
+  const props: any = { projectId: 'p1', homeChainId: 'home', data, open: true, onOpenChange: () => {}, onOpenTab: () => {}, filterChainId: '', onFilter: () => {}, focus: null };
+  await mount(() => React.createElement(ProjectChainsPanel, props), async f => {
+    await f.wait(() => f.byId('project-chain-artifacts-c0'), 'counts');
+    assert.equal(f.byId('project-chain-artifacts-c0').textContent, '3 artifacts');
+    assert.equal(f.byId('project-chain-prs-c0').textContent, '2 PRs');
+    const lists = () => f.requests.filter((url: URL) => /\/artifacts$|\/prs$|\/tasks/.test(url.pathname));
+    assert.deepEqual(lists().map((url: URL) => [url.searchParams.get('project_id'), url.searchParams.get('limit')]), [['p1', '12']]);
+    await f.click('project-chain-artifacts-c0');
+    await f.wait(() => lists().some((url: URL) => url.searchParams.get('chain_id') === 'c0'), 'the opened chain loads its own');
   });
 });

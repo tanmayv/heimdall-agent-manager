@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Button, Drawer, Icon, IconButton, type IconName } from '@ui';
-import { useListArtifactsQuery } from '../../api/endpoints/artifacts';
+import { useLazyListArtifactsQuery, useListArtifactsQuery } from '../../api/endpoints/artifacts';
 import { useListChainPrsQuery } from '../../api/endpoints/delivery';
 import { useFetchTaskSummariesQuery } from '../../api/endpoints/tasks';
 import type { TaskWire } from '../../api/taskWire';
@@ -19,6 +19,9 @@ import {
 
 /** Resolved chains shown before "Show N more". */
 export const RESOLVED_LIMIT = 5;
+/** The project's newest artifacts on top; a chain's own are read when it is opened. */
+export const ARTIFACT_STRIP = 12;
+const CHAIN_ARTIFACT_LIMIT = 50;
 
 export type ProjectChains = ReturnType<typeof useChainGroups>;
 
@@ -76,16 +79,10 @@ function PanelBody({ projectId, homeChainId, data, isMobile = false, onOpenTab, 
   const chains = useMemo(() => [...data.chainsById.values()], [data.chainsById]);
   const groups = groupProjectChains(chains, data.indicatorsOf, homeChainId);
   const total = data.groups.reduce((sum, group) => sum + group.total, 0);
-  const artifactsQuery = useListArtifactsQuery({ projectId, limit: 100 }, { skip: !projectId });
+  const artifactsQuery = useListArtifactsQuery({ projectId, limit: ARTIFACT_STRIP }, { skip: !projectId });
   const artifacts: any[] = artifactsQuery.data?.artifacts || [];
-  const byChain = useMemo(() => {
-    const map = new Map<string, any[]>();
-    for (const artifact of artifacts) {
-      const id = String(artifact?.chain_id || artifact?.chainId || '');
-      if (id) map.set(id, [...(map.get(id) ?? []), artifact]);
-    }
-    return map;
-  }, [artifacts]);
+  const made = chains.reduce((sum, chain) => sum + (data.indicatorsOf(chain)?.artifacts ?? 0), 0);
+  useRefetchOnChange(artifactsQuery, data.status === 'ready' ? made : null);
   const openArtifact = (artifact: any) => onOpenTab({ type: 'artifact', artifactId: artifactId(artifact) }, artifactName(artifact));
 
   const flip = (set: ReadonlySet<string>, id: string) => {
@@ -119,7 +116,7 @@ function PanelBody({ projectId, homeChainId, data, isMobile = false, onOpenTab, 
           <GroupHeader id="artifacts" label="Artifacts" open={!shut.has('artifacts')} isMobile={isMobile} onToggle={() => setShut(s => flip(s, 'artifacts'))} />
           {shut.has('artifacts') ? null : (
             <ul aria-label="Artifacts" id="project-chains-artifacts" className="chat-scrollbar -mx-4 mb-2 flex gap-2 overflow-x-auto px-4 pb-2">
-              {artifacts.slice(0, 12).map(artifact => (
+              {artifacts.map(artifact => (
                 <li key={artifactId(artifact)} className="shrink-0">
                   <button type="button" data-debug-id={`project-chains-artifact-${artifactId(artifact)}`} onClick={() => openArtifact(artifact)}
                     className="flex h-[72px] w-[140px] flex-col justify-between rounded-[var(--radius-lg)] border border-subtle bg-surface-raised p-2.5 text-left hover:border-strong focus-visible:outline-none focus-visible:shadow-focus">
@@ -143,7 +140,6 @@ function PanelBody({ projectId, homeChainId, data, isMobile = false, onOpenTab, 
               <ul id={`project-chains-${group.id}`}>
                 {rows.map(row => (
                   <ChainRow key={row.chain.chainId} row={row} group={group.id} now={now} isMobile={isMobile}
-                    artifacts={byChain.get(row.chain.chainId) ?? []}
                     expanded={expanded.has(row.chain.chainId)} onToggle={() => setExpanded(s => flip(s, row.chain.chainId))}
                     filtered={filterChainId === row.chain.chainId}
                     onFilter={() => onFilter(filterChainId === row.chain.chainId ? '' : row.chain.chainId)}
@@ -174,6 +170,18 @@ function PanelBody({ projectId, homeChainId, data, isMobile = false, onOpenTab, 
   );
 }
 
+/** Counts arrive with the chains' live facts: when one changes, the list it counts is stale. */
+function useRefetchOnChange(query: { isUninitialized: boolean; refetch: () => unknown }, count: number | null) {
+  const before = useRef(count);
+  const { isUninitialized, refetch } = query;
+  useEffect(() => {
+    if (count === null || before.current === count) return;
+    const first = before.current === null;
+    before.current = count;
+    if (!first && !isUninitialized) void refetch();
+  }, [count, isUninitialized, refetch]);
+}
+
 function GroupHeader({ id, label, open, isMobile, onToggle }: { id: string; label: string; open: boolean; isMobile: boolean; onToggle: () => void }) {
   return (
     <button type="button" aria-expanded={open} aria-controls={`project-chains-${id}`} data-debug-id={`project-chains-toggle-${id}`} onClick={onToggle}
@@ -193,8 +201,8 @@ const TICKET_STATE: Record<BoardGroupKey, { label: string; tone: string }> = {
   finished: { label: 'Done', tone: 'text-success' },
 };
 
-function ChainRow({ row, group, now, isMobile, artifacts, expanded, onToggle, filtered, onFilter, onOpenTab, onOpenArtifact }: {
-  row: ProjectChainRow; group: ProjectChainGroupId; now: number; isMobile: boolean; artifacts: any[];
+function ChainRow({ row, group, now, isMobile, expanded, onToggle, filtered, onFilter, onOpenTab, onOpenArtifact }: {
+  row: ProjectChainRow; group: ProjectChainGroupId; now: number; isMobile: boolean;
   expanded: boolean; onToggle: () => void; filtered: boolean; onFilter: () => void;
   onOpenTab: ProjectChainsPanelProps['onOpenTab']; onOpenArtifact: (artifact: any) => void;
 }) {
@@ -203,8 +211,22 @@ function ChainRow({ row, group, now, isMobile, artifacts, expanded, onToggle, fi
   const bodyId = useId();
   const glyph = projectChainGlyph(chain, indicators);
   const line = projectChainLine(chain, indicators);
-  // A resolved chain asks for its pull requests only once it is opened.
-  const prs = useListChainPrsQuery({ chainId: id }, { skip: group === 'resolved' && !expanded }).data ?? [];
+  // The counts come with the chain's facts, so a closed row asks for nothing, except the
+  // number and link of an open chain's only pull request. Lists load when the row opens.
+  const prCount = indicators?.prs ?? 0;
+  const artifactCount = indicators?.artifacts ?? 0;
+  const prsQuery = useListChainPrsQuery({ chainId: id }, { skip: !prCount || !(expanded || (prCount === 1 && group !== 'resolved')) });
+  const prs = prsQuery.data ?? [];
+  const onlyPr = prCount === 1 ? prs[0] : undefined;
+  const artifactsQuery = useListArtifactsQuery({ chainId: id, limit: CHAIN_ARTIFACT_LIMIT }, { skip: !expanded || artifactCount < 2 });
+  const artifacts: any[] = artifactsQuery.data?.artifacts || [];
+  useRefetchOnChange(prsQuery, prCount);
+  useRefetchOnChange(artifactsQuery, artifactCount);
+  const [loadArtifacts] = useLazyListArtifactsQuery();
+  const openOnlyArtifact = async () => {
+    const found = (await loadArtifacts({ chainId: id, limit: 1 })).data?.artifacts?.[0];
+    if (found) onOpenArtifact(found);
+  };
   const ticketsQuery = useFetchTaskSummariesQuery({ chainId: id }, { skip: !expanded });
   const tasks = useMemo(() => (ticketsQuery.currentData?.tasks || []) as TaskWire[], [ticketsQuery.currentData?.tasks]);
   const keys = useMemo(() => ticketKeys(tasks), [tasks]);
@@ -212,13 +234,13 @@ function ChainRow({ row, group, now, isMobile, artifacts, expanded, onToggle, fi
   const openPr = (url: string) => window.open(url, '_blank', 'noopener,noreferrer');
   const outputs: { key: string; icon: IconName; label: string; onClick: () => void }[] = [];
   // Several of a kind are listed in the opened row, so their count shows only while it is closed.
-  if (prs.length === 1 || (prs.length && !expanded)) outputs.push({
-    key: 'prs', icon: 'git-pull-request', label: prs.length === 1 ? `PR #${prs[0].number}` : `${prs.length} PRs`,
-    onClick: () => (prs.length === 1 ? openPr(prs[0].url) : onToggle()),
+  if (prCount === 1 || (prCount && !expanded)) outputs.push({
+    key: 'prs', icon: 'git-pull-request', label: onlyPr ? `PR #${onlyPr.number}` : prCount === 1 ? '1 PR' : `${prCount} PRs`,
+    onClick: () => (onlyPr ? openPr(onlyPr.url) : onToggle()),
   });
-  if (artifacts.length === 1 || (artifacts.length && !expanded)) outputs.push({
-    key: 'artifacts', icon: 'file', label: artifacts.length === 1 ? '1 artifact' : `${artifacts.length} artifacts`,
-    onClick: () => (artifacts.length === 1 ? onOpenArtifact(artifacts[0]) : onToggle()),
+  if (artifactCount === 1 || (artifactCount && !expanded)) outputs.push({
+    key: 'artifacts', icon: 'file', label: artifactCount === 1 ? '1 artifact' : `${artifactCount} artifacts`,
+    onClick: () => (artifactCount === 1 ? void openOnlyArtifact() : onToggle()),
   });
   const hangs = outputs.length > 0 || ask;
   const item = `flex w-full items-baseline gap-3 rounded-[var(--radius-sm)] text-left text-body-sm text-primary hover:text-accent focus-visible:outline-none focus-visible:shadow-focus ${isMobile ? 'min-h-11 items-center' : 'py-1.5'}`;
