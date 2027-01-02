@@ -469,7 +469,9 @@ bridge_models_probe_command :: proc(provider, binary: string, launch_args: []str
 	case .Codex_App_Server:
 		append(&args, "app-server")
 	case .Pi_Rpc:
-		append(&args, "--offline", "--no-session", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--mode", "rpc")
+		// Extensions stay on: some providers (OpenCode Go) exist only through one,
+		// and agents run with them, so the list must match what can be launched.
+		append(&args, "--offline", "--no-session", "--no-mcp", "--no-skills", "--no-prompt-templates", "--mode", "rpc")
 		request = `{"id":"models","type":"get_available_models"}`
 	case .Copilot_Rpc:
 		append(&args, "--server", "--stdio")

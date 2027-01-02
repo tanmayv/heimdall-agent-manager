@@ -7,7 +7,6 @@ import type { TaskWire } from '../../api/taskWire';
 import type { AuxContent } from '../../store/auxTabId';
 import { buildRouteHash } from '../../utils/appLocation';
 import { VaultText } from '../vault/VaultText';
-import { maskVaultArmored } from '../../utils/vaultContent';
 import { openInAttentionTray } from '../chat/ChainSidePanel';
 import { boardGroupFor, keyFor, ticketKeys, ticketTabTitle, type BoardGroupKey } from '../tasks/ticketModel';
 import { useTicketClock } from '../tasks/useTicketClock';
@@ -69,12 +68,14 @@ export function ProjectChainsPanel(props: ProjectChainsPanelProps) {
 }
 
 const artifactId = (a: any) => String(a?.artifact_id || a?.artifactId || '');
-const artifactName = (a: any) => maskVaultArmored(String(a?.name || 'Artifact'));
+// The tab shows it decrypted (AuxTabStrip), so the sealed name is passed on as it is.
+const artifactName = (a: any) => String(a?.name || 'Artifact');
 
 function PanelBody({ projectId, homeChainId, data, isMobile = false, onOpenTab, filterChainId, onFilter, focus }: ProjectChainsPanelProps) {
   const now = useTicketClock();
-  const [shut, setShut] = useState<ReadonlySet<string>>(() => new Set(['idle']));
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
+  const [shut, setShut] = useState<ReadonlySet<string>>(() => new Set(['resolved']));
+  // On a phone the panel closes when a chain is picked; it comes back with that chain open.
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set(filterChainId ? [filterChainId] : []));
   const [allResolved, setAllResolved] = useState(false);
   const chains = useMemo(() => [...data.chainsById.values()], [data.chainsById]);
   const groups = groupProjectChains(chains, data.indicatorsOf, homeChainId);
@@ -89,6 +90,13 @@ function PanelBody({ projectId, homeChainId, data, isMobile = false, onOpenTab, 
     const next = new Set(set);
     if (next.has(id)) next.delete(id); else next.add(id);
     return next;
+  };
+
+  // Picking a chain shows its part of the chat and its tickets; picking it again shows everything.
+  const select = (id: string) => {
+    const off = filterChainId === id;
+    setExpanded(new Set(off ? [] : [id]));
+    onFilter(off ? '' : id);
   };
 
   // Opened from the chat: show the chain's group, expand it and bring it into view.
@@ -142,7 +150,7 @@ function PanelBody({ projectId, homeChainId, data, isMobile = false, onOpenTab, 
                   <ChainRow key={row.chain.chainId} row={row} group={group.id} now={now} isMobile={isMobile}
                     expanded={expanded.has(row.chain.chainId)} onToggle={() => setExpanded(s => flip(s, row.chain.chainId))}
                     filtered={filterChainId === row.chain.chainId}
-                    onFilter={() => onFilter(filterChainId === row.chain.chainId ? '' : row.chain.chainId)}
+                    onSelect={() => select(row.chain.chainId)}
                     onOpenTab={onOpenTab} onOpenArtifact={openArtifact} />
                 ))}
               </ul>
@@ -201,9 +209,9 @@ const TICKET_STATE: Record<BoardGroupKey, { label: string; tone: string }> = {
   finished: { label: 'Done', tone: 'text-success' },
 };
 
-function ChainRow({ row, group, now, isMobile, expanded, onToggle, filtered, onFilter, onOpenTab, onOpenArtifact }: {
+function ChainRow({ row, group, now, isMobile, expanded, onToggle, filtered, onSelect, onOpenTab, onOpenArtifact }: {
   row: ProjectChainRow; group: ProjectChainGroupId; now: number; isMobile: boolean;
-  expanded: boolean; onToggle: () => void; filtered: boolean; onFilter: () => void;
+  expanded: boolean; onToggle: () => void; filtered: boolean; onSelect: () => void;
   onOpenTab: ProjectChainsPanelProps['onOpenTab']; onOpenArtifact: (artifact: any) => void;
 }) {
   const { chain, indicators } = row;
@@ -253,10 +261,10 @@ function ChainRow({ row, group, now, isMobile, expanded, onToggle, filtered, onF
         {hangs ? <span aria-hidden="true" className="mb-3.5 mt-0.5 w-[17px] flex-1 translate-x-[8px] rounded-bl-[8px] border-b-[1.5px] border-l-[1.5px] border-strong" /> : null}
       </span>
       <div className="flex min-w-0 flex-1 flex-col">
-        <button type="button" aria-expanded={expanded} aria-controls={bodyId} data-debug-id={`project-chain-toggle-${id}`} onClick={onToggle}
+        <button type="button" aria-pressed={filtered} aria-controls={bodyId} data-debug-id={`project-chain-toggle-${id}`} onClick={onSelect}
           className={`w-full rounded-[var(--radius-sm)] text-left focus-visible:outline-none focus-visible:shadow-focus ${isMobile ? 'min-h-11' : ''}`}>
           <span className="flex items-baseline gap-2">
-            <span className="min-w-0 flex-1 truncate text-title text-primary"><VaultText value={chain.title} fallback={id} /></span>
+            <span className={`min-w-0 flex-1 truncate text-title ${filtered ? 'text-accent' : 'text-primary'}`}><VaultText value={chain.title} fallback={id} /></span>
             <span className="shrink-0 text-label tabular-nums text-muted">{projectChainMeta(chain, indicators, now)}</span>
             {indicators?.unreadOther ? <span role="img" aria-label="Unread messages from its agents" className="h-2 w-2 shrink-0 self-center rounded-full bg-accent" /> : null}
           </span>
@@ -289,10 +297,6 @@ function ChainRow({ row, group, now, isMobile, expanded, onToggle, filtered, onF
                 </button>
               )) : null}
               <div className="flex flex-wrap items-center gap-x-4">
-                <button type="button" aria-pressed={filtered} data-debug-id={`project-chain-filter-${id}`} onClick={onFilter}
-                  className={`rounded-[var(--radius-sm)] text-body-sm text-accent hover:underline focus-visible:outline-none focus-visible:shadow-focus ${isMobile ? 'min-h-11' : 'min-h-8'}`}>
-                  {filtered ? 'Show the whole chat' : 'Show only this in chat'}
-                </button>
                 <a href={buildRouteHash(`/chains/${encodeURIComponent(id)}`, '')} data-debug-id={`project-chain-open-${id}`}
                   className={`inline-flex items-center rounded-[var(--radius-sm)] text-body-sm text-muted hover:text-primary hover:underline focus-visible:outline-none focus-visible:shadow-focus ${isMobile ? 'min-h-11' : 'min-h-8'}`}>
                   Open chain page

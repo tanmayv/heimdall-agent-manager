@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import {
-  CHAIN_START_MS, chainsByMessage, groupProjectChains, messagesForChain, projectChainLine, projectChainMeta,
+  CHAIN_START_MS, chainsByMessage, groupProjectChains, messagesForChain, projectChainGlyph, projectChainLine, projectChainMeta,
   projectStatus, sidebarProjects,
 } from '../src/ui/components/projects/projectChains.ts';
 import type { ChainListItem } from '../src/ui/api/endpoints/tasks.ts';
@@ -50,6 +50,7 @@ test('a chain row says its state in words, its progress without cancelled ticket
   assert.equal(line('later'), 'Not started');
   assert.equal(line('stuck'), '1 ticket blocked');
   assert.equal(line('done'), '');
+  assert.notEqual(projectChainGlyph({ status: 'cancelled' }, undefined).icon, projectChainGlyph({ status: 'completed' }, undefined).icon, 'cancelled is not ticked off');
   assert.equal(projectChainMeta(by.get('work')!, by.get('work')!.indicators, NOW), '2/4 · 4m');
   assert.equal(projectChainMeta(by.get('done')!, by.get('done')!.indicators, NOW), '4m');
 });
@@ -225,4 +226,62 @@ test('the chains panel asks for no lists until a chain is opened, however many c
     await f.click('project-chain-artifacts-c0');
     await f.wait(() => lists().some((url: URL) => url.searchParams.get('chain_id') === 'c0'), 'the opened chain loads its own');
   });
+});
+
+test('picking a chain shows its part of the chat and its tickets; picking it again shows everything', async () => {
+  const { ProjectChainsPanel } = await import('../src/ui/components/projects/ProjectChainsPanel.tsx');
+  const chains = ['a', 'b'].map(id => chain(id, facts(id, { total: 1, inProgress: 1 })));
+  const data: any = { status: 'ready', groups: [], chainsById: new Map(chains.map(c => [c.chainId, c])), indicatorsOf: (c: any) => c.indicators, reload: () => {} };
+  const picked: string[] = [];
+  const Host = () => {
+    const [filterChainId, setFilter] = React.useState('');
+    return React.createElement(ProjectChainsPanel, { projectId: 'p1', homeChainId: 'home', data, open: true, onOpenChange: () => {}, onOpenTab: () => {}, filterChainId, onFilter: (id: string) => { picked.push(id); setFilter(id); }, focus: null } as any);
+  };
+  await mount(() => React.createElement(Host), async f => {
+    const state = (id: string) => [f.byId(`project-chain-toggle-${id}`).getAttribute('aria-pressed'), Boolean(f.byId(`project-chain-open-${id}`))];
+    await f.click('project-chain-toggle-a');
+    assert.deepEqual(state('a'), ['true', true]);
+    await f.click('project-chain-toggle-b');
+    assert.deepEqual([state('a'), state('b')], [['false', false], ['true', true]]);
+    await f.click('project-chain-toggle-b');
+    assert.deepEqual(state('b'), ['false', false]);
+    assert.deepEqual(picked, ['a', 'b', '']);
+  });
+});
+
+test('the panel steps aside when the chat gets too narrow and comes back with the room', async () => {
+  const state = await import('../src/ui/components/chat/chainPanelState.ts');
+  const { useChainPanelRoom, CHAIN_PANEL_ROOM } = await import('../src/ui/components/chat/useChainPanelRoom.ts');
+  let width = CHAIN_PANEL_ROOM + 100;
+  let resized = () => {};
+  const prior = (globalThis as any).ResizeObserver;
+  (globalThis as any).ResizeObserver = class { constructor(cb: () => void) { resized = cb; } observe() {} disconnect() {} };
+  const Row = () => {
+    const ref = useChainPanelRoom(false);
+    const open = state.useChainPanelOpen(false);
+    const [loaded, setLoaded] = React.useState(false);
+    const row = React.useCallback((el: any) => { if (el) Object.defineProperty(el, 'clientWidth', { configurable: true, get: () => width }); ref(el); }, [ref]);
+    // The chat's row is not there while the conversation loads.
+    if (!loaded) return React.createElement('button', { 'data-debug-id': 'load', onClick: () => setLoaded(true) });
+    return React.createElement('div', { ref: row, 'data-debug-id': 'row' }, open ? 'open' : 'closed');
+  };
+  const { act } = React as any;
+  try {
+    await mount(() => React.createElement(Row), async f => {
+      const to = (px: number) => act(async () => { width = px; resized(); });
+      await f.click('load');
+      assert.equal(f.byId('row').textContent, 'open');
+      await to(600);
+      assert.equal(f.byId('row').textContent, 'closed');
+      await act(async () => state.toggleChainPanel(false));
+      assert.equal(f.byId('row').textContent, 'open', 'asking for it shows it anyway');
+      await act(async () => state.toggleChainPanel(false));
+      await to(1200);
+      assert.equal(f.byId('row').textContent, 'closed', 'closed by the user stays closed');
+      await act(async () => state.toggleChainPanel(false));
+      await to(600);
+      await to(1200);
+      assert.equal(f.byId('row').textContent, 'open');
+    });
+  } finally { (globalThis as any).ResizeObserver = prior; }
 });

@@ -4,7 +4,8 @@ import { ProjectChainsPanel } from '../projects/ProjectChainsPanel';
 import { ChainLines } from '../projects/ChainLines';
 import { useChainGroups } from '../projects/useChainGroups';
 import { chainsByMessage, groupProjectChains, messagesForChain, projectChainGroup } from '../projects/projectChains';
-import { setChainPanelOpen, showChainPanelForChain, toggleChainPanel, useChainPanelOpen } from '../chat/chainPanelState';
+import { setChainPanelOpen, showChainPanelForChain, useChainPanelOpen } from '../chat/chainPanelState';
+import { useChainPanelRoom } from '../chat/useChainPanelRoom';
 import { overviewBadge, overviewButtonLabel } from '../chat/chainPanelModel';
 import { useCallManager, voiceSentId } from '../voice/CallProvider';
 import type { VoiceInput } from '../../services/voice/CallManager';
@@ -1052,6 +1053,8 @@ export function AgentChatPane({
 
   // Chain overview beside the conversation (desktop column / mobile sheet).
   const chainPanelOpen = useChainPanelOpen(isMobile);
+  const chainPanelRowRef = useChainPanelRoom(isMobile);
+  const openChainPanel = (open: boolean) => setChainPanelOpen(isMobile, open);
   const chainPanel = useChainPanelData(isAuxSubagent ? '' : chainId);
   useEffect(() => {
     if (!isMobile && !isAuxSubagent && chainId) showChainPanelForChain(chainId);
@@ -1523,6 +1526,9 @@ export function AgentChatPane({
     startupStatus: String(instance?.startup_status || ''),
     pending: (Object.values(runtimeConfig.lifecycle.pending)[0] as LifecycleAction | undefined) ?? null,
     lastResult: runtimeConfig.lastResult,
+    lastError: instance?.last_error,
+    provider: runtimeConfig.instanceProvider,
+    bridgeLabel: runtimeConfig.bridgeLabel,
     operation,
     operationJustFinished,
   });
@@ -1530,6 +1536,7 @@ export function AgentChatPane({
     if (id === 'restart_now') void runtimeConfig.applyFlow.restartNow();
     else if (id === 'retry') void runtimeConfig.applyFlow.retry();
     else if (id === 'force_stop') void forceRuntime('stop');
+    else if (id === 'restart') void (needsStart ? toggleRuntime() : runtimeConfig.restartRuntime());
     else {
       const last = runtimeConfig.lastResult?.action;
       if (last === 'restart') void runtimeConfig.restartRuntime();
@@ -1596,6 +1603,7 @@ export function AgentChatPane({
   useEffect(() => { setChainFilter(''); setChainFocus(null); }, [conversationId, focusMessageId]);
   const filterChainId = isProjectChat ? chainFilter : '';
   const filterChain = filterChainId ? projectChains.chainsById.get(filterChainId) : undefined;
+  const filterTitle = useDecryptedText(filterChain?.title).text || 'this chain';
   const shownMessages = useMemo(
     () => (filterChainId ? messagesForChain(transcriptMessages, filterChainId) : transcriptMessages),
     [filterChainId, transcriptMessages],
@@ -1613,7 +1621,7 @@ export function AgentChatPane({
           const chain = projectChains.chainsById.get(id)!;
           return { chainId: id, title: chain.title, working: place === 'below' && projectChainGroup(chain, projectChains.indicatorsOf(chain)) === 'working' };
         })}
-        onOpen={id => { setChainFocus({ chainId: id, nonce: Date.now() }); setChainPanelOpen(isMobile, true); }} />
+        onOpen={id => { setChainFocus({ chainId: id, nonce: Date.now() }); openChainPanel(true); }} />
     );
   };
   const overview = useMemo(() => {
@@ -2270,7 +2278,7 @@ export function AgentChatPane({
           voiceRecordingInline
             ? 'Listening…'
             : filterChain
-            ? `Message about ${maskVaultArmored(filterChain.title)}`
+            ? `Message about ${filterTitle}`
             : isMobile
             ? 'Message the agent…'
             : 'Message the agent… (Cmd/Ctrl+Enter to send)'
@@ -2970,7 +2978,7 @@ export function AgentChatPane({
               aria-label={overviewLabel}
               title={overviewLabel}
               aria-pressed={chainPanelOpen}
-              onClick={() => toggleChainPanel(isMobile)}
+              onClick={() => openChainPanel(!chainPanelOpen)}
               className={`relative grid ${chromeIconButtonSizeClass(isMobile)} shrink-0 place-items-center transition-colors ${
                 chainPanelOpen && !isMobile ? 'bg-neutral-soft text-primary' : 'text-muted hover:bg-neutral-soft hover:text-primary'
               }`}
@@ -2998,7 +3006,7 @@ export function AgentChatPane({
       ) : null}
 
       {/* Transcript + Composer Dock, with the chain overview beside it (below the header). */}
-      <div className="flex min-h-0 min-w-0 flex-1">
+      <div ref={chainPanelRowRef} className="flex min-h-0 min-w-0 flex-1">
       <div
         data-debug-id="conversation-thread-transcript"
         className={`relative flex w-full min-h-0 min-w-0 max-w-full flex-1 flex-col overflow-x-hidden p-0 sm:px-4 sm:py-3`}
@@ -3118,7 +3126,7 @@ export function AgentChatPane({
           data={projectChains}
           isMobile={isMobile}
           open={chainPanelOpen}
-          onOpenChange={(open) => setChainPanelOpen(isMobile, open)}
+          onOpenChange={openChainPanel}
           onOpenTab={openAux}
           filterChainId={filterChainId}
           onFilter={setChainFilter}
@@ -3129,7 +3137,7 @@ export function AgentChatPane({
           chainId={chainId}
           isMobile={isMobile}
           open={chainPanelOpen}
-          onOpenChange={(open) => setChainPanelOpen(isMobile, open)}
+          onOpenChange={openChainPanel}
           agentInstanceId={agentInstanceId}
           showExplorer={projectVcsEnabled}
           onOpenTab={openAux}

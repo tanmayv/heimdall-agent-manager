@@ -189,6 +189,16 @@ test_err_proto_status_report_records_and_clears_last_error :: proc(t: ^testing.T
 	saved, _, _ = apply_bridge_status_report(&svc, "brg_1", "inst_lf", 4, "running", "idle")
 	testing.expect_value(t, saved.last_error_json, "")
 	domain.agent_instance_destroy(&saved)
+
+	// A start blocked on a sign-in says so, once, until the agent runs.
+	for seq in 5 ..= 6 {
+		saved, _, _ = apply_bridge_status_report(&svc, "brg_1", "inst_lf", seq, "blocked", "idle", error_json = err_json)
+		testing.expect(t, strings.contains(saved.last_error_json, `"cause":"provider_not_logged_in"`) && strings.contains(saved.last_error_json, `"attempt":1`), saved.last_error_json)
+		domain.agent_instance_destroy(&saved)
+	}
+	saved, _, _ = apply_bridge_status_report(&svc, "brg_1", "inst_lf", 7, "running", "idle")
+	testing.expect_value(t, saved.last_error_json, "")
+	domain.agent_instance_destroy(&saved)
 }
 
 // A failed stop puts the instance back to the status the bridge restored instead of

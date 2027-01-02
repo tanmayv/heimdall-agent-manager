@@ -1807,6 +1807,11 @@ agent_action_start_success_handler :: proc(ctx: rawptr, req: Request) -> Respons
 	// The system banner moves last_message_at/unread_count; it gets the id-only
 	// message_created hint (no preview, no toast) so sidebars stay current.
 	if conv_ok && note_saved do publish_chat_message_created(h.event_bus, conv, startup_note)
+	// A message an earlier ACP run took but never ran (a failed sign-in, then a
+	// switch to a terminal provider) is unread again before the notice looks for it.
+	if conv_ok && note_saved {
+		if rerr := content_service.reconcile_unread_for_pty(h.content, inst); rerr.code != .None do fmt.println("unread reconcile failed", inst.agent_instance_id, rerr.message)
+	}
 	// Only re-notify for genuinely unread inbound messages (the banner itself
 	// is never announced as "New message from user").
 	if conv_ok && note_saved do content_service.notify_newest_unread(h.content, auth, conv)

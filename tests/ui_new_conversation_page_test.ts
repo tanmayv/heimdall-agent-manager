@@ -47,7 +47,7 @@ type Ctx = {
 };
 
 async function withPage(
-  setup: { bridges?: any[]; projects?: any[]; prefs?: Record<string, unknown>; reducedMotion?: boolean; storage?: Record<string, string>; failPreferenceWrites?: boolean; width?: number; sessions?: any[]; failShellList?: boolean; shellListDelay?: number; failShellStart?: boolean; /** How many uploads fail before one works. */ failArtifacts?: number },
+  setup: { bridges?: any[]; projects?: any[]; prefs?: Record<string, unknown>; reducedMotion?: boolean; storage?: Record<string, string>; failPreferenceWrites?: boolean; width?: number; sessions?: any[]; failShellList?: boolean; shellListDelay?: number; failShellStart?: boolean; /** How many uploads fail before one works. */ failArtifacts?: number; providers?: any },
   run: (ctx: Ctx) => Promise<void>,
 ) {
   const { JSDOM } = await import('jsdom');
@@ -127,7 +127,7 @@ async function withPage(
     else if (/\/bridges\/[^/]+\/fs$/.test(path)) data = { ok: true, path: new URL(url, 'http://localhost').searchParams.get('path') || '/srv', root: '/srv', parent: '', entries: [{ name: '.git', is_dir: true, hidden: true }], truncated: false };
     else if (/\/bridges\/[^/]+\/fs\/file$/.test(path)) data = { ok: false, path: '', viewable: false, error: { code: 'not_found', cause: 'path_not_found', message: 'Path does not exist' } };
     else if (path.endsWith('/bridges')) data = { bridges };
-    else if (path.endsWith('/provider-status')) data = PROVIDERS;
+    else if (path.endsWith('/provider-status')) data = setup.providers ?? PROVIDERS;
     else if (path.endsWith('/bridge-support')) data = { entries: [] };
     else if (path.endsWith('/templates')) data = [];
     else if (path.endsWith('/me/experiments')) data = { flags: {} };
@@ -719,5 +719,41 @@ test('shell cold start without connected bridges still permits reopening a sessi
     assert.match(q(ctx.doc, 'new-shell-session-sh_offline')!.textContent!, /Status unknown/);
     await click(ctx, q(ctx.doc, 'new-shell-session-sh_offline'));
     assert.deepEqual(ctx.launched, ['sh_offline']);
+  });
+});
+
+const TWO_PROVIDERS = {
+  bridge_id: 'b_river',
+  providers: [
+    ...PROVIDERS.providers,
+    { provider: 'pi', enabled: true, state: 'present', catalog_state: 'active', models: [{ model_id: 'first', state: 'active' }, { model_id: 'opencode-go/glm', state: 'active' }] },
+  ],
+};
+const lastUsed = (model: string, provider = 'pi', bridge_id = 'b_river') => ({ bridge_id, provider, provider_profile: '', model, provider_group_id: '', provider_group_strategy: '' });
+
+test('a machine starts with the provider and model last used on it, also when the coordinator starts by itself', async () => {
+  const { setProjectStart } = await import('../src/ui/components/projects/newProject.ts');
+  await withPage({ providers: TWO_PROVIDERS, prefs: { runtimes: [lastUsed('opus', 'claude', 'b_dawn'), lastUsed('opencode-go/glm')] } }, async (ctx) => {
+    ctx.win.location.hash = '#/new?intent=agent&project_id=p_ham&coordinator=1';
+    setProjectStart({ projectId: 'p_ham', body: 'Redo onboarding', artifacts: [], bridgeId: 'b_river', auto: true });
+    await ctx.render();
+    await until(ctx, () => ctx.launched.length > 0, 'launched');
+    const sent = posts(ctx, '/chats')[0].body;
+    assert.deepEqual([sent.provider, sent.model], ['pi', 'opencode-go/glm']);
+    assert.ok(!ctx.calls.some((c) => c.method === 'PATCH' && c.body?.runtime), 'already remembered');
+  });
+});
+
+test('a model the machine no longer offers falls back to that provider, and what was used is remembered', async () => {
+  await withPage({ providers: TWO_PROVIDERS, prefs: { runtimes: [lastUsed('gone')] } }, async (ctx) => {
+    await ctx.render();
+    await until(ctx, () => issuesText(ctx.doc) === '' && Boolean(q(ctx.doc, 'new-convo-composer-input')), 'hydration');
+    await type(ctx, q(ctx.doc, 'new-convo-composer-input'), 'Hello');
+    await click(ctx, sendButton(ctx.doc));
+    await until(ctx, () => ctx.launched.length > 0, 'launched');
+    await ctx.settle();
+    const sent = posts(ctx, '/chats')[0].body;
+    assert.deepEqual([sent.provider, sent.model], ['pi', 'first']);
+    assert.deepEqual(ctx.calls.filter((c) => c.method === 'PATCH' && c.body?.runtime).map((c) => c.body.runtime), [lastUsed('first')]);
   });
 });

@@ -27,6 +27,8 @@ import platform "odin_test:hub/platform"
 import jsonx "odin_test:lib/jsonx"
 
 Agent_Service :: struct {
+	// The owner's launch preferences (the last provider and model per machine).
+	users: ^iface.User_Repository,
 	entitlements: domain.Entitlement_Lookup,
 	// The remote-bridge lifecycle (C4.1): placement reads it for kind=remote bridges
 	// and choose_bridge. nil: every bridge stays on the live-connection rule.
@@ -1603,7 +1605,15 @@ apply_bridge_status_report :: proc(service: ^Agent_Service, bridge_id, instance_
 		// instance remains blocked or stopped on that run (REQ-DET-5); any
 		// other state clears it as before.
 		keep := (inst.runtime_status == "blocked" || inst.runtime_status == "stopped") && strings.contains(inst.last_error_json, `"provider_group_exhausted"`)
-		if acp_failed_closed && !keep {
+		if inst.runtime_status == "blocked" && error_json != "" && !keep {
+			// A blocked start says why (the provider needs a sign-in, ...). The same
+			// report repeated is not another attempt.
+			if prior_runtime != "blocked" || inst.last_error_json == "" {
+				recorded := instance_last_error_record(inst.last_error_json, error_json)
+				if len(inst.last_error_json) > 0 do delete(inst.last_error_json)
+				inst.last_error_json = recorded
+			}
+		} else if acp_failed_closed && !keep {
 			// A failed ACP runtime stays explained while it is stopped; a
 			// repeated report of the same stop does not count another attempt.
 			if prior_runtime != "stopped" || inst.last_error_json == "" {

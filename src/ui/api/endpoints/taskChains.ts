@@ -125,7 +125,7 @@ export interface EffectivePlacement {
   bridge_source: string;
   provider: string;
   model: string;
-  /** agent_override | bridge_default | fleet | bridge_override | catalog_default | none */
+  /** agent_override | bridge_default | fleet | bridge_override | last_used | catalog_default | none */
   model_source: string;
 }
 

@@ -49,9 +49,9 @@ export function projectChainLine(chain: Pick<ChainListItem, 'status'>, ind: Chai
   }
   if (t.blocked) return `${plural(t.blocked, 'ticket')} blocked`;
   if (t.inProgress + t.inReview > 0) return 'Waiting for an agent';
-  if (!t.total) return 'No tickets yet';
+  if (!t.total) return 'Not started';
   if (t.done + t.cancelled === t.total) return 'All tickets done';
-  return t.ready ? `${t.ready} up next` : 'Not started';
+  return t.ready ? `${t.ready} up next` : t.done ? 'Nothing in progress' : 'Not started';
 }
 
 export function projectChainGlyph(chain: Pick<ChainListItem, 'status'>, ind: ChainIndicators | undefined) {
@@ -59,9 +59,10 @@ export function projectChainGlyph(chain: Pick<ChainListItem, 'status'>, ind: Cha
   if (group === 'waiting') return { ...VERDICT_META.needs_you };
   if (group === 'working') return { ...VERDICT_META.running };
   if (group === 'resolved') {
+    if (chain.status === 'cancelled') return { icon: 'close' as const, tone: 'text-muted', label: 'Cancelled' };
     return chain.status === 'completed' || chain.status === 'done'
       ? { ...VERDICT_META.done, label: 'Done' }
-      : { ...VERDICT_META.done, tone: 'text-muted', label: chain.status === 'cancelled' ? 'Cancelled' : 'Closed' };
+      : { ...VERDICT_META.done, tone: 'text-muted', label: 'Closed' };
   }
   return ind?.tasks.blocked ? { ...VERDICT_META.blocked } : { ...VERDICT_META.idle };
 }

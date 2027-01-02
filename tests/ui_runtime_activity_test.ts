@@ -48,3 +48,14 @@ test('failures are amber with the one action that helps', () => {
   const start = line({ runtimeStatus: 'stopped', lastResult: { action: 'start', result: { status: 'failed', error: null, message: 'Bridge offline' } } })!;
   assert.deepEqual([start.tone, start.text, start.action?.id], ['warning', "Couldn't start the agent: Bridge offline", 'try_again']);
 });
+
+test('an agent whose provider is signed out says so, where, and what to do', () => {
+  const lastError = { cause: 'acp_auth_required', fault_kind: 'auth_required' };
+  const said = line({ runtimeStatus: 'blocked', lastError, provider: 'pi', bridgeLabel: 'MacBook' })!;
+  assert.match(said.text, /is not signed in on MacBook\. Sign in there, then restart the agent/);
+  assert.equal(said.tone, 'warning');
+  assert.equal(said.action?.id, 'restart');
+  assert.equal(line({ runtimeStatus: 'running', lastError }), null, 'an old error says nothing once it runs');
+  assert.equal(line({ runtimeStatus: 'blocked', lastError, pending: 'restart' })?.text, 'Stopping agent…');
+  assert.equal(line({ runtimeStatus: 'failed', lastError: { cause: 'spawn_failed' } }), null);
+});

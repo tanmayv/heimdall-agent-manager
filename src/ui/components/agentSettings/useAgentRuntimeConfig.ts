@@ -30,6 +30,7 @@ import {
   useUpdateBridgeMutation,
   type AcpAvailabilityFix,
 } from '../../api/endpoints/bridgeSupport';
+import { useSaveLaunchRuntimeMutation } from '../../api/endpoints/conversationLaunch';
 import { useFetchProjectQuery } from '../../api/endpoints/projects';
 import { useListProviderGroupsQuery, type ProviderGroupEntry } from '../../api/endpoints/providerGroups';
 import { runtimeTransportOr } from '../../api/runtimeTransport';
@@ -37,6 +38,7 @@ import { lifecycleResult, useAgentLifecycle, type LifecycleAction, type Lifecycl
 import { conversationConfigurationIssues } from '../../utils/conversationConfigurationValidity';
 import { runtimeStateFromStatus } from '../ui/patterns/RuntimeChip';
 import { effectivePermissionMode, permissionToggleRequest } from '../workbench/permissionToggleModel';
+import { launchRuntimeOf, sameLaunchRuntime } from '../chat/launcher/launchRuntime';
 import type { ForceAction } from './ForceStopDialog';
 import { providerDisplayName } from './RuntimeSection';
 import {
@@ -380,6 +382,14 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
 
   // ---- The panel's Apply flow (useApplyAgentSettings.ts).
   const [cancelInstanceConfiguration] = useCancelInstanceConfigurationMutation();
+  // New chats on this machine start on the provider and model last used there.
+  const [saveLaunchRuntime] = useSaveLaunchRuntimeMutation();
+  function rememberRuntime(to: { bridge_id: string; provider: string; provider_profile?: string; model: string; provider_group_id?: string; provider_group_strategy?: string }) {
+    const next = launchRuntimeOf({ bridgeId: to.bridge_id, provider: to.provider, providerProfile: to.provider_profile, model: to.model, providerGroupId: to.provider_group_id, providerGroupStrategy: to.provider_group_strategy });
+    const now = launchRuntimeOf({ ...currentConfig });
+    // A change of connection or permissions alone is not a choice of model.
+    if (next && !sameLaunchRuntime(next, now)) void saveLaunchRuntime(next);
+  }
   const applyFlow = useApplyAgentSettings({
     instanceId: agentInstanceId,
     projectId: destinationProjectId,
@@ -392,7 +402,7 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
     operation,
     labels: { bridgeLabel: bridgeLabelOf, providerLabel: providerLabelOf, groupLabel: groupLabelOf },
     // The footer shows the outcome; the Runtime card's inline message would repeat it.
-    reconfigure: async (args) => { lastAction.current = null; const result = await lifecycle.reconfigure(args); setReconfigStatus(''); return result; },
+    reconfigure: async (args) => { lastAction.current = null; const result = await lifecycle.reconfigure(args); setReconfigStatus(''); if (result.status === 'accepted') rememberRuntime(args); return result; },
     retry: async (args) => { lastAction.current = null; const result = await lifecycle.retry(args); setReconfigStatus(''); return result; },
     cancel: (args) => lifecycleResult('reconfigure', () => cancelInstanceConfiguration(args).unwrap()),
     refetchInstance: () => { if (!instanceQuery.isUninitialized) void instanceQuery.refetch(); },
@@ -561,6 +571,7 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
     });
     finishConfigurationIntent(result);
     if (result.status === 'accepted') {
+      rememberRuntime({ bridge_id: destinationBridgeId, provider: nextProvider, provider_profile: effectiveProfile, model: nextModel });
       setAcceptedOperation(result.data);
       setReconfigStatus('');
     }

@@ -10,7 +10,10 @@ import iface "odin_test:hub/repository/iface"
 Conversation_Launch_Preferences :: struct {
  agent_id, project_id, bridge_id: string,
  favorite_agent_ids, pinned_agent_ids: []string,
+ // The provider and model last picked on each machine, newest first.
+ runtimes: []domain.Launch_Runtime,
 }
+MAX_LAUNCH_RUNTIMES :: 32
 launch_preferences_read :: proc(service: ^User_Service, owner: string) -> (Conversation_Launch_Preferences, domain.Domain_Error) {
  payload, err := iface.launch_preferences_get(service.users, owner)
  if err.code != .None do return {}, err
@@ -81,6 +84,25 @@ set_launch_selection :: proc(service: ^User_Service, auth: contracts.Auth_Contex
   prefs.bridge_id = value
  case: return {}, false, domain.domain_error(.Validation_Failed, "unknown launch selection field")
  }
+ saved, save_err := launch_preferences_write(service, auth.user_id, prefs)
+ return prefs, saved, save_err
+}
+// set_launch_runtime remembers the provider and model picked on one machine.
+set_launch_runtime :: proc(service: ^User_Service, auth: contracts.Auth_Context, runtime: domain.Launch_Runtime) -> (Conversation_Launch_Preferences, bool, domain.Domain_Error) {
+ if !contracts.is_user_auth(auth) do return {}, false, domain.domain_error(.Forbidden, "user authentication is required")
+ if runtime.bridge_id == "" || (runtime.provider_group_id == "" && (runtime.provider == "" || runtime.model == "")) do return {}, false, domain.domain_error(.Validation_Failed, "a machine, a provider and a model are required")
+ for v in ([]string{runtime.bridge_id, runtime.provider, runtime.provider_profile, runtime.model, runtime.provider_group_id, runtime.provider_group_strategy}) do if len(v) > 256 do return {}, false, domain.domain_error(.Validation_Failed, "launch runtime value is too long")
+ bridge, found, get_err := iface.bridge_get_bridge(service.bridges, runtime.bridge_id)
+ if !found do return {}, false, get_err
+ defer domain.bridge_destroy(&bridge)
+ if string(bridge.owner_user_id) != auth.user_id || bridge.status == .Revoked do return {}, false, domain.domain_error(.Not_Found, "bridge not found")
+ lock_tok := dbt.timed_lock(&service.launch_preferences_mutex, .Launch_Prefs); defer dbt.timed_unlock(&service.launch_preferences_mutex, .Launch_Prefs, lock_tok)
+ prefs, err := launch_preferences_read(service, auth.user_id)
+ if err.code != .None do return {}, false, err
+ runtimes := make([dynamic]domain.Launch_Runtime, context.temp_allocator)
+ append(&runtimes, runtime)
+ for r in prefs.runtimes do if r.bridge_id != runtime.bridge_id && len(runtimes) < MAX_LAUNCH_RUNTIMES do append(&runtimes, r)
+ prefs.runtimes = runtimes[:]
  saved, save_err := launch_preferences_write(service, auth.user_id, prefs)
  return prefs, saved, save_err
 }

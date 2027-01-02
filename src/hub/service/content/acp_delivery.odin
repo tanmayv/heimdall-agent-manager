@@ -170,6 +170,30 @@ settle_read_inputs :: proc(repo: ^iface.Content_Repository, instance, now: strin
 	return {}
 }
 
+// An ACP run that never got as far as a turn (a refused sign-in) can have taken
+// an input from the Hub, which marks it read, without reporting it. Such a row
+// stays "sent" and unbound; with no record that an agent read or was given the
+// message, the next run has to get it.
+reopen_admitted_inputs :: proc(repo: ^iface.Content_Repository, instance: string) -> domain.Domain_Error {
+	if !iface.content_reply_origin_supported(repo) do return {}
+	open, err := iface.content_list_open_input_deliveries(repo, "", instance)
+	if err.code != .None || len(open) == 0 do return err
+	consumed := make(map[string]bool, allocator = context.temp_allocator)
+	listed := make(map[string]bool, allocator = context.temp_allocator)
+	for row in open {
+		if row.state != "sent" || row.launch_epoch != "" || row.agent_read_at != "" do continue
+		if !listed[row.conversation_id] {
+			listed[row.conversation_id] = true
+			rows, list_err := iface.content_list_input_consumptions(repo, domain.User_ID(row.owner_user_id), row.conversation_id, 0)
+			if list_err.code != .None do return list_err
+			for c in rows do consumed[c.message_id] = true
+		}
+		if consumed[row.message_id] do continue
+		if flag_err := iface.content_set_message_delivery_flags(repo, row.message_id, "", true); flag_err.code != .None do return flag_err
+	}
+	return {}
+}
+
 // PTY has no input-state report to trigger the old ACP ledger's carryover.
 reconcile_unread_for_pty :: proc(s: ^Content_Service, expected: domain.Agent_Instance) -> domain.Domain_Error {
 	if expected.runtime_transport != "pty" || expected.launch_epoch == "" do return {}
@@ -182,6 +206,7 @@ reconcile_unread_for_pty :: proc(s: ^Content_Service, expected: domain.Agent_Ins
 	// Before the carryover, so it never reopens an input the agent has read.
 	if settle_err := settle_read_inputs(&uow.repos.content,inst.agent_instance_id,platform.clock_now(s.clock)); settle_err.code != .None do return settle_err
 	if fix_err := reconcile_prior_input_epoch(&uow.repos.content,inst.agent_instance_id,inst.launch_epoch,platform.clock_now(s.clock),nil); fix_err.code != .None do return fix_err
+	if open_err := reopen_admitted_inputs(&uow.repos.content,inst.agent_instance_id); open_err.code != .None do return open_err
 	_, commit_err := iface.unit_of_work_commit(&uow)
 	uow.ctx = nil
 	return commit_err

@@ -770,6 +770,7 @@ const BRIDGE_SOURCE_TEXT: Record<string, string> = {
 const MODEL_SOURCE_TEXT: Record<string, string> = {
   fleet: 'set on this fleet row',
   bridge_override: 'set for this bridge',
+  last_used: 'last used on this machine',
   catalog_default: 'default for this bridge',
 };
 

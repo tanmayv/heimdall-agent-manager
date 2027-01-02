@@ -746,7 +746,7 @@ function patchInstanceCachesFromSummary(dispatch: any, instanceId: string, summa
     // runtime transition into failure (or out of a state that holds an error) changes
     // it, and the failure notice needs the reason: refetch that one instance.
     const nextStatus = summary.runtime_status === undefined ? undefined : String(summary.runtime_status || '');
-    if (nextStatus !== undefined && nextStatus !== String(instance.runtime_status || '') && (nextStatus === 'failed' || instance.last_error)) {
+    if (nextStatus !== undefined && nextStatus !== String(instance.runtime_status || '') && (nextStatus === 'failed' || nextStatus === 'blocked' || instance.last_error)) {
       errorStale = true;
     }
     for (const field of INSTANCE_SUMMARY_FIELDS) {

@@ -35,7 +35,7 @@ export interface RuntimeSectionViewInput {
 
 export interface RuntimeSectionView {
   state: RuntimePillState;
-  label: 'Running' | 'Restarting' | 'Stopped';
+  label: 'Running' | 'Restarting' | 'Stopped' | 'Blocked';
   tone: Tone;
   detail: string;
 }
@@ -93,6 +93,9 @@ export function runtimeSectionView(input: RuntimeSectionViewInput): RuntimeSecti
   }
   if (startup === 'starting' || status === 'starting' || status === 'pending') {
     return { state: 'restarting', label: 'Restarting', tone: 'info', detail: 'Starting…' };
+  }
+  if (status === 'blocked') {
+    return { state: 'stopped', label: 'Blocked', tone: 'warning', detail: 'The provider needs you before it can run' };
   }
   const uptime = formatUptime(input.startedAt, now);
   const suffix = uptime ? ` · up ${uptime}` : '';

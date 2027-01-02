@@ -273,6 +273,39 @@ test_start_success_preserves_original_user_message_timestamp :: proc(t: ^testing
 	testing.expect_value(t,hits,1)
 }
 
+// The first message of a chat whose ACP run failed at sign-in: the bridge had
+// taken it (read_at is set), but no agent saw it. Switched to a terminal
+// provider, the new run is told about it and can read it.
+@(test)
+test_start_success_recovers_a_message_a_failed_acp_run_took :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	for state in ([]string{"queued", "sent"}) {
+		c := coordinator_wake_fixture(t); defer coordinator_wake_fixture_destroy(c)
+		_, saved, _ := iface.content_save_conversation(&c.content_repo, {conversation_id="chat_sender",owner_user_id=c.f.owner,
+			agent_id="agt_wire_tb2",agent_instance_id=c.f.instance_id,title="Sender",created_at="now",updated_at="now"})
+		testing.expect(t,saved)
+		_, saved, _ = iface.content_save_message(&c.content_repo,{message_id="msg_first",conversation_id="chat_sender",
+			owner_user_id=c.f.owner,direction="user_to_agent",body="first",message_type="text",message_status="complete",created_at="now",read_at="now"})
+		testing.expect(t,saved)
+		err := iface.content_save_input_delivery(&c.content_repo,{message_id="msg_first",owner_user_id=string(c.f.owner),conversation_id="chat_sender",
+			agent_instance_id=c.f.instance_id,launch_epoch="launch_failed" if state=="queued" else "",state=state,created_at="now",updated_at="now"})
+		testing.expect(t,err.code==.None,err.message)
+		testing.expect(t, sqlite.exec(&c.f.conn, fmt.tprintf("UPDATE agent_instances SET runtime_transport='pty', launch_epoch='launch_pty' WHERE agent_instance_id='%s';", c.f.instance_id)))
+		repos := iface.Repositories{content = c.content_repo, agents = c.f.ag_repo, event_outbox = sqlite.new_event_outbox_repository(new(sqlite.Event_Outbox_Repo_SQLite), &c.f.conn)}
+		factory := sqlite.new_unit_of_work_factory(new(sqlite.SQLite_Unit_Of_Work_Factory), &c.f.conn, &repos)
+		c.content.uow_factory = &factory
+		c.f.agent_headers[1].value = strings.concatenate({c.f.agent_relay_value, "~launch_pty"})
+		body := strings.concatenate({`{"agent_instance_id":"`,c.f.instance_id,`","params":{}}`})
+		resp := agent_action_start_success_handler(&c.f.ah,wire_agent_request(c.f,"start-success",body))
+		testing.expectf(t,resp.status==200,"%s",resp.body)
+		hits := 0
+		for raw in c.commands do if strings.contains(raw,`"message_id":"msg_first"`) do hits += 1
+		testing.expect_value(t,hits,1)
+		m, _, _ := iface.content_get_message(&c.content_repo,"msg_first")
+		testing.expect_value(t,m.read_at,"")
+	}
+}
+
 @(test)
 test_start_success_renotifies_unread_agent_message :: proc(t: ^testing.T) {
 	coordinator_wake_startup_case(t, false)

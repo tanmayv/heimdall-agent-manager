@@ -23,13 +23,16 @@ function readStored(): boolean {
 
 let desktopOpen = readStored();
 let mobileOpen = false;
+// Too little room beside the chat (useChainPanelRoom): the panel steps aside and comes
+// back with the room, without changing the choice above. Asking for it shows it anyway.
+let desktopCrowded = false;
 
 function emit(): void {
   for (const l of listeners) l();
 }
 
 export function isChainPanelOpen(isMobile: boolean): boolean {
-  return isMobile ? mobileOpen : desktopOpen;
+  return isMobile ? mobileOpen : desktopOpen && !desktopCrowded;
 }
 
 export function setChainPanelOpen(isMobile: boolean, open: boolean): void {
@@ -37,14 +40,25 @@ export function setChainPanelOpen(isMobile: boolean, open: boolean): void {
     if (mobileOpen === open) return;
     mobileOpen = open;
   } else {
-    if (desktopOpen === open) return;
-    desktopOpen = open;
-    try {
-      globalThis.localStorage?.setItem(STORAGE_KEY, open ? '1' : '0');
-    } catch {
-      // Storage can be unavailable (private mode); the in-memory value still works.
-    }
+    if (isChainPanelOpen(false) === open) return;
+    if (open) desktopCrowded = false;
+    chooseDesktopOpen(open);
   }
+  emit();
+}
+
+function chooseDesktopOpen(open: boolean): void {
+  desktopOpen = open;
+  try {
+    globalThis.localStorage?.setItem(STORAGE_KEY, open ? '1' : '0');
+  } catch {
+    // Storage can be unavailable (private mode); the in-memory value still works.
+  }
+}
+
+export function setChainPanelCrowded(crowded: boolean): void {
+  if (desktopCrowded === crowded) return;
+  desktopCrowded = crowded;
   emit();
 }
 
@@ -58,7 +72,9 @@ export function showChainPanelForChain(chainId: string): void {
   if (!chainId || chainId === lastChain) return;
   lastChain = chainId;
   try { globalThis.localStorage?.setItem(CHAIN_KEY, chainId); } catch { /* in memory only */ }
-  setChainPanelOpen(false, true);
+  if (desktopOpen) return;
+  chooseDesktopOpen(true);
+  emit();
 }
 
 export function toggleChainPanel(isMobile: boolean): void {

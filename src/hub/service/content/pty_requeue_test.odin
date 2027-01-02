@@ -109,6 +109,11 @@ test_pty_settles_open_acp_rows_the_agent_already_read :: proc(t: ^testing.T) {
 			m, _, _ := iface.content_get_message(&f.repos.content, id)
 			testing.expect(t, m.read_at != "" && m.delivered_at != "", id)
 		}
+		// Admitted by an ACP run that never ran it: unread again. Given to a turn: not.
+		admitted, _, _ := iface.content_get_message(&f.repos.content, "msg_admitted")
+		testing.expect(t, admitted.read_at == "", "an input no agent saw is unread for the next run")
+		inline, _, _ := iface.content_get_message(&f.repos.content, "msg_inline")
+		testing.expect(t, inline.read_at != "", "a delivered input is not repeated")
 		for id in ([]string{"msg_admitted", "msg_inline", "msg_unread"}) {
 			row, _, _ := iface.content_get_input_delivery(&f.repos.content, id)
 			testing.expect(t, row.state == "sent" && row.agent_read_at == "", id)

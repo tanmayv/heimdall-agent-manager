@@ -15,6 +15,22 @@ Service :: struct {
 	// groups resolves runtimes that name a Provider Group (REQ-PG-5); nil
 	// refuses them (no Provider Group wiring).
 	groups: ^providergroup.Service,
+	// users holds the provider and model the owner last picked per machine; nil
+	// skips them and an unconfigured agent gets the catalog default.
+	users: ^iface.User_Repository,
+}
+
+// last_picked is the owner's last pick on the machine when it can launch there,
+// with any Provider Group resolved. Strings are temp.
+last_picked :: proc(s: ^Service, vs: ^placement.Service, owner: domain.User_ID, bridge_id, agent_id: string) -> (domain.Fleet_Runtime, bool) {
+	last, found := iface.last_launch_runtime(s.users, string(owner), bridge_id)
+	if !found do return {}, false
+	r, err := group_runtime_resolve(s, owner, bridge_id, agent_id, {last.provider, last.provider_profile, last.model, last.provider_group_id, last.provider_group_strategy})
+	if err.code != .None do return {}, false
+	r.provider_profile = domain.profile_effective_id(r.provider, r.provider_profile)
+	available, launch_err := placement.launchable(vs, agent_id, bridge_id, r.provider, r.model, r.provider_profile)
+	delete(available.provider); delete(available.model)
+	return r, launch_err.code == .None
 }
 
 // group_runtime_resolve fills a runtime that names a Provider Group with the
@@ -52,7 +68,7 @@ group_check :: proc(s: ^Service, owner: domain.User_ID, bridge_id, agent_id: str
 }
 Resolved :: struct {
 	runtime: domain.Fleet_Runtime,
-	source: string, // agent_override | bridge_default | legacy | catalog_default
+	source: string, // agent_override | bridge_default | legacy | last_used | catalog_default
 	revision: i64,
 }
 
@@ -90,6 +106,9 @@ resolve :: proc(s: ^Service, owner: domain.User_ID, bridge_id, agent_id: string,
 		defer domain.provider_catalog_destroy(catalog)
 		ps := provider.Provider_Service{repo = s.providers}
 		vs := placement.Service{agents = s.agents, providers = &ps, bridges = s.bridges} // bridges: remote_claude_only (C6.1)
+		if r.provider == "" && r.model == "" {
+			if last, usable := last_picked(s, &vs, owner, bridge_id, agent_id); usable do return {domain.fleet_runtime_clone(last), "last_used", snapshot.revision}, {}
+		}
 		for &entry in catalog {
 			if entry.state != "active" || (r.provider != "" && r.provider != entry.provider) do continue
 			if e := provider.apply_effective_models(s.providers, bridge_id, &entry, r.provider_profile); e.code != .None do continue

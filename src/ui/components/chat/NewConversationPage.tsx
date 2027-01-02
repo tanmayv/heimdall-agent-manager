@@ -9,7 +9,8 @@ import { useListProjectsQuery } from '../../api/endpoints/projects';
 import { useGetProjectVcsStatusQuery } from '../../api/endpoints/projectVcs';
 import { useFetchExperimentsQuery } from '../../api/endpoints/settings';
 import { useCreateArtifactMutation } from '../../api/endpoints/artifacts';
-import { useGetConversationLaunchPreferencesQuery, useSaveConversationLaunchSelectionMutation, useSetAgentFavoriteMutation } from '../../api/endpoints/conversationLaunch';
+import { useGetConversationLaunchPreferencesQuery, useSaveConversationLaunchSelectionMutation, useSaveLaunchRuntimeMutation, useSetAgentFavoriteMutation } from '../../api/endpoints/conversationLaunch';
+import type { LaunchRuntime } from '../../api/endpoints/conversationLaunch';
 import { selectIsVaultUnlocked } from '../../store/vaultSlice';
 import { buildRouteHash, getRouteSearch, getRoutePathname } from '../../utils/appLocation';
 import { apiErrorText } from '../../api/cookieFetch';
@@ -33,6 +34,7 @@ import { NoBridgeBanner, NoBridgeOnline, noBridgeOnline, noBridgeRows } from './
 import type { LauncherMode } from './launcher/ModeMenu';
 import { isDefaultConversationProject } from './launcher/ProjectMenu';
 import { RuntimeMenu } from './launcher/RuntimeMenu';
+import { launchRuntimeOf, sameLaunchRuntime, startingRuntime } from './launcher/launchRuntime';
 import { useListProviderGroupsQuery } from '../../api/endpoints/providerGroups';
 import type { LauncherIntent } from '../../store/workspaceLayoutSlice';
 
@@ -130,6 +132,7 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
   const templatesQuery = useListAgentTemplatesQuery();
   const experimentsQuery = useFetchExperimentsQuery();
   const [saveSelection] = useSaveConversationLaunchSelectionMutation();
+  const [saveRuntime] = useSaveLaunchRuntimeMutation();
   const [setFavorite, favoriteState] = useSetAgentFavoriteMutation();
   const [createAgent, createAgentState] = useCreateAgentMutation();
   const [launch, launchState] = useCreateLaunchConversationMutation();
@@ -140,7 +143,8 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
   const [projectId, setProjectId] = useState('');
   const [runtime, setRuntime] = useState<RuntimeSelection>({ bridgeId: '', provider: '', model: '' });
   // Provider Groups (REQ-PG-6) are listed in the provider menu next to the providers.
-  const providerGroups = useListProviderGroupsQuery().data || [];
+  const providerGroupsQuery = useListProviderGroupsQuery();
+  const providerGroups = providerGroupsQuery.data || [];
   // A project made in the New project form arrives with its first message.
   const [draft, setDraft] = useState(() => projectStartFor(routeCoordinatorProject())?.body || '');
   const [attachments, setAttachments] = useState<Attachment[]>(() => startAttachments(projectStartFor(routeCoordinatorProject())));
@@ -165,6 +169,7 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
   const fileRef = useRef<HTMLInputElement>(null);
   const submitRef = useRef(false);
   const writeTail = useRef<Promise<unknown>>(Promise.resolve());
+  const latestRuntimes = useRef<Record<string, LaunchRuntime>>({});
   const latestSelections = useRef<Record<string, string>>({});
   const [routeProject, setRouteProject] = useState(() => new URLSearchParams(getRouteSearch()).get('project_id') || '');
   // `coordinator=1` with a project: the agent started here becomes that project's
@@ -246,7 +251,22 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
   }
   function chooseAgent(id: string) { setAgentId(id); remember('agent_id', id); }
   function chooseProject(id: string) { setProjectId(id); remember('project_id', id); }
-  function chooseRuntime(next: RuntimeSelection) { setRuntime(next); if (next.bridgeId !== runtime.bridgeId) remember('bridge_id', next.bridgeId); }
+  function chooseRuntime(next: RuntimeSelection) {
+    // Another machine starts on what was last used there, not on this one's choice.
+    if (next.bridgeId !== runtime.bridgeId) { setRuntime({ bridgeId: next.bridgeId, provider: '', model: '' }); remember('bridge_id', next.bridgeId); return; }
+    setRuntime(next); rememberRuntime(next);
+  }
+  /** The provider and model last used on this machine. A failed save never holds up the chat. */
+  function rememberRuntime(selection: RuntimeSelection) {
+    const next = launchRuntimeOf(selection);
+    const saved = latestRuntimes.current[selection.bridgeId] ?? preferences.data?.runtimes?.find(r => r.bridge_id === selection.bridgeId);
+    if (!next || sameLaunchRuntime(next, saved)) return;
+    latestRuntimes.current[next.bridge_id] = next;
+    writeTail.current = writeTail.current.catch(() => {}).then(async () => {
+      if (latestRuntimes.current[next.bridge_id] !== next) return;
+      try { await saveRuntime(next).unwrap(); } catch { delete latestRuntimes.current[next.bridge_id]; }
+    });
+  }
 
   useEffect(() => {
     if (hydrated || !preferences.data || !agentsQuery.data || !projectsQuery.data || !bridgesQuery.data) return;
@@ -286,13 +306,16 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
     chooseProject(routeProject); consumeProjectPreselection();
   }, [routeProject, hydrated]);
   useEffect(() => {
-    if (!capabilities.length) return;
+    if (!hydrated || !capabilities.length) return;
+    const remembered = latestRuntimes.current[runtime.bridgeId] ?? preferences.data?.runtimes?.find(r => r.bridge_id === runtime.bridgeId);
+    // The group last used here can only be checked once the groups are loaded.
+    if (remembered?.provider_group_id && providerGroupsQuery.isLoading) return;
     setRuntime(current => {
-      const provider = current.provider || capabilities[0].provider;
-      const model = current.model || capabilities.find(c => c.provider === provider)?.models[0] || '';
-      return provider === current.provider && model === current.model ? current : { ...current, provider, model };
+      if (!current.provider && !current.providerGroupId) return startingRuntime(current.bridgeId, capabilities, remembered, providerGroups.map(g => g.provider_group_id));
+      const model = current.model || capabilities.find(c => c.provider === current.provider)?.models[0] || '';
+      return model === current.model ? current : { ...current, model };
     });
-  }, [capabilities]);
+  }, [capabilities, hydrated, runtime.bridgeId, providerGroupsQuery.isLoading]);
 
   function openLaunched(id: string) {
     if (onLaunched) onLaunched(id);
@@ -357,6 +380,7 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
       const id = result.instance?.agent_instance_id || result.conversation?.agent_instance_id;
       if (!id) throw new Error('Launch did not return an agent instance ID.');
       if (startsCoordinator) clearProjectStart(projectId);
+      rememberRuntime(runtime);
       await launchAnimation.current?.finished.catch(() => undefined);
       openLaunched(id);
     } catch (e) { launchAnimation.current?.cancel(); launchAnimation.current = null; setTransitioning(false); setError(message(e)); submitRef.current = false; }
@@ -436,6 +460,7 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
         runtime={runtime}
         onRuntimeChange={chooseRuntime}
         branch={branch}
+        coordinator={startsCoordinator}
         disabled={sending || shellBusy || !hydrated}
         onMenuOpenChange={setHeadlineMenu}
       />
