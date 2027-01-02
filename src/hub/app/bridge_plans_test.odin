@@ -87,6 +87,84 @@ test_plan_sweep_continues_after_owner_reconcile_failure :: proc(t: ^testing.T) {
 // Regression: a taskv2 JIT launch runs the launch gate inside the main write UoW.
 // With plan limits on and a cold entitlement cache, the gate must neither begin a
 // transaction on another connection (busy_timeout stall) nor reconcile bridges.
+// Hobbyist includes three bridges (bridge_plan_001_hobbyist_three.sql). On a hub
+// upgraded from v0.5.177, the startup sweep build_graph runs after migrations
+// (wiring.odin) gives back the bridge the old two-bridge limit turned off, with
+// no re-enrolment; Free keeps one. Admission then takes a third bridge and
+// refuses a fourth with the Hobbyist plan-limit error.
+@(test)
+test_startup_sweep_reenables_hobbyist_third_bridge_after_upgrade :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	db_path := fmt.tprintf("/tmp/heimdall-hub-test-hobbyist-three-%d.db", os.get_pid())
+	_ = os.remove(db_path)
+	defer _ = os.remove(db_path)
+	{
+		conn, opened, open_err := sqlite.open(db_path)
+		if !testing.expect(t, opened, open_err.message) do return
+		defer sqlite.close(&conn)
+		migrated, migrate_err := sqlite.run_migrations(&conn, "/nonexistent/hb3-migrations", stop_before = "bridge_plan_001_hobbyist_three.sql")
+		if !testing.expect(t, migrated, migrate_err.message) do return
+		seeded := sqlite.exec(&conn, `INSERT INTO users VALUES ('hb3_hobbyist', 'hb3_hobbyist', 'Hobbyist', '', 'active', '2026-10-10T10:00:00Z', '2026-10-10T10:00:00Z');
+			INSERT INTO users VALUES ('hb3_two', 'hb3_two', 'Two', '', 'active', '2026-10-10T10:00:00Z', '2026-10-10T10:00:00Z');
+			INSERT INTO users VALUES ('hb3_free', 'hb3_free', 'Free', '', 'active', '2026-10-10T10:00:00Z', '2026-10-10T10:00:00Z');
+			UPDATE account_billing SET plan_id = 'hobbyist', status = 'active', subscription_id = 'sub_' || user_id WHERE user_id IN ('hb3_hobbyist', 'hb3_two');
+			UPDATE account_entitlements SET max_bridges = 2 WHERE user_id IN ('hb3_hobbyist', 'hb3_two');
+			INSERT INTO bridges (bridge_id, owner_user_id, created_at, updated_at, last_seen_at, plan_disabled_at) VALUES
+				('hb3_hobbyist_1', 'hb3_hobbyist', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2027-01-01T10:00:03Z', ''),
+				('hb3_hobbyist_2', 'hb3_hobbyist', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2027-01-01T10:00:02Z', ''),
+				('hb3_hobbyist_3', 'hb3_hobbyist', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2027-01-01T10:00:01Z', '2026-12-01T00:00:00Z'),
+				('hb3_two_1', 'hb3_two', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2027-01-01T10:00:02Z', ''),
+				('hb3_two_2', 'hb3_two', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2027-01-01T10:00:01Z', ''),
+				('hb3_free_1', 'hb3_free', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2027-01-01T10:00:02Z', ''),
+				('hb3_free_2', 'hb3_free', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2027-01-01T10:00:01Z', '2026-12-01T00:00:00Z');`)
+		if !testing.expect(t, seeded, "seed a v0.5.177 database") do return
+	}
+	graph := new(App_Graph)
+	defer free(graph)
+	built, msg := build_graph(graph, Hub_Config{
+		nats_url = natstest.testing_url(t),
+		database_path = db_path,
+		migrations_dir = "src/hub/repository/sqlite/migrations",
+		auto_provision_users = true,
+		paddle_environment = "sandbox",
+		billing_enforce_plan_limits = true,
+	})
+	if !testing.expect(t, built, msg) do return
+	defer shutdown_graph(graph)
+	disabled :: proc(t: ^testing.T, graph: ^App_Graph, bridge_id: string) -> bool {
+		stored, found, _ := iface.bridge_get_bridge(&graph.repos.bridges, bridge_id)
+		if !testing.expectf(t, found, "bridge %s exists", bridge_id) do return false
+		defer domain.bridge_destroy(&stored)
+		return stored.plan_disabled_at != ""
+	}
+	testing.expect(t, !disabled(t, graph, "hb3_hobbyist_1") && !disabled(t, graph, "hb3_hobbyist_2"))
+	testing.expect(t, !disabled(t, graph, "hb3_hobbyist_3"), "the startup sweep re-enables the Hobbyist third bridge")
+	testing.expect(t, !disabled(t, graph, "hb3_free_1") && disabled(t, graph, "hb3_free_2"), "Free keeps one bridge")
+
+	// A Hobbyist at the old cap gets a third bridge; a fourth is refused.
+	third, third_ok, third_err := bridge_service.enroll_bridge_from_device_grant(&graph.bridges, {owner_user_id = "hb3_two", bridge_public_key = "04aa01"})
+	testing.expect(t, third_ok, third_err.message)
+	if third_ok do testing.expect(t, third.bridge.bridge_id != "")
+	_, fourth_ok, fourth_err := bridge_service.enroll_bridge_from_device_grant(&graph.bridges, {owner_user_id = "hb3_two", bridge_public_key = "04aa02"})
+	testing.expect(t, !fourth_ok)
+	testing.expect_value(t, fourth_err.code, domain.Error_Code.Plan_Limit_Reached)
+	testing.expectf(t, strings.contains(fourth_err.message, "Hobbyist plan limit reached (max_bridges: 3 allowed, 3 current)"), "fourth refusal: %s", fourth_err.message)
+	testing.expectf(t, strings.contains(fourth_err.details_json, `"allowed":3`) && strings.contains(fourth_err.details_json, `"plan_label":"Hobbyist"`), "details: %s", fourth_err.details_json)
+
+	// Downgrade to Free: the sweep (the reaper and webhook path) disables down to one.
+	testing.expect(t, sqlite.exec(&graph.db, "UPDATE account_billing SET status = 'canceled' WHERE user_id = 'hb3_hobbyist';"))
+	billing_service.invalidate_entitlements(&graph.billing)
+	testing.expect_value(t, reconcile_bridge_plans(graph).code, domain.Error_Code.None)
+	enabled := 0
+	for id in ([]string{"hb3_hobbyist_1", "hb3_hobbyist_2", "hb3_hobbyist_3"}) do if !disabled(t, graph, id) do enabled += 1
+	testing.expect_value(t, enabled, 1)
+	// Upgrade Free -> Hobbyist: both Free bridges enabled.
+	testing.expect(t, sqlite.exec(&graph.db, "UPDATE account_billing SET plan_id = 'hobbyist', status = 'active' WHERE user_id = 'hb3_free';"))
+	billing_service.invalidate_entitlements(&graph.billing)
+	testing.expect_value(t, reconcile_bridge_plans(graph).code, domain.Error_Code.None)
+	testing.expect(t, !disabled(t, graph, "hb3_free_1") && !disabled(t, graph, "hb3_free_2"))
+}
+
 @(test)
 test_launch_gate_inside_write_uow_with_cold_entitlements_does_not_stall :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator

@@ -1050,6 +1050,7 @@ MIGRATION_399_AGENT_PENDING_START :: #load("migrations/remote_bridge_006_agent_p
 MIGRATION_402_REMOTE_BRIDGE_ENROL_MARKER :: #load("migrations/remote_bridge_007_enrol_marker.sql", string)
 MIGRATION_CLOUD_BRIDGE_001_HOBBYIST :: #load("migrations/cloud_bridge_001_hobbyist.sql", string)
 MIGRATION_MCP_PLAN_001_HOBBYIST :: #load("migrations/mcp_plan_001_hobbyist.sql", string)
+MIGRATION_BRIDGE_PLAN_001_HOBBYIST_THREE :: #load("migrations/bridge_plan_001_hobbyist_three.sql", string)
 MIGRATION_PROJECTS_001_COORDINATOR :: #load("migrations/projects_001_coordinator.sql", string)
 MIGRATION_PROJECTS_002_ARTIFACT_LISTS :: #load("migrations/projects_002_artifact_lists.sql", string)
 MIGRATION_PROJECTS_003_COORDINATOR_MESSAGES :: #load("migrations/projects_003_coordinator_messages.sql", string)
@@ -1099,6 +1100,8 @@ MIGRATION_402_EXTENSION_VERSION_SYNC :: #load("migrations/402_extension_version_
 MIGRATION_403_EXTENSION_VERSION_SYNC :: #load("migrations/403_extension_version_sync_0_5_176.sql", string)
 
 MIGRATION_404_EXTENSION_VERSION_SYNC :: #load("migrations/404_extension_version_sync_0_5_177.sql", string)
+
+MIGRATION_405_EXTENSION_VERSION_SYNC :: #load("migrations/405_extension_version_sync_0_5_178.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1592,6 +1595,10 @@ migration_order :: [?]string {
 	"403_extension_version_sync_0_5_176.sql",
 	"mcp_revocations_001.sql",
 	"404_extension_version_sync_0_5_177.sql",
+	// Namespaced (not numbered) so the next release bump's NNN_extension_version_sync
+	// still takes the next number after 404.
+	"bridge_plan_001_hobbyist_three.sql",
+	"405_extension_version_sync_0_5_178.sql",
 	"projects_001_coordinator.sql",
 	"projects_002_artifact_lists.sql",
 	"projects_003_coordinator_messages.sql",
@@ -2340,6 +2347,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "405_extension_version_sync_0_5_178.sql" do return strings.clone(MIGRATION_405_EXTENSION_VERSION_SYNC)
 	if name == "404_extension_version_sync_0_5_177.sql" do return strings.clone(MIGRATION_404_EXTENSION_VERSION_SYNC)
 	if name == "403_extension_version_sync_0_5_176.sql" do return strings.clone(MIGRATION_403_EXTENSION_VERSION_SYNC)
 	if name == "402_extension_version_sync_0_5_175.sql" do return strings.clone(MIGRATION_402_EXTENSION_VERSION_SYNC)
@@ -2373,6 +2381,7 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "remote_bridge_007_enrol_marker.sql" do return strings.clone(MIGRATION_402_REMOTE_BRIDGE_ENROL_MARKER)
 	if name == "cloud_bridge_001_hobbyist.sql" do return strings.clone(MIGRATION_CLOUD_BRIDGE_001_HOBBYIST)
 	if name == "mcp_plan_001_hobbyist.sql" do return strings.clone(MIGRATION_MCP_PLAN_001_HOBBYIST)
+	if name == "bridge_plan_001_hobbyist_three.sql" do return strings.clone(MIGRATION_BRIDGE_PLAN_001_HOBBYIST_THREE)
 	if name == "projects_001_coordinator.sql" do return strings.clone(MIGRATION_PROJECTS_001_COORDINATOR)
 	if name == "projects_002_artifact_lists.sql" do return strings.clone(MIGRATION_PROJECTS_002_ARTIFACT_LISTS)
 	if name == "projects_003_coordinator_messages.sql" do return strings.clone(MIGRATION_PROJECTS_003_COORDINATOR_MESSAGES)

@@ -261,7 +261,8 @@ ham-hub --db /var/lib/heimdall/hub.db --billing-enforce-plan-limits false
 
 With enforcement enabled, Free includes **one bridge**, **view-only agent
 terminals**, **two concurrent terminal streams**, and **no user shells**.
-Hobbyist includes two bridges, terminal input, unlimited streams, and user shells.
+Hobbyist includes three bridges (a cloud bridge counts as one), terminal input,
+unlimited streams, and user shells.
 Agent `run`/`serve` automation keeps working. Counts use `-1` for unlimited;
 `0` means zero allowed.
 
