@@ -109,6 +109,7 @@ import { InstanceExecutionModePill } from '../agents/SandboxTimeline';
 import Markdown from '../Markdown';
 import type { MarkdownTextSelection } from '../MarkdownBody';
 import { PREVIOUS_CONTEXT_MESSAGE_TYPE, PreviousContextBlock } from '../chat/PreviousContextBlock';
+import { CoordinatorMessage } from '../chat/CoordinatorMessage';
 import QuoteSelectionPopover from '../chat/QuoteSelectionPopover';
 import ComposerContextChips from '../chat/ComposerContextChips';
 import { addComposerQuote, removeComposerQuote, consumeComposerQuotes, selectComposerQuotes } from '../../store/composerContextSlice';
@@ -146,7 +147,7 @@ import {
   type ConversationMessagesRead,
 } from '../../api/conversationMessageEvents';
 import { groupTranscriptMessages, isAgentStartMessage } from '../chat/transcriptGrouping';
-import type { ChatDeliveryStatus, ChatMessage } from '../chat/types';
+import { COORDINATOR_MESSAGE_TYPE, coordinatorPeer, type ChatDeliveryStatus, type ChatMessage } from '../chat/types';
 import type { SplitDirection } from '../../tiling/types';
 import { replaceVaultTokens } from '../../utils/vaultCrypto.ts';
 import { useProviderGroupRunState } from '../providers/ProviderGroupStatus';
@@ -642,7 +643,10 @@ function normalizeConversationMessages(rows: Message[], agentLabel: string, keyF
       const sender = String(
         message.sender_agent_instance_id || message.senderAgentInstanceId || '',
       );
-      const messageType = String(
+      // Between two project coordinators: shown as its own quiet row, never as a
+      // reply to the user (no options, read-aloud or reply motion).
+      const peer = coordinatorPeer((message as any).peer);
+      const messageType = peer ? COORDINATOR_MESSAGE_TYPE : String(
         (message as any).message_type || (message as any).messageType || 'text',
       );
       // previous_context is stored inbound (user_to_agent) so the restarted
@@ -689,6 +693,7 @@ function normalizeConversationMessages(rows: Message[], agentLabel: string, keyF
           questionAnswer: (message as any).question_answer,
           acpDelivery: isUser ? parseAcpDelivery((message as any).acp_delivery) : null,
           origin: normalizeContentOrigin(message.origin),
+          peer,
         } satisfies ChatMessage,
       };
     })
@@ -2107,6 +2112,13 @@ export function AgentChatPane({
         </div>
       );
     }
+    if (message.peer) {
+      return (
+        <CoordinatorMessage messageId={message.messageId} peer={message.peer} time={formatMessageTimestamp(message.createdUnixMs)} body={message.body} isMobile={isMobile}>
+          <ThreadMessageBody body={message.body} />
+        </CoordinatorMessage>
+      );
+    }
     if (message.messageType === PREVIOUS_CONTEXT_MESSAGE_TYPE) {
       return (
         <PreviousContextBlock messageId={message.messageId} metadata={message.metadata}>
@@ -2295,6 +2307,7 @@ export function AgentChatPane({
       operationBlocksInput,
       runtimeActionBusy,
       isWorking: isWorking || Boolean(interrupt?.pending),
+      blocked: runtimeStatus.toLowerCase() === 'blocked',
       external: externalAgent,
     });
     const composerActions = {
@@ -3054,6 +3067,18 @@ export function AgentChatPane({
                 className="grid h-full min-h-[220px] place-items-center p-6 text-sm text-muted"
               >
                 Loading messages…
+              </div>
+            ) : filterChainId ? (
+              <div data-debug-id="conversation-thread-empty-state" className="grid h-full min-h-[220px] place-items-center p-6 text-center">
+                <div className="max-w-md">
+                  <p data-debug-id="conversation-chain-filter-empty" className="text-body text-secondary">
+                    {olderHasMore && olderCursor ? 'No recent messages are labelled with this chain.' : 'No messages are labelled with this chain yet.'}
+                  </p>
+                  <button type="button" data-debug-id="conversation-chain-filter-empty-show-all" onClick={() => setChainFilter('')}
+                    className={`mt-1 rounded-[var(--radius-md)] px-2 text-body-sm text-muted hover:text-primary focus-visible:outline-none focus-visible:shadow-focus ${isMobile ? 'min-h-11' : 'min-h-7'}`}>
+                    Show the whole chat
+                  </button>
+                </div>
               </div>
             ) : (
               <div

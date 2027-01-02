@@ -60,7 +60,7 @@ ACTIONABLE_MESSAGE_FROM :: ` FROM chat_conversations c JOIN chat_messages m ON m
 	  AND r.owner_user_id = c.owner_user_id AND` + QUESTION_FRESHNESS_ROW + `
 	ORDER BY r.rowid DESC LIMIT 1)`
 
-@(private="file")
+@(private="package")
 ACTIONABLE_MESSAGE_WHERE :: ` m.direction = 'agent_to_user'
 	AND m.sender_agent_instance_id = c.agent_instance_id
 	AND (CASE WHEN json_valid(m.metadata_json) THEN

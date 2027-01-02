@@ -55,6 +55,14 @@ WHERE owner_user_id=?1 AND status='pending' AND json_valid(action_refs_json)
 GROUP BY chain
 `
 
+// A project's chat whose last message still asks the user something, read or not.
+// Its question card goes away once read, so cards alone would call it quiet.
+CI_QUESTIONS :: `SELECT c.chain_id, COUNT(*)` + ACTIONABLE_MESSAGE_FROM + `
+WHERE c.owner_user_id=?1 AND c.chain_id IN (SELECT value FROM json_each(?2))
+  AND c.chain_id IN (SELECT coordinator_chain_id FROM projects WHERE owner_user_id=?1) AND` + ACTIONABLE_MESSAGE_WHERE + `
+GROUP BY c.chain_id
+`
+
 CI_TO_LAND :: `
 SELECT chain_id, COUNT(*) FROM task_delivery
 WHERE owner_user_id=?1 AND chain_id IN (SELECT value FROM json_each(?2))
@@ -143,6 +151,14 @@ chain_indicators :: proc(conn: ^Conn, owner: string, chain_ids: []string) -> (ma
 	for sqlite3_step(stmt) == SQLITE_ROW {
 		row, found := &out[wd_column(stmt, 0)]
 		if found do row.needs_you = int(sqlite3_column_int64(stmt, 1))
+	}
+	sqlite3_finalize(stmt)
+
+	stmt, err = wd_prepare(conn, CI_QUESTIONS, {owner, ids})
+	if err.code != .None do return out, err
+	for sqlite3_step(stmt) == SQLITE_ROW {
+		row, found := &out[wd_column(stmt, 0)]
+		if found do row.needs_you += int(sqlite3_column_int64(stmt, 1))
 	}
 	sqlite3_finalize(stmt)
 

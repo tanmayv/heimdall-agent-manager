@@ -11,7 +11,7 @@ import vault "odin_test:lib/vault"
 ctl_multi_question_send_params :: proc(to, body, raw: string, args: []string) -> (string, string) {
 	if to != "user" do return "", "--questions-file requires --to user"
 	if strings.trim_space(body) == "" || len(body) > 65536 do return "", "a question message body of 1 to 65536 bytes is required"
-	opts := collect_multi_values(args, "--options", "--option", "--expected-answers", "--choices")
+	opts := collect_option_labels(args)
 	defer delete(opts)
 	if len(opts) > 0 do return "", "--questions-file cannot be combined with flat options"
 	group, invalid := contracts.multi_question_parse(raw, false)

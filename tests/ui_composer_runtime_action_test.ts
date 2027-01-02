@@ -15,6 +15,8 @@ test('empty composer: working interrupts, idle stops, stopped starts, anything e
   assert.equal(kind({ isWorking: true }), 'interrupt');
   assert.equal(kind({}), 'stop');
   assert.equal(kind({ needsStart: true }), 'start');
+  assert.equal(kind({ blocked: true }), null, 'a blocked agent has nothing to stop');
+  assert.equal(kind({ blocked: true, isStarting: true }), 'force_stop');
   assert.equal(kind({ isStarting: true }), 'force_stop');
   assert.equal(kind({ runtimeStopping: true }), 'force_stop');
   assert.equal(kind({ operationBlocksInput: true, isWorking: true }), 'force_stop');

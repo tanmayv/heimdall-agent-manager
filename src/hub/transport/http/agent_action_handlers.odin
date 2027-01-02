@@ -530,6 +530,8 @@ agent_action_chat_send_to_agent_handler :: proc(ctx: rawptr, req: Request) -> Re
 	// last_message_at; id-only hint from the re-read row (no body, no toast).
 	if h.event_bus != nil {
 		if conv, conv_ok, _ := content_service.get_conversation(h.content, contracts.Auth_Context{kind = .Internal_User, user_id = string(inst.owner_user_id)}, msg.conversation_id); conv_ok do publish_chat_message_created(h.event_bus, conv, msg)
+		// Between two project coordinators, the sender's project chat shows it too.
+		if own, shown := content_service.sender_project_chat(h.content, msg); shown do publish_chat_message_created(h.event_bus, own, msg)
 	}
 	// Q3: id-free plain phrase (never resolve the target's name in the emit path).
 	publish_agent_action(h, inst, "chat_send_agent", "messaged another agent")

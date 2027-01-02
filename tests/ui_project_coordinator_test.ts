@@ -11,6 +11,7 @@ import {
   CHAIN_START_MS, chainsByMessage, groupProjectChains, messagesForChain, projectChainGlyph, projectChainLine, projectChainMeta,
   projectStatus, sidebarProjects,
 } from '../src/ui/components/projects/projectChains.ts';
+import { coordinatorPeer } from '../src/ui/components/chat/types.ts';
 import type { ChainListItem } from '../src/ui/api/endpoints/tasks.ts';
 import type { ChainIndicators } from '../src/ui/api/endpoints/chainIndicators.ts';
 
@@ -63,6 +64,12 @@ test('a project line leads with what needs you and never counts the home chain a
   assert.equal(projectStatus(led, rows(['home', 'later'])).text, '1 open chain');
   assert.equal(projectStatus(led, rows(['home'])).text, 'Quiet');
   assert.equal(projectStatus({}, []).text, 'No coordinator yet');
+});
+
+test('a question in the home chain shows on the project line', () => {
+  const home = ROWS.find(c => c.chainId === 'home')!;
+  const asked = [{ chain: home, indicators: { ...home.indicators!, needsYou: 1 } }];
+  assert.equal(projectStatus({ coordinator_chain_id: 'home' }, asked).text, '1 needs you');
 });
 
 test('the sidebar lists active projects, coordinated ones first, without the loose-chats project', () => {
@@ -284,4 +291,12 @@ test('the panel steps aside when the chat gets too narrow and comes back with th
       assert.equal(f.byId('row').textContent, 'open');
     });
   } finally { (globalThis as any).ResizeObserver = prior; }
+});
+
+test('a message between coordinators never joins a chain or an answer', () => {
+  const peer = coordinatorPeer({ project_id: 'prj_b', project_name: 'Billing', agent_instance_id: 'inst_b', sent: false });
+  assert.deepEqual(peer, { projectId: 'prj_b', projectName: 'Billing', agentInstanceId: 'inst_b', sent: false });
+  assert.equal(coordinatorPeer(undefined), null);
+  const messages = [message('u1', true, ['work']), { ...message('peer', false), peer }, message('a1', false)];
+  assert.deepEqual(messagesForChain(messages, 'work').map(m => m.messageId), ['u1', 'a1']);
 });

@@ -5,6 +5,7 @@ import "core:fmt"
 import contracts "odin_test:contracts"
 import "core:net"
 import "core:os"
+import "core:slice"
 import "core:strconv"
 import base64 "core:encoding/base64"
 import json "core:encoding/json"
@@ -646,6 +647,45 @@ collect_multi_values :: proc(args: []string, names: ..string) -> [dynamic]string
 			token := strings.trim_space(part)
 			if token != "" do append(&out, token)
 		}
+	}
+	return out
+}
+
+// collect_option_labels reads the answer buttons of `chat send`. A label may hold
+// a comma: --option is one label as written, and --options also takes a JSON
+// array. In a comma list, ", " stays inside a label when the list also has a
+// bare comma ("Yes, share it,No") or the flag is repeated; "Yes, No" alone is
+// still two labels.
+collect_option_labels :: proc(args: []string) -> [dynamic]string {
+	LISTS := [?]string{"--options", "--expected-answers", "--choices"}
+	out := make([dynamic]string)
+	lists := 0
+	for i := 0; i + 1 < len(args); i += 1 do if slice.contains(LISTS[:], args[i]) do lists += 1
+	add :: proc(out: ^[dynamic]string, label: string) {
+		if text := strings.trim_space(label); text != "" do append(out, text)
+	}
+	for i := 0; i + 1 < len(args); i += 1 {
+		value := args[i + 1]
+		if args[i] == "--option" { add(&out, value); i += 1; continue }
+		if !slice.contains(LISTS[:], args[i]) do continue
+		i += 1
+		if strings.has_prefix(strings.trim_space(value), "[") {
+			labels: []string
+			if json.unmarshal(transmute([]byte)value, &labels, allocator = context.temp_allocator) == nil {
+				for label in labels do add(&out, label)
+				continue
+			}
+		}
+		bare := false
+		for at in 0 ..< len(value) do if value[at] == ',' && at + 1 < len(value) && value[at + 1] != ' ' do bare = true
+		keep := bare || lists > 1
+		start := 0
+		for at in 0 ..< len(value) {
+			if value[at] != ',' || (keep && at + 1 < len(value) && value[at + 1] == ' ') do continue
+			add(&out, value[start:at])
+			start = at + 1
+		}
+		add(&out, value[start:])
 	}
 	return out
 }
@@ -1784,7 +1824,7 @@ ctl_agentmode_chat_send_params_body :: proc(to: string, body: string, args: []st
 	if chat_body != "" && !is_vault_armored(chat_body) {
 		chat_body = ctl_seal_or_exit(chat_body, keyring)
 	}
-	opts := collect_multi_values(args, "--options", "--option", "--expected-answers", "--choices")
+	opts := collect_option_labels(args)
 	defer delete(opts)
 	acts := collect_multi_values(args, "--actions", "--action", "--action-id", "--action-ids")
 	defer delete(acts)
@@ -2549,7 +2589,7 @@ print_help_chat :: proc() {
 	fmt.println("  read [--limit N] [--since T] [--include-read] [--transcript]   Read messages.")
 	fmt.println("      [--agent-instance-id <inst-id>]   Read another agent's inbox (same owner). Default: your own inbox.")
 	fmt.println("  send --to <user|agent-instance-id> --body <t> | --stdin        Send a message.")
-	fmt.println("      [--options <a,b> | --option <opt>] [--expected-answers <...>] [--choices <...>]")
+	fmt.println("      [--option <label>]... [--options <a,b>] [--expected-answers <...>] [--choices <...>]")
 	fmt.println("      [--actions <a,b> | --action <act>]")
 	fmt.println("      [--artifact <art-id>]...  Attach existing artifacts (repeatable or comma-separated; e.g. a voice reply).")
 	fmt.println("      [--questions-file <path.json>]  Version 1 grouped questions (user only; cannot combine with flat options).")

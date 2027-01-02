@@ -28,7 +28,17 @@ export type ChatMessage = {
   acpDelivery?: AcpDelivery | null;
   /** 'sandbox' when a sandboxed agent wrote it (hub-stamped); '' otherwise. */
   origin?: '' | 'sandbox';
+  /** The other project, when this is a message between two project coordinators. */
+  peer?: CoordinatorPeer | null;
 };
+
+export type CoordinatorPeer = { projectId: string; projectName: string; agentInstanceId: string; sent: boolean };
+export const COORDINATOR_MESSAGE_TYPE = 'coordinator_message';
+
+export function coordinatorPeer(raw: any): CoordinatorPeer | null {
+  if (!raw?.project_id) return null;
+  return { projectId: String(raw.project_id), projectName: String(raw.project_name || ''), agentInstanceId: String(raw.agent_instance_id || ''), sent: raw.sent === true };
+}
 
 export function messageOptionsEligible(message: {
   isLatestMessage?: boolean; optionsRevision?: number; questionAnswer?: unknown;

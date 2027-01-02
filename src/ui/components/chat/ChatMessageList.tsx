@@ -21,7 +21,7 @@ import {
   getActiveVaultKey,
 } from '../../utils/vaultContent';
 import { selectActiveVaultKey, selectIsVaultUnlocked } from '../../store/vaultSlice';
-import { visibleMessageOptions, messageOptionsEligible, messageOptionsPending } from './types';
+import { COORDINATOR_MESSAGE_TYPE, visibleMessageOptions, messageOptionsEligible, messageOptionsPending } from './types';
 import { conversationOptionsRevision, subscribeConversationOptions } from '../../api/conversationMessageEvents';
 import SecureForms from './SecureForm';
 import { parseQuestionGroup, type QuestionSubmission } from './multiQuestion';
@@ -1295,7 +1295,7 @@ export default function ChatMessageList({
               !message.body || message.body.toLowerCase().includes('started') || message.body.toLowerCase().includes('ready') || message.body.toLowerCase().includes('restart')
             ));
             // tool_activity is a lean marker (REQ-EXT-CONV-2): no copy/time row.
-            const hideCardChrome = isDivider || message.messageType === 'tool_activity_group' || message.messageType === 'tool_activity';
+            const hideCardChrome = isDivider || message.messageType === 'tool_activity_group' || message.messageType === 'tool_activity' || message.messageType === COORDINATOR_MESSAGE_TYPE;
             const inBubble = agentBubbles && !message.isUser && !hideCardChrome && message.messageType !== 'pane_capture';
             const eligible = messageOptionsEligible(message, revision);
             // §2.4.2: options waiting for the fetch that re-stamps them keep their layout, inert.

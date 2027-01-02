@@ -49,6 +49,30 @@ INSERT INTO chain_prs(pr_id,owner_user_id,chain_id,number,url,created_at,updated
 `), "seed chain indicators")
 }
 
+// A project's chat waits on the user while its last message asks something, even
+// once read; an ordinary chain's chat and an answered question do not.
+@(test)
+test_project_chat_question_needs_you :: proc(t: ^testing.T) {
+	conn, opened, _ := open(":memory:")
+	defer close(&conn)
+	if !testing.expect(t, opened) do return
+	migrated, err := run_migrations(&conn)
+	if !testing.expect(t, migrated, err.message) do return
+	if !ci_seed(t, &conn) do return
+	needs :: proc(conn: ^Conn, chain: string) -> int {
+		found, _ := chain_indicators(conn, "alice", {chain})
+		return found[chain].needs_you
+	}
+	ask := `INSERT INTO chat_messages(message_id,conversation_id,owner_user_id,direction,sender_agent_instance_id,body,metadata_json,created_at,read_at)
+		VALUES('q','chat_c','alice','agent_to_user','inst_coord','Ship it?','{"options":["Yes","No"]}','2026-01-01','2026-01-01');`
+	testing.expect(t, exec(&conn, ask))
+	testing.expect_value(t, needs(&conn, "chain_a"), 1)
+	testing.expect(t, exec(&conn, "INSERT INTO projects(project_id,owner_user_id,name,slug,default_path,state,created_at,updated_at,coordinator_chain_id) VALUES('p','alice','P','p','','active','','','chain_a');"))
+	testing.expect_value(t, needs(&conn, "chain_a"), 2)
+	testing.expect(t, exec(&conn, "INSERT INTO chat_messages(message_id,conversation_id,owner_user_id,direction,body,created_at) VALUES('a','chat_c','alice','user_to_agent','Yes','2026-01-02');"))
+	testing.expect_value(t, needs(&conn, "chain_a"), 1)
+}
+
 @(test)
 test_chain_indicators_count_tasks_agents_unread_and_work :: proc(t: ^testing.T) {
 	conn, opened, _ := open(":memory:")

@@ -8,7 +8,7 @@ description: How an agent communicates through Heimdall with ham-ctl — signal 
 All commands use the managed wrapper `./bin/ham-ctl` from your run directory. Messages from the user arrive through Heimdall, NOT your terminal: text printed to stdout/stderr is NOT delivered. You MUST use `ham-ctl` to read incoming messages and send replies.
 
 ## 1. Startup
-Once you are initialized and ready to work, run `./bin/ham-ctl start-success` (idempotent).
+Once you are initialized and ready to work, run `./bin/ham-ctl start-success` (idempotent), then `./bin/ham-ctl chat read`: the user may already have written. Only then look for a ticket.
 
 ## 2. Read
 ```bash
@@ -56,7 +56,7 @@ Once you are initialized and ready to work, run `./bin/ham-ctl start-success` (i
 - Limits: `version` must be `1`; 1–12 questions, each with `id`, nonempty `text` and 1–12 `options` (`id`, nonempty `label`). `selection_mode` is optional: `single` (default) takes one selection, `multiple` one or more. IDs are stable, nonempty, at most 64 ASCII letters, digits, `_` or `-`; question IDs are unique in the group, option IDs unique within a question. Question text is at most 8192 bytes, option labels 2048 bytes, the whole file 256 KiB. Unknown fields are rejected.
 - Put plaintext in the file, not vault envelopes: the CLI validates it and vault-encrypts body, `text` and `label` (it fails closed).
 - Every question also offers a typed custom answer **instead of** selections; do not add an "Other" option or a custom-label field. Every question requires an answer: selecting an option only updates the draft, and the user submits the whole group once.
-- **One simple choice**: `--options "Option A,Option B"` (or repeated `--option`) gives quick-reply chips. Never combine flat options with `--questions-file`; grouped questions are user-only. `--actions` may accompany a group only for unrelated operations.
+- **One simple choice**: `--option "Yes, share it" --option "No"` (one flag per button, commas allowed) or `--options "Option A,Option B"` gives quick-reply chips. Never combine flat options with `--questions-file`; grouped questions are user-only. `--actions` may accompany a group only for unrelated operations.
 - **Last-message-only rule**: flat options and grouped-question controls work only while their message is the **LAST durable user-visible message** in that agent conversation. Any newer user or agent message expires them (the content stays readable); agent-to-agent messages do not count. Freshness follows durable insertion order, independent of timestamps, history pagination or synthetic UI rows. Put all related questions in one message and send no follow-ups while waiting for answers.
 - **Task approval is not a chat question.** For a task that needs user approval, put the readable `user_ask` on `lease submit` and attach the Markdown plan with `--plan-file` when seeking plan approval. Use the task review UI, or record the user's explicit verdict with `review post --on-behalf-of user`. It needs no action card. Never treat an answer selection or silence as approval.
 

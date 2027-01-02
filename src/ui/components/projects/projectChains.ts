@@ -129,7 +129,7 @@ export function newProjectCoordinatorSearch(projectId: string): string {
 
 /* ---- Chat ---- */
 
-interface ChainMessage { messageId: string; isUser: boolean; createdUnixMs: number; metadata?: any }
+interface ChainMessage { messageId: string; isUser: boolean; createdUnixMs: number; metadata?: any; peer?: unknown }
 
 export function messageChainIds(message: { metadata?: any }): string[] {
   const ids = message.metadata?.chain_ids;
@@ -177,6 +177,8 @@ export function messagesForChain<T extends ChainMessage>(messages: readonly T[],
     const ids = messageChainIds(message);
     const names = ids.includes(chainId);
     if (message.isUser) inherits = names;
+    // What another project's coordinator said answers nobody here.
+    if (message.peer) return false;
     return names || (!message.isUser && !ids.length && inherits);
   });
 }
