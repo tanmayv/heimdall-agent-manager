@@ -8,7 +8,7 @@ import { ATTENTION_RANGE_LABELS } from '../../services/attention/attentionPrefs'
 import { useAttentionError } from './AttentionErrorToast';
 import { useDialogA11y } from '../ui/composites/useDialogA11y';
 import { CompactAttentionCard, QuickReplies, useCardController, type CardAction } from './CompactAttentionCard';
-import { DECK_TABS, clampIndex, defaultTab, hideKey, mergePagedItems, nextLiveTab, stepIndex, swipeAxis, swipeDelta, tabCounts, tabNeedsUser, tabOf, type DeckTab } from './attentionModel';
+import { DECK_TABS, clampIndex, focusStep, defaultTab, hideKey, mergePagedItems, nextLiveTab, stepIndex, swipeAxis, swipeDelta, tabCounts, tabNeedsUser, tabOf, type DeckTab } from './attentionModel';
 import { cardKey, groupCards } from './compactCardModel';
 import { useAttentionPages } from './useAttentionPages';
 
@@ -72,13 +72,15 @@ function isText(target: EventTarget | null): boolean {
  * back with the error. Each tab reads its own light pages; only the shown card
  * loads details.
  */
-export function AttentionDeck({ open, onClose, range, onRangeChange, hiddenCards = appHiddenCards, focusTask = null }: {
+export function AttentionDeck({ open, onClose, range, onRangeChange, onFocusOlder, hiddenCards = appHiddenCards, focusTask = null }: {
   open: boolean;
-  /** Open on this ticket's card (from the chain panel); nonce changes per request. */
+  /** Open on this ticket's card, or without taskId on the chain's most urgent card; nonce changes per request. */
   focusTask?: { chainId: string; taskId: string; nonce: number } | null;
   onClose: () => void;
   range: AttentionRange;
   onRangeChange: (range: AttentionRange) => void;
+  /** The card to open on is older than the range: show all time until the deck closes. */
+  onFocusOlder: () => void;
   /** Injectable for tests. */
   hiddenCards?: HiddenCards;
 }) {
@@ -111,6 +113,10 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, hiddenCards
   const page = useAttentionPages({ kind: tab, since: range }, open);
   // Action cards share the Messages tab; the hub pages them as their own kind.
   const approvals = useAttentionPages({ kind: 'approval', since: range }, open && tab === 'message');
+  // The request to open on a card, until its card shows or cannot be found.
+  const [focusDone, setFocusDone] = useState(0);
+  const focusing = open && focusTask && focusDone !== focusTask.nonce ? focusTask : null;
+  const chainCards = useAttentionPages({ chainId: focusTask?.chainId, since: 'all' }, Boolean(focusing && !focusing.taskId && focusing.chainId));
   const sources = tab === 'message' ? [page, approvals] : [page];
   const ready = sources.every((s) => s.loaded);
   const pending = sources.some((s) => s.pending);
@@ -237,20 +243,30 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, hiddenCards
     if (kept >= 0 && kept !== index) setIndex(kept);
   });
 
-  // A card clicked in the chain panel: show its tab, then its card once loaded.
-  const focusDone = useRef(0);
+  // Opened on a ticket, or on what a chain needs most: show its tab, then its
+  // card, loading further pages and then older cards until it is found.
   useEffect(() => {
-    if (!open || !focusTask || focusDone.current === focusTask.nonce) return;
-    picked.current = true;
-    if (tab !== 'task') { selectTab('task'); return; }
-    const at = cards.findIndex((members) => members.some((item) => (item.action_refs as any)?.task_id === focusTask.taskId));
-    if (at >= 0) {
-      focusDone.current = focusTask.nonce;
-      if (at !== safeIndex) setIndex(at);
-    } else if (fresh && !more.length) {
-      focusDone.current = focusTask.nonce;
+    if (!focusTask) return;
+    const done = () => setFocusDone(focusTask.nonce);
+    if (!open) { done(); return; }
+    if (!focusing) return;
+    const first = chainCards.items.find((item) => !item.snoozed);
+    if (!focusing.taskId && !first) {
+      if (chainCards.error || (chainCards.loaded && !chainCards.pending)) done();
+      return;
     }
-  }, [open, focusTask?.nonce, tab, cards, fresh, more.length]); // eslint-disable-line react-hooks/exhaustive-deps
+    picked.current = true;
+    const target: DeckTab = focusing.taskId ? 'task' : tabOf(first!);
+    const at = cards.findIndex((members) => members.some((item) => (focusing.taskId
+      ? (item.action_refs as any)?.task_id === focusing.taskId : item.card_id === first!.card_id)));
+    switch (focusStep({ onTab: tab === target, at, fresh, more: more.length > 0, pageFailed, range })) {
+      case 'tab': selectTab(target); break;
+      case 'show': if (at !== safeIndex) setIndex(at); done(); break;
+      case 'more': if (!paging) loadMore(); break;
+      case 'widen': onFocusOlder(); break;
+      case 'done': done(); break;
+    }
+  }, [open, focusTask?.nonce, focusDone, tab, cards, fresh, more.length, paging, pageFailed, range, chainCards.items, chainCards.loaded, chainCards.pending, chainCards.error]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // A focused control leaves with its card: keep focus inside the deck.
   useEffect(() => {

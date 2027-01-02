@@ -91,9 +91,9 @@ test_model_discovery_agy_ids_and_output_limits :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_model_discovery_pi_probe_disables_extensions :: proc(t: ^testing.T) {
+test_model_discovery_pi_probe_keeps_extensions :: proc(t: ^testing.T) {
 	when ODIN_OS == .Windows do return
-	path, dir := model_test_fixture(t, `case " $* " in *' --no-extensions '*) ;; *) exit 1;; esac
+	path, dir := model_test_fixture(t, `case " $* " in *' --no-extensions '*) exit 1;; esac
 IFS= read -r request
 printf '%s\n' '{"id":"models","command":"get_available_models","success":true,"data":{"models":[]}}'
 while :; do :; done
@@ -377,7 +377,7 @@ test_model_discovery_probe_command_per_kind :: proc(t: ^testing.T) {
 		{"claude", `/b -p --input-format stream-json --output-format stream-json --verbose --no-session-persistence --strict-mcp-config --mcp-config {"mcpServers":{}} --tools  --settings {"disableAllHooks":true} --extra`, `{"type":"control_request","request_id":"models"`, "claude_control"},
 		{"claude-code", `/b -p --input-format stream-json --output-format stream-json --verbose --no-session-persistence --strict-mcp-config --mcp-config {"mcpServers":{}} --tools  --settings {"disableAllHooks":true} --extra`, `{"type":"control_request","request_id":"models"`, "claude_control"},
 		{"codex", "/b app-server --extra", "", "codex_app_server"},
-		{"pi", "/b --offline --no-session --no-extensions --no-mcp --no-skills --no-prompt-templates --mode rpc --extra", `{"id":"models","type":"get_available_models"}`, "pi_rpc"},
+		{"pi", "/b --offline --no-session --no-mcp --no-skills --no-prompt-templates --mode rpc --extra", `{"id":"models","type":"get_available_models"}`, "pi_rpc"},
 		{"copilot", "/b --server --stdio --extra", `{"jsonrpc":"2.0","id":2,"method":"models.list"`, "copilot_rpc"},
 		{"antigravity", "/b models --extra", "", "agy_models"},
 		// ACP: the fixed recipe argv; profile launch args never reach it.

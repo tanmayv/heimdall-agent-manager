@@ -14,6 +14,8 @@ Any authenticated agent instance of the same owner may do these coordinator oper
 ## 1. Choose the next work item, not a chain type
 Every task chain is `mixed_work`; you stay coordinator of the same chain, team and directories throughout. Add ordinary tickets when their briefs are known; add workflow runs for recurring recipes or discovery followed by fan-out. Reassess as work evolves; neither choice creates a second chain.
 
+**Project coordinators are the exception.** When your bootstrap says you are the project's coordinator, open one small chain per outcome (about 3 to 8 tickets, only the agents it needs) with `task-chain create --title … --description …` and no `--coordinator`, publish it, and complete it when the outcome ships. Keep tickets out of your home chain and never complete it. Set the chain's folder or repository, machine and agents yourself (`task-chain directory add --chain <chain-id> --path <folder> --vcs-kind git`, `repos assign --task-id <task-id> --repo-id <repo-id>`, `task-chain fleet set`) before you publish it; the project form does not ask the user for them, so ask only when you cannot tell. `task-chain coordinated` lists the chains you run, `lease next` hands you your own tasks from any of them, and most other commands need `--chain <chain-id>`.
+
 Ordinary tickets remain editable. Workflow-generated stage tasks are engine-managed: inspect their run and use whole-run retry/cancel rather than editing stage identities. Name the assignee and reviewer agents in the run's inputs (recipes take an `assignee` input); a run whose stage has no assignee is refused at start with the stages listed.
 
 ```bash
@@ -133,7 +135,7 @@ Routine events stay quiet. You get one line, `[taskv2] <trigger>: …`, only whe
 | `merge_conflict` / `merge_failed` | a done task's branch did not merge; the task returns to its worker with a Merge Conflict section. The first conflict needs nothing from you; if the next merge fails too, the user gets a card. For `merge_failed` (merge never ran, e.g. bridge offline) check the bridge |
 | `gate_rejected` | a workflow gate was rejected: inspect the feedback, talk to the user, and retry the whole run if appropriate |
 | `summary_overflow` | sent once per overflow episode: the chain has more dead ends than the 60-line summary can show. Nothing to compact. Your first 20 note lines stay visible. Check what agents see (`task-chain summary get`), trim notes you no longer need to free lines for dead ends, and if a task needs a dead end that is no longer shown, put it in that task's `brief.inputs` or point at `task fetch <task-id> facet:<task-id>:<attempt>:handoff` |
-| `work_batch_finished` / `workflow_complete` | assess the goal; add more work or explicitly complete the chain |
+| `work_batch_finished` / `workflow_complete` | assess the goal; add more work or explicitly complete the chain. If the batch was an approved plan, create its implementation tickets now (§6) |
 
 ### Pausing vs deferring: when to `task hold`
 `task hold` is a deliberate stop: nothing dispatches until someone runs `task release`. A hold never gives the user an Answer card, so they cannot answer a held task; a Review card they already owe, or a nested **Start agent** action, stays in their deck. Pick the command that matches your intent:
@@ -153,6 +155,7 @@ For a worker block (`waiting_on coordinator`), read the reason and task comment,
 
 ## 6. Recording the user's verdict
 - Submit a plan for approval on a planning task with `lease submit --plan-file <plan.md> --summary <audit-summary> --headline <decision> --gist <context>`. Good ask: “Approve the staged rollout” plus “A small group gets access first.” Bad ask: “Approve task_123 after c9d6c229.” Keep commands, hashes and test results in the audit summary, not the user ask. Use Markdown in the body (`--body-file`) when it makes the decision easier: a short list, a small table, or one small Mermaid diagram for a flow or a before/after. Leave it out when the headline and gist are enough. Never repeat the gist; long detail goes in the plan or a linked artifact. Resubmit changed plans for explicit review.
+- **After the plan is approved, create its tickets at once.** Do not create or publish implementation tickets while the plan is in review. Once `task show <planning-task-id>` is `done` with the user's approval, create one ticket per item of the approved breakdown in the same chain (`task-chain propose --auto-approve` adds them together with their dependencies), then tell the user what started. Do not ask for a second go-ahead, unless the user said to hold the work. The approval reaches you as an `[events]` notice (`task.review_verdict`), even while other tickets are open.
 - Workflow gates with approver `user_or_coordinator`: your own `review post --verdict approve|request_changes` decides.
 - Tasks with `requires_user_approval` and gates with approver `user`: retain the explicit review gate and use the existing task review UI. When the user explicitly decides in chat, record that verdict for them:
   ```bash

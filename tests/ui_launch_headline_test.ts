@@ -87,6 +87,7 @@ test('pure helpers: template pick, segments per template, bridge clause rule, me
     assert.deepEqual(headlineSegments('spin', { hasProject: false, showBridge: true }), ['Spin up a', slot('mode'), slot('project'), 'on', slot('bridge')]);
     assert.deepEqual(headlineSegments('going', { hasProject: true, showBridge: true }), ["Let's get a", slot('mode'), 'going in', slot('project'), 'on', slot('bridge')]);
     assert.deepEqual(headlineSegments('going', { hasProject: false, showBridge: false }), ["Let's get a", slot('mode'), 'going', slot('project')]);
+    assert.deepEqual(headlineSegments('spin', { hasProject: true, showBridge: false, coordinator: true }), ['Start the coordinator for', slot('project')]);
     assert.deepEqual(headlineSegments('start', { hasProject: true, showBridge: false }), ['Start a new', slot('mode'), 'in', slot('project')]);
     assert.deepEqual(headlineSegments('start', { hasProject: false, showBridge: true }), ['Start a new', slot('mode'), slot('project'), 'on', slot('bridge')]);
     // Order is always mode -> project -> bridge.

@@ -428,6 +428,17 @@ test_coordinator_project_awareness_and_learning_pointers :: proc(t: ^testing.T) 
 	}
 }
 
+// An approved plan turns into tickets at once, and never before the approval.
+// The rule reaches every coordinator, and no worker or reviewer.
+@(test)
+test_coordinator_creates_tickets_after_plan_approval :: proc(t: ^testing.T) {
+	skill, _ := find_static_skill("coordinator-task-management")
+	rule := "**Create the implementation tickets as soon as the plan is approved, not before.**"
+	at := strings.index(BOOTSTRAP_AGENTS_TEMPLATE, rule)
+	testing.expect(t, at > strings.index(BOOTSTRAP_AGENTS_TEMPLATE, "{{#is_coordinator}}") && at < strings.index(BOOTSTRAP_AGENTS_TEMPLATE, "{{/is_coordinator}}"), "the rule belongs to the coordinator section")
+	testing.expect(t, strings.contains(skill, "**After the plan is approved, create its tickets at once.**"))
+}
+
 // Plan v7: every prompt that teaches the ask also asks for a short body, or none.
 @(test)
 test_prompts_ask_for_a_short_body :: proc(t: ^testing.T) {

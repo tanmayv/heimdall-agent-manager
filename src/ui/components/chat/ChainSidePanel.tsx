@@ -349,9 +349,9 @@ const ASK_DOT: Record<TicketAsk, string> = {
   publish: 'bg-faint',
 };
 
-/** Open this ticket's card in the "What needs you" tray (AppShell listens). */
+/** Open this ticket's card, or the chain's most urgent one, in the "What needs you" tray (AppShell listens). */
 export const OPEN_ATTENTION_EVENT = 'heimdall:open-attention';
-export function openInAttentionTray(chainId: string, taskId: string): void {
+export function openInAttentionTray(chainId: string, taskId = ''): void {
   window.dispatchEvent(new CustomEvent(OPEN_ATTENTION_EVENT, { detail: { chainId, taskId } }));
 }
 

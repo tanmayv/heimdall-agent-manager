@@ -72,6 +72,17 @@ coordinated_chains :: proc(svc: ^Service, inst: domain.Agent_Instance) -> []doma
 	return chains
 }
 
+// other_coordinated_chains: the active published chains a coordinator runs beside
+// its home chain (a project coordinator keeps one small chain per outcome).
+other_coordinated_chains :: proc(svc: ^Service, inst: domain.Agent_Instance) -> []domain.Task_Chain {
+	out := make([dynamic]domain.Task_Chain, context.temp_allocator)
+	for c in coordinated_chains(svc, inst) {
+		if string(c.chain_id) == inst.chain_id || c.status != .Active || c.publish_state != .Published do continue
+		append(&out, c)
+	}
+	return out[:]
+}
+
 // chains_idle_completed: X applies only when nothing the instance coordinates
 // is still Active and at least one chain is Completed.
 chains_idle_completed :: proc(chains: []domain.Task_Chain) -> bool {

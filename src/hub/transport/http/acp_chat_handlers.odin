@@ -13,6 +13,11 @@ write_message_sender_json :: proc(b:^strings.Builder,msg:domain.Chat_Message) {
     strings.write_string(b,`,"sender_agent_id":"`);write_handler_json_string(b,msg.sender_agent_id)
     strings.write_string(b,`","sender_agent_instance_id":"`);write_handler_json_string(b,msg.sender_agent_instance_id)
     strings.write_byte(b,'"')
+    if msg.peer.project_id == "" do return
+    strings.write_string(b,`,"peer":{"project_id":"`);write_handler_json_string(b,msg.peer.project_id)
+    strings.write_string(b,`","project_name":"`);write_handler_json_string(b,msg.peer.project_name)
+    strings.write_string(b,`","agent_instance_id":"`);write_handler_json_string(b,msg.peer.instance_id)
+    strings.write_string(b,`","sent":true}` if msg.peer.sent else `","sent":false}`)
 }
 
 // Message-specific reads bypass list pagination and retain ordinary owner auth.

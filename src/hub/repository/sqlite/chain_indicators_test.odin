@@ -1,5 +1,6 @@
 package sqlite
 
+import "core:strings"
 import "core:testing"
 import domain "odin_test:hub/domain"
 
@@ -38,7 +39,38 @@ INSERT INTO cards(card_id,owner_user_id,project_id,title,provider,kind,status,ac
 INSERT INTO task_delivery(task_id,owner_user_id,chain_id,repo_id,state,updated_at) VALUES
  ('t1','alice','chain_a','repo_1','landed',1),('t3','alice','chain_a','repo_1','not_pushed',1),
  ('t2','alice','chain_a','repo_1','pushed',1),('t6','alice','chain_b','repo_1','no_changes',1);
+INSERT INTO artifacts(artifact_id,owner_user_id,kind,name,content_type,size_bytes,chain_id,deleted_at,created_at,updated_at) VALUES
+ ('art_1','alice','file','One','text/plain',1,'chain_a',NULL,'now','now'),
+ ('art_2','alice','file','Two','text/plain',1,'chain_a','','now','now'),
+ ('art_3','alice','file','Deleted','text/plain',1,'chain_a','now','now','now'),
+ ('art_x','bob','file','Bob','text/plain',1,'chain_a',NULL,'now','now');
+INSERT INTO chain_prs(pr_id,owner_user_id,chain_id,number,url,created_at,updated_at) VALUES
+ ('pr_1','alice','chain_a',7,'https://example.test/7',1,1);
 `), "seed chain indicators")
+}
+
+// A project's chat waits on the user while its last message asks something, even
+// once read; an ordinary chain's chat and an answered question do not.
+@(test)
+test_project_chat_question_needs_you :: proc(t: ^testing.T) {
+	conn, opened, _ := open(":memory:")
+	defer close(&conn)
+	if !testing.expect(t, opened) do return
+	migrated, err := run_migrations(&conn)
+	if !testing.expect(t, migrated, err.message) do return
+	if !ci_seed(t, &conn) do return
+	needs :: proc(conn: ^Conn, chain: string) -> int {
+		found, _ := chain_indicators(conn, "alice", {chain})
+		return found[chain].needs_you
+	}
+	ask := `INSERT INTO chat_messages(message_id,conversation_id,owner_user_id,direction,sender_agent_instance_id,body,metadata_json,created_at,read_at)
+		VALUES('q','chat_c','alice','agent_to_user','inst_coord','Ship it?','{"options":["Yes","No"]}','2026-01-01','2026-01-01');`
+	testing.expect(t, exec(&conn, ask))
+	testing.expect_value(t, needs(&conn, "chain_a"), 1)
+	testing.expect(t, exec(&conn, "INSERT INTO projects(project_id,owner_user_id,name,slug,default_path,state,created_at,updated_at,coordinator_chain_id) VALUES('p','alice','P','p','','active','','','chain_a');"))
+	testing.expect_value(t, needs(&conn, "chain_a"), 2)
+	testing.expect(t, exec(&conn, "INSERT INTO chat_messages(message_id,conversation_id,owner_user_id,direction,body,created_at) VALUES('a','chat_c','alice','user_to_agent','Yes','2026-01-02');"))
+	testing.expect_value(t, needs(&conn, "chain_a"), 1)
 }
 
 @(test)
@@ -64,10 +96,12 @@ test_chain_indicators_count_tasks_agents_unread_and_work :: proc(t: ^testing.T) 
 	testing.expect_value(t, a.unread, 3)
 	testing.expect_value(t, a.unread_other, 2)
 	testing.expect_value(t, a.to_land, 2)
+	testing.expect_value(t, a.artifacts, 2)
+	testing.expect_value(t, a.prs, 1)
 	testing.expect_value(t, a.last_activity_at, "2026-01-02")
 	b := rows[0]
 	testing.expect_value(t, b.tasks, domain.Chain_Task_Tally{total = 1, done = 1})
-	testing.expect_value(t, b.to_land + b.unread + b.agents_running + b.needs_you, 0)
+	testing.expect_value(t, b.to_land + b.unread + b.agents_running + b.needs_you + b.artifacts + b.prs, 0)
 
 	none, _ := repo.indicators(repo.ctx, "bob", {"chain_a"})
 	testing.expect_value(t, len(none), 0)
@@ -171,4 +205,27 @@ test_chain_group_summary_counts_chains_past_the_page :: proc(t: ^testing.T) {
 		testing.expect_value(t, s.to_land, 1)
 		testing.expect(t, !s.partial)
 	}
+}
+
+// Counting a chain's artifacts and listing a project's newest must not read
+// artifact rows they do not return: the rows hold the content.
+@(test)
+test_project_artifact_queries_use_their_indexes :: proc(t: ^testing.T) {
+	conn, opened, _ := open(":memory:")
+	defer close(&conn)
+	if !testing.expect(t, opened) do return
+	migrated, err := run_migrations(&conn)
+	if !testing.expect(t, migrated, err.message) do return
+	plan :: proc(t: ^testing.T, conn: ^Conn, query: cstring, args: []WD_Arg) -> string {
+		stmt, perr := wd_prepare(conn, query, args)
+		if !testing.expect(t, perr.code == .None, perr.message) do return ""
+		defer sqlite3_finalize(stmt)
+		b := strings.builder_make(context.temp_allocator)
+		for sqlite3_step(stmt) == SQLITE_ROW do strings.write_string(&b, wd_column(stmt, 3))
+		return strings.to_string(b)
+	}
+	counts := plan(t, &conn, "EXPLAIN QUERY PLAN " + CI_ARTIFACTS, {"alice", `["chain_a"]`})
+	testing.expectf(t, strings.contains(counts, "COVERING INDEX idx_artifacts_live_chain"), "%s", counts)
+	newest := plan(t, &conn, "EXPLAIN QUERY PLAN SELECT " + ARTIFACT_SUMMARY_FIELDS + " FROM artifacts WHERE owner_user_id = ?1 AND project_id = ?2 AND (deleted_at IS NULL OR deleted_at = '') ORDER BY updated_at DESC, artifact_id DESC LIMIT 13", {"alice", "proj"})
+	testing.expectf(t, strings.contains(newest, "idx_artifacts_live_project_updated") && !strings.contains(newest, "TEMP B-TREE"), "%s", newest)
 }

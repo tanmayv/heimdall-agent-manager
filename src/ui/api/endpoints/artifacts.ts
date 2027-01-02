@@ -848,6 +848,7 @@ export function useArtifactContentState({ daemonUrl, clientToken, artifactId, ve
 
 export const {
   useListArtifactsQuery,
+  useLazyListArtifactsQuery,
   useFetchArtifactMetaQuery,
   useFetchArtifactVersionsQuery,
   useFetchArtifactTextContentQuery,

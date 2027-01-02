@@ -335,6 +335,7 @@ Bridge_Bootstrap_Descriptor :: struct {
 	agent_name:               string,
 	display_name:             string,
 	role:                     string, // "coordinator" | "worker"
+	project_coordinator:      bool, // its project's own coordinator: runs many chains
 	coordinator_id:           string,
 	coordinator_display_name: string,
 	chain_id:                 string,
@@ -358,6 +359,7 @@ bridge_bootstrap_descriptor_from_launch :: proc(command_json: string) -> Bridge_
 		agent_name               = bridge_provider_json_extract_string(payload, "agent_name", ""),
 		display_name             = bridge_provider_json_extract_string(payload, "display_name", ""),
 		role                     = bridge_provider_json_extract_string(payload, "role", ""),
+		project_coordinator      = jsonx.extract_bool(payload, "project_coordinator", false, true),
 		coordinator_id           = bridge_provider_json_extract_string(payload, "coordinator_agent_instance_id", ""),
 		coordinator_display_name = bridge_provider_json_extract_string(payload, "coordinator_display_name", ""),
 		chain_id                 = bridge_provider_json_extract_string(payload, "chain_id", ""),
@@ -610,9 +612,10 @@ bridge_bootstrap_assemble_agents_md :: proc(manifest_json: string, d: Bridge_Boo
 //
 // The bridge renders AGENTS.md by taking the hub-served static template and
 // (a) substituting {scalar} placeholders with variable values and (b) evaluating
-// the three role blocks {{#is_coordinator}}/{{#is_worker}}/{{#is_reviewer}}.
+// the three role blocks {{#is_coordinator}}/{{#is_worker}}/{{#is_reviewer}}, and
+// {{#is_project_coordinator}} for a coordinator that is its project's own.
 // Syntax (BT-1 §3): single-brace {name} scalars; double-brace {{#flag}}..{{/flag}}
-// role sections for exactly is_coordinator|is_worker|is_reviewer. No expressions,
+// role sections for exactly is_coordinator|is_worker|is_reviewer|is_project_coordinator. No expressions,
 // no nesting, no inverted sections. Unknown {name} -> empty. Empty value -> empty
 // substitution (its static heading may remain; no hiding).
 // -----------------------------------------------------------------------------
@@ -697,7 +700,7 @@ bridge_bootstrap_render_template :: proc(template_body, template_id, manifest_js
 	add_var(&names, &values, "coordinator_line", coordinator_line)
 	if coord_line_owned do delete(coordinator_line)
 
-	body := bridge_bootstrap_eval_role_sections(template_body, is_coordinator, is_worker, is_reviewer)
+	body := bridge_bootstrap_eval_role_sections(template_body, is_coordinator, is_worker, is_reviewer, is_coordinator && d.project_coordinator)
 	defer delete(body)
 	substituted := bridge_bootstrap_substitute_scalars(body, names[:], values[:])
 
@@ -747,15 +750,15 @@ bridge_bootstrap_header_value :: proc(value: string) -> string {
 }
 
 // bridge_bootstrap_eval_role_sections drops or keeps each {{#flag}}..{{/flag}}
-// block for flag in {is_coordinator,is_worker,is_reviewer} based on the booleans.
+// block for flag in {is_coordinator,is_worker,is_reviewer,is_project_coordinator} based on the booleans.
 // A block's opening/closing tag each consume the single newline immediately after
 // the tag (when present) so a dropped block leaves no blank line and a kept block
 // starts cleanly (BT-1 §3 whitespace rule). Non-role {{...}} are left untouched.
-bridge_bootstrap_eval_role_sections :: proc(template: string, is_coordinator, is_worker, is_reviewer: bool) -> string {
-	flags := [3]string{"is_coordinator", "is_worker", "is_reviewer"}
-	vals := [3]bool{is_coordinator, is_worker, is_reviewer}
+bridge_bootstrap_eval_role_sections :: proc(template: string, is_coordinator, is_worker, is_reviewer: bool, is_project_coordinator := false) -> string {
+	flags := [4]string{"is_coordinator", "is_worker", "is_reviewer", "is_project_coordinator"}
+	vals := [4]bool{is_coordinator, is_worker, is_reviewer, is_project_coordinator}
 	result := strings.clone(template)
-	for fi in 0..<3 {
+	for fi in 0..<len(flags) {
 		open := strings.concatenate({"{{#", flags[fi], "}}"})
 		close := strings.concatenate({"{{/", flags[fi], "}}"})
 		defer { delete(open); delete(close) }

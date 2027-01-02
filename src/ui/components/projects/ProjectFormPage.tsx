@@ -1,7 +1,8 @@
 /**
- * ProjectFormPage — `/projects/new` and `/projects/:id/edit`.
+ * ProjectFormPage — `/projects/:id/edit`. New projects use NewProjectModal.
  * ------------------------------------------------------------------
- * One page serves create and edit (REQ-UI-9).
+ * Every field but the name is optional: a project needs no repository or folder,
+ * because its task chains carry their own.
  *
  * Two things specific to projects:
  *
@@ -18,9 +19,7 @@
  *     only reachable once the project exists, carrying server-owned validation
  *     state that a dirty-state form would fight. So they get their own section
  *     BELOW the form, each row saving immediately through its own endpoint, and
- *     the section says so rather than letting a user think Save covers it. On
- *     create the section is a placeholder: there is no project id to hang a path
- *     on yet.
+ *     the section says so rather than letting a user think Save covers it.
  *
  *  3. **A project lives in its repositories** (the default), or in a folder
  *     when it has no code. Repos are picked from GitHub when it is connected
@@ -56,7 +55,6 @@ import {
 import {
   normalizeProject,
   projectErrorText,
-  useCreateProjectMutation,
   useDeleteProjectBridgePathMutation,
   useFetchProjectQuery,
   useSetProjectBridgePathMutation,
@@ -72,8 +70,6 @@ import {
   looksLikeRepoUrl,
   mapServerError,
   navigateTo,
-  newCrumbs,
-  projectListHref,
   projectTitle,
   projectViewHref,
   relativeTime,
@@ -178,10 +174,8 @@ function useUnsavedChangesGuard(dirty: boolean) {
  * The page
  * ------------------------------------------------------------------ */
 
-export default function ProjectFormPage({ projectId }: { projectId?: string }) {
-  const editing = Boolean(projectId);
-
-  const projectQuery = useFetchProjectQuery({ projectId: projectId || '' }, { skip: !projectId });
+export default function ProjectFormPage({ projectId }: { projectId: string }) {
+  const projectQuery = useFetchProjectQuery({ projectId });
   const record = React.useMemo(
     () => (projectQuery.data?.project ? normalizeProject(projectQuery.data.project) : null),
     [projectQuery.data],
@@ -198,12 +192,11 @@ export default function ProjectFormPage({ projectId }: { projectId?: string }) {
   const pathRef = React.useRef<HTMLInputElement | null>(null);
   const descriptionRef = React.useRef<HTMLTextAreaElement | null>(null);
 
-  const [createProject] = useCreateProjectMutation();
   const [updateProject] = useUpdateProjectMutation();
   const [createRepo] = useCreateRepoMutation();
   const [linkRepo] = useLinkRepoProjectMutation();
   const [unlinkRepo] = useUnlinkRepoProjectMutation();
-  const linkedQuery = useListReposQuery({ projectId: projectId || '' }, { skip: !projectId });
+  const linkedQuery = useListReposQuery({ projectId });
 
   /** What the record held when the form was seeded — the clear-guard's reference. */
   const originalRef = React.useRef<FormState>(EMPTY_FORM);
@@ -212,15 +205,15 @@ export default function ProjectFormPage({ projectId }: { projectId?: string }) {
   // record: re-seeding on a cache refresh would clobber edits in progress.
   const linkedRepos = linkedQuery.data;
   React.useEffect(() => {
-    if (!record || (projectId && !linkedRepos)) return;
-    const chosen = orderPrimaryFirst((linkedRepos || []).map(chosenFromRepo), record.repoUrl);
+    if (!record || !linkedRepos) return;
+    const chosen = orderPrimaryFirst(linkedRepos.map(chosenFromRepo), record.repoUrl);
     const next: FormState = {
       name: record.name,
       description: record.description,
       repoUrl: record.repoUrl,
       vcsKind: record.vcsKind,
       defaultPath: record.defaultPath,
-      mode: !chosen.length && record.defaultPath ? 'folder' : 'repos',
+      mode: !chosen.length && (record.defaultPath || record.bridgePaths.length) ? 'folder' : 'repos',
       repos: chosen,
     };
     setForm(next);
@@ -237,26 +230,22 @@ export default function ProjectFormPage({ projectId }: { projectId?: string }) {
   }
 
   /**
-   * Client-side validation. The two required rules are the server's
+   * Client-side validation. The required name is the server's
    * (`project_service.odin:206-209`); the repo-URL shape and the clear-guard are
    * the client's, and both are marked as such.
    */
   function validate(): boolean {
     const next: Partial<Record<ProjectFormField, string>> = {};
     if (!form.name.trim()) next.name = 'Give the project a name.';
-    if (form.mode === 'folder' && !form.defaultPath.trim()) next.defaultPath = 'Choose the folder this project lives in.';
-    if (form.mode === 'repos' && !form.repos.length) next.repos = 'Add a repository, or use a folder instead.';
     for (const repo of form.repos) {
       if (!repo.repoId && !looksLikeRepoUrl(repo.url)) next.repos = `${repo.url} doesn't look like a repository URL.`;
     }
 
-    // The clear-guard: only on EDIT, and only for a field that HAD a value and is
-    // now empty. On create an empty optional field is simply absent.
-    if (editing) {
-      const original = originalRef.current;
-      if (original.description.trim() && !form.description.trim()) next.description = CANNOT_CLEAR_MESSAGE;
-      if (form.mode === 'folder' && original.repoUrl.trim() && !form.repoUrl.trim()) next.repoUrl = CANNOT_CLEAR_MESSAGE;
-    }
+    // The clear-guard: only for a field that HAD a value and is now empty.
+    const original = originalRef.current;
+    if (original.description.trim() && !form.description.trim()) next.description = CANNOT_CLEAR_MESSAGE;
+    if (form.mode === 'folder' && original.defaultPath.trim() && !form.defaultPath.trim()) next.defaultPath = CANNOT_CLEAR_MESSAGE;
+    if (form.mode === 'folder' && original.repoUrl.trim() && !form.repoUrl.trim()) next.repoUrl = CANNOT_CLEAR_MESSAGE;
 
     setErrors(next);
     // The first failing field is focused.
@@ -289,15 +278,9 @@ export default function ProjectFormPage({ projectId }: { projectId?: string }) {
       default_path: form.mode === 'folder' ? form.defaultPath.trim() : '',
     };
     try {
-      let id = projectId as string;
-      if (!editing) {
-        const created = await createProject(payload as any).unwrap();
-        id = String(created?.project_id || created?.projectId || '');
-      } else {
-        await updateProject({ projectId: id, ...payload } as any).unwrap();
-      }
-      if (id && form.mode === 'repos') await syncRepos(id);
-      guard.leaveTo(id ? projectViewHref(id) : projectListHref());
+      await updateProject({ projectId, ...payload } as any).unwrap();
+      if (form.mode === 'repos') await syncRepos(projectId);
+      guard.leaveTo(projectViewHref(projectId));
     } catch (err) {
       applyServerError(err);
     } finally {
@@ -323,15 +306,12 @@ export default function ProjectFormPage({ projectId }: { projectId?: string }) {
     }
   }
 
-  if (editing && projectQuery.isLoading) {
-    return <PageShell rhythm="banded" title="Edit project" breadcrumbs={editCrumbs('Loading…', projectId || '')} loading />;
+  if (projectQuery.isLoading) {
+    return <PageShell rhythm="banded" title="Edit project" breadcrumbs={editCrumbs('Loading…', projectId)} loading />;
   }
 
-  const heading = editing ? 'Edit project' : 'New project';
-  const crumbs = editing ? editCrumbs(projectTitle(record), projectId || '') : newCrumbs();
-
   return (
-    <PageShell rhythm="banded" width="content" title={heading} breadcrumbs={crumbs}>
+    <PageShell rhythm="banded" width="content" title="Edit project" breadcrumbs={editCrumbs(projectTitle(record), projectId)}>
       <div data-debug-id="project-form-page" className="flex w-full max-w-3xl min-w-0 flex-col gap-4">
         {errors.form ? <Alert tone="danger" title="That didn't save">{errors.form}</Alert> : null}
 
@@ -370,9 +350,8 @@ export default function ProjectFormPage({ projectId }: { projectId?: string }) {
           <>
             <FormField
               label="Folder"
-              required
               error={errors.defaultPath}
-              hint="For notes or docs with no repository. Agents work in this folder directly; nothing is branched or merged."
+              hint="Optional. For notes or docs with no repository. Agents work in this folder directly; nothing is branched or merged."
             >
               <div className="flex items-start gap-2">
                 <Input
@@ -406,8 +385,8 @@ export default function ProjectFormPage({ projectId }: { projectId?: string }) {
         )}
 
         {/* No Slug field (T17): the slug is derived from the name when the project
-            is created (createProject) and is never shown or edited in the UI. */}
-        {editing && record ? (
+            is created (NewProjectModal) and is never shown or edited in the UI. */}
+        {record ? (
           <FormField label="Project ID" hint="Set when the project was created and never changes.">
             <Input value={record.projectId} onChange={() => undefined} width="full" disabled readOnly data-debug-id="project-form-id" className="font-mono" />
           </FormField>
@@ -421,19 +400,19 @@ export default function ProjectFormPage({ projectId }: { projectId?: string }) {
             leading={<Icon name="save" size="sm" />}
             onClick={() => void save()}
           >
-            {editing ? 'Save changes' : 'Create project'}
+            Save changes
           </Button>
           <Button
             variant="secondary"
             data-debug-id="project-form-cancel"
-            onClick={() => navigateTo(editing ? projectViewHref(projectId as string) : projectListHref())}
+            onClick={() => navigateTo(projectViewHref(projectId))}
           >
             Cancel
           </Button>
         </div>
 
         {/* ---- the per-bridge paths section ---- */}
-        {form.mode === 'folder' ? <BridgePathsSection projectId={projectId || ''} paths={record?.bridgePaths || []} defaultPath={form.defaultPath} /> : null}
+        {form.mode === 'folder' ? <BridgePathsSection projectId={projectId} paths={record?.bridgePaths || []} defaultPath={form.defaultPath} /> : null}
       </div>
 
       {pickerOpen ? (
@@ -442,10 +421,6 @@ export default function ProjectFormPage({ projectId }: { projectId?: string }) {
           onClose={() => setPickerOpen(false)}
           onPick={(path) => {
             update('defaultPath', path);
-            if (!editing && !form.name.trim()) {
-              const base = path.split('/').filter(Boolean).pop();
-              if (base) update('name', base);
-            }
             setPickerOpen(false);
           }}
         />
@@ -509,17 +484,6 @@ function BridgePathsSection({
     for (const entry of paths) map.set(entry.bridge_id, entry);
     return map;
   }, [paths]);
-
-  if (!projectId) {
-    return (
-      <Panel data-debug-id="project-form-paths-placeholder" className="p-4">
-        <Text as="div" role="title">Bridge paths</Text>
-        <Text as="div" role="body-sm" tone="muted" className="ui-measure mt-1">
-          Add per-bridge paths after you save. A path belongs to a project and a machine together, so it needs a project that exists.
-        </Text>
-      </Panel>
-    );
-  }
 
   async function run(action: 'set' | 'validate' | 'remove', bridgeId: string, path?: string) {
     setBusy(bridgeId);

@@ -27,6 +27,8 @@ import platform "odin_test:hub/platform"
 import jsonx "odin_test:lib/jsonx"
 
 Agent_Service :: struct {
+	// The owner's launch preferences (the last provider and model per machine).
+	users: ^iface.User_Repository,
 	entitlements: domain.Entitlement_Lookup,
 	// The remote-bridge lifecycle (C4.1): placement reads it for kind=remote bridges
 	// and choose_bridge. nil: every bridge stays on the live-connection rule.
@@ -261,6 +263,9 @@ Create_Instance_Input :: struct {
 	// stored until the first launch selects one.
 	provider_group_id: string,
 	provider_group_strategy: string,
+	// Make this instance the coordinator of project_id: its new chain becomes the
+	// project's home chain. Refused when the project already has one.
+	project_coordinator: bool,
 }
 
 // run_fenced: send the run-scoped `cmd_task_stop_<run>_<id>` command whose Bridge
@@ -511,6 +516,9 @@ prepare_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 		if !path_ok do return domain.Agent_Instance{}, 0, false, path_err
 		project_path = path
 	}
+	if input.project_coordinator {
+		if perr := check_project_coordinator_launch(service, owner, input); perr.code != .None do return {}, 0, false, perr
+	}
 	// Mint one per-agent global counter for this run and derive the default title
 	// "<agent-name> #<n>". The same default title is used for the (new) chain and
 	// the conversation so a run is identifiable before the agent/user renames it.
@@ -547,6 +555,11 @@ prepare_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 		if role == "coordinator" {
 			update_private_chain_coordinator(service, saved)
 		}
+	}
+	if input.project_coordinator {
+		named, name_err := iface.project_set_coordinator(service.projects, saved.project_id, owner, saved.chain_id)
+		if name_err.code != .None do return {}, 0, false, name_err
+		if !named do return {}, 0, false, project_has_coordinator_error()
 	}
 	return saved, 0, true, domain.Domain_Error{}
 }
@@ -1592,7 +1605,15 @@ apply_bridge_status_report :: proc(service: ^Agent_Service, bridge_id, instance_
 		// instance remains blocked or stopped on that run (REQ-DET-5); any
 		// other state clears it as before.
 		keep := (inst.runtime_status == "blocked" || inst.runtime_status == "stopped") && strings.contains(inst.last_error_json, `"provider_group_exhausted"`)
-		if acp_failed_closed && !keep {
+		if inst.runtime_status == "blocked" && error_json != "" && !keep {
+			// A blocked start says why (the provider needs a sign-in, ...). The same
+			// report repeated is not another attempt.
+			if prior_runtime != "blocked" || inst.last_error_json == "" {
+				recorded := instance_last_error_record(inst.last_error_json, error_json)
+				if len(inst.last_error_json) > 0 do delete(inst.last_error_json)
+				inst.last_error_json = recorded
+			}
+		} else if acp_failed_closed && !keep {
 			// A failed ACP runtime stays explained while it is stopped; a
 			// repeated report of the same stop does not count another attempt.
 			if prior_runtime != "stopped" || inst.last_error_json == "" {
@@ -1940,6 +1961,31 @@ update_private_chain_coordinator :: proc(service: ^Agent_Service, inst: domain.A
 	_, _, _ = iface.taskchain_save_chain(service.taskchains, chain)
 }
 
+project_has_coordinator_error :: proc() -> domain.Domain_Error {
+	return domain.domain_error(.Conflict, "this project already has a coordinator; open its chat instead", `{"code":"project_has_coordinator"}`)
+}
+
+// check_project_coordinator_launch refuses before anything is saved. A project
+// coordinator starts its own home chain, so it never joins an existing one.
+check_project_coordinator_launch :: proc(service: ^Agent_Service, owner: domain.User_ID, input: Create_Instance_Input) -> domain.Domain_Error {
+	if input.project_id == "" do return domain.domain_error(.Validation_Failed, "project_id is required for a project coordinator")
+	if input.chain_id != "" do return domain.domain_error(.Validation_Failed, "a project coordinator starts its own chain; do not name one")
+	project, ok, err := iface.project_get(service.projects, input.project_id)
+	if !ok do return err
+	if project.owner_user_id != owner do return domain.domain_error(.Not_Found, "project not found")
+	if domain.project_is_conversation(project) do return domain.domain_error(.Validation_Failed, "chats without a project have no coordinator")
+	if project.state != .Active do return domain.domain_error(.Conflict, "an archived project cannot start a coordinator")
+	if project.coordinator_agent_instance_id != "" do return project_has_coordinator_error()
+	return {}
+}
+
+// instance_coordinates_project: the instance is its project's own coordinator.
+instance_coordinates_project :: proc(service: ^Agent_Service, inst: domain.Agent_Instance) -> bool {
+	if service == nil || service.projects == nil || inst.project_id == "" do return false
+	project, ok, _ := iface.project_get(service.projects, inst.project_id)
+	return ok && project.owner_user_id == inst.owner_user_id && project.coordinator_agent_instance_id == inst.agent_instance_id
+}
+
 resolve_instance_chain :: proc(service: ^Agent_Service, owner: domain.User_ID, chain_id: string, default_title: string) -> (string, bool, domain.Domain_Error) {
 	if service.taskchains == nil do return "", false, domain.domain_error(.Internal_Error, "taskchain repository is not configured")
 	if chain_id != "" {
@@ -2084,10 +2130,9 @@ resolve_project_path_for_launch :: proc(service: ^Agent_Service, owner: domain.U
 	} else if rerr.code != .None {
 		return "", false, rerr
 	}
-	// The built-in Conversation project ("without a project") has neither by
-	// design: launch with no project folder, as before folderless projects.
-	if domain.project_is_conversation(project) do return "", true, domain.Domain_Error{}
-	return "", false, domain.domain_error(.Validation_Failed, "this project has no folder or repository to work in: add a repository or a folder to the project")
+	// Neither: a project needs only a name. Its agents launch in their own run
+	// directory and set the folder or repository on each task chain.
+	return "", true, domain.Domain_Error{}
 }
 
 repo_url_identity :: proc(norm: string) -> string {
@@ -2213,7 +2258,10 @@ launch_command_json_full :: proc(service: ^Agent_Service, command_id: string, in
 	}
 	token := instance_assertion_token(inst); defer delete(token)
 	strings.write_string(&b, "\",\"instance_token\":\""); write_service_json_string(&b, token)
-	strings.write_string(&b, "\",\"bootstrap_url\":\"/api/v1/bridge/agent-instances/"); write_service_json_string(&b, inst.agent_instance_id)
+	strings.write_byte(&b, '"')
+	// The project's own coordinator runs many chains (bootstrap section).
+	if role == "coordinator" && instance_coordinates_project(service, inst) do strings.write_string(&b, ",\"project_coordinator\":true")
+	strings.write_string(&b, ",\"bootstrap_url\":\"/api/v1/bridge/agent-instances/"); write_service_json_string(&b, inst.agent_instance_id)
 	strings.write_string(&b, "/bootstrap\"")
 	if lease != nil {
 		if lease.lease_id != "" {
@@ -2722,6 +2770,7 @@ bootstrap_manifest_json_for_bridge :: proc(service: ^Agent_Service, owner: domai
 	if inst.stopped_at != "" && inst.stop_reason == "bot_idle" && inst.stopped_by != STOPPED_BY_USER {
 		strings.write_string(&b, ",\"bot_idle_restart\":true")
 	}
+	if is_coordinator && instance_coordinates_project(service, inst) do strings.write_string(&b, ",\"project_coordinator\":true")
 	strings.write_string(&b, ",\"permission_mode\":\""); write_service_json_string(&b, domain.effective_permission_mode(inst.permission_mode, agent.permission_mode))
 	token := instance_assertion_token(inst); defer delete(token)
 	strings.write_string(&b, "\",\"instance_token\":\""); write_service_json_string(&b, token)

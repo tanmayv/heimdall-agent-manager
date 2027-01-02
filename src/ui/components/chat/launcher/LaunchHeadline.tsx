@@ -35,6 +35,9 @@ export type HeadlineSegment = string | { slot: 'mode' | 'project' | 'bridge' };
 
 type TemplateParts = { lead: string; afterMode: string };
 
+/** The launch makes the project's own coordinator, so there is no mode to pick. */
+const COORDINATOR_LEAD = 'Start the coordinator for';
+
 /**
  * `lead` comes before the mode token; `afterMode` sits between the mode and the
  * project token ("in", "going in"). With no project the trailing "in" is dropped,
@@ -52,7 +55,8 @@ export function pickHeadlineTemplate(random: () => number = Math.random): Headli
 }
 
 /** The ordered headline pieces for a template (spec §3.1 table). */
-export function headlineSegments(template: HeadlineTemplateId, opts: { hasProject: boolean; showBridge: boolean }): HeadlineSegment[] {
+export function headlineSegments(template: HeadlineTemplateId, opts: { hasProject: boolean; showBridge: boolean; coordinator?: boolean }): HeadlineSegment[] {
+  if (opts.coordinator) return [COORDINATOR_LEAD, { slot: 'project' }, ...(opts.showBridge ? ['on', { slot: 'bridge' } as const] : [])];
   const { lead, afterMode } = TEMPLATES[template];
   const between = opts.hasProject ? afterMode : afterMode.replace(/\s*\bin$/, '');
   const segments: HeadlineSegment[] = [lead, { slot: 'mode' }];
@@ -104,6 +108,8 @@ export interface LaunchHeadlineProps {
   requireReconfiguration?: boolean;
   /** The project's current branch, when the page knows it. */
   branch?: string | null;
+  /** This launch makes the project's coordinator. */
+  coordinator?: boolean;
   /** Force a template (tests, previews). Default: random per mount. */
   template?: HeadlineTemplateId;
   disabled?: boolean;
@@ -124,6 +130,7 @@ export function LaunchHeadline({
   onRuntimeChange,
   requireReconfiguration,
   branch,
+  coordinator,
   template,
   disabled,
   onMenuOpenChange,
@@ -149,7 +156,7 @@ export function LaunchHeadline({
     [bridges, runtime.bridgeId],
   );
   const meta = headlineMeta(project, bridge, branch);
-  const segments = headlineSegments(templateId, { hasProject, showBridge });
+  const segments = headlineSegments(templateId, { hasProject, showBridge, coordinator: coordinator && hasProject });
 
   const token = (slot: LaunchHeadlineMenu) => {
     if (slot === 'mode') {

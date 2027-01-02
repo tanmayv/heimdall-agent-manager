@@ -7,7 +7,7 @@ import sqlite "odin_test:hub/repository/sqlite"
 import libvcs "odin_test:lib/vcs"
 
 // A project with no folder launches in a checkout of its primary (oldest
-// linked) repo; one with neither is refused with a reason.
+// linked) repo; one with neither launches with no folder (chains set theirs).
 @(test)
 test_project_without_folder_launches_in_its_primary_repo :: proc(t: ^testing.T) {
 	conn, opened, _ := sqlite.open(":memory:")
@@ -23,8 +23,9 @@ test_project_without_folder_launches_in_its_primary_repo :: proc(t: ^testing.T) 
 	_, saved, serr := iface.project_save(&projects, domain.Project{project_id = "proj_r", owner_user_id = "alice", name = "R", slug = "r", state = .Active, created_at = now, updated_at = now})
 	if !testing.expect(t, saved, serr.message) do return
 
-	_, ok, err := resolve_project_path_for_launch(&service, "alice", "proj_r", "brg_1")
-	testing.expect(t, !ok && err.code == .Validation_Failed, "no folder and no repo")
+	none, ok, err := resolve_project_path_for_launch(&service, "alice", "proj_r", "brg_1")
+	testing.expect(t, ok, err.message)
+	testing.expect_value(t, none, "")
 
 	second, _ := repos.create_repo(repos.ctx, {owner_user_id = "alice", name = "later", vcs = "git", remote_url_norm = "https://github.com/acme/later", clone_url = "https://github.com/acme/later.git", default_branch = "dev", created_at = 20}, "proj_r")
 	first, _ := repos.create_repo(repos.ctx, {owner_user_id = "alice", name = "app", vcs = "git", remote_url_norm = "https://github.com/acme/app", clone_url = "https://github.com/acme/app.git", default_branch = "main", created_at = 10}, "proj_r")

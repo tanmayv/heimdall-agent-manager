@@ -137,6 +137,17 @@ Chat_Message :: struct {
 	read_at: string,
 	// origin is CONTENT_ORIGIN_SANDBOX when a sandboxed instance wrote it, else "".
 	content_origin: string,
+	// peer names the project on the other side of a message between two project
+	// coordinators. Only a project's own chat transcript fills it; never stored.
+	peer: Chat_Peer,
+}
+
+// Chat_Peer: sent is true when this chat's coordinator wrote the message.
+Chat_Peer :: struct {
+	project_id:   string,
+	project_name: string,
+	instance_id:  string,
+	sent:         bool,
 }
 
 Artifact :: struct {

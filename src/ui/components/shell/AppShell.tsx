@@ -10,6 +10,7 @@ import { PRIMARY_NAV_EXPANDED_KEY, splitPrimaryNav } from './primaryNav';
 import { SidebarTaskChains } from './SidebarTaskChains';
 import { mergePaletteChainGroups } from './paletteChainGroups';
 import { BOT_CHAT_ROUTE, SidebarBot } from './SidebarBot';
+import { SidebarProjects, useSidebarProjects } from './SidebarProjects';
 import {
   LOGIN_PATH,
   authErrorMessage,
@@ -1252,7 +1253,7 @@ function RouteOutlet({
         ) : path === '/projects' ? (
           <ProjectListPage />
         ) : path === '/projects/new' ? (
-          <ProjectFormPage />
+          <ProjectListPage key="new" startNew />
         ) : isKnowledge ? (
           <KnowledgePage key={path} projectId={isProjectKnowledge ? decodeSegment(path.slice('/projects/'.length, -'/knowledge'.length)) : undefined}
             topicId={new URLSearchParams(routeSearch).get('topic') || ''} />
@@ -1345,6 +1346,8 @@ function RouteOutlet({
 function AuthenticatedShell({ user }: { user: AuthUser }) {
   const [sidebarScrollRoot, setSidebarScrollRoot] = useState<HTMLDivElement | null>(null);
   const [sidebarChains, setSidebarChains] = useState<ChainListItem[]>([]);
+  const railProjects = useSidebarProjects();
+  const coordinatedProjectIds = useMemo(() => new Set(railProjects.filter(p => p.coordinator_chain_id).map(p => p.project_id)), [railProjects]);
   const [palettePreviewGroups, setPalettePreviewGroups] = useState<ChainProjectGroup[]>([]);
   const creationRevision = useSyncExternalStore(subscribeTaskChainCreation, taskChainCreationRevision);
   useEffect(() => {
@@ -1400,13 +1403,16 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
   // this cache, so the pill reads the cache directly (lastAttentionTotal bridges
   // the moment an invalidation drops the unsubscribed entry).
   const [attentionOpen, setAttentionOpen] = useState(false);
-  // A needs-you card clicked in a chain panel opens the tray on that ticket.
+  // A needs-you card clicked in a chain panel opens the tray on that ticket; a
+  // project's chain row opens it on what that chain needs most. An older card
+  // shows all time until the tray closes, without changing the saved range.
+  const [attentionAllTime, setAttentionAllTime] = useState(false);
   const [attentionFocus, setAttentionFocus] = useState<{ chainId: string; taskId: string; nonce: number } | null>(null);
   useEffect(() => {
     const onOpen = (e: Event) => {
       const d = (e as CustomEvent<{ chainId?: string; taskId?: string }>).detail || {};
-      if (!d.taskId) return;
-      setAttentionFocus({ chainId: String(d.chainId || ''), taskId: String(d.taskId), nonce: Date.now() });
+      if (!d.taskId && !d.chainId) return;
+      setAttentionFocus({ chainId: String(d.chainId || ''), taskId: String(d.taskId || ''), nonce: Date.now() });
       setAttentionOpen(true);
     };
     window.addEventListener('heimdall:open-attention', onOpen);
@@ -1414,6 +1420,7 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
   }, []);
   const [attentionRange, setAttentionRangeState] = useState<AttentionRange>(() => readAttentionRange());
   const setAttentionRange = useCallback((range: AttentionRange) => {
+    setAttentionAllTime(false);
     setAttentionRangeState(range);
     writeAttentionRange(range);
   }, []);
@@ -2127,8 +2134,10 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
             )}
           </nav>
           <SidebarBot currentPath={path} onNavigate={isMobile ? () => setDrawerOpen(false) : undefined} />
+          <SidebarProjects currentPath={path} mobile={isMobile} onNavigate={isMobile ? () => setDrawerOpen(false) : undefined} />
           <SidebarTaskChains
             onChainsChange={setSidebarChains}
+            coordinatedProjectIds={coordinatedProjectIds}
             scrollRoot={sidebarScrollRoot}
             mobile={isMobile}
             active={!isEffectiveCollapsed}
@@ -2203,7 +2212,7 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
           },
         }}
       />
-      <AttentionDeck open={attentionOpen} onClose={() => setAttentionOpen(false)} range={attentionRange} onRangeChange={setAttentionRange} focusTask={attentionFocus} />
+      <AttentionDeck open={attentionOpen} onClose={() => { setAttentionOpen(false); setAttentionAllTime(false); }} range={attentionAllTime ? 'all' : attentionRange} onRangeChange={setAttentionRange} onFocusOlder={() => setAttentionAllTime(true)} focusTask={attentionFocus} />
       {attentionOpen ? null : <AttentionErrorToast />}
       <AppLinkReveal />
 

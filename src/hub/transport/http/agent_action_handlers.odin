@@ -364,6 +364,17 @@ agent_action_chat_send_to_user_handler :: proc(ctx: rawptr, req: Request) -> Res
 	} else if meta_str := json_string(params, "metadata_json"); meta_str != "" {
 		metadata_json = meta_str
 	}
+	// chain_ids: the chains this message is about, shown beside it in a project chat.
+	parsed_params, _ := json.parse_string(params, allocator = context.temp_allocator)
+	params_obj, _ := parsed_params.(json.Object)
+	chain_ids, chains_ok := message_chain_ids(params_obj["chain_ids"])
+	if !chains_ok do return respond_error(domain.domain_error(.Validation_Failed, "chain_ids must list up to 20 task chain ids"), req.request_id)
+	for id in chain_ids {
+		if h.taskchains == nil do break
+		chain, found, _ := iface.taskchain_get_chain(h.taskchains.repo, domain.Task_Chain_ID(id))
+		if !found || chain.owner_user_id != inst.owner_user_id do return respond_error(domain.domain_error(.Not_Found, fmt.tprintf("task chain %s not found", id)), req.request_id)
+	}
+	metadata_json = message_metadata_with_chains(metadata_json, chain_ids)
 	// Re-read of the assignment after auth must still describe the authenticated
 	// launch. The content transaction checks this same snapshot before saving.
 	if inst.bridge_id != auth.bridge_id do return respond_error(domain.domain_error(.Conflict, "reply belongs to a superseded assignment"), req.request_id)
@@ -519,6 +530,8 @@ agent_action_chat_send_to_agent_handler :: proc(ctx: rawptr, req: Request) -> Re
 	// last_message_at; id-only hint from the re-read row (no body, no toast).
 	if h.event_bus != nil {
 		if conv, conv_ok, _ := content_service.get_conversation(h.content, contracts.Auth_Context{kind = .Internal_User, user_id = string(inst.owner_user_id)}, msg.conversation_id); conv_ok do publish_chat_message_created(h.event_bus, conv, msg)
+		// Between two project coordinators, the sender's project chat shows it too.
+		if own, shown := content_service.sender_project_chat(h.content, msg); shown do publish_chat_message_created(h.event_bus, own, msg)
 	}
 	// Q3: id-free plain phrase (never resolve the target's name in the emit path).
 	publish_agent_action(h, inst, "chat_send_agent", "messaged another agent")
@@ -1796,6 +1809,11 @@ agent_action_start_success_handler :: proc(ctx: rawptr, req: Request) -> Respons
 	// The system banner moves last_message_at/unread_count; it gets the id-only
 	// message_created hint (no preview, no toast) so sidebars stay current.
 	if conv_ok && note_saved do publish_chat_message_created(h.event_bus, conv, startup_note)
+	// A message an earlier ACP run took but never ran (a failed sign-in, then a
+	// switch to a terminal provider) is unread again before the notice looks for it.
+	if conv_ok && note_saved {
+		if rerr := content_service.reconcile_unread_for_pty(h.content, inst); rerr.code != .None do fmt.println("unread reconcile failed", inst.agent_instance_id, rerr.message)
+	}
 	// Only re-notify for genuinely unread inbound messages (the banner itself
 	// is never announced as "New message from user").
 	if conv_ok && note_saved do content_service.notify_newest_unread(h.content, auth, conv)

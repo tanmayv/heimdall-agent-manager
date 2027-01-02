@@ -47,7 +47,7 @@ type Ctx = {
 };
 
 async function withPage(
-  setup: { bridges?: any[]; projects?: any[]; prefs?: Record<string, unknown>; reducedMotion?: boolean; storage?: Record<string, string>; failPreferenceWrites?: boolean; width?: number; sessions?: any[]; failShellList?: boolean; shellListDelay?: number; failShellStart?: boolean },
+  setup: { bridges?: any[]; projects?: any[]; prefs?: Record<string, unknown>; reducedMotion?: boolean; storage?: Record<string, string>; failPreferenceWrites?: boolean; width?: number; sessions?: any[]; failShellList?: boolean; shellListDelay?: number; failShellStart?: boolean; /** How many uploads fail before one works. */ failArtifacts?: number; providers?: any },
   run: (ctx: Ctx) => Promise<void>,
 ) {
   const { JSDOM } = await import('jsdom');
@@ -109,8 +109,14 @@ async function withPage(
       if (setup.shellListDelay) await new Promise(resolve => setTimeout(resolve, setup.shellListDelay));
       if (setup.failShellList) { const failure = JSON.stringify({ error: { code: 'unavailable', message: 'Shells unavailable' } }); return { ok: false, status: 503, headers: { get: () => 'application/json' }, text: async () => failure, json: async () => JSON.parse(failure) } as any; }
     }
+    if (path.endsWith('/artifacts') && method === 'POST' && setup.failArtifacts) {
+      setup.failArtifacts -= 1;
+      const failure = JSON.stringify({ error: { code: 'unavailable', message: 'Upload refused.' } });
+      return { ok: false, status: 503, headers: { get: () => 'application/json' }, text: async () => failure, json: async () => JSON.parse(failure) } as any;
+    }
     let data: any = {};
-    if (path.endsWith('/me/conversation-launch')) data = prefs;
+    if (path.endsWith('/artifacts') && method === 'POST') data = { artifact_id: 'art_new' };
+    else if (path.endsWith('/me/conversation-launch')) data = prefs;
     else if (path.endsWith('/agents') && method === 'GET') data = AGENTS;
     else if (path.endsWith('/agents') && method === 'POST') data = { agent_id: 'agt_new', name: body.name, state: 'active' };
     else if (path.endsWith('/projects') && method === 'POST') {
@@ -121,7 +127,7 @@ async function withPage(
     else if (/\/bridges\/[^/]+\/fs$/.test(path)) data = { ok: true, path: new URL(url, 'http://localhost').searchParams.get('path') || '/srv', root: '/srv', parent: '', entries: [{ name: '.git', is_dir: true, hidden: true }], truncated: false };
     else if (/\/bridges\/[^/]+\/fs\/file$/.test(path)) data = { ok: false, path: '', viewable: false, error: { code: 'not_found', cause: 'path_not_found', message: 'Path does not exist' } };
     else if (path.endsWith('/bridges')) data = { bridges };
-    else if (path.endsWith('/provider-status')) data = PROVIDERS;
+    else if (path.endsWith('/provider-status')) data = setup.providers ?? PROVIDERS;
     else if (path.endsWith('/bridge-support')) data = { entries: [] };
     else if (path.endsWith('/templates')) data = [];
     else if (path.endsWith('/me/experiments')) data = { flags: {} };
@@ -539,26 +545,104 @@ test('desktop (1280px): the composer is not docked by mobile rules and the Kbd h
   });
 });
 
-test('New project: opened from the project menu, browses the chosen bridge, creates with default_path and selects the project', async () => {
+async function openNewProject(ctx: Ctx) {
+  await ctx.render();
+  await until(ctx, () => !/Loading/.test(issuesText(ctx.doc)) && Boolean(q(ctx.doc, 'new-convo-project-token')), 'hydration');
+  await click(ctx, q(ctx.doc, 'new-convo-project-token'));
+  await click(ctx, q(ctx.doc, 'new-convo-new-project'));
+  await until(ctx, () => Boolean(q(ctx.doc, 'new-project-form')), 'form open');
+}
+async function typeName(ctx: Ctx, value: string) {
+  const input = q(ctx.doc, 'new-project-name') as HTMLInputElement;
+  const setter = Object.getOwnPropertyDescriptor(ctx.win.HTMLInputElement.prototype, 'value')!.set!;
+  await ctx.act(() => { setter.call(input, value); input.dispatchEvent(new ctx.win.Event('input', { bubbles: true })); });
+}
+const posts = (ctx: Ctx, path: string) => ctx.calls.filter((c) => c.method === 'POST' && c.url.endsWith(path));
+
+test('New project: a name alone is enough; the launcher then starts its coordinator', async () => {
   await withPage({}, async (ctx) => {
-    await ctx.render();
-    await until(ctx, () => !/Loading/.test(issuesText(ctx.doc)) && Boolean(q(ctx.doc, 'new-convo-project-token')), 'hydration');
-    await click(ctx, q(ctx.doc, 'new-convo-project-token'));
-    await click(ctx, q(ctx.doc, 'new-convo-new-project'));
-    await until(ctx, () => Boolean(q(ctx.doc, 'new-convo-project-form')), 'modal open');
-    assert.match(squash(q(ctx.doc, 'new-convo-project-form')!.textContent), /Folder on riverwood/);
-    const folder = q(ctx.doc, 'new-convo-project-folder-input') as HTMLInputElement;
-    const setter = Object.getOwnPropertyDescriptor(ctx.win.HTMLInputElement.prototype, 'value')!.set!;
-    await ctx.act(() => { setter.call(folder, '/srv/newthing'); folder.dispatchEvent(new ctx.win.Event('input', { bubbles: true })); });
-    await ctx.act(() => { folder.dispatchEvent(new ctx.win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); });
-    await until(ctx, () => /Detected: Git/.test(squash(q(ctx.doc, 'new-convo-project-form')?.textContent)), 'detection');
-    assert.ok(ctx.calls.some((c) => c.url.includes('/bridges/b_river/fs')), 'browses the headline bridge');
-    await click(ctx, q(ctx.doc, 'new-convo-create-project-btn'));
-    await until(ctx, () => !q(ctx.doc, 'new-convo-project-form'), 'modal closes');
-    const post = ctx.calls.find((c) => c.method === 'POST' && c.url.endsWith('/projects'))!;
-    assert.equal(post.body.default_path, '/srv/newthing');
-    assert.equal(post.body.vcs_kind, 'git');
+    await openNewProject(ctx);
+    const create = () => q(ctx.doc, 'new-project-create') as HTMLButtonElement;
+    assert.ok(create().disabled, 'no name, no project');
+    await typeName(ctx, 'newthing');
+    await ctx.act(() => { q(ctx.doc, 'new-project-form')!.dispatchEvent(new ctx.win.Event('submit', { bubbles: true, cancelable: true })); });
+    await until(ctx, () => !q(ctx.doc, 'new-project-form'), 'form closes');
+    const post = posts(ctx, '/projects')[0];
+    assert.equal(post.body.slug, 'newthing');
+    assert.ok(!post.body.default_path && !post.body.vcs_kind && !post.body.repo_url, 'nothing else is asked or sent');
     await until(ctx, () => /newthing/.test(squash(q(ctx.doc, 'new-convo-project-token')?.textContent)), 'new project selected');
+    assert.ok(q(ctx.doc, 'new-convo-coordinator-note'), 'set to start the coordinator');
+    assert.equal(posts(ctx, '/chats').length, 0, 'the user sends the first message');
+  });
+});
+
+test('New project: a folder is saved for its machine and named in the description', async () => {
+  const { decryptVaultText, getActiveVaultKey } = await import('../src/ui/utils/vaultContent.ts');
+  await withPage({}, async (ctx) => {
+    await openNewProject(ctx);
+    await typeName(ctx, 'newthing');
+    await click(ctx, q(ctx.doc, 'new-project-add'));
+    await click(ctx, q(ctx.doc, 'new-project-add-folder'));
+    await until(ctx, () => (q(ctx.doc, 'new-project-browser-path-input') as HTMLInputElement)?.value === '/srv', 'picker lists the machine');
+    await click(ctx, q(ctx.doc, 'new-project-browser-pick-btn'));
+    assert.match(squash(q(ctx.doc, 'new-project-context-list')?.textContent), /\/srvon riverwood/);
+    await ctx.act(() => { q(ctx.doc, 'new-project-form')!.dispatchEvent(new ctx.win.Event('submit', { bubbles: true, cancelable: true })); });
+    await until(ctx, () => !q(ctx.doc, 'new-project-form'), 'form closes');
+    const put = ctx.calls.find((c) => c.method === 'PUT' && c.url.endsWith('/projects/p_new/bridge-paths/b_river'))!;
+    assert.equal(put.body.path, '/srv');
+    assert.equal(await decryptVaultText(posts(ctx, '/projects')[0].body.description, getActiveVaultKey()!), 'Folders:\n- /srv (on riverwood)');
+  });
+});
+
+test('New project: a failed upload keeps the project, and trying again does not make another', async () => {
+  await withPage({ failArtifacts: 1 }, async (ctx) => {
+    await openNewProject(ctx);
+    await typeName(ctx, 'newthing');
+    const input = q(ctx.doc, 'new-project-file-input') as HTMLInputElement;
+    Object.defineProperty(input, 'files', { value: [new File(['hello'], 'brief.md', { type: 'text/markdown' })], configurable: true });
+    await ctx.act(() => { input.dispatchEvent(new ctx.win.Event('change', { bubbles: true })); });
+    const send = () => ctx.act(() => { q(ctx.doc, 'new-project-form')!.dispatchEvent(new ctx.win.Event('submit', { bubbles: true, cancelable: true })); });
+    await send();
+    await until(ctx, () => Boolean(q(ctx.doc, 'new-project-error')), 'upload failure shown');
+    await send();
+    await until(ctx, () => !q(ctx.doc, 'new-project-form'), 'form closes');
+    assert.equal(posts(ctx, '/projects').length, 1);
+    assert.equal(posts(ctx, '/artifacts').length, 2);
+    assert.match(squash(q(ctx.doc, 'new-convo-attachments')?.textContent), /brief\.md/, 'the file waits in the composer');
+  });
+});
+
+test('a new project with work to do starts its coordinator once, by itself', async () => {
+  const { setProjectStart, projectStartFor } = await import('../src/ui/components/projects/newProject.ts');
+  // The last agent talked to was the soloist; a project is led by the coordinator.
+  await withPage({ prefs: { agent_id: 'agt_solo' } }, async (ctx) => {
+    ctx.win.location.hash = '#/new?intent=agent&project_id=p_ham&coordinator=1';
+    setProjectStart({ projectId: 'p_ham', body: 'Redo onboarding', artifacts: [{ id: 'art_1', name: 'brief.md' }], bridgeId: 'b_river', auto: true });
+    await ctx.render();
+    await until(ctx, () => ctx.launched.length > 0, 'coordinator launched');
+    await ctx.settle(80);
+    const sent = posts(ctx, '/chats');
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].body.agent_id, 'agt_coord');
+    assert.equal(sent[0].body.project_coordinator, true);
+    assert.equal(sent[0].body.bridge_id, 'b_river');
+    assert.deepEqual(sent[0].body.artifact_ids, ['art_1']);
+    assert.ok(!projectStartFor('p_ham'), 'handed over');
+    assert.ok(!ctx.calls.some((c) => c.method === 'PATCH' && c.body?.agent_id), 'the remembered agent is untouched');
+  });
+});
+
+test('with no machine online the first message waits in the launcher', async () => {
+  const { setProjectStart, clearProjectStart } = await import('../src/ui/components/projects/newProject.ts');
+  await withPage({ bridges: [RIVER_OFF] }, async (ctx) => {
+    ctx.win.location.hash = '#/new?intent=agent&project_id=p_ham&coordinator=1';
+    setProjectStart({ projectId: 'p_ham', body: 'Redo onboarding', artifacts: [], bridgeId: '', auto: true });
+    await ctx.render({ embedded: true });
+    await until(ctx, () => Boolean(q(ctx.doc, 'new-convo-composer-input')), 'launcher');
+    await ctx.settle(80);
+    assert.equal((q(ctx.doc, 'new-convo-composer-input') as HTMLTextAreaElement).value, 'Redo onboarding');
+    assert.equal(posts(ctx, '/chats').length, 0);
+    clearProjectStart('p_ham');
   });
 });
 
@@ -635,5 +719,41 @@ test('shell cold start without connected bridges still permits reopening a sessi
     assert.match(q(ctx.doc, 'new-shell-session-sh_offline')!.textContent!, /Status unknown/);
     await click(ctx, q(ctx.doc, 'new-shell-session-sh_offline'));
     assert.deepEqual(ctx.launched, ['sh_offline']);
+  });
+});
+
+const TWO_PROVIDERS = {
+  bridge_id: 'b_river',
+  providers: [
+    ...PROVIDERS.providers,
+    { provider: 'pi', enabled: true, state: 'present', catalog_state: 'active', models: [{ model_id: 'first', state: 'active' }, { model_id: 'opencode-go/glm', state: 'active' }] },
+  ],
+};
+const lastUsed = (model: string, provider = 'pi', bridge_id = 'b_river') => ({ bridge_id, provider, provider_profile: '', model, provider_group_id: '', provider_group_strategy: '' });
+
+test('a machine starts with the provider and model last used on it, also when the coordinator starts by itself', async () => {
+  const { setProjectStart } = await import('../src/ui/components/projects/newProject.ts');
+  await withPage({ providers: TWO_PROVIDERS, prefs: { runtimes: [lastUsed('opus', 'claude', 'b_dawn'), lastUsed('opencode-go/glm')] } }, async (ctx) => {
+    ctx.win.location.hash = '#/new?intent=agent&project_id=p_ham&coordinator=1';
+    setProjectStart({ projectId: 'p_ham', body: 'Redo onboarding', artifacts: [], bridgeId: 'b_river', auto: true });
+    await ctx.render();
+    await until(ctx, () => ctx.launched.length > 0, 'launched');
+    const sent = posts(ctx, '/chats')[0].body;
+    assert.deepEqual([sent.provider, sent.model], ['pi', 'opencode-go/glm']);
+    assert.ok(!ctx.calls.some((c) => c.method === 'PATCH' && c.body?.runtime), 'already remembered');
+  });
+});
+
+test('a model the machine no longer offers falls back to that provider, and what was used is remembered', async () => {
+  await withPage({ providers: TWO_PROVIDERS, prefs: { runtimes: [lastUsed('gone')] } }, async (ctx) => {
+    await ctx.render();
+    await until(ctx, () => issuesText(ctx.doc) === '' && Boolean(q(ctx.doc, 'new-convo-composer-input')), 'hydration');
+    await type(ctx, q(ctx.doc, 'new-convo-composer-input'), 'Hello');
+    await click(ctx, sendButton(ctx.doc));
+    await until(ctx, () => ctx.launched.length > 0, 'launched');
+    await ctx.settle();
+    const sent = posts(ctx, '/chats')[0].body;
+    assert.deepEqual([sent.provider, sent.model], ['pi', 'first']);
+    assert.deepEqual(ctx.calls.filter((c) => c.method === 'PATCH' && c.body?.runtime).map((c) => c.body.runtime), [lastUsed('first')]);
   });
 });

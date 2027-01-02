@@ -72,7 +72,7 @@ function jsonResponse(body: any) {
 
 type DeckHarness = { dom: any; store: any; hiddenCards: any; text: () => string; q: (sel: string) => any; act: any; closed: () => number; ranges: string[]; hits: string[]; /** As requested, before any origin is added. */ urls: string[]; writes: any[]; reveal: (cardId: string, ...visible: boolean[]) => void; setOpen: (open: boolean) => Promise<void>; serve: (items: any[]) => void; later: () => void; inits: any[]; release: () => void; hold: () => void; holdRoutes: () => void; releaseRoutes: () => void };
 
-async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<void>, opts: { unlocked?: boolean; routes?: Record<string, any>; acceptFailures?: number; refuse?: RegExp; page?: (url: URL, items: any[]) => any; range?: string; controlledVisibility?: boolean; gistOverflow?: boolean; brokenImages?: boolean; decide?: (verb: string) => { remaining: any[]; response: Response } } = {}) {
+async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<void>, opts: { unlocked?: boolean; routes?: Record<string, any>; acceptFailures?: number; refuse?: RegExp; page?: (url: URL, items: any[]) => any; range?: string; controlledVisibility?: boolean; gistOverflow?: boolean; brokenImages?: boolean; decide?: (verb: string) => { remaining: any[]; response: Response }; focusTask?: { chainId: string; taskId: string; nonce: number } } = {}) {
   let items = initialItems;
   // hold() makes /attention responses wait until release(), to observe the deck mid-refetch.
   let gate: Promise<void> | null = null;
@@ -182,8 +182,10 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
   let closedCount = 0;
   const ranges: string[] = [];
   const root = createRoot(dom.window.document.getElementById('root')!);
+  let older = false;
   const render = (open: boolean) => root.render(React.createElement(Provider, { store }, React.createElement(AttentionDeck, {
-    open, onClose: () => { closedCount += 1; }, range: opts.range ?? 'all', onRangeChange: (next: string) => { ranges.push(next); }, hiddenCards,
+    open, onClose: () => { closedCount += 1; }, range: older ? 'all' : opts.range ?? 'all', onRangeChange: (next: string) => { ranges.push(next); }, hiddenCards,
+    focusTask: opts.focusTask, onFocusOlder: () => { older = true; render(open); },
   })));
   try {
     await act(async () => { render(true); });
@@ -2086,4 +2088,33 @@ test('automation alert without a startable target only opens the automation', as
     assert.equal(h.dom.window.location.hash, '#/actions/act_secret_b');
     assert.equal(h.closed(), 1);
   });
+});
+
+test('opened on a chain: shows its card from another tab, a later page or an older time, without changing the saved range', async () => {
+  const other = taskItem('other');
+  const old = taskItem('old');
+  const question = messageItem('q');
+  const counts = { total: 1, older: 1, message: 0, task: 1, memory: 0, snoozed: 0 };
+  // The chain's own list names `want`; the tabs page one card at a time and hide `want` in the last 24 hours.
+  const pageFor = (want: any) => (url: URL) => {
+    const at = url.searchParams;
+    if (at.get('chain_id')) return { counts, items: [want] };
+    const tab = [other, want].filter((item) => item.kind === at.get('kind') && (at.get('since') === 'all' || item !== want));
+    const from = at.get('cursor') ? 1 : 0;
+    return { counts, items: tab.slice(from, from + 1), ...(tab.length > from + 1 ? { next_cursor: 'p2' } : {}) };
+  };
+  for (const [want, focus] of [[old, ''], [question, ''], [old, old.action_refs.task_id]] as const) {
+    await withDeck([other, want], async ({ q, ranges, act: run }: any) => {
+      await run(async () => { await new Promise((r) => setTimeout(r, 200)); });
+      assert.ok(q(`[data-debug-id="attention-card-${want.card_id}"]`), `${want.card_id} is the shown card`);
+      assert.deepEqual(ranges, [], 'the saved range is not changed');
+    }, { range: '24h', page: pageFor(want), focusTask: { chainId: 'chain_1', taskId: focus, nonce: 7 } });
+  }
+});
+
+test('opened on a chain with nothing to show, the deck opens as usual', async () => {
+  await withDeck([taskItem('other')], async ({ q }: any) => {
+    assert.ok(q('[data-debug-id="attention-card-crd_task_other"]'));
+  }, { range: '24h', focusTask: { chainId: 'chain_none', taskId: '', nonce: 8 },
+    page: (url: URL) => (url.searchParams.get('chain_id') ? { counts: {}, items: [] } : undefined) });
 });

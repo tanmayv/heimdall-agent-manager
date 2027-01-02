@@ -34,7 +34,7 @@ test_conversation_project_launches_without_folder_or_repo :: proc(t: ^testing.T)
 	testing.expect_value(t, folder, "/srv/chat")
 }
 
-// A launch its project cannot host is refused before the chain row (and the
+// A launch its project cannot host (here: archived) is refused before the chain row (and the
 // title counter) exist: a failed first message leaves no orphan chain.
 @(test)
 test_refused_project_launch_leaves_no_chain :: proc(t: ^testing.T) {
@@ -44,15 +44,24 @@ test_refused_project_launch_leaves_no_chain :: proc(t: ^testing.T) {
 		repos := sqlite.new_delivery_records_repository(&h.db)
 		h.service.projects = &projects
 		h.service.delivery_repos = &repos
-		_, saved, serr := iface.project_save(&projects, domain.Project{project_id = "proj_empty", owner_user_id = "owner", name = "Empty", slug = "empty", state = .Active, created_at = START_TEST_NOW, updated_at = START_TEST_NOW})
+		_, saved, serr := iface.project_save(&projects, domain.Project{project_id = "proj_empty", owner_user_id = "owner", name = "Empty", slug = "empty", state = .Archived, created_at = START_TEST_NOW, updated_at = START_TEST_NOW})
 		if !testing.expect(t, saved, serr.message) do return
 
 		_, ok, err := create_instance_stopped(&h.service, start_test_auth(), {agent_id = "agt", bridge_id = "brg", provider = "codex", model = "gpt-6.1-sol", project_id = "proj_empty"})
 		testing.expect(t, !ok)
-		testing.expect_value(t, err.code, domain.Error_Code.Validation_Failed)
+		testing.expect_value(t, err.code, domain.Error_Code.Conflict)
 		chains, lerr := iface.taskchain_list_chains_by_owner(&h.tr, "owner")
 		testing.expect_value(t, lerr.code, domain.Error_Code.None)
 		testing.expect_value(t, len(chains), 0)
+
+		// A project with only a name launches its coordinator, with no folder.
+		_, nsaved, nerr := iface.project_save(&projects, domain.Project{project_id = "proj_name", owner_user_id = "owner", name = "Name only", slug = "name-only", state = .Active, created_at = START_TEST_NOW, updated_at = START_TEST_NOW})
+		if !testing.expect(t, nsaved, nerr.message) do return
+		lead, lok, lerr2 := create_instance_stopped(&h.service, start_test_auth(), {agent_id = "agt", bridge_id = "brg", provider = "codex", model = "gpt-6.1-sol", project_id = "proj_name", project_coordinator = true})
+		testing.expect(t, lok, lerr2.message)
+		testing.expect_value(t, lead.project_path, "")
+		named, _, _ := iface.project_get(&projects, "proj_name")
+		testing.expect_value(t, named.coordinator_agent_instance_id, lead.agent_instance_id)
 
 		// The Conversation project launches on the same bridge with no folder.
 		_, csaved, cerr := iface.project_save(&projects, domain.Project{project_id = "proj_conv", owner_user_id = "owner", name = "Conversation", slug = domain.CONVERSATION_PROJECT_SLUG, state = .Active, created_at = START_TEST_NOW, updated_at = START_TEST_NOW})

@@ -10,7 +10,7 @@ import { isCancelledReconfiguration, type InstanceConfiguration, type InstanceRe
 import type { LifecycleAction, LifecycleResult } from '../../hooks/useAgentLifecycle';
 import { providerDisplayName } from '../agentSettings/RuntimeSection';
 
-export type RuntimeLineAction = 'restart_now' | 'retry' | 'force_stop' | 'try_again';
+export type RuntimeLineAction = 'restart_now' | 'retry' | 'force_stop' | 'try_again' | 'restart';
 
 export interface RuntimeLine {
   /** Changes per step, so each step enters as a new line. */
@@ -32,6 +32,10 @@ export interface RuntimeActivityInput {
   operation: InstanceReconfiguration | null | undefined;
   /** A change that finished within the last few seconds ("Now on …" shows briefly). */
   operationJustFinished: boolean;
+  /** Why the last run could not go on (the instance's last_error), and where it runs. */
+  lastError?: { cause?: string; fault_kind?: string } | null;
+  provider?: string;
+  bridgeLabel?: string;
   /** The composer's Interrupt: in flight, or why it failed. */
   interrupt?: { pending: boolean; error?: string } | null;
 }
@@ -100,6 +104,12 @@ function operationLine(op: InstanceReconfiguration, justFinished: boolean): Runt
   };
 }
 
+/** The provider refused the run because nobody is signed in to it on that machine. */
+export function needsProviderSignIn(runtimeStatus: string, lastError: RuntimeActivityInput['lastError']): boolean {
+  if (!['blocked', 'failed', 'stopped'].includes(String(runtimeStatus || '').toLowerCase())) return false;
+  return lastError?.fault_kind === 'auth_required' || ['acp_auth_required', 'provider_not_logged_in'].includes(String(lastError?.cause || ''));
+}
+
 export function runtimeActivityLine(input: RuntimeActivityInput): RuntimeLine | null {
   const status = String(input.runtimeStatus || '').toLowerCase();
   const startup = String(input.startupStatus || '').toLowerCase();
@@ -122,5 +132,12 @@ export function runtimeActivityLine(input: RuntimeActivityInput): RuntimeLine | 
   if (input.pending === 'start') return { key: 'starting', tone: 'progress', text: 'Starting agent…' };
   if (input.pending === 'stop' || input.pending === 'restart') return { key: 'stopping', tone: 'progress', text: 'Stopping agent…' };
   if (input.pending === 'reconfigure' || input.pending === 'retry') return { key: 'applying', tone: 'progress', text: 'Applying the change…' };
+  if (needsProviderSignIn(status, input.lastError)) {
+    const name = providerDisplayName(input.provider || '') || 'The provider';
+    return {
+      key: 'sign-in', tone: 'warning', action: { id: 'restart', label: 'Restart' },
+      text: `${name} is not signed in on ${input.bridgeLabel || 'this machine'}. Sign in there, then restart the agent, or pick another provider.`,
+    };
+  }
   return null;
 }

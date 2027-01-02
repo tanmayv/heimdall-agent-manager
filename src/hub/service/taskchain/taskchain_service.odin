@@ -2441,7 +2441,7 @@ Effective_Placement :: struct {
 	bridge_source: string `json:"bridge_source"`,
 	provider:      string `json:"provider"`,
 	model:         string `json:"model"`,
-	// fleet | bridge_override | catalog_default | none
+	// fleet | bridge_override | last_used | catalog_default | none
 	model_source:  string `json:"model_source"`,
 }
 

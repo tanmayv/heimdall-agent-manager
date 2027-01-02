@@ -31,7 +31,14 @@ export interface SidebarTaskChainsProps {
   currentPath: string;
   onNavigate?: () => void;
   onChainsChange?: (chains: ChainListItem[]) => void;
+  /** Projects with their own coordinator: their chains live in the project's panel,
+   * so this list leaves them out unless the user asks for every chain. */
+  coordinatedProjectIds?: ReadonlySet<string>;
 }
+
+/** Per browser: list the chains of coordinated projects here too. */
+export const ALL_CHAINS_KEY = 'heimdall:sidebar:all-chains';
+const NO_PROJECTS: ReadonlySet<string> = new Set();
 
 const EMPTY_GROUPS: SidebarGroupPage[] = [];
 export const HEADS_REFRESH_MS = 3000;
@@ -42,7 +49,7 @@ export function SidebarTaskChains(props: SidebarTaskChainsProps) {
   return <AccountSidebarChains key={userId} userId={userId} {...props} />;
 }
 
-function AccountSidebarChains({ userId, scrollRoot, active, mobile = false, currentPath, onNavigate, onChainsChange }:
+function AccountSidebarChains({ userId, scrollRoot, active, mobile = false, currentPath, onNavigate, onChainsChange, coordinatedProjectIds = NO_PROJECTS }:
   SidebarTaskChainsProps & { userId: string }) {
   const dispatch = useDispatch<typeof store.dispatch>();
   const creationRevision = useSyncExternalStore(subscribeTaskChainCreation, taskChainCreationRevision);
@@ -157,10 +164,25 @@ function AccountSidebarChains({ userId, scrollRoot, active, mobile = false, curr
   }, [searchKey, trimmed, unlocked, userId, loaded, remoteAllowed]);
   const activeRemote = remoteAllowed && unlocked && remote?.key === searchKey ? remote : null;
   const remoteRows = activeRemote?.rows;
-  const displayed = groups.map(group => ({
-    group,
-    rows: trimmed ? remoteRows ?? filterHomeChains(group.items, trimmed, titles, Infinity) : group.items,
-  }));
+  const [allChains, setAllChains] = useState(() => {
+    try { return localStorage.getItem(ALL_CHAINS_KEY) === '1'; } catch { return false; }
+  });
+  const toggleAllChains = () => setAllChains(current => {
+    try { localStorage.setItem(ALL_CHAINS_KEY, current ? '0' : '1'); } catch { /* storage can be disabled */ }
+    return !current;
+  });
+  // A search, or a project the user picked in the filter, always shows its chains.
+  const hides = coordinatedProjectIds.size > 0 && !allChains && !trimmed && !prefs.projects.length;
+  const displayed = groups
+    .filter(group => !hides || prefs.mode !== 'project' || !coordinatedProjectIds.has(group.key.slice('project:'.length)))
+    .map(source => {
+      if (!hides) return { group: source, rows: trimmed ? remoteRows ?? filterHomeChains(source.items, trimmed, titles, Infinity) : source.items };
+      const items = source.items.filter(chain => !coordinatedProjectIds.has(chain.projectId));
+      const hidden = source.items.length - items.length;
+      // The server's counts cover the hidden chains; the loaded rows' do not.
+      const group: SidebarGroupPage = hidden ? { ...source, items, total: source.total - hidden, summary: undefined } : source;
+      return { group, rows: items };
+    });
   // The flat endpoint returns no groups when empty, but encrypted search may
   // still find an authorized hit (for example, on a bridge behind the Hub).
   const showRemoteOnly = Boolean(remoteRows?.length && !groups.length);
@@ -189,8 +211,13 @@ function AccountSidebarChains({ userId, scrollRoot, active, mobile = false, curr
   return (
     <section aria-label="Task chains" data-debug-id="sidebar-task-chains" className="mt-3 min-w-0 border-t border-subtle pt-2">
       <div className="mb-1 flex min-h-8 items-center justify-between gap-2 px-1.5">
-        <h2 className="text-[11px] font-medium text-muted">Task chains</h2>
+        <h2 className="text-[11px] font-medium text-muted">{hides ? 'Other chains' : 'Task chains'}</h2>
         <div className="flex items-center">
+          {coordinatedProjectIds.size ? (
+            <IconButton icon={allChains ? 'eye' : 'eye-off'} size={mobile ? 'md' : 'sm'} data-debug-id="sidebar-chain-all-toggle"
+              label={allChains ? 'Hide chains that are in a project' : 'Show chains that are in a project'} aria-pressed={allChains}
+              onClick={toggleAllChains} className={allChains ? 'text-primary' : 'text-muted'} />
+          ) : null}
           <IconButton icon="search" size={mobile ? 'md' : 'sm'} data-debug-id="sidebar-chain-search-toggle"
             label={searchOpen ? 'Hide task chain search' : 'Search task chains'} aria-expanded={searchOpen || Boolean(query)}
             onClick={() => { if (searchOpen) setQuery(''); setSearchOpen(!searchOpen); }}
@@ -224,7 +251,7 @@ function AccountSidebarChains({ userId, scrollRoot, active, mobile = false, curr
         <ul aria-label="Task chains">{remoteRows?.map(chain => renderRow(chain))}</ul>
       ) : !displayed.some(({ rows }) => rows.length) && (trimmed || !displayed.some(({ group }) => group.nextCursor)) ? (
         <p data-debug-id="sidebar-chain-empty" className="px-2.5 py-3 text-sm text-muted">
-          {trimmed && !remoteAllowed ? 'No matching loaded chains.' : trimmed || filtered ? 'No matching task chains.' : 'No task chains yet.'}
+          {trimmed && !remoteAllowed ? 'No matching loaded chains.' : trimmed || filtered ? 'No matching task chains.' : hides ? 'Every chain is in a project.' : 'No task chains yet.'}
         </p>
       ) : (
         <div className={prefs.mode === 'none' ? undefined : 'divide-y divide-subtle'}>

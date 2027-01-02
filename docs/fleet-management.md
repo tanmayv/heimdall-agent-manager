@@ -68,7 +68,12 @@ resolve the same runtime, and a lease grant never rewrites it. Only an instance
 saved without a complete selection resolves the policy at its next start. Task bridge pin → fleet bridge → chain directory → coordinator bridge
 precedence is unchanged. Review placement keeps its existing pin semantics.
 Effective displays report `agent_override`, `bridge_default`, legacy `fleet` or
-`bridge_override`, or `catalog_default` as the source.
+`bridge_override`, `last_used`, or `catalog_default` as the source.
+
+An agent with no runtime configured anywhere starts on the provider and model the
+owner last picked on that machine (`runtimes` in the launch preferences, written by
+the launcher and by the agent panel's Apply), while it can launch there. The
+catalog's first launchable model is the last resort.
 
 Placement uses `resolve(..., catalog_fallback=false)` to select authoritative
 runtime policy while retaining bridge/directory facts. Bridge ownership,

@@ -2936,7 +2936,7 @@ bridge_wake_report_failed_status :: proc(conn: ^ws.Connection, instance_id: stri
 // the agent-keyed template bootstrap path rather than the header-only fallback
 // (REQ-37). Free-text fields (agent_name, chain_title) are JSON-escaped. Fields are
 // emitted unconditionally (empty is harmless) so the descriptor is deterministic.
-bridge_wake_launch_command_json :: proc(command_id, instance_id, task_id, role, provider, model, agent_id, agent_name, chain_id, chain_title, coordinator_id, project_id, project_path: string, coordinator_display_name: string = "", lease_id: string = "", pack_json: string = "", permission_mode: string = "", run_count := 0,provider_profile:string = "", effective_transport: string = "pty", catalog_etag: string = "", launch_epoch: string = "", bot_idle_restart := false, execution_mode: string = "") -> string {
+bridge_wake_launch_command_json :: proc(command_id, instance_id, task_id, role, provider, model, agent_id, agent_name, chain_id, chain_title, coordinator_id, project_id, project_path: string, coordinator_display_name: string = "", lease_id: string = "", pack_json: string = "", permission_mode: string = "", run_count := 0,provider_profile:string = "", effective_transport: string = "pty", catalog_etag: string = "", launch_epoch: string = "", bot_idle_restart := false, execution_mode: string = "", project_coordinator := false) -> string {
 	b := strings.builder_make()
 	write_field :: proc(b: ^strings.Builder, first: ^bool, key, val: string) {
 		if !first^ do strings.write_byte(b, ',')
@@ -2977,6 +2977,7 @@ bridge_wake_launch_command_json :: proc(command_id, instance_id, task_id, role, 
 	write_field(&b, &first, "project_path", project_path)
 	strings.write_string(&b, ",\"run_count\":"); strings.write_string(&b, fmt.tprintf("%d", run_count))
 	if bot_idle_restart do strings.write_string(&b, ",\"bot_idle_restart\":true")
+	if project_coordinator do strings.write_string(&b, ",\"project_coordinator\":true")
 	// Task System v2 lease delivery (empty on non-lease wakes).
 	if lease_id != "" {
 		write_field(&b, &first, "lease_id", lease_id)

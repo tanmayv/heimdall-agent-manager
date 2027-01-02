@@ -227,8 +227,8 @@ async function sealQuestionSubmission(submission: QuestionSubmission, key: Vault
 
 export const chatEndpoints = heimdallApi.injectEndpoints({
   endpoints: (build) => ({
-    createLaunchConversation: build.mutation<any, RuntimeSelection & { agentId: string; body: string; artifactIds?: string[] }>({
-      queryFn: async ({ agentId, body, artifactIds = [], ...runtime }, api) => {
+    createLaunchConversation: build.mutation<any, RuntimeSelection & { agentId: string; body: string; artifactIds?: string[]; /** Make this agent the project's own coordinator (needs projectId). */ projectCoordinator?: boolean }>({
+      queryFn: async ({ agentId, body, artifactIds = [], projectCoordinator, ...runtime }, api) => {
         try {
           const state: any = api.getState();
           const isUnlocked = Boolean(state?.vault?.isUnlocked);
@@ -239,7 +239,7 @@ export const chatEndpoints = heimdallApi.injectEndpoints({
           if (isUnlocked && activeKey && encBody && !isVaultArmored(encBody)) {
             encBody = await encryptVaultText(encBody, activeKey);
           }
-          const payload = { agent_id: agentId, ...buildRuntimePayload(runtime), initial_message: { body: encBody }, artifact_ids: artifactIds };
+          const payload = { agent_id: agentId, ...buildRuntimePayload(runtime), initial_message: { body: encBody }, artifact_ids: artifactIds, ...(projectCoordinator ? { project_coordinator: true } : {}) };
           const conversation = await cookieMutation('/chats', 'POST', payload);
           // No chain was asked for, so the hub made one: the sidebar lists it now,
           // whether or not its WS echo arrives first.
@@ -253,7 +253,8 @@ export const chatEndpoints = heimdallApi.injectEndpoints({
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
         }
       },
-      invalidatesTags: (_result, _error, { agentId }) => [
+      invalidatesTags: (_result, _error, { agentId, projectCoordinator, projectId }) => [
+        ...(projectCoordinator ? [{ type: 'Projects' as const, id: 'LIST' }, { type: 'Project' as const, id: String(projectId || '') }] : []),
         { type: 'SidebarConversations' as const, id: 'ALL' },
         { type: 'ConversationSummaries' as const, id: 'LIST' },
         // Not Agents:LIST: starting a conversation launches an instance but changes no
@@ -431,8 +432,8 @@ export const chatEndpoints = heimdallApi.injectEndpoints({
         { type: 'SidebarConversations' as const, id: 'ALL' },
       ],
     }),
-    sendConversationMessage: build.mutation<any, { conversationId: string; body: string; artifactIds?: string[]; quoteTarget?: { chainId: string; coordinatorAgentInstanceId: string; epoch: number }; writeIntent?: { key: string; generation: number }; keepalive?: boolean; voice?: VoiceInput; callFocus?: Pick<CallFocus, "session_id" | "device_id" | "epoch">; /** The decided action card this message reports; the hub checks it. */ actionCardId?: string }>({
-      queryFn: async ({ conversationId, body, artifactIds = [], quoteTarget, writeIntent, keepalive, actionCardId, voice, callFocus }, api) => {
+    sendConversationMessage: build.mutation<any, { conversationId: string; body: string; artifactIds?: string[]; quoteTarget?: { chainId: string; coordinatorAgentInstanceId: string; epoch: number }; writeIntent?: { key: string; generation: number }; keepalive?: boolean; voice?: VoiceInput; callFocus?: Pick<CallFocus, "session_id" | "device_id" | "epoch">; /** The decided action card this message reports; the hub checks it. */ actionCardId?: string; /** The task chains this message is about. */ chainIds?: string[] }>({
+      queryFn: async ({ conversationId, body, artifactIds = [], quoteTarget, writeIntent, keepalive, actionCardId, voice, callFocus, chainIds = [] }, api) => {
         if (!conversationId || !body.trim()) return { error: { status: 'CUSTOM_ERROR', error: 'Missing conversation or body' } as any };
         try {
           const state: any = api.getState();
@@ -459,7 +460,7 @@ export const chatEndpoints = heimdallApi.injectEndpoints({
           if (voice && (api.signal.aborted || getActiveVaultKey() !== activeKey || getExpectedUserGeneration() !== accountGeneration)) throw new Error('Call or Vault state changed.');
           const data = await cookieMutation(`/chats/${encodeURIComponent(conversationId)}/messages`, 'POST', {
             body: encBody,
-            ...(voice ? { metadata: { voice } } : {}),
+            ...(voice || chainIds.length ? { metadata: { ...(voice ? { voice } : {}), ...(chainIds.length ? { chain_ids: chainIds } : {}) } } : {}),
             ...(callFocus ? { call_focus: callFocus } : {}),
             artifact_ids: artifactIds,
             ...(actionCardId ? { action_card_id: actionCardId } : {}),

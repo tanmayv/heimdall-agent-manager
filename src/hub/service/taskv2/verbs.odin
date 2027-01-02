@@ -128,6 +128,26 @@ lease_next :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Lease_Nex
 				res.reason = refusal.reason
 			}
 		}
+		// Nothing in its home chain: a coordinator also pulls from the other chains it runs.
+		if res.status != "granted" {
+			for chain in other_coordinated_chains(svc, inst) {
+				lease, task, granted, refusal := grant_inline_for_instance(svc, &u, chain, inst, .Lease_Next)
+				if !granted {
+					if res.refused_task_id == "" && refusal.task_id != "" {
+						res.refused_task_id = refusal.task_id
+						res.reason = refusal.reason
+					}
+					continue
+				}
+				record_attempt_started(svc, task, lease, input.vcs_base)
+				res = Lease_Next_Result{status = "granted", lease = lease, task = task}
+				if perr := requirements_present(svc, task, lease); perr.code != .None {
+					_, _ = end_uow(svc, &u, false)
+					return {}, false, perr
+				}
+				break
+			}
+		}
 	}
 	if rok && res.status != "none" {
 		res.pack_version = pack_version_for(svc, res.task, res.lease)

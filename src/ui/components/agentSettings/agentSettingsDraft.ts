@@ -98,7 +98,12 @@ export function reconcileDraftProviders(draft: AgentConfig, providers: ProviderO
   }
   const first = installed[0];
   if (!first) return draft;
-  return { ...draft, provider: first.provider, providerProfile: first.id, model: first.models[0] || '' };
+  return withUsableTransport({ ...draft, provider: first.provider, providerProfile: first.id, model: first.models[0] || '' }, first);
+}
+
+/** ACP is kept only where the picked provider offers it, so picking one never leaves Apply blocked. */
+function withUsableTransport(draft: AgentConfig, option: ProviderOption): AgentConfig {
+  return runtimeTransportTraits(draft.transport).acpRuntime && option.acp && !option.acp.available ? { ...draft, transport: 'pty' } : draft;
 }
 
 export function reduceAgentDraft(draft: AgentConfig, action: AgentDraftAction): AgentConfig {
@@ -114,7 +119,7 @@ export function reduceAgentDraft(draft: AgentConfig, action: AgentDraftAction): 
       const option = action.providers.find((p) => p.id === action.id);
       if (!option || !option.installed) return draft;
       const keepModel = action.id === providerKey(draft) && (!draft.model || option.models.includes(draft.model));
-      return { ...draft, provider: option.provider, providerProfile: option.id, model: keepModel ? draft.model : option.models[0] || '', providerGroupId: '', providerGroupStrategy: '' };
+      return withUsableTransport({ ...draft, provider: option.provider, providerProfile: option.id, model: keepModel ? draft.model : option.models[0] || '', providerGroupId: '', providerGroupStrategy: '' }, option);
     }
     case 'group':
       if (!action.groupId || action.groupId === draft.providerGroupId) return draft;

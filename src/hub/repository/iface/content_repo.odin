@@ -135,6 +135,10 @@ Content_Repository :: struct {
 	update_message: Content_Update_Message_Proc,
 	list_messages: Content_List_Messages_Proc,
 	list_user_visible_messages: Content_List_User_Visible_Messages_Proc,
+	// A project's own chat, and the messages its coordinator exchanged with other
+	// projects' coordinators (empty for any other conversation). Optional.
+	is_project_chat: proc(ctx: rawptr, c: domain.Chat_Conversation) -> bool,
+	list_coordinator_messages: proc(ctx: rawptr, c: domain.Chat_Conversation, limit: int, cursor: string) -> ([]domain.Chat_Message, domain.Domain_Error),
 	list_agent_inbox_messages: Content_List_Agent_Inbox_Messages_Proc,
 	mark_messages_read: Content_Mark_Messages_Read_Proc,
 	save_artifact: Content_Save_Artifact_Proc,
@@ -183,6 +187,8 @@ content_save_message :: proc(r: ^Content_Repository, m: domain.Chat_Message) -> 
 content_get_message :: proc(r: ^Content_Repository, id: string) -> (domain.Chat_Message, bool, domain.Domain_Error) { if r == nil || r.get_message == nil do return {}, false, domain.domain_error(.Internal_Error, "content repository is not configured"); return r.get_message(r.ctx, id) }
 content_update_message :: proc(r: ^Content_Repository, owner: domain.User_ID, cid, id, body, status, metadata_json: string) -> (domain.Chat_Message, bool, domain.Domain_Error) { if r == nil || r.update_message == nil do return {}, false, domain.domain_error(.Internal_Error, "content repository is not configured"); return r.update_message(r.ctx, owner, cid, id, body, status, metadata_json) }
 content_list_messages :: proc(r: ^Content_Repository, id: string, owner: domain.User_ID, limit: int, cursor: string) -> ([]domain.Chat_Message, domain.Domain_Error) { if r == nil || r.list_messages == nil do return nil, domain.domain_error(.Internal_Error, "content repository is not configured"); return r.list_messages(r.ctx, id, owner, limit, cursor) }
+content_is_project_chat :: proc(r: ^Content_Repository, c: domain.Chat_Conversation) -> bool { return r != nil && r.is_project_chat != nil && r.is_project_chat(r.ctx, c) }
+content_list_coordinator_messages :: proc(r: ^Content_Repository, c: domain.Chat_Conversation, limit: int, cursor: string) -> ([]domain.Chat_Message, domain.Domain_Error) { if r == nil || r.list_coordinator_messages == nil do return nil, {}; return r.list_coordinator_messages(r.ctx, c, limit, cursor) }
 content_list_user_visible_messages :: proc(r: ^Content_Repository, id: string, owner: domain.User_ID, limit: int, cursor: string) -> ([]domain.Chat_Message, domain.Domain_Error) { if r == nil do return nil, domain.domain_error(.Internal_Error, "content repository is not configured"); if r.list_user_visible_messages != nil do return r.list_user_visible_messages(r.ctx, id, owner, limit, cursor); if r.list_messages == nil do return nil, domain.domain_error(.Internal_Error, "content repository is not configured"); return r.list_messages(r.ctx, id, owner, limit, cursor) }
 content_list_agent_inbox_messages :: proc(r: ^Content_Repository, id: string, owner: domain.User_ID, agent_instance_id: string, unread_only, receiver_only, include_outgoing, include_debug: bool, limit: int, cursor: string, oldest_first: bool = false, acp_agent_unread: bool = false) -> ([]domain.Chat_Message, domain.Domain_Error) { if r == nil || r.list_agent_inbox_messages == nil do return nil, domain.domain_error(.Internal_Error, "content repository is not configured"); return r.list_agent_inbox_messages(r.ctx, id, owner, agent_instance_id, unread_only, receiver_only, include_outgoing, include_debug, limit, cursor, oldest_first, acp_agent_unread) }
 content_mark_messages_read :: proc(r: ^Content_Repository, owner: domain.User_ID, message_ids: []string, updated_at: string) -> (int, domain.Domain_Error) { if r == nil || r.mark_messages_read == nil do return 0, domain.domain_error(.Internal_Error, "content repository is not configured"); return r.mark_messages_read(r.ctx, owner, message_ids, updated_at) }

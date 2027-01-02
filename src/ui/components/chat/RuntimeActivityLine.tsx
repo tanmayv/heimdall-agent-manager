@@ -20,7 +20,7 @@ export function RuntimeActivityLine({ line, busy = false, onAction, onCancel }: 
       className="msg flex min-w-0 max-w-full items-center gap-2 overflow-hidden py-1 text-xs">
       {progress ? <WorkingRings size={18} />
         : <Icon name={line.tone === 'warning' ? 'alert' : 'check'} size={14} className={`shrink-0 ${line.tone === 'warning' ? 'text-warning' : 'text-muted'}`} />}
-      <span key={line.key} className={`agent-action-in min-w-0 truncate ${progress ? 'agent-action-detail' : line.tone === 'warning' ? 'text-warning' : 'text-muted'}`} title={line.text}>
+      <span key={line.key} className={`agent-action-in min-w-0 ${line.tone === 'warning' ? 'break-words' : 'truncate'} ${progress ? 'agent-action-detail' : line.tone === 'warning' ? 'text-warning' : 'text-muted'}`} title={line.text}>
         {line.text}
       </span>
       {line.action ? (

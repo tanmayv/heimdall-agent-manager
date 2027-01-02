@@ -602,6 +602,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		graph.bridge_update_catalog.release_get = bridge_service.bridge_catalog_http_get
 	}
 	graph.agents = agent_service.new_agent_service_with_runtime(&graph.repos.agents, &graph.repos.bridges, &graph.repos.projects, &graph.repos.content, &graph.repos.taskchains, bridge_command_sink, &graph.bridge_runtime_registry, &graph.clock, &graph.ids)
+	graph.agents.users = &graph.repos.users
 	graph.agents.remote_bridges = &graph.remote_bridges // C4.1 (initialised above)
 	graph.agents.remote_worker = &graph.remote_worker   // C4.2a pending starts
 	graph.agents.catalogue_request, graph.agents.catalogue_request_ctx = remote_bridge_catalogue_request, &graph.bridge_handlers

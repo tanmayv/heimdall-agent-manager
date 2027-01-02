@@ -57,3 +57,24 @@ test_chat_prepare_channel_reply_reads_scope_from_bridge_and_hub_envelopes :: pro
 	_, found = ctl_channel_reply_scope(`{"ok":true,"data":{"data":{"route_status":"ambiguous","scope":{}}}}`)
 	testing.expect(t,!found,"an ambiguous route leaves the reply in web chat")
 }
+
+// chat send --chain <chain-id> names the chains a message to the user is about.
+@(test)
+test_chat_send_chains_are_forwarded :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	out := ctl_agentmode_chat_send_params("user", "Started.", []string{"--vault-keyring", tkr_b64(TEST_CHAT_VAULT_KEY), "--chain", "chain_a", "--chain", "chain_b"})
+	val, err := json.parse_string(out, allocator = context.temp_allocator)
+	if !testing.expect(t, err == .None, out) do return
+	ids := val.(json.Object)["chain_ids"].(json.Array)
+	testing.expect_value(t, len(ids), 2)
+	testing.expect_value(t, string(ids[0].(json.String)), "chain_a")
+	_, invalid := ctl_chat_send_chains("inst_peer", []string{"--chain", "chain_a"})
+	testing.expect(t, invalid != "")
+	_, invalid = ctl_chat_send_chains("user", []string{"--chain", "task_a"})
+	testing.expect(t, invalid != "")
+	_, invalid = ctl_chat_send_chains("user", []string{"--chain"})
+	testing.expect(t, invalid != "")
+	none: [dynamic]string
+	none, invalid = ctl_chat_send_chains("user", []string{"--body", "x"})
+	testing.expect(t, invalid == "" && len(none) == 0)
+}

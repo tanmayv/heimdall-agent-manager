@@ -70,6 +70,17 @@ test('provider change resets the model to that provider\'s first model; profiles
   assert.equal(reduceAgentDraft(base, { type: 'provider', id: 'claude', providers }), base);
 });
 
+test('picking a provider without ACP here moves the draft to the terminal, so Apply is not blocked', async () => {
+  const { reduceAgentDraft, reconcileDraftProviders, applyBlockedReason } = await draftMod();
+  const acp = { ...base, transport: 'acp' as const };
+  const providers = [opt('claude', { installed: false }), opt('pi', { acp: { available: false, reason: 'no_recipe', fix: null } }), opt('codex', { acp: { available: true, reason: 'ready', fix: null } })];
+  const next = reduceAgentDraft(acp, { type: 'provider', id: 'pi', providers });
+  assert.equal(next.transport, 'pty');
+  assert.equal(applyBlockedReason(next, providers as any), null);
+  assert.equal(reduceAgentDraft(acp, { type: 'provider', id: 'codex', providers }).transport, 'acp');
+  assert.equal(reconcileDraftProviders(acp, providers as any).transport, 'pty');
+});
+
 test('model, transport, bypass and reset', async () => {
   const { reduceAgentDraft } = await draftMod();
   assert.equal(reduceAgentDraft(base, { type: 'model', model: 'x' }).model, 'x');

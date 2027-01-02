@@ -1505,7 +1505,7 @@ create_task_chain_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	// foreign or archived project leaves no orphan chain, and refuse it when no
 	// coordinator is launched (it would otherwise be dropped silently).
 	if project_id := json_string(req.body, "project_id"); project_id != "" {
-		if json_string(req.body, "coordinator_agent_id") == "" do return respond_error(domain.domain_error(.Validation_Failed, "project_id requires coordinator_agent_id: the chain's project is its launched coordinator's project"), req.request_id)
+		if json_string(req.body, "coordinator_agent_id") == "" do return respond_error(domain.domain_error(.Validation_Failed, "Leave out --project (project_id): a chain you create belongs to its coordinator's project. It is only accepted together with coordinator_agent_id, which starts a new coordinator."), req.request_id)
 		if h.agents == nil do return respond_error(domain.domain_error(.Internal_Error, "agent service is not configured"), req.request_id)
 		if perr := agent_service.validate_launch_project(h.agents, auth_ctx, domain.Project_ID(project_id), json_string(req.body, "bridge_id")); perr.code != .None do return respond_error(perr, req.request_id)
 	}

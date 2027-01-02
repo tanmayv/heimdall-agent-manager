@@ -448,3 +448,31 @@ test_coordinator_resumes_its_waiting_claim_after_its_bridge_returns :: proc(t: ^
 	again, aok, _ := lease_next(&fx.svc, auth, Lease_Next_Input{})
 	testing.expect(t, aok && again.status == "current" && again.task.task_id == "task_1", "a live claim still ends the pull")
 }
+
+// A project coordinator keeps one chain per outcome beside its home chain:
+// `lease next` also hands it its own tasks from those chains.
+@(test)
+test_coordinator_pulls_from_the_other_chains_it_runs :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "coord_many_chains")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	chain := coordinator_chain(t, fx, "chain_outcome")
+	_ = publish_coordinator_task(t, fx, chain, "task_1")
+	coord, _, _ := iface.agent_get_instance(&fx.agents, "inst_coord")
+	coord.chain_id = "chain_home"
+	_, _, _ = iface.agent_save_instance(&fx.agents, coord)
+	auth := inst_auth("inst_coord")
+	// A chain that is not active gives out nothing.
+	chain.status = .Archived
+	_, _, _ = iface.taskchain_save_chain(&fx.repo, chain)
+	res, nok, nerr := lease_next(&fx.svc, auth, {})
+	testing.expect(t, nok, nerr.message)
+	testing.expect_value(t, res.status, "none")
+	chain.status = .Active
+	_, _, _ = iface.taskchain_save_chain(&fx.repo, chain)
+	res, nok, nerr = lease_next(&fx.svc, auth, {})
+	testing.expect(t, nok, nerr.message)
+	testing.expect_value(t, res.status, "granted")
+	testing.expect_value(t, string(res.task.task_id), "task_1")
+	testing.expect(t, res.pack_json != "")
+}

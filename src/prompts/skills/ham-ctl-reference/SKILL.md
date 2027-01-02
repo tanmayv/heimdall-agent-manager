@@ -147,6 +147,11 @@ Working directories (checkouts, CitC workspaces, repos) in scope for a chain; al
 - `task-chain directory update <directory-id> [--path <path>] [--bridge <bridge_id>] [--vcs-kind <kind>] [--chain <id>]` — update an existing directory entry.
 - `task-chain directory remove <directory-id> [--chain <id>]` — disassociate a directory from the chain.
 
+### Repositories for tasks (`repos`)
+- `repos list [--project-id <id>]`
+- `repos add --url <remote> [--name <name>] [--default-branch <branch>] [--project-id <id>]`; `repos link --repo-id <id> --project-id <id>`
+- `repos assign --task-id <id> (--repo-id <id> [--dest <branch>] | --clear)` — own checkout, lands on `--dest`; set before the claim.
+
 #### Directory JSON shape (lean payload)
 Operational fields only (no timestamps or owner fields): `directory_id` (`dir_...`), `path` (on the bridge host), `bridge_id` (where it resides), `vcs_kind` (`git`, `citc`, `jj`, or empty), `vcs` (object with VCS details: branch, commit, status, etc.).
 

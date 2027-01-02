@@ -277,10 +277,6 @@ export function projectEditHref(projectId: string): string {
   return buildRouteHash(`${PROJECT_LIST_PATH}/${encodeURIComponent(projectId)}/edit`, '');
 }
 
-export function projectNewHref(): string {
-  return buildRouteHash(`${PROJECT_LIST_PATH}/new`, '');
-}
-
 /** Push a route (a new history entry — back returns to where the user was). */
 export function navigateTo(href: string): void {
   window.location.hash = href.startsWith('#') ? href.slice(1) : href;
@@ -325,10 +321,6 @@ export function detailCrumbs(title: string, state: ProjectState, listState?: Pro
 
 export function viewCrumbs(title: string, listState?: ProjectListUrlState): ProjectCrumb[] {
   return [{ label: 'Projects', href: projectListHref(listState) }, { label: title }];
-}
-
-export function newCrumbs(listState?: ProjectListUrlState): ProjectCrumb[] {
-  return [{ label: 'Projects', href: projectListHref(listState) }, { label: 'New project' }];
 }
 
 export function editCrumbs(title: string, projectId: string, listState?: ProjectListUrlState): ProjectCrumb[] {

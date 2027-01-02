@@ -22,6 +22,12 @@ Project :: struct {
 	updated_at:    string,
 	// execution_mode: "host" (default) or "sandbox". User-set only.
 	execution_mode: string,
+	// The project's own coordinator, read only (written by
+	// project_set_coordinator): the home chain whose conversation is the project's
+	// main chat, and that chain's coordinator instance. Both are "" when the
+	// project has no coordinator, or its home chain has ended.
+	coordinator_chain_id:          string,
+	coordinator_agent_instance_id: string,
 }
 
 // CONVERSATION_PROJECT_SLUG names the built-in project every user gets for
