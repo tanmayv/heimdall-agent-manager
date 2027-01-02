@@ -37,7 +37,7 @@ fixture_get :: proc(ctx: rawptr, user_id, now: string) -> (domain.Account_Billin
 }
 fixture_plans :: proc(ctx: rawptr) -> ([]domain.Billing_Plan, domain.Domain_Error) {
 	plans := new([3]domain.Billing_Plan, context.temp_allocator)
-	plans^ = {{plan_id = "free", plan_label = "Free", entitlements = {max_bridges = 1, terminal_streaming_enabled = true, max_concurrent_streams = 2}}, {plan_id = "hobbyist", plan_label = "Hobbyist", price_id = "pri_approved", entitlements = {max_bridges = 2, terminal_streaming_enabled = true, terminal_input_enabled = true, max_concurrent_streams = -1, shells_enabled = true}}, {plan_id = "third", plan_label = "Third plan", price_id = "pri_third", entitlements = {max_bridges = 8, terminal_streaming_enabled = true, terminal_input_enabled = true, max_concurrent_streams = -1, shells_enabled = true}}}
+	plans^ = {{plan_id = "free", plan_label = "Free", entitlements = {max_bridges = 1, terminal_streaming_enabled = true, max_concurrent_streams = 2}}, {plan_id = "hobbyist", plan_label = "Hobbyist", price_id = "pri_approved", entitlements = {max_bridges = 3, terminal_streaming_enabled = true, terminal_input_enabled = true, max_concurrent_streams = -1, shells_enabled = true}}, {plan_id = "third", plan_label = "Third plan", price_id = "pri_third", entitlements = {max_bridges = 8, terminal_streaming_enabled = true, terminal_input_enabled = true, max_concurrent_streams = -1, shells_enabled = true}}}
 	return plans[:], {}
 }
 fixture_reserve :: proc(ctx: rawptr, checkout: domain.Billing_Checkout, now: string) -> (domain.Billing_Checkout, bool, domain.Domain_Error) {

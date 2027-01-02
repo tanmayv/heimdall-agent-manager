@@ -36,9 +36,18 @@ Migration `103_plan_enforcement.sql` adds the input, stream count, and shell
 capabilities, updates existing effective snapshots while preserving overrides,
 and adds `bridges.plan_disabled_at`.
 
+Migration `bridge_plan_001_hobbyist_three.sql` raises Hobbyist `max_bridges`
+from `2` (set by 103) to `3`. It also updates the stored
+`account_entitlements.max_bridges` of every account whose effective plan is
+Hobbyist (active, trialing or `custom` status, or `past_due` inside grace),
+unless the account has an `override_max_bridges`. Free, other plans and lapsed
+accounts keep their stored values. Reads always derive the limit from
+`billing_plans`, and the bridges the old limit turned off come back at the next
+plan sweep (see Bridges below) without re-enrolling.
+
 | Effective entitlement | Free | Hobbyist |
 | --- | --- | --- |
-| `max_bridges` | `1` | `2` |
+| `max_bridges` | `1` | `3` |
 | `terminal_streaming_enabled` | `true` | `true` |
 | `terminal_input_enabled` | `false` (view-only) | `true` |
 | `max_concurrent_streams` | `2` | `-1` (unlimited) |
@@ -65,7 +74,27 @@ The hub enforces these values as follows:
   descending, then `created_at` descending and a stable ID tie-break. Retained
   bridges stay enabled across heartbeats from suspended bridges. Disabled bridges
   cannot reconnect at hello or be chosen for new launches. Reconciliation runs
-  at startup, on billing changes and entitlement refresh, and after revocation.
+  at startup after migrations (`src/hub/app/wiring.odin`, `reconcile_bridge_plans`),
+  on every reaper sweep (`src/hub/app/reaper.odin`, default every 20 seconds),
+  after a billing webhook changes a plan (`src/hub/service/billing/webhook.odin`),
+  when Settings > Account loads the billing view
+  (`src/hub/service/billing/billing_service.odin`, `account_view`), and after
+  revocation. Other entitlement lookups never reconcile.
+  Upgrades and overrides can re-enable bridges; revocation can free a slot.
+- **The cloud bridge counts toward `max_bridges`.** A cloud (remote) bridge
+  enrolls through the same device grant as a local one
+  (`enroll_bridge_from_device_grant` in
+  `src/hub/service/bridge/bridge_device_enroll.odin` calls
+  `bridge_create_limited_with_sunset`). Only after that commit does
+  `remote_bridge.on_enrolled` (`src/hub/service/remote_bridge/lifecycle.odin`)
+  set `bridges.kind = 'remote'`. Neither the admission count
+  (`bridge_count_active_by_owner_sqlite`) nor plan reconciliation
+  (`bridge_reconcile_plan_on`), both in
+  `src/hub/repository/sqlite/bridge_plan_repo_sqlite.odin`, filters on
+  `bridges.kind`: each counts every non-revoked bridge of the owner. So a
+  Hobbyist with a cloud bridge can add two local bridges, and the cloud bridge
+  can be turned off by the plan limit like any other. Whether the cloud bridge
+  may be used at all is a separate gate, `cloud_bridge_enabled`.
 - **WhatsApp bot (invite-only, Telegram unaffected):** `POST
   /api/v1/bots/me/channels/whatsapp/pairing` and pairing-code redemption refuse
   with `403` and details code `whatsapp_invite_only`; `GET /api/v1/bots/me`
@@ -77,7 +106,6 @@ The hub enforces these values as follows:
   happens on the next inbound message or within a minute through the bots
   supervisor sweep, whichever comes first; once revoked, neither path notifies
   again.
-  Upgrades and overrides can re-enable bridges; revocation can free a slot.
 - **View-only terminals:** agent and permitted shell-session streams advertise
   `read_only: true`, keep output and the first-resize snapshot, drop binary input,
   and suppress bridge resizes. REST input, resize, and signal routes return a plan
@@ -162,7 +190,7 @@ Migration `069_account_billing.sql` creates these tables; `070_free_one_bridge.s
 
 Billing resolution maps catalog plans and account overrides to effective parameters; feature gates consume the cached result. Custom `false` and `0` overrides are valid and survive webhook updates. Overrides currently have no expiry and survive cancellation; they are explicit operator agreements, not subscription data.
 
-Defaults are Free: one bridge, view-only terminals, two streams, and no user shells; Hobbyist: two bridges, terminal input, unlimited streams, and user shells. Active/trialing subscriptions receive their catalog defaults. Paused/canceled subscriptions receive Free defaults. Past-due subscriptions retain their catalog defaults until the configured grace deadline; repeated past-due updates do not extend it. Reads refresh and persist expired-grace parameters, without contacting Paddle.
+Defaults are Free: one bridge, view-only terminals, two streams, and no user shells; Hobbyist: three bridges, terminal input, unlimited streams, and user shells. Active/trialing subscriptions receive their catalog defaults. Paused/canceled subscriptions receive Free defaults. Past-due subscriptions retain their catalog defaults until the configured grace deadline; repeated past-due updates do not extend it. Reads refresh and persist expired-grace parameters, without contacting Paddle.
 
 No public entitlement-editing endpoint exists. Trusted operators can manage custom plans and overrides in the database during this phase. For example, after an account row exists:
 
