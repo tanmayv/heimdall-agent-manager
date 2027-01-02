@@ -27,7 +27,8 @@ import { bridgeDisplayName } from './launcher/BridgeMenu';
 import { ConversationComposerBody, LaunchComposer } from './launcher/LaunchComposer';
 import { ShellPicker } from './launcher/ShellPicker';
 import { LaunchHeadline, shouldShowBridgeClause, type LaunchHeadlineMenu } from './launcher/LaunchHeadline';
-import { NewProjectModal } from './launcher/NewProjectModal';
+import { NewProjectModal } from '../projects/NewProjectModal';
+import { clearProjectStart, projectStartFor, type ProjectStart } from '../projects/newProject';
 import { NoBridgeBanner, NoBridgeOnline, noBridgeOnline, noBridgeRows } from './launcher/NoBridgeOnline';
 import type { LauncherMode } from './launcher/ModeMenu';
 import { isDefaultConversationProject } from './launcher/ProjectMenu';
@@ -35,7 +36,7 @@ import { RuntimeMenu } from './launcher/RuntimeMenu';
 import { useListProviderGroupsQuery } from '../../api/endpoints/providerGroups';
 import type { LauncherIntent } from '../../store/workspaceLayoutSlice';
 
-type Attachment = { localId: string; id?: string; file: File; name: string; status: 'uploading' | 'uploaded' | 'error'; error?: string };
+type Attachment = { localId: string; id?: string; /** Absent when it was uploaded before this page opened. */ file?: File; name: string; status: 'uploading' | 'uploaded' | 'error'; error?: string };
 function message(e: any) { return String(e?.error || e?.message || apiErrorText(e)); }
 
 /** localStorage key of the last chosen mode (SH-1; a per-browser convenience). */
@@ -97,6 +98,11 @@ function routeCoordinatorProject(): string {
   return params.get('coordinator') === '1' ? params.get('project_id') || '' : '';
 }
 
+/** Files the New project form uploaded, as rows of this composer. */
+function startAttachments(start: ProjectStart | undefined): Attachment[] {
+  return (start?.artifacts || []).map(a => ({ localId: a.id, id: a.id, name: a.name, status: 'uploaded' as const }));
+}
+
 /**
  * The new conversation page (spec §3): a sentence headline whose nouns are the
  * mode / project / bridge controls, the meta line, the shared composer (agent and
@@ -135,8 +141,9 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
   const [runtime, setRuntime] = useState<RuntimeSelection>({ bridgeId: '', provider: '', model: '' });
   // Provider Groups (REQ-PG-6) are listed in the provider menu next to the providers.
   const providerGroups = useListProviderGroupsQuery().data || [];
-  const [draft, setDraft] = useState('');
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  // A project made in the New project form arrives with its first message.
+  const [draft, setDraft] = useState(() => projectStartFor(routeCoordinatorProject())?.body || '');
+  const [attachments, setAttachments] = useState<Attachment[]>(() => startAttachments(projectStartFor(routeCoordinatorProject())));
   const [error, setError] = useState('');
   const [preferenceFailures, setPreferenceFailures] = useState<Record<string, string>>({});
   const preferenceError = Object.values(preferenceFailures).join(' ');
@@ -244,16 +251,20 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
   useEffect(() => {
     if (hydrated || !preferences.data || !agentsQuery.data || !projectsQuery.data || !bridgesQuery.data) return;
     const prefs = preferences.data;
-    const initialAgent = prefs.agent_id || agents.find(agent => agent.slug === 'coordinator' && prefs.favorite_agent_ids.includes(agent.agent_id))?.agent_id || prefs.favorite_agent_ids?.[0] || '';
+    const favoriteCoordinator = agents.find(agent => agent.slug === 'coordinator' && prefs.favorite_agent_ids.includes(agent.agent_id))?.agent_id || '';
+    // A project's coordinator is a coordinator, whoever was talked to last.
+    const leads = Boolean(routeProject) && coordinatorProject === routeProject;
+    const initialAgent = (leads && favoriteCoordinator) || prefs.agent_id || favoriteCoordinator || prefs.favorite_agent_ids?.[0] || '';
     const initialProject = routeProject || prefs.project_id || projects.find((p: any) => p.state === 'active' && (p.is_default_conversations || p.slug === 'conversation'))?.project_id || projects.find((p: any) => p.state === 'active')?.project_id || '';
     // Provider status is fetched per selected bridge, so the default is the first
     // connected bridge; the issues list below catches one without usable providers.
     // Bridges disabled for being over the plan limit are never a default.
     const preferredBridge = bridges.find((b: any) => b.bridge_id === prefs.bridge_id && !b.plan_disabled_at);
-    const initialBridge = preferredBridge?.bridge_id || bridges.find((b: any) => !b.plan_disabled_at && isBridgeConnected(b))?.bridge_id || '';
+    const startBridge = leads ? projectStartFor(routeProject)?.bridgeId : '';
+    const initialBridge = bridges.find((b: any) => startBridge && b.bridge_id === startBridge && isBridgeConnected(b))?.bridge_id || preferredBridge?.bridge_id || bridges.find((b: any) => !b.plan_disabled_at && isBridgeConnected(b))?.bridge_id || '';
     setAgentId(initialAgent); setProjectId(initialProject); setRuntime({ bridgeId: initialBridge, provider: '', model: '' });
     consumeProjectPreselection(); setHydrated(true);
-    if (initialAgent !== prefs.agent_id) remember('agent_id', initialAgent);
+    if (!leads && initialAgent !== prefs.agent_id) remember('agent_id', initialAgent);
     if (initialProject !== prefs.project_id) remember('project_id', initialProject);
     if (initialBridge !== prefs.bridge_id) remember('bridge_id', initialBridge);
   }, [preferences.data, agentsQuery.data, projectsQuery.data, bridgesQuery.data, hydrated, routeProject]);
@@ -329,8 +340,8 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
       setAttachments(rows => rows.map(a => a.localId === localId ? { ...a, id, status: 'uploaded', error: undefined } : a));
     } catch (e) { setAttachments(rows => rows.map(a => a.localId === localId ? { ...a, status: 'error', error: message(e) } : a)); }
   }
-  async function submit(event: FormEvent) {
-    event.preventDefault(); if (sendDisabled || submitRef.current) return;
+  async function submit(event?: FormEvent) {
+    event?.preventDefault(); if (sendDisabled || submitRef.current) return;
     submitRef.current = true; setError(''); setTransitioning(true);
     const composer = composerRef.current;
     if (composer) {
@@ -345,6 +356,7 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
       const result = await launch({ agentId, ...selection, ...(startsCoordinator ? { projectCoordinator: true } : {}), body: draft.trim() || 'Please review the attached files.', artifactIds: attachments.map(a => a.id!).filter(Boolean) }).unwrap();
       const id = result.instance?.agent_instance_id || result.conversation?.agent_instance_id;
       if (!id) throw new Error('Launch did not return an agent instance ID.');
+      if (startsCoordinator) clearProjectStart(projectId);
       await launchAnimation.current?.finished.catch(() => undefined);
       openLaunched(id);
     } catch (e) { launchAnimation.current?.cancel(); launchAnimation.current = null; setTransitioning(false); setError(message(e)); submitRef.current = false; }
@@ -365,11 +377,25 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
       return true;
     } catch (e) { setManagementError(message(e)); return false; }
   }
-  async function projectCreated(createdId: string) {
-    await projectsQuery.refetch(); if (createdId) chooseProject(createdId); setProjectOpen(false);
+  /** Made from this page: the composer takes the project over, and the user sends. */
+  async function projectCreated(start: ProjectStart) {
+    await projectsQuery.refetch();
+    chooseProject(start.projectId);
+    setCoordinatorProject(start.projectId);
+    setDraft(text => [text.trim(), start.body].filter(Boolean).join('\n\n'));
+    setAttachments(rows => [...rows, ...startAttachments(start)]);
+    setProjectOpen(false);
   }
 
   const startsCoordinator = paneMode === 'agent' && Boolean(projectId) && coordinatorProject === projectId;
+  // The New project form said what to work on: start the coordinator on it, once
+  // the launcher has a machine and a provider. Otherwise the message waits here.
+  useEffect(() => {
+    const start = startsCoordinator ? projectStartFor(projectId) : undefined;
+    if (!start?.auto || sendDisabled || error) return;
+    start.auto = false;
+    void submit();
+  });
   const bridgeName = bridgeDisplayName(selectedBridgeRow, '');
   const profileId = runtime.providerProfile || runtime.provider;
   // With the banner up it carries the bridge problem; the quiet line would repeat it.
@@ -383,7 +409,7 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
     <li key={a.localId} className="flex flex-wrap items-center gap-2 rounded-[var(--radius-md)] border border-strong px-3 py-1">
       <Text as="span" role="body-sm" className="m-0 min-w-0 flex-1 truncate">{a.name}</Text>
       <Text as="span" role="body-sm" tone={a.status === 'error' ? 'danger' : 'muted'} className="m-0">{a.error || (a.status === 'uploading' ? 'Uploading…' : 'Uploaded')}</Text>
-      {a.status === 'error' ? <Button variant="ghost" size="sm" data-debug-id={`new-convo-retry-upload-${a.localId}`} disabled={sending || disabled} onClick={() => void upload(a.file, a.localId)}>Retry</Button> : null}
+      {a.status === 'error' ? <Button variant="ghost" size="sm" data-debug-id={`new-convo-retry-upload-${a.localId}`} disabled={sending || disabled} onClick={() => a.file && void upload(a.file, a.localId)}>Retry</Button> : null}
       <IconButton icon="close" size="sm" label={`Remove ${a.name}`} data-debug-id={`new-convo-remove-upload-${a.localId}`} disabled={sending} onClick={() => setAttachments(rows => rows.filter(row => row.localId !== a.localId))} />
     </li>
   ))}</ul> : null;
@@ -492,9 +518,6 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
     <NewProjectModal
       open={projectOpen}
       onOpenChange={setProjectOpen}
-      bridgeId={runtime.bridgeId}
-      bridgeLabel={bridgeName || undefined}
-      bridgeUsable={chosenOnline}
       onCreated={projectCreated}
     />
   </section>;

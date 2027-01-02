@@ -1253,7 +1253,7 @@ function RouteOutlet({
         ) : path === '/projects' ? (
           <ProjectListPage />
         ) : path === '/projects/new' ? (
-          <ProjectFormPage />
+          <ProjectListPage key="new" startNew />
         ) : isKnowledge ? (
           <KnowledgePage key={path} projectId={isProjectKnowledge ? decodeSegment(path.slice('/projects/'.length, -'/knowledge'.length)) : undefined}
             topicId={new URLSearchParams(routeSearch).get('topic') || ''} />

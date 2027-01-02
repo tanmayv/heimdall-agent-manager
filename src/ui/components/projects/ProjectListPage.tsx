@@ -35,6 +35,8 @@ import {
   useInfiniteList,
 } from '@ui';
 import ProjectCard from './ProjectCard';
+import { NewProjectModal } from './NewProjectModal';
+import { startProjectCoordinator } from './newProject';
 import { getRouteSearch } from '../../utils/appLocation';
 import {
   fetchProjectPage,
@@ -56,7 +58,7 @@ import {
   navigateTo,
   parseProjectListUrl,
   projectEditHref,
-  projectNewHref,
+  projectListHref,
   projectTitle,
   projectViewHref,
   rememberRow,
@@ -79,7 +81,9 @@ type ToastEntry = {
   message?: string;
 };
 
-export default function ProjectListPage() {
+/** `startNew` is the `/projects/new` link: the list with the New project form open over it. */
+export default function ProjectListPage({ startNew = false }: { startNew?: boolean }) {
+  const [creating, setCreating] = React.useState(startNew);
   const [view, setView] = useCollectionView('projects');
 
   /* ---------------- URL state ---------------- */
@@ -307,7 +311,7 @@ export default function ProjectListPage() {
         icon="grid"
         title="No projects yet"
         description="A project points Ninjy at a folder on your machines. Everything an agent does — chains, conversations, memory — hangs off one."
-        action={<Button variant="primary" onClick={() => navigateTo(projectNewHref())}>New project</Button>}
+        action={<Button variant="primary" onClick={() => setCreating(true)}>New project</Button>}
       />
     );
   }
@@ -512,7 +516,7 @@ export default function ProjectListPage() {
       view={view}
       onViewChange={setView}
       addLabel="New project"
-      onAdd={() => navigateTo(projectNewHref())}
+      onAdd={() => setCreating(true)}
       notice={notice}
       error={active.status === 'error' ? (
         <Alert tone="danger" title="Couldn't load projects">
@@ -525,6 +529,15 @@ export default function ProjectListPage() {
     >
       {body}
       {footer}
+
+      <NewProjectModal
+        open={creating}
+        onOpenChange={(next) => {
+          setCreating(next);
+          if (!next && startNew) navigateTo(projectListHref());
+        }}
+        onCreated={startProjectCoordinator}
+      />
 
       {confirm ? (
         <Modal

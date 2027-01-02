@@ -2120,10 +2120,9 @@ resolve_project_path_for_launch :: proc(service: ^Agent_Service, owner: domain.U
 	} else if rerr.code != .None {
 		return "", false, rerr
 	}
-	// The built-in Conversation project ("without a project") has neither by
-	// design: launch with no project folder, as before folderless projects.
-	if domain.project_is_conversation(project) do return "", true, domain.Domain_Error{}
-	return "", false, domain.domain_error(.Validation_Failed, "this project has no folder or repository to work in: add a repository or a folder to the project")
+	// Neither: a project needs only a name. Its agents launch in their own run
+	// directory and set the folder or repository on each task chain.
+	return "", true, domain.Domain_Error{}
 }
 
 repo_url_identity :: proc(norm: string) -> string {

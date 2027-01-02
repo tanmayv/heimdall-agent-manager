@@ -11,6 +11,8 @@ import { navigateToHash } from '../../utils/conversationUrl';
 import { chainConversationRoute } from '../../utils/paneTarget';
 import { useAuthUser } from '../auth/AuthUserContext';
 import { VaultText } from '../vault/VaultText';
+import { NewProjectModal } from '../projects/NewProjectModal';
+import { startProjectCoordinator } from '../projects/newProject';
 import { useChainGroups } from '../projects/useChainGroups';
 import { newProjectCoordinatorSearch, projectStatus, sidebarProjects, type ProjectChainRow } from '../projects/projectChains';
 
@@ -39,6 +41,7 @@ export function SidebarProjects({ currentPath, mobile = false, onNavigate }: Sid
   const accountId = useAuthUser()?.user_id ?? '';
   const projects = useSidebarProjects();
   const [showAll, setShowAll] = useState(false);
+  const [creating, setCreating] = useState(false);
   const { groups, indicatorsOf, status } = useChainGroups(OPEN_BY_PROJECT, { enabled: projects.length > 0, perGroup: 20, accountId });
   const byProject = useMemo(() => new Map(groups.map(group => [group.key.slice('project:'.length), group])), [groups]);
 
@@ -78,8 +81,13 @@ export function SidebarProjects({ currentPath, mobile = false, onNavigate }: Sid
       <div className="flex min-h-8 items-center justify-between gap-2 px-1.5">
         <h2 className="text-[11px] font-medium text-muted">Projects</h2>
         <IconButton icon="plus" size={mobile ? 'md' : 'sm'} label="New project" data-debug-id="sidebar-project-new" className="text-muted"
-          onClick={() => { navigateToHash(buildRouteHash('/projects/new', '')); onNavigate?.(); }} />
+          onClick={() => setCreating(true)} />
       </div>
+      <NewProjectModal open={creating} onOpenChange={setCreating} onCreated={start => {
+        setCreating(false);
+        startProjectCoordinator(start);
+        onNavigate?.();
+      }} />
       <ul aria-label="Projects" className="space-y-px">
         {shown.map(project => {
           const id = project.project_id;
