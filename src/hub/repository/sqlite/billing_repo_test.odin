@@ -162,7 +162,8 @@ test_free_one_bridge_migration_updates_existing_accounts_preserves_paid_and_cust
     carol, _ := repo.get_account(repo.ctx, "carol", "2026-10-10T10:00:00Z")
     testing.expect_value(t, alice.entitlements.max_bridges, 1)
     testing.expect_value(t, bob.entitlements.max_bridges, 5)
-    testing.expect_value(t, carol.entitlements.max_bridges, 2)
+    // Paid plans keep their catalog value: Hobbyist is three since bridge_plan_001_hobbyist_three.sql.
+    testing.expect_value(t, carol.entitlements.max_bridges, 3)
 }
 
 @(test)
