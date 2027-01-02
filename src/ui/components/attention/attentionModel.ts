@@ -1,5 +1,5 @@
 // Cards and the ticket placement section share only their active helpers.
-import type { AttentionBlockerItem, AttentionCounts, AttentionItem, AttentionWireKind, PlacementTarget, PlacementRecoveryInput } from '../../api/endpoints/attention';
+import type { AttentionBlockerItem, AttentionCounts, AttentionItem, AttentionRange, AttentionWireKind, PlacementTarget, PlacementRecoveryInput } from '../../api/endpoints/attention';
 
 type PlacementCandidate = { agentId: string; name: string; source: 'fleet' };
 
@@ -96,6 +96,21 @@ export function mergePagedItems(sources: ReadonlyArray<{ items: readonly Attenti
   const limits = sources.filter((s) => s.more && s.items.length).map((s) => s.items[s.items.length - 1]);
   return sources.flatMap((s) => s.items).sort(compareUrgency)
     .filter((item) => limits.every((limit) => compareUrgency(item, limit) <= 0));
+}
+
+/** What the deck does next to reach the card it was opened on. */
+export type FocusStep = 'wait' | 'tab' | 'show' | 'more' | 'widen' | 'done';
+
+/**
+ * The card may sit on another tab, on a later page, or outside the shown time
+ * range. `at` is its place in the loaded list, -1 when it is not there.
+ */
+export function focusStep(s: { onTab: boolean; at: number; fresh: boolean; more: boolean; pageFailed: boolean; range: AttentionRange }): FocusStep {
+  if (!s.onTab) return 'tab';
+  if (s.at >= 0) return 'show';
+  if (!s.fresh) return 'wait';
+  if (s.more && !s.pageFailed) return 'more';
+  return s.range === 'all' ? 'done' : 'widen';
 }
 
 export function clampIndex(index: number, length: number): number {

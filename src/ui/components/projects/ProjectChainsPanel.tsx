@@ -8,7 +8,6 @@ import type { AuxContent } from '../../store/auxTabId';
 import { buildRouteHash } from '../../utils/appLocation';
 import { VaultText } from '../vault/VaultText';
 import { maskVaultArmored } from '../../utils/vaultContent';
-import { needsYouItems } from '../chat/chainPanelModel';
 import { openInAttentionTray } from '../chat/ChainSidePanel';
 import { boardGroupFor, keyFor, ticketKeys, ticketTabTitle, type BoardGroupKey } from '../tasks/ticketModel';
 import { useTicketClock } from '../tasks/useTicketClock';
@@ -206,11 +205,10 @@ function ChainRow({ row, group, now, isMobile, artifacts, expanded, onToggle, fi
   const line = projectChainLine(chain, indicators);
   // A resolved chain asks for its pull requests only once it is opened.
   const prs = useListChainPrsQuery({ chainId: id }, { skip: group === 'resolved' && !expanded }).data ?? [];
-  const wantsTickets = expanded || group === 'waiting';
-  const ticketsQuery = useFetchTaskSummariesQuery({ chainId: id }, { skip: !wantsTickets });
+  const ticketsQuery = useFetchTaskSummariesQuery({ chainId: id }, { skip: !expanded });
   const tasks = useMemo(() => (ticketsQuery.currentData?.tasks || []) as TaskWire[], [ticketsQuery.currentData?.tasks]);
   const keys = useMemo(() => ticketKeys(tasks), [tasks]);
-  const ask = group === 'waiting' ? needsYouItems(tasks)[0] : undefined;
+  const ask = group === 'waiting';
   const openPr = (url: string) => window.open(url, '_blank', 'noopener,noreferrer');
   const outputs: { key: string; icon: IconName; label: string; onClick: () => void }[] = [];
   // Several of a kind are listed in the opened row, so their count shows only while it is closed.
@@ -222,7 +220,7 @@ function ChainRow({ row, group, now, isMobile, artifacts, expanded, onToggle, fi
     key: 'artifacts', icon: 'file', label: artifacts.length === 1 ? '1 artifact' : `${artifacts.length} artifacts`,
     onClick: () => (artifacts.length === 1 ? onOpenArtifact(artifacts[0]) : onToggle()),
   });
-  const hangs = outputs.length > 0 || Boolean(ask);
+  const hangs = outputs.length > 0 || ask;
   const item = `flex w-full items-baseline gap-3 rounded-[var(--radius-sm)] text-left text-body-sm text-primary hover:text-accent focus-visible:outline-none focus-visible:shadow-focus ${isMobile ? 'min-h-11 items-center' : 'py-1.5'}`;
   return (
     <li data-chain-id={id} data-debug-id={`project-chain-${id}`} className="flex gap-3 py-2">
@@ -283,7 +281,7 @@ function ChainRow({ row, group, now, isMobile, artifacts, expanded, onToggle, fi
         </div>
         {hangs ? (
           <div className="mt-2 flex flex-wrap gap-1.5">
-            {ask ? <Button size={isMobile ? 'md' : 'sm'} variant="primary" data-debug-id={`project-chain-ask-${id}`} onClick={() => openInAttentionTray(id, ask.task.task_id)}>See what it needs</Button> : null}
+            {ask ? <Button size={isMobile ? 'md' : 'sm'} variant="primary" data-debug-id={`project-chain-ask-${id}`} onClick={() => openInAttentionTray(id)}>See what it needs</Button> : null}
             {outputs.map(output => (
               <Button key={output.key} size={isMobile ? 'md' : 'sm'} variant="secondary" leading={<Icon name={output.icon} size={14} className="text-muted" />}
                 data-debug-id={`project-chain-${output.key}-${id}`} onClick={output.onClick}>{output.label}</Button>
